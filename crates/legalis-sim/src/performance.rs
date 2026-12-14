@@ -30,7 +30,7 @@ impl Default for BatchConfig {
     fn default() -> Self {
         Self {
             batch_size: 1000,
-            num_workers: num_cpus::get(),
+            num_workers: crate::parallelism::available_cpus(),
             streaming_mode: false,
         }
     }
@@ -318,7 +318,7 @@ impl WorkScheduler {
 
 impl Default for WorkScheduler {
     fn default() -> Self {
-        Self::new(num_cpus::get())
+        Self::new(crate::parallelism::available_cpus())
     }
 }
 
@@ -461,7 +461,7 @@ impl ParallelExecutor {
 
 impl Default for ParallelExecutor {
     fn default() -> Self {
-        Self::new(num_cpus::get())
+        Self::new(crate::parallelism::available_cpus())
     }
 }
 

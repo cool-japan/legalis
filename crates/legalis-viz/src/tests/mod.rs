@@ -13,3 +13,7 @@ mod advanced;
 mod basic;
 mod complete;
 mod extended;
+#[cfg(feature = "png-export")]
+mod png_export;
+#[cfg(feature = "png-export")]
+mod raster_render;

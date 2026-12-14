@@ -17,6 +17,19 @@ This crate provides a parser, AST representation, and pretty-printer for the Leg
 - **Pretty-Printer**: Format and roundtrip DSL code
 - **Error Tracking**: Line/column information for parse errors
 
+## Cargo Features
+
+| Feature | Default | Enables |
+|---------|---------|---------|
+| `lsp`   | yes     | `legalis_dsl::lsp` module and the `legalis-lsp` language-server binary (`tower-lsp`, `tokio`, `env_logger`) |
+| `repl`  | yes     | `legalis-repl` interactive shell binary (`rustyline`) |
+
+Library consumers that only parse and analyse DSL text can opt out:
+
+```toml
+legalis-dsl = { version = "0.1", default-features = false }
+```
+
 ## DSL Grammar
 
 ```

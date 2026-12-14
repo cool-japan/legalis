@@ -57,6 +57,35 @@ let statute_v1 = registry.get_version("adult-rights", 1)?;
 | `list_all()` | List all statutes |
 | `remove(id)` | Remove a statute |
 
+## Persistent Storage (optional)
+
+The `sqlite` and `postgres` features add `storage::SqliteBackend` and
+`storage::PostgresBackend`, both implementing the async
+`storage::StorageBackend` trait (`store`, `get`, `get_version`, `list`,
+`list_page`, `list_versions`, `delete`, `find_by_jurisdiction`,
+`find_by_tag`, `count`). Both are Pure Rust: SQLite goes through
+`oxisql-sqlite-compat` (no `libsqlite3`), PostgreSQL through `oxisql-pool`
+/ `tokio-postgres`. A Tokio runtime is required.
+
+```rust,ignore
+use legalis_registry::storage::{SqliteBackend, StorageBackend};
+
+let backend = SqliteBackend::open("registry.db").await?; // or ::new("sqlite://registry.db?mode=rwc")
+backend.store(&entry).await?;
+let latest = backend.get("adult-rights").await?;
+let page = backend.list_page(0, 50).await?;
+```
+
+- The schema is created on open and versioned in `registry_schema_version`;
+  a database written by a newer release is refused.
+- `SqliteBackend::new` accepts a plain path, `sqlite://path`, `sqlite:path`,
+  `:memory:` and `sqlite::memory:`, with the options `mode=rwc` (default),
+  `mode=rw` and `mode=memory`; other options (e.g. `mode=ro`) are rejected.
+- `PostgresBackend` connects without TLS and stores timestamps as
+  `TIMESTAMPTZ` (microsecond precision). Its integration test runs when
+  `LEGALIS_TEST_POSTGRES_URL` names a disposable database.
+- Errors are reported as `RegistryError::InvalidOperation`.
+
 ## License
 
 Apache-2.0

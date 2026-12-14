@@ -62,6 +62,15 @@
 //! - `EXCEPTION`: Exception clauses (e.g., `EXCEPTION WHEN condition "description"`)
 //! - `AMENDMENT`: Version tracking (e.g., `AMENDMENT old-law VERSION 2 "Updated rules"`)
 //! - `SUPERSEDES`: Replacing old statutes (e.g., `SUPERSEDES old-law, legacy-law`)
+//!
+//! ## Cargo Features
+//!
+//! - `lsp` (default): the `legalis_dsl::lsp` module (a `tower-lsp` language server) and the
+//!   `legalis-lsp` binary. Pulls in `tower-lsp`, `tokio` and `env_logger`.
+//! - `repl` (default): the `legalis-repl` interactive shell binary (pulls in `rustyline`).
+//!
+//! Library users that only need parsing and analysis can depend on this crate with
+//! `default-features = false`; the rest of the API is unaffected.
 
 use thiserror::Error;
 
@@ -92,6 +101,7 @@ pub mod htmlgen;
 pub mod import_resolver;
 pub mod incremental;
 pub mod interpolation;
+#[cfg(feature = "lsp")]
 pub mod lsp;
 pub mod macros;
 pub mod metadata;

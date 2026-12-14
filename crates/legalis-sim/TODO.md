@@ -608,7 +608,7 @@ Network effects module fully integrated with UUID-based RelationshipGraph API.
 - [x] Add model calibration automation (AutoCalibrationConfig, AutoCalibrationResult)
 
 ### Parallel & Distributed (v0.1.7) - IN PROGRESS 2025-12-29
-- [x] Add GPU acceleration for simulations — **real NVIDIA CUDA backend** (cudarc 0.19, NVRTC runtime kernel compilation, on-device condition evaluation) behind the optional `cuda` feature; see "Real CUDA Acceleration" below
+- [x] Add GPU acceleration for simulations — **NVIDIA CUDA backend** (Pure-Rust OxiCUDA since 0.1.7, earlier cudarc 0.19; NVRTC runtime kernel compilation, on-device condition evaluation) behind the optional `cuda` feature; see "Real CUDA Acceleration" and "OxiCUDA Migration" below
 - [x] Add distributed simulation across nodes (completed in v0.2.1, see Distributed Simulation section)
 - [x] Add cloud-native scaling (AWS, GCP, Azure) — provider-agnostic pure-Rust abstraction with simulated backend; live SDK bindings deferred (see Cloud-Native Scaling section below)
 - [x] Add simulation checkpointing (file-based persistence with save/load to disk)
@@ -720,6 +720,26 @@ policy's escape hatch for projects without a SciRS2 policy, the GPU path binds
 same pure-Rust CUDA binding the rest of the ecosystem (scirs2, optirs, torsh)
 builds on. Vulkan/WGPU was rejected for this host: only the NVIDIA ICD is present
 (no Vulkan loader / `/dev/dri`), so CUDA is the reliable, testable backend.
+
+### OxiCUDA Migration (0.1.7) - 2026-12-15
+
+- [x] `cuda` feature moved from `cudarc` to the Pure-Rust OxiCUDA crates
+  (`oxicuda-driver`, `oxicuda-nvrtc`, `oxicuda-memory`, `oxicuda-launch`); the
+  driver and NVRTC are loaded at run time, no CUDA SDK needed to build
+- [x] Device operations behind an internal `KernelBackend` trait; dispatch and
+  fallback logic unit-tested with an in-memory fake device on every host
+- [x] Tensor shape validated before any device copy (`EntityTensor::validate`);
+  kernels index with `size_t`; `get`/`get_row`/`get_column`/`set` no longer
+  panic on short data
+- [x] `GpuConfig::device_id` and `threads_per_block` honoured; `execute()` runs
+  the kernel selected by its entry point (custom CUDA kernels are NVRTC-compiled)
+- [x] CPU fallback logged through `tracing` and reported (`fallback_reason`,
+  `execute_reported`, `evaluate_population_threshold_reported`)
+- [x] NVRTC `--fmad=false` so device rounding matches the CPU
+- [x] `num_cpus` replaced by `std::thread::available_parallelism`
+- [ ] Run the OxiCUDA tests (`--features cuda`) on real GPU hardware: so far
+  compile-checked and logic-tested only; the real-device tests skip without a
+  driver
 
 ### Current Statistics (as of 2026-01-01 - Distributed Simulation v0.2.1 Complete)
 - Total tests: 480 passing, 2 ignored (up from 459)

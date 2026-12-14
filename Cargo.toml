@@ -180,18 +180,6 @@ oxiz-solver = { version = "0.3.4", default-features = false, features = ["std", 
 oxiz-core = { version = "0.3.4", default-features = false, features = ["std"] }
 num-bigint = "0.4"
 
-# GPU acceleration (NVIDIA CUDA driver + NVRTC runtime kernel compilation).
-# Optional throughout the workspace; only legalis-sim's `cuda` feature pulls it in.
-# `cuda-12000` matches the CUDA 12.x toolchain; `dynamic-loading` dlopen's libcuda/
-# libnvrtc at runtime so crates still build on hosts without the CUDA toolkit.
-cudarc = { version = "0.19", default-features = false, features = [
-    "cuda-12000",
-    "driver",
-    "nvrtc",
-    "std",
-    "dynamic-loading",
-] }
-
 # Additional dependencies
 
 # Monitoring / metrics
@@ -233,9 +221,6 @@ fuzzy-matcher = "0.3"
 
 # Encryption
 aes-gcm = "0.11"
-
-# Office / spreadsheet
-rust_xlsxwriter = "0.95"
 
 # Logging
 env_logger = "0.11"
@@ -287,14 +272,33 @@ hostname = "0.4"
 mecrab = "0.1.0"
 mlua = "0.11"
 notify = "9.0"
-resvg = "0.47"
 rhai = "1.27"
 schemars = "1.2"
-sqlx = "0.9.1"
-tiny-skia = "0.12"
+tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
 tokio-postgres = "0.7"
-usvg = "0.47"
+usvg = { version = "0.51", default-features = false, features = ["text"] }
 walkdir = "2.5"
+
+# TLS: rustls with the pure-Rust RustCrypto provider (no aws-lc-rs / ring),
+# used by legalis-net. rustls MUST stay default-features = false so it does
+# not pull its `aws_lc_rs` default.
+oxitls-rustcrypto-provider = "0.3.0"
+webpki-roots = "1.0"
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
+
+# Pure-Rust PostgreSQL pooling (OxiSQL), used by legalis-registry
+oxisql-pool = { version = "0.4.1", features = ["postgres"] }
+
+# GPU (OxiCUDA — COOLJAPAN, Pure Rust CUDA driver / NVRTC bindings), used by legalis-sim
+oxicuda-driver = "0.5.5"
+oxicuda-nvrtc = "0.5.5"
+oxicuda-memory = "0.5.5"
+oxicuda-launch = "0.5.5"
+
+# Archive / image codecs (OxiArc — COOLJAPAN): ZIP for legalis-audit XLSX,
+# PNG for legalis-viz png-export
+oxiarc-archive = "0.4.2"
+oxiarc-png = "0.4.2"
 
 # --- Reserved for upcoming 0.1.7 work (not yet used by any member) ---
 
@@ -304,26 +308,11 @@ oxilean-kernel = "0.1.7"
 oxilean-export = "0.1.7"
 oxilean-verify = "0.1.7"
 
-# TLS: rustls with the pure-Rust RustCrypto provider (no aws-lc-rs / ring).
-# rustls MUST stay default-features = false so it does not pull its `aws_lc_rs` default.
-oxitls-rustcrypto-provider = "0.3.0"
-webpki-roots = "1.0"
-rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
-
-# Pure-Rust PostgreSQL client and pooling (OxiSQL)
+# Pure-Rust PostgreSQL client (OxiSQL)
 oxisql-postgres = "0.4.1"
-oxisql-pool = { version = "0.4.1", features = ["postgres"] }
 
-# GPU (OxiCUDA — COOLJAPAN, Pure Rust CUDA driver / NVRTC bindings)
-oxicuda-driver = "0.5.5"
-oxicuda-nvrtc = "0.5.5"
-oxicuda-memory = "0.5.5"
-oxicuda-launch = "0.5.5"
-
-# Compression / archive / image (OxiArc — COOLJAPAN)
+# HTTP content coding (OxiArc — COOLJAPAN)
 oxiarc-http = "0.4.2"
-oxiarc-archive = "0.4.2"
-oxiarc-png = "0.4.2"
 
 # Pure-Rust protobuf compiler (no protoc binary); 0.10 is the prost 0.14 line
 protox = "0.10.0"

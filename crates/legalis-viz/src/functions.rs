@@ -167,20 +167,54 @@ fn format_operator(op: &legalis_core::ComparisonOp) -> &'static str {
     }
 }
 /// Converts SVG data to PNG format.
+///
+/// The SVG is parsed with `usvg`, drawn by the crate's own rasteriser on
+/// `tiny-skia` (see the `raster` module) and encoded with the Pure-Rust
+/// `oxiarc-png` codec. No font is available to usvg, so text is left out of
+/// the image; when that happens a `tracing` warning is emitted.
 #[cfg(feature = "png-export")]
 pub(crate) fn svg_to_png(svg_data: &str) -> VizResult<Vec<u8>> {
+    let report = render_svg_to_png(svg_data)?;
+    if report.text_dropped {
+        tracing::warn!(
+            "legalis-viz PNG export: the SVG contains text but no font is available, \
+             so text labels are missing from the PNG"
+        );
+    }
+    Ok(report.png)
+}
+
+/// Result of [`render_svg_to_png`].
+#[cfg(feature = "png-export")]
+#[derive(Debug)]
+pub(crate) struct PngRender {
+    /// The encoded PNG.
+    pub(crate) png: Vec<u8>,
+    /// The SVG contained text that could not be rasterised (no font).
+    pub(crate) text_dropped: bool,
+}
+
+/// Renders SVG to PNG and reports whether text was left out.
+#[cfg(feature = "png-export")]
+pub(crate) fn render_svg_to_png(svg_data: &str) -> VizResult<PngRender> {
     let options = usvg::Options::default();
-    let tree = usvg::Tree::from_str(svg_data, &options)
+    let probe = crate::raster::TextProbe::default();
+    let resolvers = usvg::Resolvers {
+        font: &probe,
+        ..usvg::Resolvers::default()
+    };
+    let tree = usvg::Tree::from_str(svg_data, &options, &resolvers)
         .map_err(|e| VizError::RenderError(format!("Failed to parse SVG: {}", e)))?;
     let size = tree.size();
     let width = size.width().ceil() as u32;
     let height = size.height().ceil() as u32;
     let mut pixmap = Pixmap::new(width, height)
         .ok_or_else(|| VizError::RenderError("Failed to create pixmap".to_string()))?;
-    resvg::render(&tree, tiny_skia::Transform::default(), &mut pixmap.as_mut());
-    pixmap
-        .encode_png()
-        .map_err(|e| VizError::RenderError(format!("Failed to encode PNG: {}", e)))
+    crate::raster::render_tree(&tree, tiny_skia::Transform::default(), &mut pixmap.as_mut())?;
+    Ok(PngRender {
+        png: crate::raster::encode_png(&pixmap)?,
+        text_dropped: probe.text_requested(),
+    })
 }
 /// Plugin trait for custom renderers.
 pub trait Renderer {

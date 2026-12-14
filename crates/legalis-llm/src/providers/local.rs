@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 pub struct OllamaClient {
     model: String,
     base_url: String,
-    client: reqwest::Client,
+    client: crate::http_client::ClientSlot,
     config: LLMConfig,
 }
 
@@ -29,9 +29,24 @@ impl OllamaClient {
         Self {
             model: model.into(),
             base_url: "http://localhost:11434".to_string(),
-            client: reqwest::Client::new(),
+            client: crate::http_client::ClientSlot::new(),
             config: LLMConfig::default(),
         }
+    }
+
+    /// Like [`Self::new`], but fails instead of deferring the error
+    /// when the HTTP client cannot be built.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::HttpClientError`] if the TLS configuration or the HTTP
+    /// client cannot be built.
+    pub fn try_new(model: impl Into<String>) -> Result<Self, crate::HttpClientError> {
+        let client = crate::http_client::ClientSlot::try_new()?;
+        Ok(Self {
+            client,
+            ..Self::new(model)
+        })
     }
 
     /// Sets a custom base URL for the Ollama server.
@@ -73,6 +88,7 @@ impl LLMProvider for OllamaClient {
 
         let response = self
             .client
+            .get()?
             .post(format!("{}/v1/chat/completions", self.base_url))
             .header("Content-Type", "application/json")
             .json(&request)
@@ -140,6 +156,7 @@ impl LLMProvider for OllamaClient {
 
         let response = self
             .client
+            .get()?
             .post(format!("{}/v1/chat/completions", self.base_url))
             .header("Content-Type", "application/json")
             .json(&request)
@@ -171,7 +188,7 @@ impl LLMProvider for OllamaClient {
 pub struct LlamaCppClient {
     model: String,
     base_url: String,
-    client: reqwest::Client,
+    client: crate::http_client::ClientSlot,
     config: LLMConfig,
 }
 
@@ -184,9 +201,24 @@ impl LlamaCppClient {
         Self {
             model: model.into(),
             base_url: "http://localhost:8080".to_string(),
-            client: reqwest::Client::new(),
+            client: crate::http_client::ClientSlot::new(),
             config: LLMConfig::default(),
         }
+    }
+
+    /// Like [`Self::new`], but fails instead of deferring the error
+    /// when the HTTP client cannot be built.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::HttpClientError`] if the TLS configuration or the HTTP
+    /// client cannot be built.
+    pub fn try_new(model: impl Into<String>) -> Result<Self, crate::HttpClientError> {
+        let client = crate::http_client::ClientSlot::try_new()?;
+        Ok(Self {
+            client,
+            ..Self::new(model)
+        })
     }
 
     /// Sets a custom base URL for the llama.cpp server.
@@ -236,6 +268,7 @@ impl LLMProvider for LlamaCppClient {
 
         let response = self
             .client
+            .get()?
             .post(format!("{}/completion", self.base_url))
             .header("Content-Type", "application/json")
             .json(&request)
@@ -276,6 +309,7 @@ impl LLMProvider for LlamaCppClient {
 
         let response = self
             .client
+            .get()?
             .post(format!("{}/completion", self.base_url))
             .header("Content-Type", "application/json")
             .json(&request)

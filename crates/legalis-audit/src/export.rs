@@ -1,8 +1,6 @@
 //! Export functionality for audit trails.
 
 use crate::{AuditError, AuditRecord, AuditResult, ComplianceReport};
-use fop_render::{PdfBuiltinFont, SimpleDocumentBuilder};
-use rust_xlsxwriter::{Format, Workbook};
 use serde_json::{Value, json};
 use std::io::Write;
 use std::path::Path;
@@ -148,261 +146,80 @@ pub fn to_json(records: &[AuditRecord]) -> AuditResult<Value> {
 
 /// Exports audit records to Excel format.
 pub fn to_excel<P: AsRef<Path>>(records: &[AuditRecord], path: P) -> AuditResult<()> {
-    let mut workbook = Workbook::new();
-    let worksheet = workbook.add_worksheet();
+    let header: Vec<String> = [
+        "ID",
+        "Timestamp",
+        "Event Type",
+        "Actor",
+        "Statute ID",
+        "Subject ID",
+        "Result Type",
+        "Record Hash",
+    ]
+    .iter()
+    .map(|h| (*h).to_string())
+    .collect();
 
-    // Add header format
-    let header_format = Format::new().set_bold();
+    let rows: Vec<Vec<String>> = records
+        .iter()
+        .map(|record| {
+            let actor_str = match &record.actor {
+                crate::Actor::System { component } => format!("System({})", component),
+                crate::Actor::User { user_id, role } => format!("User({}, {})", user_id, role),
+                crate::Actor::External { system_id } => format!("External({})", system_id),
+            };
+            let result_type = match &record.result {
+                crate::DecisionResult::Deterministic { .. } => "Deterministic",
+                crate::DecisionResult::RequiresDiscretion { .. } => "RequiresDiscretion",
+                crate::DecisionResult::Void { .. } => "Void",
+                crate::DecisionResult::Overridden { .. } => "Overridden",
+            };
+            vec![
+                record.id.to_string(),
+                record.timestamp.to_rfc3339(),
+                format!("{:?}", record.event_type),
+                actor_str,
+                record.statute_id.clone(),
+                record.subject_id.to_string(),
+                result_type.to_string(),
+                record.record_hash.clone(),
+            ]
+        })
+        .collect();
 
-    // Write headers
-    worksheet
-        .write_string_with_format(0, 0, "ID", &header_format)
-        .map_err(|e| AuditError::ExportError(format!("Excel write error: {}", e)))?;
-    worksheet
-        .write_string_with_format(0, 1, "Timestamp", &header_format)
-        .map_err(|e| AuditError::ExportError(format!("Excel write error: {}", e)))?;
-    worksheet
-        .write_string_with_format(0, 2, "Event Type", &header_format)
-        .map_err(|e| AuditError::ExportError(format!("Excel write error: {}", e)))?;
-    worksheet
-        .write_string_with_format(0, 3, "Actor", &header_format)
-        .map_err(|e| AuditError::ExportError(format!("Excel write error: {}", e)))?;
-    worksheet
-        .write_string_with_format(0, 4, "Statute ID", &header_format)
-        .map_err(|e| AuditError::ExportError(format!("Excel write error: {}", e)))?;
-    worksheet
-        .write_string_with_format(0, 5, "Subject ID", &header_format)
-        .map_err(|e| AuditError::ExportError(format!("Excel write error: {}", e)))?;
-    worksheet
-        .write_string_with_format(0, 6, "Result Type", &header_format)
-        .map_err(|e| AuditError::ExportError(format!("Excel write error: {}", e)))?;
-    worksheet
-        .write_string_with_format(0, 7, "Record Hash", &header_format)
-        .map_err(|e| AuditError::ExportError(format!("Excel write error: {}", e)))?;
-
-    // Write data rows
-    for (idx, record) in records.iter().enumerate() {
-        let row = (idx + 1) as u32;
-
-        let event_type = format!("{:?}", record.event_type);
-        let actor_str = match &record.actor {
-            crate::Actor::System { component } => format!("System({})", component),
-            crate::Actor::User { user_id, role } => format!("User({}, {})", user_id, role),
-            crate::Actor::External { system_id } => format!("External({})", system_id),
-        };
-        let result_type = match &record.result {
-            crate::DecisionResult::Deterministic { .. } => "Deterministic",
-            crate::DecisionResult::RequiresDiscretion { .. } => "RequiresDiscretion",
-            crate::DecisionResult::Void { .. } => "Void",
-            crate::DecisionResult::Overridden { .. } => "Overridden",
-        };
-
-        worksheet
-            .write_string(row, 0, record.id.to_string())
-            .map_err(|e| AuditError::ExportError(format!("Excel write error: {}", e)))?;
-        worksheet
-            .write_string(row, 1, record.timestamp.to_rfc3339())
-            .map_err(|e| AuditError::ExportError(format!("Excel write error: {}", e)))?;
-        worksheet
-            .write_string(row, 2, &event_type)
-            .map_err(|e| AuditError::ExportError(format!("Excel write error: {}", e)))?;
-        worksheet
-            .write_string(row, 3, &actor_str)
-            .map_err(|e| AuditError::ExportError(format!("Excel write error: {}", e)))?;
-        worksheet
-            .write_string(row, 4, &record.statute_id)
-            .map_err(|e| AuditError::ExportError(format!("Excel write error: {}", e)))?;
-        worksheet
-            .write_string(row, 5, record.subject_id.to_string())
-            .map_err(|e| AuditError::ExportError(format!("Excel write error: {}", e)))?;
-        worksheet
-            .write_string(row, 6, result_type)
-            .map_err(|e| AuditError::ExportError(format!("Excel write error: {}", e)))?;
-        worksheet
-            .write_string(row, 7, &record.record_hash)
-            .map_err(|e| AuditError::ExportError(format!("Excel write error: {}", e)))?;
-    }
-
-    workbook
-        .save(path)
+    let bytes = crate::xlsx::build_workbook(&header, &rows)?;
+    std::fs::write(path, bytes)
         .map_err(|e| AuditError::ExportError(format!("Failed to save Excel file: {}", e)))?;
-
     Ok(())
 }
 
 /// Exports a compliance report to PDF format.
+///
+/// Requires the `pdf` cargo feature.
+#[cfg(feature = "pdf")]
 pub fn to_pdf<P: AsRef<Path>>(
     records: &[AuditRecord],
     report: &ComplianceReport,
     path: P,
     title: &str,
 ) -> AuditResult<()> {
-    let mut builder = SimpleDocumentBuilder::new(title);
-    let left_margin = 20.0_f32;
-    let mut y_position = 280.0_f32;
+    crate::export_pdf::render_pdf(records, report, path, title)
+}
 
-    // Title
-    builder.text(
-        title,
-        18.0,
-        left_margin,
-        y_position,
-        PdfBuiltinFont::HelveticaBold,
-    );
-    y_position -= 15.0;
-
-    // Report summary header
-    builder.text(
-        "Compliance Report Summary",
-        14.0,
-        left_margin,
-        y_position,
-        PdfBuiltinFont::HelveticaBold,
-    );
-    y_position -= 10.0;
-
-    // Report details
-    builder.text(
-        &format!("Generated: {}", report.generated_at.to_rfc3339()),
-        10.0,
-        left_margin,
-        y_position,
-        PdfBuiltinFont::Helvetica,
-    );
-    y_position -= 7.0;
-
-    builder.text(
-        &format!("Total Decisions: {}", report.total_decisions),
-        10.0,
-        left_margin,
-        y_position,
-        PdfBuiltinFont::Helvetica,
-    );
-    y_position -= 7.0;
-
-    builder.text(
-        &format!("Automatic Decisions: {}", report.automatic_decisions),
-        10.0,
-        left_margin,
-        y_position,
-        PdfBuiltinFont::Helvetica,
-    );
-    y_position -= 7.0;
-
-    builder.text(
-        &format!(
-            "Discretionary Decisions: {}",
-            report.discretionary_decisions
-        ),
-        10.0,
-        left_margin,
-        y_position,
-        PdfBuiltinFont::Helvetica,
-    );
-    y_position -= 7.0;
-
-    builder.text(
-        &format!("Human Overrides: {}", report.human_overrides),
-        10.0,
-        left_margin,
-        y_position,
-        PdfBuiltinFont::Helvetica,
-    );
-    y_position -= 7.0;
-
-    builder.text(
-        &format!(
-            "Integrity Verified: {}",
-            if report.integrity_verified {
-                "Yes"
-            } else {
-                "No"
-            }
-        ),
-        10.0,
-        left_margin,
-        y_position,
-        PdfBuiltinFont::Helvetica,
-    );
-    y_position -= 15.0;
-
-    // Recent records section header
-    builder.text(
-        &format!("Recent Records (showing up to 20 of {})", records.len()),
-        12.0,
-        left_margin,
-        y_position,
-        PdfBuiltinFont::HelveticaBold,
-    );
-    y_position -= 10.0;
-
-    // Table headers
-    builder.text(
-        "Timestamp",
-        9.0,
-        20.0,
-        y_position,
-        PdfBuiltinFont::HelveticaBold,
-    );
-    builder.text(
-        "Statute ID",
-        9.0,
-        70.0,
-        y_position,
-        PdfBuiltinFont::HelveticaBold,
-    );
-    builder.text(
-        "Result",
-        9.0,
-        120.0,
-        y_position,
-        PdfBuiltinFont::HelveticaBold,
-    );
-    y_position -= 7.0;
-
-    // List records (up to 20)
-    for record in records.iter().take(20) {
-        if y_position < 20.0 {
-            break; // Prevent writing off the page
-        }
-
-        let result_str = match &record.result {
-            crate::DecisionResult::Deterministic { .. } => "Deterministic",
-            crate::DecisionResult::RequiresDiscretion { .. } => "Discretionary",
-            crate::DecisionResult::Void { .. } => "Void",
-            crate::DecisionResult::Overridden { .. } => "Overridden",
-        };
-
-        builder.text(
-            &record.timestamp.format("%Y-%m-%d %H:%M").to_string(),
-            8.0,
-            20.0,
-            y_position,
-            PdfBuiltinFont::Helvetica,
-        );
-        builder.text(
-            &record.statute_id,
-            8.0,
-            70.0,
-            y_position,
-            PdfBuiltinFont::Helvetica,
-        );
-        builder.text(
-            result_str,
-            8.0,
-            120.0,
-            y_position,
-            PdfBuiltinFont::Helvetica,
-        );
-        y_position -= 6.0;
-    }
-
-    let pdf_bytes = builder.save();
-
-    std::fs::write(&path, pdf_bytes)
-        .map_err(|e| AuditError::ExportError(format!("Failed to write PDF file: {}", e)))?;
-
-    Ok(())
+/// Exports a compliance report to PDF format.
+///
+/// This build was compiled without the `pdf` cargo feature, so this always
+/// returns [`AuditError::ExportError`] naming the feature.
+#[cfg(not(feature = "pdf"))]
+pub fn to_pdf<P: AsRef<Path>>(
+    _records: &[AuditRecord],
+    _report: &ComplianceReport,
+    _path: P,
+    _title: &str,
+) -> AuditResult<()> {
+    Err(AuditError::ExportError(
+        "PDF export requires the `pdf` cargo feature of legalis-audit".to_string(),
+    ))
 }
 
 /// Exports a compliance report to HTML format.

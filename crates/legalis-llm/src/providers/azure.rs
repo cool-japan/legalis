@@ -17,7 +17,7 @@ pub struct AzureOpenAiClient {
     deployment_name: String,
     endpoint: String,
     api_version: String,
-    client: reqwest::Client,
+    client: crate::http_client::ClientSlot,
     config: LLMConfig,
 }
 
@@ -38,9 +38,28 @@ impl AzureOpenAiClient {
             deployment_name: deployment_name.into(),
             endpoint: endpoint.into(),
             api_version: "2024-02-15-preview".to_string(),
-            client: reqwest::Client::new(),
+            client: crate::http_client::ClientSlot::new(),
             config: LLMConfig::default(),
         }
+    }
+
+    /// Like [`Self::new`], but fails instead of deferring the error
+    /// when the HTTP client cannot be built.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::HttpClientError`] if the TLS configuration or the HTTP
+    /// client cannot be built.
+    pub fn try_new(
+        api_key: impl Into<String>,
+        deployment_name: impl Into<String>,
+        endpoint: impl Into<String>,
+    ) -> Result<Self, crate::HttpClientError> {
+        let client = crate::http_client::ClientSlot::try_new()?;
+        Ok(Self {
+            client,
+            ..Self::new(api_key, deployment_name, endpoint)
+        })
     }
 
     /// Sets a custom API version.
@@ -89,6 +108,7 @@ impl LLMProvider for AzureOpenAiClient {
 
         let response = self
             .client
+            .get()?
             .post(self.chat_completions_url())
             .header("api-key", &self.api_key)
             .header("Content-Type", "application/json")
@@ -157,6 +177,7 @@ impl LLMProvider for AzureOpenAiClient {
 
         let response = self
             .client
+            .get()?
             .post(self.chat_completions_url())
             .header("api-key", &self.api_key)
             .header("Content-Type", "application/json")

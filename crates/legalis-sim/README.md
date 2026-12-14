@@ -138,6 +138,26 @@ The engine evaluates conditions with three possible outcomes:
 
 Indeterminate results trigger `JudicialDiscretion` in the `LegalResult`.
 
+## GPU Acceleration (optional `cuda` feature)
+
+```toml
+legalis-sim = { version = "0.1", features = ["cuda"] }
+```
+
+The CUDA path uses the Pure-Rust OxiCUDA crates, which load the CUDA driver and
+NVRTC at run time, so building needs no CUDA SDK. `GpuExecutor::new(GpuConfig::cuda())`
+opens `GpuConfig::device_id` (device 0 by default) and compiles the built-in
+kernels with `--fmad=false`, so device results round like the CPU implementation.
+
+Without the feature, without a driver or device, for the OpenCL and WebGPU
+configurations, or when a device run fails, computations run on the CPU. The
+fallback is logged through `tracing` and reported by `GpuExecutor::fallback_reason()`
+and by the `GpuExecution` returned from `execute_reported` and
+`evaluate_population_threshold_reported`.
+
+The CUDA path is compile-checked and covered by logic tests against a fake device;
+its real-device tests skip themselves on hosts without a CUDA driver.
+
 ## License
 
 Apache-2.0

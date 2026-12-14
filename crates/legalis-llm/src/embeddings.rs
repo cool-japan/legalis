@@ -132,7 +132,7 @@ pub struct OpenAiEmbedding {
     api_key: String,
     model: String,
     base_url: String,
-    client: reqwest::Client,
+    client: crate::http_client::ClientSlot,
     dimensions: usize,
 }
 
@@ -156,9 +156,38 @@ impl OpenAiEmbedding {
             api_key: api_key.into(),
             model: model_str,
             base_url: "https://api.openai.com/v1".to_string(),
-            client: reqwest::Client::new(),
+            client: crate::http_client::ClientSlot::new(),
             dimensions,
         }
+    }
+
+    /// Like [`Self::new`], but fails instead of deferring the error when
+    /// the HTTP client cannot be built.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::HttpClientError`] if the TLS configuration or the HTTP
+    /// client cannot be built.
+    pub fn try_new(api_key: impl Into<String>) -> Result<Self, crate::HttpClientError> {
+        Self::try_with_model(api_key, "text-embedding-3-small")
+    }
+
+    /// Like [`Self::with_model`], but fails instead of deferring the error
+    /// when the HTTP client cannot be built.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::HttpClientError`] if the TLS configuration or the HTTP
+    /// client cannot be built.
+    pub fn try_with_model(
+        api_key: impl Into<String>,
+        model: impl Into<String>,
+    ) -> Result<Self, crate::HttpClientError> {
+        let client = crate::http_client::ClientSlot::try_new()?;
+        Ok(Self {
+            client,
+            ..Self::with_model(api_key, model)
+        })
     }
 
     /// Sets a custom base URL (for OpenAI-compatible APIs).
@@ -207,6 +236,7 @@ impl EmbeddingProvider for OpenAiEmbedding {
 
         let response = self
             .client
+            .get()?
             .post(format!("{}/embeddings", self.base_url))
             .header("Authorization", format!("Bearer {}", self.api_key))
             .header("Content-Type", "application/json")
@@ -239,6 +269,7 @@ impl EmbeddingProvider for OpenAiEmbedding {
 
         let response = self
             .client
+            .get()?
             .post(format!("{}/embeddings", self.base_url))
             .header("Authorization", format!("Bearer {}", self.api_key))
             .header("Content-Type", "application/json")
@@ -276,7 +307,7 @@ impl EmbeddingProvider for OpenAiEmbedding {
 pub struct LocalEmbedding {
     base_url: String,
     model: String,
-    client: reqwest::Client,
+    client: crate::http_client::ClientSlot,
     dimensions: usize,
 }
 
@@ -286,9 +317,24 @@ impl LocalEmbedding {
         Self {
             base_url: "http://localhost:11434".to_string(),
             model: model.into(),
-            client: reqwest::Client::new(),
+            client: crate::http_client::ClientSlot::new(),
             dimensions: 768, // typical for sentence transformers
         }
+    }
+
+    /// Like [`Self::new`], but fails instead of deferring the error
+    /// when the HTTP client cannot be built.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::HttpClientError`] if the TLS configuration or the HTTP
+    /// client cannot be built.
+    pub fn try_new(model: impl Into<String>) -> Result<Self, crate::HttpClientError> {
+        let client = crate::http_client::ClientSlot::try_new()?;
+        Ok(Self {
+            client,
+            ..Self::new(model)
+        })
     }
 
     /// Sets the base URL for the local embedding service.
@@ -325,6 +371,7 @@ impl EmbeddingProvider for LocalEmbedding {
 
         let response = self
             .client
+            .get()?
             .post(format!("{}/api/embeddings", self.base_url))
             .json(&request)
             .send()

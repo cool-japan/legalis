@@ -92,15 +92,19 @@ deny = [
 
   # --- Compression / archive (COOLJAPAN policy: all via oxiarc-*) ---
   { crate = "zip",                 reason = "policy: use oxiarc-archive / oxiarc-*" },
-  # flate2 / miniz_oxide are tolerated ONLY when reached directly through the
-  # image/SVG decoders png, tiff or usvg. These come from the fop-render PDF
-  # backend (a non-optional dependency of legalis-audit, so png is in the
-  # DEFAULT graph; optional in legalis-verifier `pdf`) and from legalis-viz
-  # `png-export` (resvg / tiny-skia / usvg). Any other path is a violation.
+  # flate2 / miniz_oxide are tolerated ONLY when reached through the image/SVG
+  # decoders that the fop PDF backend pulls in: png, tiff and usvg 0.47 ->
+  # flate2 -> miniz_oxide, plus png / exr -> miniz_oxide directly. fop-render
+  # is reached only behind the non-default `pdf` features of legalis-audit and
+  # legalis-verifier, so the DEFAULT workspace graph contains none of png,
+  # tiff, usvg 0.47, fop-render or image. legalis-viz `png-export` uses
+  # usvg 0.51 + tiny-skia without its PNG codec + oxiarc-png and reaches
+  # neither flate2 nor miniz_oxide. Removing the fop path is an upstream fop
+  # item. Any other path is a violation.
   { crate = "flate2",              reason = "policy: use oxiarc-deflate / oxiarc-http (deflate/gzip)", wrappers = ["png", "tiff", "usvg"] },
-  # miniz_oxide's only direct parent on those paths is flate2 (itself wrapper-gated
-  # above), so flate2 must be a wrapper here for png/tiff/usvg -> flate2 -> miniz_oxide.
-  { crate = "miniz_oxide",         reason = "policy: use oxiarc-deflate (deflate backend)", wrappers = ["png", "tiff", "usvg", "flate2"] },
+  # Direct parents of miniz_oxide on the fop paths: flate2 (itself
+  # wrapper-gated above), png and exr (fop-layout -> image -> exr).
+  { crate = "miniz_oxide",         reason = "policy: use oxiarc-deflate (deflate backend)", wrappers = ["png", "flate2", "exr"] },
   { crate = "libz-sys",            reason = "zlib C — use oxiarc-deflate" },
   { crate = "zstd",                reason = "policy: use oxiarc-* (zstd)" },
   { crate = "zstd-safe",           reason = "policy: use oxiarc-* (zstd)" },
@@ -171,14 +175,16 @@ deny = [
 # inotify-sys / kqueue-sys (via `notify` 9; notify 9 no longer pulls fsevent-sys)
 # and dirs-sys (via `dirs`, legalis-cli).
 # security-framework-sys (macOS Security.framework) and jni-sys (Android JNI),
-#   both via reqwest 0.13 -> rustls-platform-verifier, reached from legalis-api,
-#   legalis-cli, legalis-llm, legalis-porting and opentelemetry-http. Neither is
-#   in the §4 allowlist. reqwest 0.13 has no webpki-roots feature: both
-#   `rustls` and `rustls-no-provider` pull `dep:rustls-platform-verifier`, so
-#   this cannot be fixed by features alone. The fix is source-level (build a
-#   rustls ClientConfig with webpki-roots and hand it to reqwest via
-#   `use_preconfigured_tls`, or move to an oxi* HTTP client); then move both
-#   crates into `deny` above.
+#   both via reqwest 0.13 -> rustls-platform-verifier, reached from legalis-net
+#   (and through it legalis-llm), legalis-api, legalis-cli, legalis-porting and
+#   opentelemetry-http. Neither is in the §4 allowlist. legalis-net already
+#   hands reqwest a preconfigured rustls ClientConfig (webpki-roots, Pure Rust
+#   provider) and never uses the platform verifier, but that does not remove
+#   the crates: reqwest 0.13 has no webpki-roots feature, and both its `rustls`
+#   and `rustls-no-provider` features unconditionally depend on
+#   `dep:rustls-platform-verifier`. The only remaining route is reqwest itself:
+#   banning these crates needs a reqwest build without rustls-platform-verifier
+#   (upstream change) or a different, Pure Rust HTTP client.
 #
 # Non-quarantine `cc` users (C/asm built from source in the DEFAULT graph of
 # legalis-api / legalis-cli): psm and stacker, via pest 2.9 -> pest_stack_guard.

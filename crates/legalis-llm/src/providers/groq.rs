@@ -15,7 +15,7 @@ use serde::de::DeserializeOwned;
 pub struct GroqClient {
     api_key: String,
     model: String,
-    client: reqwest::Client,
+    client: crate::http_client::ClientSlot,
     config: LLMConfig,
 }
 
@@ -29,9 +29,27 @@ impl GroqClient {
         Self {
             api_key: api_key.into(),
             model: model.into(),
-            client: reqwest::Client::new(),
+            client: crate::http_client::ClientSlot::new(),
             config: LLMConfig::default(),
         }
+    }
+
+    /// Like [`Self::new`], but fails instead of deferring the error
+    /// when the HTTP client cannot be built.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::HttpClientError`] if the TLS configuration or the HTTP
+    /// client cannot be built.
+    pub fn try_new(
+        api_key: impl Into<String>,
+        model: impl Into<String>,
+    ) -> Result<Self, crate::HttpClientError> {
+        let client = crate::http_client::ClientSlot::try_new()?;
+        Ok(Self {
+            client,
+            ..Self::new(api_key, model)
+        })
     }
 
     /// Sets the configuration.
@@ -67,6 +85,7 @@ impl LLMProvider for GroqClient {
 
         let response = self
             .client
+            .get()?
             .post("https://api.groq.com/openai/v1/chat/completions")
             .header("Authorization", format!("Bearer {}", self.api_key))
             .header("Content-Type", "application/json")
@@ -135,6 +154,7 @@ impl LLMProvider for GroqClient {
 
         let response = self
             .client
+            .get()?
             .post("https://api.groq.com/openai/v1/chat/completions")
             .header("Authorization", format!("Bearer {}", self.api_key))
             .header("Content-Type", "application/json")

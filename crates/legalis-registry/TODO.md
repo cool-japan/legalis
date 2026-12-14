@@ -46,7 +46,7 @@ All v0.2.x series features complete (Distributed Registry, Vector Search, Blockc
 - [x] Add PostgreSQL backend
 - [x] Implement connection pooling
 - [x] Add backup and restore functionality
-- [x] Support for transactions (database transactions via sqlx)
+- [x] Support for transactions (database transactions via oxisql; SQLite and PostgreSQL backends are Pure Rust)
 
 ## Search
 

@@ -81,7 +81,7 @@ impl Default for TemporalConfig {
                 .expect("invariant: 2024-12-31 is a valid date"),
             time_step: TimeStep::Month,
             track_history: true,
-            max_parallelism: num_cpus::get(),
+            max_parallelism: crate::parallelism::available_cpus(),
         }
     }
 }

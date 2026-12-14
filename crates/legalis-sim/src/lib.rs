@@ -73,9 +73,10 @@
 //! - Domain-Specific Models (tax systems, benefit eligibility, regulatory compliance, court case prediction, legislative forecasting)
 //!
 //! ## GPU Acceleration (v0.2.0)
-//! - CUDA backend for NVIDIA GPU acceleration
-//! - OpenCL backend for cross-platform GPU support
-//! - WebGPU backend for browser-based simulations
+//! - CUDA backend for NVIDIA GPU acceleration (optional `cuda` feature, Pure-Rust
+//!   OxiCUDA; driver and NVRTC loaded at run time)
+//! - OpenCL and WebGPU kernel sources and configurations (computations configured
+//!   for them run on the CPU, and the fallback is reported)
 //! - GPU-optimized condition evaluation kernels
 //! - Tensor-based population representations
 //! - Memory pooling for efficient GPU memory management
@@ -226,6 +227,7 @@ mod monte_carlo;
 mod network_effects;
 mod optimization;
 mod orchestration;
+mod parallelism;
 mod performance;
 mod persistence;
 mod policy_analysis;

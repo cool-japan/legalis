@@ -28,7 +28,9 @@ tokio = { workspace = true, optional = true }
 futures = { workspace = true, optional = true }
 async-stream = { workspace = true, optional = true }
 quick-xml = { workspace = true, optional = true }
-sqlx = { workspace = true, features = ["runtime-tokio", "sqlite", "postgres", "chrono", "uuid", "json"], optional = true }
+oxisql-core = { workspace = true, optional = true }
+oxisql-sqlite-compat = { workspace = true, optional = true }
+oxisql-pool = { workspace = true, features = ["postgres"], optional = true }
 async-graphql = { workspace = true, optional = true }
 async-graphql-axum = { workspace = true, optional = true }
 async-trait = { workspace = true, optional = true }
@@ -42,8 +44,8 @@ akoma-ntoso = ["quick-xml"]
 yaml = ["serde_yaml"]
 csv-export = ["csv"]
 compression = ["oxiarc-deflate"]
-sqlite = ["sqlx", "async", "tokio/rt-multi-thread", "async-trait"]
-postgres = ["sqlx", "async", "tokio/rt-multi-thread", "async-trait"]
+sqlite = ["dep:oxisql-core", "dep:oxisql-sqlite-compat", "async"]
+postgres = ["dep:oxisql-core", "dep:oxisql-pool", "async"]
 graphql = ["async-graphql", "async-graphql-axum", "async"]
 all-backends = ["sqlite", "postgres"]
 all-formats = ["yaml", "csv-export", "compression", "akoma-ntoso"]
@@ -52,6 +54,8 @@ all-formats = ["yaml", "csv-export", "compression", "akoma-ntoso"]
 criterion.workspace = true
 proptest.workspace = true
 tokio-test.workspace = true
+tokio.workspace = true
+tempfile.workspace = true
 
 [[bench]]
 name = "registry_benchmarks"

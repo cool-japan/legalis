@@ -642,6 +642,12 @@ pub mod otel {
 
     impl TracerProvider {
         /// Initializes the global OpenTelemetry tracer provider.
+        ///
+        /// When an OTLP endpoint is configured, this also installs the Pure
+        /// Rust rustls crypto provider process-wide (via
+        /// `legalis_net::install_default_crypto_provider`) unless another
+        /// provider is already installed, because the OTLP/HTTP exporter
+        /// builds its own reqwest client.
         pub fn init(config: OtelConfig) -> Result<Self> {
             // Build resource with service name and custom attributes
             let mut resource_kvs = vec![KeyValue::new("service.name", config.service_name.clone())];
@@ -668,6 +674,13 @@ pub mod otel {
                 .with_resource(resource);
 
             let provider = if let Some(endpoint) = config.otlp_endpoint {
+                // The OTLP/HTTP exporter builds its own reqwest client, which
+                // needs a process-wide rustls crypto provider (reqwest is
+                // built with `rustls-no-provider`). Install the Pure Rust one
+                // unless another provider is already installed.
+                legalis_net::install_default_crypto_provider()
+                    .map_err(|e| anyhow!("Failed to install the TLS crypto provider: {}", e))?;
+
                 // Configure OTLP exporter
                 let exporter = opentelemetry_otlp::SpanExporter::builder()
                     .with_http()

@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 pub struct CohereClient {
     api_key: String,
     model: String,
-    client: reqwest::Client,
+    client: crate::http_client::ClientSlot,
     config: LLMConfig,
 }
 
@@ -28,9 +28,27 @@ impl CohereClient {
         Self {
             api_key: api_key.into(),
             model: model.into(),
-            client: reqwest::Client::new(),
+            client: crate::http_client::ClientSlot::new(),
             config: LLMConfig::default(),
         }
+    }
+
+    /// Like [`Self::new`], but fails instead of deferring the error
+    /// when the HTTP client cannot be built.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::HttpClientError`] if the TLS configuration or the HTTP
+    /// client cannot be built.
+    pub fn try_new(
+        api_key: impl Into<String>,
+        model: impl Into<String>,
+    ) -> Result<Self, crate::HttpClientError> {
+        let client = crate::http_client::ClientSlot::try_new()?;
+        Ok(Self {
+            client,
+            ..Self::new(api_key, model)
+        })
     }
 
     /// Sets the configuration.
@@ -68,6 +86,7 @@ impl LLMProvider for CohereClient {
 
         let response = self
             .client
+            .get()?
             .post("https://api.cohere.ai/v1/chat")
             .header("Authorization", format!("Bearer {}", self.api_key))
             .header("Content-Type", "application/json")
@@ -121,6 +140,7 @@ impl LLMProvider for CohereClient {
 
         let response = self
             .client
+            .get()?
             .post("https://api.cohere.ai/v1/chat")
             .header("Authorization", format!("Bearer {}", self.api_key))
             .header("Content-Type", "application/json")
@@ -147,7 +167,7 @@ impl LLMProvider for CohereClient {
 pub struct PerplexityClient {
     api_key: String,
     model: String,
-    client: reqwest::Client,
+    client: crate::http_client::ClientSlot,
     config: LLMConfig,
 }
 
@@ -161,9 +181,27 @@ impl PerplexityClient {
         Self {
             api_key: api_key.into(),
             model: model.into(),
-            client: reqwest::Client::new(),
+            client: crate::http_client::ClientSlot::new(),
             config: LLMConfig::default(),
         }
+    }
+
+    /// Like [`Self::new`], but fails instead of deferring the error
+    /// when the HTTP client cannot be built.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::HttpClientError`] if the TLS configuration or the HTTP
+    /// client cannot be built.
+    pub fn try_new(
+        api_key: impl Into<String>,
+        model: impl Into<String>,
+    ) -> Result<Self, crate::HttpClientError> {
+        let client = crate::http_client::ClientSlot::try_new()?;
+        Ok(Self {
+            client,
+            ..Self::new(api_key, model)
+        })
     }
 
     /// Sets the configuration.
@@ -199,6 +237,7 @@ impl LLMProvider for PerplexityClient {
 
         let response = self
             .client
+            .get()?
             .post("https://api.perplexity.ai/chat/completions")
             .header("Authorization", format!("Bearer {}", self.api_key))
             .header("Content-Type", "application/json")
@@ -267,6 +306,7 @@ impl LLMProvider for PerplexityClient {
 
         let response = self
             .client
+            .get()?
             .post("https://api.perplexity.ai/chat/completions")
             .header("Authorization", format!("Bearer {}", self.api_key))
             .header("Content-Type", "application/json")
@@ -294,6 +334,29 @@ mod tests {
     fn test_cohere_supports_streaming() {
         let client = CohereClient::new("test-key", "command");
         assert!(client.supports_streaming());
+    }
+
+    #[tokio::test]
+    async fn test_cohere_unbuildable_client_returns_typed_error() {
+        let net_error = match crate::http_client::llm_http_client_options()
+            .without_public_roots()
+            .build()
+        {
+            Ok(_) => panic!("a client without trust anchors must not build"),
+            Err(err) => err,
+        };
+        let client = CohereClient {
+            client: crate::http_client::ClientSlot::from_result(Err(net_error.into())),
+            ..CohereClient::new("test-key", "command")
+        };
+        for _ in 0..2 {
+            let err = match client.generate_text("hello").await {
+                Ok(_) => panic!("expected the stored construction error"),
+                Err(err) => err,
+            };
+            assert!(err.downcast_ref::<crate::HttpClientError>().is_some());
+        }
+        assert!(client.generate_text_stream("hello").await.is_err());
     }
 
     #[test]

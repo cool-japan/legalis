@@ -26,13 +26,18 @@ tokio.workspace = true
 aes-gcm.workspace = true
 base64.workspace = true
 rand.workspace = true
-fop-render.workspace = true
-rust_xlsxwriter.workspace = true
+fop-render = { workspace = true, optional = true }
+oxiarc-archive.workspace = true
 oxiarc-deflate.workspace = true
-num_cpus.workspace = true
 hostname.workspace = true
 
+[features]
+default = []
+# PDF export via the fop-render backend (pulls png/image; off by default).
+pdf = ["dep:fop-render"]
+
 [dev-dependencies]
+quick-xml.workspace = true
 criterion = { workspace = true, features = ["html_reports"] }
 tempfile.workspace = true
 

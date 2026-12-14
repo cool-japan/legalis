@@ -8,6 +8,13 @@
 
 use crate::{AuditError, AuditRecord, AuditResult};
 
+/// Number of worker threads available to this process (at least 1).
+fn default_thread_count() -> usize {
+    std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1)
+}
+
 /// Parallel integrity verifier for audit trails.
 pub struct ParallelVerifier {
     batch_size: usize,
@@ -20,7 +27,7 @@ impl ParallelVerifier {
     pub fn new() -> Self {
         Self {
             batch_size: 100,
-            max_threads: num_cpus::get(),
+            max_threads: default_thread_count(),
         }
     }
 
@@ -28,7 +35,7 @@ impl ParallelVerifier {
     pub fn with_batch_size(batch_size: usize) -> Self {
         Self {
             batch_size,
-            max_threads: num_cpus::get(),
+            max_threads: default_thread_count(),
         }
     }
 

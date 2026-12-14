@@ -20,20 +20,31 @@ uuid.workspace = true
 thiserror.workspace = true
 chrono.workspace = true
 indexmap.workspace = true
-num_cpus.workspace = true
 wide.workspace = true
 rand.workspace = true
-cudarc = { workspace = true, optional = true }
+tracing.workspace = true
+oxicuda-driver = { workspace = true, optional = true }
+oxicuda-nvrtc = { workspace = true, optional = true }
+oxicuda-memory = { workspace = true, optional = true }
+oxicuda-launch = { workspace = true, optional = true }
 
 [features]
 default = []
-# Real NVIDIA CUDA acceleration for the GPU module. When enabled (and a CUDA
-# device is present at runtime) condition evaluation runs as an NVRTC-compiled
-# kernel on the GPU; otherwise the module transparently falls back to the CPU.
-cuda = ["dep:cudarc"]
+# NVIDIA CUDA acceleration for the GPU module through the Pure-Rust OxiCUDA
+# crates. They load the CUDA driver and NVRTC at run time, so building needs no
+# CUDA SDK. When enabled and a CUDA device is present at run time, condition
+# evaluation runs as an NVRTC-compiled kernel on the GPU. Otherwise the module
+# runs on the CPU and reports the fallback (tracing + `GpuExecution`).
+cuda = [
+    "dep:oxicuda-driver",
+    "dep:oxicuda-nvrtc",
+    "dep:oxicuda-memory",
+    "dep:oxicuda-launch",
+]
 
 [dev-dependencies]
 criterion = { workspace = true, features = ["async_tokio"] }
+tracing-subscriber.workspace = true
 
 [[bench]]
 name = "simulation"

@@ -13,3 +13,19 @@ documentation = "https://docs.rs/legalis-net"
 readme = "README.md"
 
 [dependencies]
+reqwest.workspace = true
+rustls.workspace = true
+oxitls-rustcrypto-provider.workspace = true
+webpki-roots.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+
+[features]
+default = []
+# Enable HTTP/2 in reqwest and advertise "h2" via ALPN in addition to
+# "http/1.1". Without it the client only ever offers HTTP/1.1, which is the
+# only protocol the workspace reqwest build is guaranteed to speak.
+http2 = ["reqwest/http2"]

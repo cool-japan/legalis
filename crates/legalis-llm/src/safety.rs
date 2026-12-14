@@ -690,7 +690,7 @@ impl Default for BiasDetector {
 /// OpenAI Moderation API integration.
 pub struct OpenAIModerationProvider {
     api_key: String,
-    client: reqwest::Client,
+    client: crate::http_client::ClientSlot,
 }
 
 impl OpenAIModerationProvider {
@@ -698,8 +698,23 @@ impl OpenAIModerationProvider {
     pub fn new(api_key: impl Into<String>) -> Self {
         Self {
             api_key: api_key.into(),
-            client: reqwest::Client::new(),
+            client: crate::http_client::ClientSlot::new(),
         }
+    }
+
+    /// Like [`Self::new`], but fails instead of deferring the error
+    /// when the HTTP client cannot be built.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::HttpClientError`] if the TLS configuration or the HTTP
+    /// client cannot be built.
+    pub fn try_new(api_key: impl Into<String>) -> Result<Self, crate::HttpClientError> {
+        let client = crate::http_client::ClientSlot::try_new()?;
+        Ok(Self {
+            client,
+            ..Self::new(api_key)
+        })
     }
 
     /// Parse OpenAI moderation response into our ModerationResult format.
@@ -754,6 +769,7 @@ impl ModerationProvider for OpenAIModerationProvider {
 
         let response = self
             .client
+            .get()?
             .post("https://api.openai.com/v1/moderations")
             .header("Authorization", format!("Bearer {}", self.api_key))
             .header("Content-Type", "application/json")

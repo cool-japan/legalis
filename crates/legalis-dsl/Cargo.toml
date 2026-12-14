@@ -20,10 +20,19 @@ serde_yaml.workspace = true
 toml.workspace = true
 thiserror.workspace = true
 regex.workspace = true
-rustyline.workspace = true
-tower-lsp.workspace = true
-tokio.workspace = true
-env_logger.workspace = true
+# Interactive REPL (`legalis-repl` binary), behind the `repl` feature.
+rustyline = { workspace = true, optional = true }
+# Language server (`lsp` module, `legalis-lsp` binary), behind the `lsp` feature.
+tower-lsp = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+env_logger = { workspace = true, optional = true }
+
+[features]
+default = ["lsp", "repl"]
+# Language Server Protocol support: the `lsp` module and the `legalis-lsp` binary.
+lsp = ["dep:tower-lsp", "dep:tokio", "dep:env_logger"]
+# Interactive line-editing shell: the `legalis-repl` binary.
+repl = ["dep:rustyline"]
 
 [dev-dependencies]
 criterion = { workspace = true, features = ["html_reports"] }
@@ -31,6 +40,19 @@ proptest.workspace = true
 insta = { workspace = true, features = ["json", "yaml"] }
 tempfile.workspace = true
 
+[[bin]]
+name = "legalis-lsp"
+path = "src/bin/legalis-lsp.rs"
+required-features = ["lsp"]
+
+[[bin]]
+name = "legalis-repl"
+path = "src/bin/legalis-repl.rs"
+required-features = ["repl"]
+
 [[bench]]
 name = "parser_benchmarks"
 harness = false
+
+[package.metadata.docs.rs]
+all-features = true

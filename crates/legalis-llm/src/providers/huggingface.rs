@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 pub struct HuggingFaceClient {
     api_key: String,
     model: String,
-    client: reqwest::Client,
+    client: crate::http_client::ClientSlot,
     config: LLMConfig,
 }
 
@@ -25,9 +25,27 @@ impl HuggingFaceClient {
         Self {
             api_key: api_key.into(),
             model: model.into(),
-            client: reqwest::Client::new(),
+            client: crate::http_client::ClientSlot::new(),
             config: LLMConfig::default(),
         }
+    }
+
+    /// Like [`Self::new`], but fails instead of deferring the error
+    /// when the HTTP client cannot be built.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::HttpClientError`] if the TLS configuration or the HTTP
+    /// client cannot be built.
+    pub fn try_new(
+        api_key: impl Into<String>,
+        model: impl Into<String>,
+    ) -> Result<Self, crate::HttpClientError> {
+        let client = crate::http_client::ClientSlot::try_new()?;
+        Ok(Self {
+            client,
+            ..Self::new(api_key, model)
+        })
     }
 
     /// Sets the configuration.
@@ -79,6 +97,7 @@ impl LLMProvider for HuggingFaceClient {
 
         let response = self
             .client
+            .get()?
             .post(self.inference_url())
             .header("Authorization", format!("Bearer {}", self.api_key))
             .header("Content-Type", "application/json")

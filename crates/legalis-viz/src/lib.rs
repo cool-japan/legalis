@@ -12,6 +12,8 @@ mod data_exchange;
 mod filtering;
 mod functions;
 mod presentation;
+#[cfg(feature = "png-export")]
+mod raster;
 mod scalability;
 mod trait_impls;
 mod types;

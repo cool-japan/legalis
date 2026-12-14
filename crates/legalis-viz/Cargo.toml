@@ -18,14 +18,22 @@ serde_json.workspace = true
 thiserror.workspace = true
 petgraph.workspace = true
 
-# Optional dependencies for advanced rendering
-resvg = { workspace = true, optional = true }
+# Optional dependencies for PNG export: usvg parses SVG, tiny-skia rasterises
+# it (drawn by the crate's own `raster` module, not resvg, so tiny-skia's
+# `png-format` feature and with it the `png`/`flate2` crates stay out of the
+# build) and oxiarc-png encodes the result.
 tiny-skia = { workspace = true, optional = true }
 usvg = { workspace = true, optional = true }
+oxiarc-png = { workspace = true, optional = true }
+# Warns when PNG export has to leave text out (no font available).
+tracing = { workspace = true, optional = true }
 
 [features]
 default = []
-png-export = ["resvg", "tiny-skia", "usvg"]
+png-export = ["tiny-skia", "usvg", "oxiarc-png", "dep:tracing", "resvg"]
+# Compatibility no-op: up to 0.1.6 `resvg` was an implicit feature of the
+# optional resvg dependency. resvg is no longer used; enable `png-export`.
+resvg = []
 pdf-export = []
 
 [[bench]]

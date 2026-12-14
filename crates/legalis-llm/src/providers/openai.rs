@@ -13,7 +13,7 @@ pub struct OpenAiClient {
     api_key: String,
     model: String,
     base_url: String,
-    client: reqwest::Client,
+    client: crate::http_client::ClientSlot,
     config: LLMConfig,
 }
 
@@ -24,9 +24,27 @@ impl OpenAiClient {
             api_key: api_key.into(),
             model: model.into(),
             base_url: "https://api.openai.com/v1".to_string(),
-            client: reqwest::Client::new(),
+            client: crate::http_client::ClientSlot::new(),
             config: LLMConfig::default(),
         }
+    }
+
+    /// Like [`Self::new`], but fails instead of deferring the error
+    /// when the HTTP client cannot be built.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::HttpClientError`] if the TLS configuration or the HTTP
+    /// client cannot be built.
+    pub fn try_new(
+        api_key: impl Into<String>,
+        model: impl Into<String>,
+    ) -> Result<Self, crate::HttpClientError> {
+        let client = crate::http_client::ClientSlot::try_new()?;
+        Ok(Self {
+            client,
+            ..Self::new(api_key, model)
+        })
     }
 
     /// Sets a custom base URL (for OpenAI-compatible APIs).
@@ -68,6 +86,7 @@ impl LLMProvider for OpenAiClient {
 
         let response = self
             .client
+            .get()?
             .post(format!("{}/chat/completions", self.base_url))
             .header("Authorization", format!("Bearer {}", self.api_key))
             .header("Content-Type", "application/json")
@@ -139,6 +158,7 @@ impl LLMProvider for OpenAiClient {
 
         let response = self
             .client
+            .get()?
             .post(format!("{}/chat/completions", self.base_url))
             .header("Authorization", format!("Bearer {}", self.api_key))
             .header("Content-Type", "application/json")

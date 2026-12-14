@@ -128,6 +128,8 @@ pub mod elasticsearch;
 pub mod encryption;
 pub mod evidence;
 pub mod export;
+#[cfg(feature = "pdf")]
+mod export_pdf;
 pub mod federation;
 pub mod forensic;
 pub mod incident_response;
@@ -168,6 +170,7 @@ pub mod timeseries;
 pub mod trend_forecast;
 pub mod watchdog;
 pub mod webhook;
+mod xlsx;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};

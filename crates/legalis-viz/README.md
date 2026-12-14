@@ -21,6 +21,20 @@ Visualization engine for legal statutes.
 | GraphViz DOT | Professional diagrams, PDF export |
 | ASCII Tree | Terminal display, plain text |
 | ASCII Box | Compact terminal display |
+| PNG (`png-export` feature) | Raster images via `to_png()` |
+
+### PNG export
+
+The optional `png-export` feature renders the SVG output to PNG in Pure
+Rust: `usvg` parses the SVG, the crate's own rasteriser draws it with
+`tiny-skia` (built without its PNG codec) and `oxiarc-png` encodes the
+result. No `png`, `flate2` or `resvg` crate is compiled in. The rasteriser
+supports paths, gradients, patterns, group opacity, clip paths, masks and
+embedded SVG/PNG images; SVG filter effects and embedded JPEG/GIF/WebP
+images return a `VizError::RenderError`. Text is only drawn when usvg has
+fonts to shape it with, and `to_png()` currently provides none, so labels are
+not rasterised; when an exported SVG contains text, a `tracing` warning says
+so (it is not dropped silently).
 
 ## Usage
 

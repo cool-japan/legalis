@@ -50,7 +50,7 @@ pub fn aggregate_metrics_parallel(metrics_list: &[SimulationMetrics]) -> Simulat
     let aggregated = Arc::new(Mutex::new(SimulationMetrics::new()));
 
     // Process in chunks for better cache locality
-    let chunk_size = (metrics_list.len() / num_cpus::get()).max(1);
+    let chunk_size = (metrics_list.len() / crate::parallelism::available_cpus()).max(1);
 
     std::thread::scope(|s| {
         let handles: Vec<_> = metrics_list
