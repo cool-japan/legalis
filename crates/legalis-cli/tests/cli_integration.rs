@@ -6,8 +6,9 @@ use assert_cmd::assert::OutputAssertExt;
 use predicates::prelude::*;
 use std::fs;
 use std::path::PathBuf;
-use std::process::Command;
 use tempfile::TempDir;
+
+mod common;
 
 /// Helper to create a test statute file.
 fn create_test_statute(dir: &TempDir, name: &str, content: &str) -> PathBuf {
@@ -42,7 +43,7 @@ fn test_parse_command_text_output() {
     let temp_dir = TempDir::new().unwrap();
     let statute_file = create_test_statute(&temp_dir, "test.leg", simple_statute_dsl());
 
-    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("legalis"));
+    let (_env, mut cmd) = common::legalis_cmd();
     cmd.arg("parse")
         .arg("-i")
         .arg(statute_file.to_str().unwrap())
@@ -56,7 +57,7 @@ fn test_parse_command_json_output() {
     let temp_dir = TempDir::new().unwrap();
     let statute_file = create_test_statute(&temp_dir, "test.leg", simple_statute_dsl());
 
-    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("legalis"));
+    let (_env, mut cmd) = common::legalis_cmd();
     cmd.arg("--format")
         .arg("json")
         .arg("parse")
@@ -72,7 +73,7 @@ fn test_verify_command_success() {
     let temp_dir = TempDir::new().unwrap();
     let statute_file = create_test_statute(&temp_dir, "test.leg", simple_statute_dsl());
 
-    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("legalis"));
+    let (_env, mut cmd) = common::legalis_cmd();
     cmd.arg("verify")
         .arg("-i")
         .arg(statute_file.to_str().unwrap())
@@ -86,7 +87,7 @@ fn test_verify_command_multiple_files() {
     let statute1 = create_test_statute(&temp_dir, "test1.leg", simple_statute_dsl());
     let statute2 = create_test_statute(&temp_dir, "test2.leg", complex_statute_dsl());
 
-    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("legalis"));
+    let (_env, mut cmd) = common::legalis_cmd();
     cmd.arg("verify")
         .arg("-i")
         .arg(statute1.to_str().unwrap())
@@ -101,7 +102,7 @@ fn test_verify_command_strict_mode() {
     let temp_dir = TempDir::new().unwrap();
     let statute_file = create_test_statute(&temp_dir, "test.leg", simple_statute_dsl());
 
-    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("legalis"));
+    let (_env, mut cmd) = common::legalis_cmd();
     cmd.arg("verify")
         .arg("-i")
         .arg(statute_file.to_str().unwrap())
@@ -116,7 +117,7 @@ fn test_viz_command_mermaid() {
     let statute_file = create_test_statute(&temp_dir, "test.leg", simple_statute_dsl());
     let output_file = temp_dir.path().join("output.mmd");
 
-    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("legalis"));
+    let (_env, mut cmd) = common::legalis_cmd();
     cmd.arg("viz")
         .arg("-i")
         .arg(statute_file.to_str().unwrap())
@@ -138,7 +139,7 @@ fn test_viz_command_dot() {
     let statute_file = create_test_statute(&temp_dir, "test.leg", simple_statute_dsl());
     let output_file = temp_dir.path().join("output.dot");
 
-    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("legalis"));
+    let (_env, mut cmd) = common::legalis_cmd();
     cmd.arg("viz")
         .arg("-i")
         .arg(statute_file.to_str().unwrap())
@@ -158,7 +159,7 @@ fn test_viz_command_ascii() {
     let statute_file = create_test_statute(&temp_dir, "test.leg", simple_statute_dsl());
     let output_file = temp_dir.path().join("output.txt");
 
-    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("legalis"));
+    let (_env, mut cmd) = common::legalis_cmd();
     cmd.arg("viz")
         .arg("-i")
         .arg(statute_file.to_str().unwrap())
@@ -178,7 +179,7 @@ fn test_export_command_json() {
     let statute_file = create_test_statute(&temp_dir, "test.leg", simple_statute_dsl());
     let output_file = temp_dir.path().join("output.json");
 
-    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("legalis"));
+    let (_env, mut cmd) = common::legalis_cmd();
     cmd.arg("export")
         .arg("-i")
         .arg(statute_file.to_str().unwrap())
@@ -200,7 +201,7 @@ fn test_export_command_yaml() {
     let statute_file = create_test_statute(&temp_dir, "test.leg", simple_statute_dsl());
     let output_file = temp_dir.path().join("output.yaml");
 
-    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("legalis"));
+    let (_env, mut cmd) = common::legalis_cmd();
     cmd.arg("export")
         .arg("-i")
         .arg(statute_file.to_str().unwrap())
@@ -219,7 +220,7 @@ fn test_init_command() {
     let temp_dir = TempDir::new().unwrap();
     let project_path = temp_dir.path().join("test_project");
 
-    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("legalis"));
+    let (_env, mut cmd) = common::legalis_cmd();
     cmd.arg("init")
         .arg(project_path.to_str().unwrap())
         .assert()
@@ -238,7 +239,7 @@ fn test_init_command_dry_run() {
     let temp_dir = TempDir::new().unwrap();
     let project_path = temp_dir.path().join("test_project_dry");
 
-    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("legalis"));
+    let (_env, mut cmd) = common::legalis_cmd();
     cmd.arg("init")
         .arg(project_path.to_str().unwrap())
         .arg("--dry-run")
@@ -270,7 +271,7 @@ STATUTE diff-test: "New Version" {
     let old_file = create_test_statute(&temp_dir, "old.leg", old_dsl);
     let new_file = create_test_statute(&temp_dir, "new.leg", new_dsl);
 
-    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("legalis"));
+    let (_env, mut cmd) = common::legalis_cmd();
     cmd.arg("diff")
         .arg("--old")
         .arg(old_file.to_str().unwrap())
@@ -285,7 +286,7 @@ fn test_complexity_command() {
     let temp_dir = TempDir::new().unwrap();
     let statute_file = create_test_statute(&temp_dir, "test.leg", complex_statute_dsl());
 
-    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("legalis"));
+    let (_env, mut cmd) = common::legalis_cmd();
     cmd.arg("complexity")
         .arg("-i")
         .arg(statute_file.to_str().unwrap())
@@ -300,7 +301,7 @@ fn test_format_command() {
     let statute_file = create_test_statute(&temp_dir, "test.leg", simple_statute_dsl());
     let output_file = temp_dir.path().join("formatted.leg");
 
-    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("legalis"));
+    let (_env, mut cmd) = common::legalis_cmd();
     cmd.arg("format")
         .arg("-i")
         .arg(statute_file.to_str().unwrap())
@@ -317,7 +318,7 @@ fn test_format_command_dry_run() {
     let temp_dir = TempDir::new().unwrap();
     let statute_file = create_test_statute(&temp_dir, "test.leg", simple_statute_dsl());
 
-    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("legalis"));
+    let (_env, mut cmd) = common::legalis_cmd();
     cmd.arg("format")
         .arg("-i")
         .arg(statute_file.to_str().unwrap())
@@ -331,7 +332,7 @@ fn test_lint_command() {
     let temp_dir = TempDir::new().unwrap();
     let statute_file = create_test_statute(&temp_dir, "test.leg", simple_statute_dsl());
 
-    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("legalis"));
+    let (_env, mut cmd) = common::legalis_cmd();
     cmd.arg("lint")
         .arg("-i")
         .arg(statute_file.to_str().unwrap())
@@ -344,7 +345,7 @@ fn test_new_command_basic() {
     let temp_dir = TempDir::new().unwrap();
     let output_file = temp_dir.path().join("new_statute.leg");
 
-    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("legalis"));
+    let (_env, mut cmd) = common::legalis_cmd();
     cmd.arg("new")
         .arg("-n")
         .arg("test-statute")
@@ -365,7 +366,7 @@ fn test_new_command_income_template() {
     let temp_dir = TempDir::new().unwrap();
     let output_file = temp_dir.path().join("income_statute.leg");
 
-    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("legalis"));
+    let (_env, mut cmd) = common::legalis_cmd();
     cmd.arg("new")
         .arg("-n")
         .arg("income-test")
@@ -383,7 +384,7 @@ fn test_new_command_income_template() {
 
 #[test]
 fn test_doctor_command() {
-    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("legalis"));
+    let (_env, mut cmd) = common::legalis_cmd();
     cmd.arg("doctor")
         .assert()
         .success()
@@ -392,13 +393,13 @@ fn test_doctor_command() {
 
 #[test]
 fn test_doctor_command_verbose() {
-    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("legalis"));
+    let (_env, mut cmd) = common::legalis_cmd();
     cmd.arg("doctor").arg("--verbose").assert().success();
 }
 
 #[test]
 fn test_completions_command() {
-    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("legalis"));
+    let (_env, mut cmd) = common::legalis_cmd();
     cmd.arg("completions")
         .arg("bash")
         .assert()
@@ -408,7 +409,7 @@ fn test_completions_command() {
 
 #[test]
 fn test_man_page_command() {
-    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("legalis"));
+    let (_env, mut cmd) = common::legalis_cmd();
     cmd.arg("man-page")
         .assert()
         .success()
@@ -419,7 +420,7 @@ fn test_man_page_command() {
 fn test_man_page_command_with_output_dir() {
     let temp_dir = TempDir::new().unwrap();
 
-    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("legalis"));
+    let (_env, mut cmd) = common::legalis_cmd();
     cmd.arg("man-page")
         .arg("-o")
         .arg(temp_dir.path().to_str().unwrap())
@@ -435,7 +436,7 @@ fn test_quiet_mode() {
     let temp_dir = TempDir::new().unwrap();
     let statute_file = create_test_statute(&temp_dir, "test.leg", simple_statute_dsl());
 
-    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("legalis"));
+    let (_env, mut cmd) = common::legalis_cmd();
     cmd.arg("--quiet")
         .arg("verify")
         .arg("-i")
@@ -449,7 +450,7 @@ fn test_verbose_mode() {
     let temp_dir = TempDir::new().unwrap();
     let statute_file = create_test_statute(&temp_dir, "test.leg", simple_statute_dsl());
 
-    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("legalis"));
+    let (_env, mut cmd) = common::legalis_cmd();
     cmd.arg("-v")
         .arg("verify")
         .arg("-i")
@@ -460,7 +461,7 @@ fn test_verbose_mode() {
 
 #[test]
 fn test_help_command() {
-    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("legalis"));
+    let (_env, mut cmd) = common::legalis_cmd();
     cmd.arg("--help")
         .assert()
         .success()
@@ -469,7 +470,7 @@ fn test_help_command() {
 
 #[test]
 fn test_version_command() {
-    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("legalis"));
+    let (_env, mut cmd) = common::legalis_cmd();
     cmd.arg("--version")
         .assert()
         .success()
@@ -478,19 +479,19 @@ fn test_version_command() {
 
 #[test]
 fn test_invalid_command() {
-    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("legalis"));
+    let (_env, mut cmd) = common::legalis_cmd();
     cmd.arg("invalid-command").assert().failure();
 }
 
 #[test]
 fn test_parse_missing_input() {
-    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("legalis"));
+    let (_env, mut cmd) = common::legalis_cmd();
     cmd.arg("parse").assert().failure();
 }
 
 #[test]
 fn test_parse_nonexistent_file() {
-    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("legalis"));
+    let (_env, mut cmd) = common::legalis_cmd();
     cmd.arg("parse")
         .arg("-i")
         .arg("/nonexistent/file.leg")

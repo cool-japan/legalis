@@ -194,11 +194,15 @@ pub struct TeamManager {
 impl TeamManager {
     /// Create a new team manager.
     pub fn new() -> Result<Self> {
-        let base_dir = dirs::config_dir()
-            .ok_or_else(|| anyhow::anyhow!("Could not find config directory"))?
-            .join("legalis")
-            .join("team");
+        let base_dir = crate::paths::CliDirs::from_env()
+            .team_dir()
+            .ok_or_else(|| anyhow::anyhow!("Could not find config directory"))?;
+        Self::new_at(base_dir)
+    }
 
+    /// Create a team manager storing team data under `base_dir`.
+    pub fn new_at(base_dir: impl Into<PathBuf>) -> Result<Self> {
+        let base_dir = base_dir.into();
         fs::create_dir_all(&base_dir)?;
 
         Ok(Self { base_dir })

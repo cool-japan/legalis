@@ -139,7 +139,12 @@ pub struct PluginManager {
 impl PluginManager {
     /// Create a new plugin manager.
     pub fn new() -> Result<Self> {
-        let plugin_dir = Self::plugin_directory()?;
+        Self::new_at(Self::plugin_directory()?)
+    }
+
+    /// Create a plugin manager rooted at `plugin_dir`.
+    pub fn new_at(plugin_dir: impl Into<PathBuf>) -> Result<Self> {
+        let plugin_dir = plugin_dir.into();
 
         if !plugin_dir.exists() {
             fs::create_dir_all(&plugin_dir).with_context(|| {
@@ -168,11 +173,7 @@ impl PluginManager {
 
     /// Get the plugin directory path.
     pub fn plugin_directory() -> Result<PathBuf> {
-        let plugin_dir = dirs::data_dir()
-            .context("Failed to determine data directory")?
-            .join("legalis")
-            .join("plugins");
-        Ok(plugin_dir)
+        Ok(crate::paths::plugin_dir())
     }
 
     /// Discover and load all plugins from the plugin directory.
@@ -478,7 +479,8 @@ mod tests {
 
     #[test]
     fn test_plugin_manager_creation() {
-        let manager = PluginManager::new();
+        let root = tempfile::TempDir::new().expect("tempdir");
+        let manager = PluginManager::new_at(root.path().join("plugins"));
         assert!(manager.is_ok());
     }
 

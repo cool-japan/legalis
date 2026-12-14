@@ -5,12 +5,13 @@
 
 use assert_cmd::assert::OutputAssertExt;
 use predicates::prelude::*;
-use std::process::Command;
+
+mod common;
 
 /// Test that the main command exists and works.
 #[test]
 fn contract_main_command_exists() {
-    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("legalis"));
+    let (_env, mut cmd) = common::legalis_cmd();
     cmd.arg("--help")
         .assert()
         .success()
@@ -20,7 +21,7 @@ fn contract_main_command_exists() {
 /// Test that --version flag exists and works.
 #[test]
 fn contract_version_flag_exists() {
-    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("legalis"));
+    let (_env, mut cmd) = common::legalis_cmd();
     cmd.arg("--version")
         .assert()
         .success()
@@ -30,21 +31,21 @@ fn contract_version_flag_exists() {
 /// Test that global verbose flag exists.
 #[test]
 fn contract_verbose_flag_exists() {
-    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("legalis"));
+    let (_env, mut cmd) = common::legalis_cmd();
     cmd.arg("-v").arg("--help").assert().success();
 }
 
 /// Test that global quiet flag exists.
 #[test]
 fn contract_quiet_flag_exists() {
-    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("legalis"));
+    let (_env, mut cmd) = common::legalis_cmd();
     cmd.arg("--quiet").arg("--help").assert().success();
 }
 
 /// Test that global format flag exists.
 #[test]
 fn contract_format_flag_exists() {
-    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("legalis"));
+    let (_env, mut cmd) = common::legalis_cmd();
     cmd.arg("--format")
         .arg("json")
         .arg("--help")
@@ -55,7 +56,7 @@ fn contract_format_flag_exists() {
 /// Test that global config flag exists.
 #[test]
 fn contract_config_flag_exists() {
-    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("legalis"));
+    let (_env, mut cmd) = common::legalis_cmd();
     cmd.arg("--config")
         .arg("test.toml")
         .arg("--help")
@@ -66,7 +67,7 @@ fn contract_config_flag_exists() {
 /// Test that global interactive flag exists.
 #[test]
 fn contract_interactive_flag_exists() {
-    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("legalis"));
+    let (_env, mut cmd) = common::legalis_cmd();
     cmd.arg("--interactive").arg("--help").assert().success();
 }
 
@@ -74,7 +75,7 @@ fn contract_interactive_flag_exists() {
 
 #[test]
 fn contract_parse_command_exists() {
-    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("legalis"));
+    let (_env, mut cmd) = common::legalis_cmd();
     cmd.arg("parse")
         .arg("--help")
         .assert()
@@ -84,7 +85,7 @@ fn contract_parse_command_exists() {
 
 #[test]
 fn contract_parse_has_input_flag() {
-    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("legalis"));
+    let (_env, mut cmd) = common::legalis_cmd();
     cmd.arg("parse")
         .arg("--help")
         .assert()
@@ -94,7 +95,7 @@ fn contract_parse_has_input_flag() {
 
 #[test]
 fn contract_parse_has_output_flag() {
-    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("legalis"));
+    let (_env, mut cmd) = common::legalis_cmd();
     cmd.arg("parse")
         .arg("--help")
         .assert()
@@ -106,7 +107,7 @@ fn contract_parse_has_output_flag() {
 
 #[test]
 fn contract_verify_command_exists() {
-    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("legalis"));
+    let (_env, mut cmd) = common::legalis_cmd();
     cmd.arg("verify")
         .arg("--help")
         .assert()
@@ -116,7 +117,7 @@ fn contract_verify_command_exists() {
 
 #[test]
 fn contract_verify_has_input_flag() {
-    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("legalis"));
+    let (_env, mut cmd) = common::legalis_cmd();
     cmd.arg("verify")
         .arg("--help")
         .assert()
@@ -126,7 +127,7 @@ fn contract_verify_has_input_flag() {
 
 #[test]
 fn contract_verify_has_strict_flag() {
-    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("legalis"));
+    let (_env, mut cmd) = common::legalis_cmd();
     cmd.arg("verify")
         .arg("--help")
         .assert()
@@ -138,7 +139,7 @@ fn contract_verify_has_strict_flag() {
 
 #[test]
 fn contract_viz_command_exists() {
-    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("legalis"));
+    let (_env, mut cmd) = common::legalis_cmd();
     cmd.arg("viz")
         .arg("--help")
         .assert()
@@ -148,7 +149,7 @@ fn contract_viz_command_exists() {
 
 #[test]
 fn contract_viz_has_format_options() {
-    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("legalis"));
+    let (_env, mut cmd) = common::legalis_cmd();
     cmd.arg("viz")
         .arg("--help")
         .assert()
@@ -162,7 +163,7 @@ fn contract_viz_has_format_options() {
 
 #[test]
 fn contract_export_command_exists() {
-    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("legalis"));
+    let (_env, mut cmd) = common::legalis_cmd();
     cmd.arg("export")
         .arg("--help")
         .assert()
@@ -172,7 +173,7 @@ fn contract_export_command_exists() {
 
 #[test]
 fn contract_export_has_format_options() {
-    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("legalis"));
+    let (_env, mut cmd) = common::legalis_cmd();
     cmd.arg("export")
         .arg("--help")
         .assert()
@@ -186,7 +187,7 @@ fn contract_export_has_format_options() {
 
 #[test]
 fn contract_init_command_exists() {
-    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("legalis"));
+    let (_env, mut cmd) = common::legalis_cmd();
     cmd.arg("init")
         .arg("--help")
         .assert()
@@ -196,7 +197,7 @@ fn contract_init_command_exists() {
 
 #[test]
 fn contract_init_has_dry_run_flag() {
-    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("legalis"));
+    let (_env, mut cmd) = common::legalis_cmd();
     cmd.arg("init")
         .arg("--help")
         .assert()
@@ -208,7 +209,7 @@ fn contract_init_has_dry_run_flag() {
 
 #[test]
 fn contract_diff_command_exists() {
-    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("legalis"));
+    let (_env, mut cmd) = common::legalis_cmd();
     cmd.arg("diff")
         .arg("--help")
         .assert()
@@ -218,7 +219,7 @@ fn contract_diff_command_exists() {
 
 #[test]
 fn contract_diff_has_old_new_flags() {
-    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("legalis"));
+    let (_env, mut cmd) = common::legalis_cmd();
     cmd.arg("diff")
         .arg("--help")
         .assert()
@@ -231,7 +232,7 @@ fn contract_diff_has_old_new_flags() {
 
 #[test]
 fn contract_format_command_exists() {
-    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("legalis"));
+    let (_env, mut cmd) = common::legalis_cmd();
     cmd.arg("format")
         .arg("--help")
         .assert()
@@ -241,7 +242,7 @@ fn contract_format_command_exists() {
 
 #[test]
 fn contract_format_has_inplace_flag() {
-    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("legalis"));
+    let (_env, mut cmd) = common::legalis_cmd();
     cmd.arg("format")
         .arg("--help")
         .assert()
@@ -253,7 +254,7 @@ fn contract_format_has_inplace_flag() {
 
 #[test]
 fn contract_lint_command_exists() {
-    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("legalis"));
+    let (_env, mut cmd) = common::legalis_cmd();
     cmd.arg("lint")
         .arg("--help")
         .assert()
@@ -263,7 +264,7 @@ fn contract_lint_command_exists() {
 
 #[test]
 fn contract_lint_has_fix_flag() {
-    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("legalis"));
+    let (_env, mut cmd) = common::legalis_cmd();
     cmd.arg("lint")
         .arg("--help")
         .assert()
@@ -275,7 +276,7 @@ fn contract_lint_has_fix_flag() {
 
 #[test]
 fn contract_new_command_exists() {
-    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("legalis"));
+    let (_env, mut cmd) = common::legalis_cmd();
     cmd.arg("new")
         .arg("--help")
         .assert()
@@ -285,7 +286,7 @@ fn contract_new_command_exists() {
 
 #[test]
 fn contract_new_has_template_flag() {
-    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("legalis"));
+    let (_env, mut cmd) = common::legalis_cmd();
     cmd.arg("new")
         .arg("--help")
         .assert()
@@ -295,7 +296,7 @@ fn contract_new_has_template_flag() {
 
 #[test]
 fn contract_new_has_template_options() {
-    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("legalis"));
+    let (_env, mut cmd) = common::legalis_cmd();
     cmd.arg("new")
         .arg("--help")
         .assert()
@@ -309,7 +310,7 @@ fn contract_new_has_template_options() {
 
 #[test]
 fn contract_doctor_command_exists() {
-    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("legalis"));
+    let (_env, mut cmd) = common::legalis_cmd();
     cmd.arg("doctor")
         .arg("--help")
         .assert()
@@ -321,7 +322,7 @@ fn contract_doctor_command_exists() {
 
 #[test]
 fn contract_completions_command_exists() {
-    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("legalis"));
+    let (_env, mut cmd) = common::legalis_cmd();
     cmd.arg("completions")
         .arg("--help")
         .assert()
@@ -331,7 +332,7 @@ fn contract_completions_command_exists() {
 
 #[test]
 fn contract_completions_has_shell_options() {
-    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("legalis"));
+    let (_env, mut cmd) = common::legalis_cmd();
     cmd.arg("completions")
         .arg("--help")
         .assert()
@@ -343,7 +344,7 @@ fn contract_completions_has_shell_options() {
 
 #[test]
 fn contract_repl_command_exists() {
-    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("legalis"));
+    let (_env, mut cmd) = common::legalis_cmd();
     cmd.arg("repl")
         .arg("--help")
         .assert()
@@ -355,7 +356,7 @@ fn contract_repl_command_exists() {
 
 #[test]
 fn contract_tutorial_command_exists() {
-    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("legalis"));
+    let (_env, mut cmd) = common::legalis_cmd();
     cmd.arg("tutorial")
         .arg("--help")
         .assert()
@@ -365,7 +366,7 @@ fn contract_tutorial_command_exists() {
 
 #[test]
 fn contract_tutorial_has_topic_option() {
-    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("legalis"));
+    let (_env, mut cmd) = common::legalis_cmd();
     cmd.arg("tutorial")
         .arg("--help")
         .assert()
@@ -377,7 +378,7 @@ fn contract_tutorial_has_topic_option() {
 
 #[test]
 fn contract_format_supports_json() {
-    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("legalis"));
+    let (_env, mut cmd) = common::legalis_cmd();
     cmd.arg("--format")
         .arg("json")
         .arg("--help")
@@ -387,7 +388,7 @@ fn contract_format_supports_json() {
 
 #[test]
 fn contract_format_supports_yaml() {
-    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("legalis"));
+    let (_env, mut cmd) = common::legalis_cmd();
     cmd.arg("--format")
         .arg("yaml")
         .arg("--help")
@@ -397,7 +398,7 @@ fn contract_format_supports_yaml() {
 
 #[test]
 fn contract_format_supports_text() {
-    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("legalis"));
+    let (_env, mut cmd) = common::legalis_cmd();
     cmd.arg("--format")
         .arg("text")
         .arg("--help")
@@ -407,7 +408,7 @@ fn contract_format_supports_text() {
 
 #[test]
 fn contract_format_supports_table() {
-    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("legalis"));
+    let (_env, mut cmd) = common::legalis_cmd();
     cmd.arg("--format")
         .arg("table")
         .arg("--help")
@@ -419,13 +420,13 @@ fn contract_format_supports_table() {
 
 #[test]
 fn contract_invalid_command_fails() {
-    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("legalis"));
+    let (_env, mut cmd) = common::legalis_cmd();
     cmd.arg("nonexistent-command").assert().failure();
 }
 
 #[test]
 fn contract_invalid_flag_fails() {
-    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("legalis"));
+    let (_env, mut cmd) = common::legalis_cmd();
     cmd.arg("--nonexistent-flag").assert().failure();
 }
 
@@ -471,7 +472,7 @@ fn contract_all_expected_subcommands_exist() {
     ];
 
     for command in expected_commands {
-        let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("legalis"));
+        let (_env, mut cmd) = common::legalis_cmd();
         cmd.arg(command).arg("--help").assert().success();
     }
 }

@@ -13,10 +13,10 @@
 //!   operations to disk so they can be resumed after an interruption, complete
 //!   with progress and an opaque payload.
 //!
-//! Everything is file-backed under the data directory; tests redirect via
-//! `LEGALIS_DATA_DIR`.
+//! Everything is file-backed under the data directory (see [`crate::paths`]);
+//! tests pass an explicit [`CliDirs`] instead of touching the user's home.
 
-use crate::paths;
+use crate::paths::CliDirs;
 use crate::policy::Policy;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -138,10 +138,15 @@ impl DiagnosticReport {
 
 /// Runs the full self-diagnostic suite and returns a structured report.
 pub fn run_diagnostics() -> DiagnosticReport {
+    run_diagnostics_with(&CliDirs::from_env())
+}
+
+/// Runs the full self-diagnostic suite against the directories in `dirs`.
+pub fn run_diagnostics_with(dirs: &CliDirs) -> DiagnosticReport {
     let mut checks = Vec::new();
 
     // 1. Data directory writability.
-    match paths::data_dir() {
+    match dirs.data_dir() {
         Ok(dir) => {
             let probe = dir.join(format!(".diag-probe-{}", uuid::Uuid::new_v4()));
             match std::fs::write(&probe, b"ok") {
@@ -180,7 +185,7 @@ pub fn run_diagnostics() -> DiagnosticReport {
     }
 
     // 3. Config load + validation.
-    let config = crate::config::Config::load();
+    let config = crate::config::Config::load_with(dirs);
     match config.validate() {
         Ok(warnings) if warnings.is_empty() => {
             checks.push(DiagnosticCheck::ok("config", "loaded and valid"));
@@ -196,7 +201,7 @@ pub fn run_diagnostics() -> DiagnosticReport {
     }
 
     // 4. Central config validation.
-    match crate::central_config::CentralConfig::discover() {
+    match crate::central_config::CentralConfig::discover_with(dirs) {
         Ok(central) => {
             let errors = central.validate();
             if errors.is_empty() {
@@ -215,7 +220,7 @@ pub fn run_diagnostics() -> DiagnosticReport {
     }
 
     // 5. Policy load.
-    match Policy::discover(None) {
+    match Policy::discover_with(None, dirs) {
         Ok(policy) => {
             let descriptor = if policy.is_restrictive() {
                 format!("active and restrictive ('{}')", policy.name)
@@ -231,7 +236,10 @@ pub fn run_diagnostics() -> DiagnosticReport {
     }
 
     // 6. Audit log openable + integrity.
-    match crate::audit_log::AuditLogger::open() {
+    match dirs
+        .audit_log_path()
+        .and_then(crate::audit_log::AuditLogger::open_at)
+    {
         Ok(logger) => match logger.verify_integrity() {
             Ok(true) => checks.push(DiagnosticCheck::ok(
                 "audit-log",
@@ -253,7 +261,7 @@ pub fn run_diagnostics() -> DiagnosticReport {
     }
 
     // 7. Pending crash-recovery checkpoints.
-    match CheckpointStore::open() {
+    match CheckpointStore::open_with(dirs) {
         Ok(store) => {
             let pending = store.list().unwrap_or_default();
             if pending.is_empty() {
@@ -484,8 +492,13 @@ pub struct CheckpointStore {
 impl CheckpointStore {
     /// Opens the default checkpoint store under the data directory.
     pub fn open() -> Result<Self> {
+        Self::open_with(&CliDirs::from_env())
+    }
+
+    /// Opens the checkpoint store under the data directory of `dirs`.
+    pub fn open_with(dirs: &CliDirs) -> Result<Self> {
         Ok(Self {
-            dir: paths::checkpoint_dir()?,
+            dir: dirs.checkpoint_dir()?,
         })
     }
 
@@ -731,21 +744,18 @@ mod tests {
 
     #[test]
     fn test_run_diagnostics_in_temp_data_dir() {
-        let dir = temp_dir();
-        let saved = std::env::var(paths::DATA_DIR_ENV).ok();
-        unsafe {
-            std::env::set_var(paths::DATA_DIR_ENV, &dir);
-        }
-        let report = run_diagnostics();
+        let root = tempfile::TempDir::new().expect("tempdir");
+        let dirs = CliDirs::rooted_at(root.path());
+        let report = run_diagnostics_with(&dirs);
         // The data-dir check must be present and the report non-empty.
-        assert!(report.checks.iter().any(|c| c.name == "data-dir"));
+        let data_check = report
+            .checks
+            .iter()
+            .find(|c| c.name == "data-dir")
+            .expect("data-dir check");
+        assert_eq!(data_check.status, CheckStatus::Ok);
         assert!(!report.checks.is_empty());
-        unsafe {
-            match saved {
-                Some(v) => std::env::set_var(paths::DATA_DIR_ENV, v),
-                None => std::env::remove_var(paths::DATA_DIR_ENV),
-            }
-        }
-        let _ = std::fs::remove_dir_all(&dir);
+        // Everything diagnostics touched lives under the temp root.
+        assert!(root.path().join("data").join("checkpoints").is_dir());
     }
 }

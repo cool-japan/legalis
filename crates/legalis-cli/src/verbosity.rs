@@ -18,6 +18,12 @@ use std::fmt;
 use std::str::FromStr;
 use std::sync::OnceLock;
 
+/// Environment variable naming an explicit verbosity level.
+pub const VERBOSITY_ENV: &str = "LEGALIS_VERBOSITY";
+
+/// Environment variable that, when set (to any value), forces quiet output.
+pub const QUIET_ENV: &str = "LEGALIS_QUIET";
+
 /// Process-global resolved verbosity, set once early in `main`.
 static GLOBAL_VERBOSITY: OnceLock<Verbosity> = OnceLock::new();
 
@@ -70,18 +76,30 @@ impl Verbosity {
     /// `verbose_count` is the raw `-v` repetition count and `quiet` is the
     /// `--quiet` flag. See the module docs for the precedence rules.
     pub fn resolve(verbose_count: u8, quiet: bool) -> Self {
+        Self::resolve_with(verbose_count, quiet, |key| std::env::var(key).ok())
+    }
+
+    /// Like [`Verbosity::resolve`], but reads environment variables through
+    /// `lookup` instead of the process environment.
+    ///
+    /// `lookup` receives a variable name and returns its value, or `None` when
+    /// the variable is unset (or not valid Unicode).
+    pub fn resolve_with<F>(verbose_count: u8, quiet: bool, lookup: F) -> Self
+    where
+        F: Fn(&str) -> Option<String>,
+    {
         if quiet {
             return Verbosity::Quiet;
         }
         if verbose_count > 0 {
             return Self::from_verbose_count(verbose_count);
         }
-        if let Ok(raw) = std::env::var("LEGALIS_VERBOSITY")
+        if let Some(raw) = lookup(VERBOSITY_ENV)
             && let Ok(level) = raw.parse::<Verbosity>()
         {
             return level;
         }
-        if std::env::var("LEGALIS_QUIET").is_ok() {
+        if lookup(QUIET_ENV).is_some() {
             return Verbosity::Quiet;
         }
         Verbosity::Normal
@@ -222,26 +240,18 @@ impl From<VerbosityArg> for Verbosity {
 mod tests {
     use super::*;
 
-    /// Run a closure with a set of environment variables removed, restoring the
-    /// previous values afterwards. Avoids cross-test contamination.
-    fn with_clean_env<F: FnOnce()>(keys: &[&str], f: F) {
-        let saved: Vec<(String, Option<String>)> = keys
-            .iter()
-            .map(|k| ((*k).to_string(), std::env::var(k).ok()))
-            .collect();
-        for k in keys {
-            unsafe {
-                std::env::remove_var(k);
-            }
-        }
-        f();
-        for (k, v) in saved {
-            unsafe {
-                match v {
-                    Some(value) => std::env::set_var(&k, value),
-                    None => std::env::remove_var(&k),
-                }
-            }
+    /// A lookup that sees no environment variables at all.
+    fn no_env(_: &str) -> Option<String> {
+        None
+    }
+
+    /// A lookup that sees exactly the given `(name, value)` pairs.
+    fn env_of(pairs: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<String> {
+        move |key| {
+            pairs
+                .iter()
+                .find(|(name, _)| *name == key)
+                .map(|(_, value)| (*value).to_string())
         }
     }
 
@@ -270,56 +280,51 @@ mod tests {
 
     #[test]
     fn test_quiet_flag_wins() {
-        with_clean_env(&["LEGALIS_VERBOSITY", "LEGALIS_QUIET"], || {
-            assert_eq!(Verbosity::resolve(3, true), Verbosity::Quiet);
-        });
+        assert_eq!(Verbosity::resolve_with(3, true, no_env), Verbosity::Quiet);
+        let noisy = env_of(&[(VERBOSITY_ENV, "trace")]);
+        assert_eq!(Verbosity::resolve_with(3, true, noisy), Verbosity::Quiet);
     }
 
     #[test]
     fn test_verbose_count_over_env() {
-        with_clean_env(&["LEGALIS_VERBOSITY", "LEGALIS_QUIET"], || {
-            unsafe {
-                std::env::set_var("LEGALIS_VERBOSITY", "trace");
-            }
-            // Explicit -v count beats the env var.
-            assert_eq!(Verbosity::resolve(1, false), Verbosity::Verbose);
-            unsafe {
-                std::env::remove_var("LEGALIS_VERBOSITY");
-            }
-        });
+        // Explicit -v count beats the env var.
+        let lookup = env_of(&[(VERBOSITY_ENV, "trace")]);
+        assert_eq!(
+            Verbosity::resolve_with(1, false, lookup),
+            Verbosity::Verbose
+        );
     }
 
     #[test]
     fn test_env_verbosity() {
-        with_clean_env(&["LEGALIS_VERBOSITY", "LEGALIS_QUIET"], || {
-            unsafe {
-                std::env::set_var("LEGALIS_VERBOSITY", "debug");
-            }
-            assert_eq!(Verbosity::resolve(0, false), Verbosity::Debug);
-            unsafe {
-                std::env::remove_var("LEGALIS_VERBOSITY");
-            }
-        });
+        let lookup = env_of(&[(VERBOSITY_ENV, "debug")]);
+        assert_eq!(Verbosity::resolve_with(0, false, lookup), Verbosity::Debug);
+    }
+
+    #[test]
+    fn test_env_verbosity_beats_env_quiet() {
+        let lookup = env_of(&[(VERBOSITY_ENV, "verbose"), (QUIET_ENV, "1")]);
+        assert_eq!(
+            Verbosity::resolve_with(0, false, lookup),
+            Verbosity::Verbose
+        );
+    }
+
+    #[test]
+    fn test_invalid_env_verbosity_is_ignored() {
+        let lookup = env_of(&[(VERBOSITY_ENV, "loud")]);
+        assert_eq!(Verbosity::resolve_with(0, false, lookup), Verbosity::Normal);
     }
 
     #[test]
     fn test_env_quiet_fallback() {
-        with_clean_env(&["LEGALIS_VERBOSITY", "LEGALIS_QUIET"], || {
-            unsafe {
-                std::env::set_var("LEGALIS_QUIET", "1");
-            }
-            assert_eq!(Verbosity::resolve(0, false), Verbosity::Quiet);
-            unsafe {
-                std::env::remove_var("LEGALIS_QUIET");
-            }
-        });
+        let lookup = env_of(&[(QUIET_ENV, "1")]);
+        assert_eq!(Verbosity::resolve_with(0, false, lookup), Verbosity::Quiet);
     }
 
     #[test]
     fn test_default_resolution() {
-        with_clean_env(&["LEGALIS_VERBOSITY", "LEGALIS_QUIET"], || {
-            assert_eq!(Verbosity::resolve(0, false), Verbosity::Normal);
-        });
+        assert_eq!(Verbosity::resolve_with(0, false, no_env), Verbosity::Normal);
     }
 
     #[test]

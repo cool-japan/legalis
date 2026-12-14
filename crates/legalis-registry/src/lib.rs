@@ -19,15 +19,7 @@ use thiserror::Error;
 use uuid::Uuid;
 
 mod functions;
-mod functions_10;
-mod functions_11;
 mod functions_2;
-mod functions_3;
-mod functions_4;
-mod functions_5;
-mod functions_6;
-mod functions_7;
-mod functions_8;
 mod trait_impls;
 mod types;
 mod types_3;

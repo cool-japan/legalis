@@ -227,11 +227,15 @@ pub enum Difficulty {
 impl PerformanceProfiler {
     /// Create a new performance profiler.
     pub fn new() -> Result<Self> {
-        let base_dir = dirs::cache_dir()
-            .ok_or_else(|| anyhow::anyhow!("Could not find cache directory"))?
-            .join("legalis")
-            .join("performance");
+        let base_dir = crate::paths::CliDirs::from_env()
+            .performance_dir()
+            .ok_or_else(|| anyhow::anyhow!("Could not find cache directory"))?;
+        Self::new_at(base_dir)
+    }
 
+    /// Create a performance profiler storing profiles under `base_dir`.
+    pub fn new_at(base_dir: impl Into<PathBuf>) -> Result<Self> {
+        let base_dir = base_dir.into();
         fs::create_dir_all(&base_dir)?;
 
         Ok(Self {

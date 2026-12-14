@@ -2,7 +2,7 @@
 
 use super::error::{FinancialServicesError, Result};
 use super::types::*;
-use chrono::Utc;
+use chrono::{DateTime, NaiveDate, Utc};
 
 /// Validate client classification
 ///
@@ -11,15 +11,26 @@ use chrono::Utc;
 /// - Required documentation present
 /// - Classification not expired
 pub fn validate_client_classification(classification: &ClientClassification) -> Result<()> {
+    validate_client_classification_at(classification, Utc::now().date_naive())
+}
+
+/// Validate client classification as at a given reference date
+///
+/// Deterministic variant of [`validate_client_classification`]: a classification
+/// whose expiry date is on or after `today` is still current; one that expired
+/// before `today` is rejected.
+pub fn validate_client_classification_at(
+    classification: &ClientClassification,
+    today: NaiveDate,
+) -> Result<()> {
     // Check if classification is expired
-    if let Some(expiry) = classification.expiry_date {
-        let today = Utc::now().date_naive();
-        if expiry < today {
-            return Err(FinancialServicesError::ClassificationExpired {
-                client_name: classification.client_name.clone(),
-                expiry_date: expiry.to_string(),
-            });
-        }
+    if let Some(expiry) = classification.expiry_date
+        && expiry < today
+    {
+        return Err(FinancialServicesError::ClassificationExpired {
+            client_name: classification.client_name.clone(),
+            expiry_date: expiry.to_string(),
+        });
     }
 
     // Validate basis for wholesale classification
@@ -317,6 +328,22 @@ pub fn validate_compensation_arrangements(
     arrangement: &CompensationArrangement,
     required_coverage_aud: f64,
 ) -> Result<()> {
+    validate_compensation_arrangements_at(
+        arrangement,
+        required_coverage_aud,
+        Utc::now().date_naive(),
+    )
+}
+
+/// Validate compensation arrangements as at a given reference date
+///
+/// Deterministic variant of [`validate_compensation_arrangements`]: PI insurance
+/// ending on or after `today` is current; ending before `today` is expired.
+pub fn validate_compensation_arrangements_at(
+    arrangement: &CompensationArrangement,
+    required_coverage_aud: f64,
+    today: NaiveDate,
+) -> Result<()> {
     if !arrangement.adequate {
         return Err(FinancialServicesError::InadequateCompensationArrangements {
             reason: "Compensation arrangements not adequate".to_string(),
@@ -333,7 +360,6 @@ pub fn validate_compensation_arrangements(
         }
 
         // Check expiry
-        let today = Utc::now().date_naive();
         if pi.end_date < today {
             return Err(FinancialServicesError::PiInsuranceExpired {
                 expiry_date: pi.end_date.to_string(),
@@ -361,10 +387,21 @@ pub fn validate_compensation_arrangements(
 /// - Significant breaches reported within 30 days
 /// - Appropriate remediation
 pub fn validate_breach_notification(breach: &BreachNotification) -> Result<()> {
+    validate_breach_notification_at(breach, Utc::now())
+}
+
+/// Validate breach notification compliance as at a given reference instant
+///
+/// Deterministic variant of [`validate_breach_notification`]; `now` is used to
+/// measure days elapsed since identification of an unreported significant breach.
+pub fn validate_breach_notification_at(
+    breach: &BreachNotification,
+    now: DateTime<Utc>,
+) -> Result<()> {
     if breach.significance == BreachSignificance::Significant {
         // Check if reported to ASIC
         if !breach.reported_to_asic {
-            let days_since = (Utc::now() - breach.identification_date)
+            let days_since = (now - breach.identification_date)
                 .num_days()
                 .try_into()
                 .unwrap_or(0);
@@ -419,7 +456,119 @@ pub fn validate_market_integrity(compliance: &MarketIntegrityCompliance) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::NaiveDate;
+    use chrono::{NaiveDate, TimeZone};
+
+    fn ymd(y: i32, m: u32, d: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(y, m, d).expect("valid date")
+    }
+
+    fn wholesale_classification(expiry: NaiveDate) -> ClientClassification {
+        ClientClassification {
+            client_name: "Wealthy Client".to_string(),
+            classification: ClientClass::Wholesale,
+            basis: ClassificationBasis::AssetsTest {
+                net_assets_aud: 3_000_000.0,
+                accountant_certificate: true,
+            },
+            classification_date: ymd(2024, 1, 1),
+            expiry_date: Some(expiry),
+            documentation: vec!["Accountant certificate".to_string()],
+        }
+    }
+
+    fn pi_arrangement(end_date: NaiveDate) -> CompensationArrangement {
+        CompensationArrangement {
+            adequate: true,
+            pi_insurance: Some(ProfessionalIndemnityInsurance {
+                insurer: "Test Insurer".to_string(),
+                policy_number: "PI-001".to_string(),
+                coverage_aud: 2_000_000.0,
+                excess_aud: 10_000.0,
+                start_date: ymd(2024, 1, 1),
+                end_date,
+                covers_all_services: true,
+                run_off_cover: true,
+            }),
+            alternative_arrangements: None,
+            last_review_date: ymd(2024, 1, 1),
+        }
+    }
+
+    fn significant_breach(identified: DateTime<Utc>) -> BreachNotification {
+        BreachNotification {
+            breach_id: "B-001".to_string(),
+            identification_date: identified,
+            breach_date: None,
+            breach_type: BreachType::ComplianceBreach,
+            significance: BreachSignificance::Significant,
+            description: "Test breach".to_string(),
+            affected_clients: None,
+            financial_loss_aud: None,
+            remediation: vec![],
+            reported_to_asic: false,
+            asic_notification_date: None,
+            remediation_complete: false,
+        }
+    }
+
+    #[test]
+    fn test_classification_expiry_at_reference_dates() {
+        let c = wholesale_classification(ymd(2027, 1, 1));
+        // Before expiry: valid
+        assert!(validate_client_classification_at(&c, ymd(2026, 12, 14)).is_ok());
+        // Boundary day: expiry date itself is still valid
+        assert!(validate_client_classification_at(&c, ymd(2027, 1, 1)).is_ok());
+        // Day after: expired
+        assert!(matches!(
+            validate_client_classification_at(&c, ymd(2027, 1, 2)),
+            Err(FinancialServicesError::ClassificationExpired { .. })
+        ));
+        // Well after expiry
+        assert!(matches!(
+            validate_client_classification_at(&c, ymd(2027, 6, 1)),
+            Err(FinancialServicesError::ClassificationExpired { .. })
+        ));
+    }
+
+    #[test]
+    fn test_classification_without_expiry_never_expires() {
+        let mut c = wholesale_classification(ymd(2027, 1, 1));
+        c.expiry_date = None;
+        assert!(validate_client_classification_at(&c, ymd(2099, 1, 1)).is_ok());
+    }
+
+    #[test]
+    fn test_compensation_pi_expiry_at_reference_dates() {
+        let a = pi_arrangement(ymd(2027, 1, 1));
+        assert!(validate_compensation_arrangements_at(&a, 1_000_000.0, ymd(2026, 12, 14)).is_ok());
+        assert!(validate_compensation_arrangements_at(&a, 1_000_000.0, ymd(2027, 1, 1)).is_ok());
+        assert!(matches!(
+            validate_compensation_arrangements_at(&a, 1_000_000.0, ymd(2027, 1, 2)),
+            Err(FinancialServicesError::PiInsuranceExpired { .. })
+        ));
+        assert!(matches!(
+            validate_compensation_arrangements_at(&a, 1_000_000.0, ymd(2027, 6, 1)),
+            Err(FinancialServicesError::PiInsuranceExpired { .. })
+        ));
+    }
+
+    #[test]
+    fn test_breach_reporting_window_at_reference_instants() {
+        let identified = Utc
+            .with_ymd_and_hms(2026, 12, 1, 0, 0, 0)
+            .single()
+            .expect("valid datetime");
+        let b = significant_breach(identified);
+        // Day 30 (boundary): still within window
+        assert!(
+            validate_breach_notification_at(&b, identified + chrono::Duration::days(30)).is_ok()
+        );
+        // Day 31: overdue
+        assert!(matches!(
+            validate_breach_notification_at(&b, identified + chrono::Duration::days(31)),
+            Err(FinancialServicesError::SignificantBreachNotReported { days_ago: 31 })
+        ));
+    }
 
     #[test]
     fn test_validate_wholesale_classification_assets_test() {
@@ -435,7 +584,7 @@ mod tests {
             documentation: vec!["Accountant certificate".to_string()],
         };
 
-        assert!(validate_client_classification(&valid).is_ok());
+        assert!(validate_client_classification_at(&valid, ymd(2026, 12, 14)).is_ok());
     }
 
     #[test]
@@ -562,7 +711,8 @@ mod tests {
             last_review_date: NaiveDate::from_ymd_opt(2024, 1, 1).unwrap(),
         };
 
-        let result = validate_compensation_arrangements(&arrangement, 1_000_000.0);
+        let result =
+            validate_compensation_arrangements_at(&arrangement, 1_000_000.0, ymd(2026, 12, 14));
         assert!(result.is_ok());
     }
 

@@ -6,6 +6,7 @@
 use insta::assert_snapshot;
 use legalis_core::{ComparisonOp, Condition, Effect, EffectType, Statute};
 use legalis_dsl::LegalDslParser;
+use std::collections::BTreeMap;
 
 /// Helper to create a test statute.
 fn create_simple_statute() -> Statute {
@@ -94,11 +95,13 @@ fn test_verification_output_snapshot() {
     let result = verifier.verify(&[statute]);
 
     // Create a simplified representation for snapshot
-    let snapshot_data = serde_json::json!({
-        "passed": result.passed,
-        "error_count": result.errors.len(),
-        "warning_count": result.warnings.len(),
-    });
+    // A BTreeMap keeps the keys sorted regardless of whether serde_json's
+    // `preserve_order` feature is enabled by feature unification.
+    let snapshot_data: BTreeMap<&str, serde_json::Value> = BTreeMap::from([
+        ("passed", serde_json::json!(result.passed)),
+        ("error_count", serde_json::json!(result.errors.len())),
+        ("warning_count", serde_json::json!(result.warnings.len())),
+    ]);
 
     assert_snapshot!(serde_json::to_string_pretty(&snapshot_data).unwrap());
 }
@@ -110,13 +113,26 @@ fn test_complexity_analysis_snapshot() {
     let statute = create_complex_statute();
     let metrics = analyze_complexity(&statute);
 
-    let snapshot_data = serde_json::json!({
-        "complexity_score": metrics.complexity_score,
-        "condition_count": metrics.condition_count,
-        "logical_operator_count": metrics.logical_operator_count,
-        "has_discretion": metrics.has_discretion,
-        "condition_depth": metrics.condition_depth,
-    });
+    // Sorted keys, independent of serde_json's `preserve_order` feature.
+    let snapshot_data: BTreeMap<&str, serde_json::Value> = BTreeMap::from([
+        (
+            "complexity_score",
+            serde_json::json!(metrics.complexity_score),
+        ),
+        (
+            "condition_count",
+            serde_json::json!(metrics.condition_count),
+        ),
+        (
+            "logical_operator_count",
+            serde_json::json!(metrics.logical_operator_count),
+        ),
+        ("has_discretion", serde_json::json!(metrics.has_discretion)),
+        (
+            "condition_depth",
+            serde_json::json!(metrics.condition_depth),
+        ),
+    ]);
 
     assert_snapshot!(serde_json::to_string_pretty(&snapshot_data).unwrap());
 }

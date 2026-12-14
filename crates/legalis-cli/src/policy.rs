@@ -19,7 +19,7 @@
 //! When no policy is found the [`Policy::permissive`] default applies and
 //! nothing is restricted (fully backward compatible).
 
-use crate::paths;
+use crate::paths::CliDirs;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -169,21 +169,36 @@ impl Policy {
     ///
     /// `explicit` is an optional caller-provided path that takes top priority.
     pub fn discover(explicit: Option<&str>) -> Result<Self> {
+        Self::discover_with(explicit, &CliDirs::from_env())
+    }
+
+    /// Like [`Policy::discover`], but looks for the global policy under the
+    /// data directory of `dirs`.
+    pub fn discover_with(explicit: Option<&str>, dirs: &CliDirs) -> Result<Self> {
+        let env_path = std::env::var(POLICY_FILE_ENV).ok();
+        Self::discover_from(explicit, env_path.as_deref(), dirs)
+    }
+
+    /// Discovery with every input passed explicitly.
+    fn discover_from(
+        explicit: Option<&str>,
+        env_path: Option<&str>,
+        dirs: &CliDirs,
+    ) -> Result<Self> {
         if let Some(path) = explicit {
             return Self::from_file(Path::new(path));
         }
-        if let Ok(env_path) = std::env::var(POLICY_FILE_ENV) {
-            return Self::from_file(Path::new(&env_path));
+        if let Some(env_path) = env_path {
+            return Self::from_file(Path::new(env_path));
         }
         let project = Path::new("legalis-policy.toml");
         if project.exists() {
             return Self::from_file(project);
         }
-        if let Ok(data_dir) = paths::data_dir() {
-            let global = data_dir.join("policy.toml");
-            if global.exists() {
-                return Self::from_file(&global);
-            }
+        if let Ok(global) = dirs.policy_path()
+            && global.exists()
+        {
+            return Self::from_file(&global);
         }
         Ok(Self::permissive())
     }
@@ -198,7 +213,7 @@ impl Policy {
 
     /// Returns the default global policy path under the data directory.
     pub fn default_path() -> Result<PathBuf> {
-        Ok(paths::data_dir()?.join("policy.toml"))
+        CliDirs::from_env().policy_path()
     }
 
     /// Validates the policy for internal consistency.
@@ -374,26 +389,10 @@ mod tests {
 
     #[test]
     fn test_discover_falls_back_to_permissive() {
-        // With no env and no project file in temp cwd, discovery is permissive.
-        let dir = std::env::temp_dir().join(format!("legalis-pol-disc-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).expect("mkdir");
-        let saved_data = std::env::var(paths::DATA_DIR_ENV).ok();
-        let saved_pol = std::env::var(POLICY_FILE_ENV).ok();
-        unsafe {
-            std::env::set_var(paths::DATA_DIR_ENV, &dir);
-            std::env::remove_var(POLICY_FILE_ENV);
-        }
-        let policy = Policy::discover(None).expect("discover");
+        // With no env file and no project file, discovery is permissive.
+        let root = tempfile::TempDir::new().expect("tempdir");
+        let dirs = CliDirs::rooted_at(root.path());
+        let policy = Policy::discover_from(None, None, &dirs).expect("discover");
         assert!(!policy.is_restrictive());
-        unsafe {
-            match saved_data {
-                Some(v) => std::env::set_var(paths::DATA_DIR_ENV, v),
-                None => std::env::remove_var(paths::DATA_DIR_ENV),
-            }
-            if let Some(v) = saved_pol {
-                std::env::set_var(POLICY_FILE_ENV, v);
-            }
-        }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

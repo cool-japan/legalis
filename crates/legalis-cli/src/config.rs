@@ -231,15 +231,22 @@ impl Config {
     /// Priority order:
     /// 1. Environment variables (LEGALIS_*)
     /// 2. ./legalis.toml (project-level)
-    /// 3. ~/.config/legalis/config.toml (user-level)
+    /// 3. `<platform config dir>/legalis/config.toml` (user-level; the
+    ///    `<platform config dir>/legalis` part is overridable via
+    ///    `LEGALIS_CONFIG_DIR`, see [`crate::paths`])
     /// 4. Default config
     pub fn load() -> Self {
+        Self::load_with(&crate::paths::CliDirs::from_env())
+    }
+
+    /// Like [`Config::load`], but reads the user-level config from the config
+    /// directory of `dirs` instead of the process-wide default.
+    pub fn load_with(dirs: &crate::paths::CliDirs) -> Self {
         // Try project-level config
         let mut config = if let Ok(config) = Self::from_file(Path::new("legalis.toml")) {
             config
-        } else if let Some(config_dir) = dirs::config_dir() {
+        } else if let Some(user_config) = dirs.user_config_file() {
             // Try user-level config
-            let user_config = config_dir.join("legalis").join("config.toml");
             Self::from_file(&user_config).unwrap_or_default()
         } else {
             Self::default()
@@ -258,21 +265,30 @@ impl Config {
     /// - LEGALIS_OUTPUT_FORMAT: Default output format
     /// - LEGALIS_OUTPUT_COLORED: Enable colored output (true/false)
     pub fn apply_env_overrides(&mut self) {
-        if let Ok(jur) = std::env::var("LEGALIS_JURISDICTION") {
+        self.apply_env_overrides_with(|key| std::env::var(key).ok());
+    }
+
+    /// Like [`Config::apply_env_overrides`], but reads the variables through
+    /// `lookup` (variable name to value) instead of the process environment.
+    pub fn apply_env_overrides_with<F>(&mut self, lookup: F)
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        if let Some(jur) = lookup("LEGALIS_JURISDICTION") {
             self.jurisdiction = Some(jur);
         }
 
-        if let Ok(strict) = std::env::var("LEGALIS_VERIFY_STRICT")
+        if let Some(strict) = lookup("LEGALIS_VERIFY_STRICT")
             && let Ok(value) = strict.parse::<bool>()
         {
             self.verification.strict = value;
         }
 
-        if let Ok(format) = std::env::var("LEGALIS_OUTPUT_FORMAT") {
+        if let Some(format) = lookup("LEGALIS_OUTPUT_FORMAT") {
             self.output.format = format;
         }
 
-        if let Ok(colored) = std::env::var("LEGALIS_OUTPUT_COLORED")
+        if let Some(colored) = lookup("LEGALIS_OUTPUT_COLORED")
             && let Ok(value) = colored.parse::<bool>()
         {
             self.output.colored = value;
@@ -291,7 +307,7 @@ impl Config {
 
     /// Get the user config directory.
     pub fn user_config_dir() -> Option<PathBuf> {
-        dirs::config_dir().map(|d| d.join("legalis"))
+        crate::paths::config_dir()
     }
 
     /// Initialize user-level config if it doesn't exist.
@@ -504,5 +520,37 @@ impl Config {
         } else {
             diffs.join("\n")
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_apply_env_overrides_with_lookup() {
+        let mut config = Config::default();
+        let lookup = |key: &str| match key {
+            "LEGALIS_JURISDICTION" => Some("JP".to_string()),
+            "LEGALIS_VERIFY_STRICT" => Some("true".to_string()),
+            "LEGALIS_OUTPUT_FORMAT" => Some("json".to_string()),
+            "LEGALIS_OUTPUT_COLORED" => Some("not-a-bool".to_string()),
+            _ => None,
+        };
+        let colored_before = config.output.colored;
+        config.apply_env_overrides_with(lookup);
+        assert_eq!(config.jurisdiction.as_deref(), Some("JP"));
+        assert!(config.verification.strict);
+        assert_eq!(config.output.format, "json");
+        // Unparsable booleans are ignored.
+        assert_eq!(config.output.colored, colored_before);
+    }
+
+    #[test]
+    fn test_apply_env_overrides_with_empty_lookup_is_noop() {
+        let mut config = Config::default();
+        let before = toml::to_string(&config).ok();
+        config.apply_env_overrides_with(|_| None);
+        assert_eq!(toml::to_string(&config).ok(), before);
     }
 }

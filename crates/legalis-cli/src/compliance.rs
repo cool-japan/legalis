@@ -89,8 +89,17 @@ impl ComplianceMode {
 
     /// Resolves compliance mode from a flag plus the environment.
     pub fn resolve(flag: bool) -> Self {
+        Self::resolve_with(flag, |key| std::env::var(key).ok())
+    }
+
+    /// Like [`ComplianceMode::resolve`], but reads `LEGALIS_COMPLIANCE`
+    /// through `lookup` instead of the process environment.
+    pub fn resolve_with<F>(flag: bool, lookup: F) -> Self
+    where
+        F: Fn(&str) -> Option<String>,
+    {
         let active = flag
-            || std::env::var(COMPLIANCE_ENV)
+            || lookup(COMPLIANCE_ENV)
                 .map(|v| matches!(v.trim(), "1" | "true" | "yes" | "on"))
                 .unwrap_or(false);
         if active {
@@ -183,28 +192,22 @@ mod tests {
         assert!(matches!(blocked.unwrap_err(), ComplianceBlock::Disabled(_)));
     }
 
+    fn compliance_env(value: &'static str) -> impl Fn(&str) -> Option<String> {
+        move |key| (key == COMPLIANCE_ENV).then(|| value.to_string())
+    }
+
     #[test]
     fn test_resolve_from_flag() {
-        assert!(ComplianceMode::resolve(true).is_active());
+        assert!(ComplianceMode::resolve_with(true, |_| None).is_active());
+        assert!(ComplianceMode::resolve_with(true, compliance_env("0")).is_active());
     }
 
     #[test]
     fn test_resolve_from_env() {
-        let saved = std::env::var(COMPLIANCE_ENV).ok();
-        unsafe {
-            std::env::set_var(COMPLIANCE_ENV, "yes");
-        }
-        assert!(ComplianceMode::resolve(false).is_active());
-        unsafe {
-            std::env::set_var(COMPLIANCE_ENV, "0");
-        }
-        assert!(!ComplianceMode::resolve(false).is_active());
-        unsafe {
-            match saved {
-                Some(v) => std::env::set_var(COMPLIANCE_ENV, v),
-                None => std::env::remove_var(COMPLIANCE_ENV),
-            }
-        }
+        assert!(ComplianceMode::resolve_with(false, compliance_env("yes")).is_active());
+        assert!(ComplianceMode::resolve_with(false, compliance_env(" on ")).is_active());
+        assert!(!ComplianceMode::resolve_with(false, compliance_env("0")).is_active());
+        assert!(!ComplianceMode::resolve_with(false, |_| None).is_active());
     }
 
     #[test]

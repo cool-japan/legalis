@@ -112,7 +112,12 @@ pub struct ScriptManager {
 impl ScriptManager {
     /// Create a new script manager.
     pub fn new() -> Result<Self> {
-        let script_dir = Self::script_directory()?;
+        Self::new_at(Self::script_directory()?)
+    }
+
+    /// Create a script manager rooted at `script_dir`.
+    pub fn new_at(script_dir: impl Into<PathBuf>) -> Result<Self> {
+        let script_dir = script_dir.into();
 
         if !script_dir.exists() {
             fs::create_dir_all(&script_dir).with_context(|| {
@@ -131,11 +136,7 @@ impl ScriptManager {
 
     /// Get the script directory path.
     pub fn script_directory() -> Result<PathBuf> {
-        let script_dir = dirs::data_dir()
-            .context("Failed to determine data directory")?
-            .join("legalis")
-            .join("scripts");
-        Ok(script_dir)
+        Ok(crate::paths::script_dir())
     }
 
     /// Discover and load all scripts from the script directory.
@@ -455,17 +456,19 @@ mod tests {
 
     #[test]
     fn test_script_manager_creation() {
-        let manager = ScriptManager::new();
+        let root = tempfile::TempDir::new().expect("tempdir");
+        let manager = ScriptManager::new_at(root.path().join("scripts"));
         assert!(manager.is_ok());
     }
 
     #[test]
     fn test_lua_execution() {
-        let manager = ScriptManager::new().unwrap();
+        let root = tempfile::TempDir::new().expect("tempdir");
+        let manager = ScriptManager::new_at(root.path().join("scripts")).unwrap();
         let context = ScriptContext {
             args: vec!["test".to_string()],
             env: HashMap::new(),
-            cwd: PathBuf::from("/tmp"),
+            cwd: root.path().to_path_buf(),
         };
 
         let permissions = ScriptPermissions::default();

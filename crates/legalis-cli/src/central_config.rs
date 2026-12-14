@@ -138,8 +138,12 @@ fn default_settings() -> SettingsMap {
     map
 }
 
-/// Reads recognized `LEGALIS_*` env vars into a settings layer.
-fn env_settings() -> SettingsMap {
+/// Reads recognized `LEGALIS_*` env vars (through `lookup`) into a settings
+/// layer.
+fn env_settings<F>(lookup: F) -> SettingsMap
+where
+    F: Fn(&str) -> Option<String>,
+{
     let mut map = SettingsMap::new();
     let mappings = [
         ("LEGALIS_OUTPUT_FORMAT", "output.format"),
@@ -150,7 +154,7 @@ fn env_settings() -> SettingsMap {
         ("LEGALIS_JURISDICTION", "jurisdiction"),
     ];
     for (env_key, setting_key) in mappings {
-        if let Ok(value) = std::env::var(env_key) {
+        if let Some(value) = lookup(env_key) {
             map.set(setting_key, value);
         }
     }
@@ -210,12 +214,22 @@ impl CentralConfigBuilder {
     /// Builds the resolved configuration, applying layers in order and reading
     /// the environment layer between file and flags.
     pub fn build(self) -> CentralConfig {
+        self.build_with(|key| std::env::var(key).ok())
+    }
+
+    /// Like [`CentralConfigBuilder::build`], but reads the environment layer
+    /// through `lookup` (variable name to value) instead of the process
+    /// environment.
+    pub fn build_with<F>(self, lookup: F) -> CentralConfig
+    where
+        F: Fn(&str) -> Option<String>,
+    {
         let mut resolved: BTreeMap<String, ResolvedValue> = BTreeMap::new();
         let layers = [
             (Layer::Default, default_settings()),
             (Layer::Central, self.central),
             (Layer::File, self.file),
-            (Layer::Env, env_settings()),
+            (Layer::Env, env_settings(lookup)),
             (Layer::Flags, self.flags),
         ];
         for (layer, map) in layers {
@@ -239,16 +253,31 @@ impl CentralConfig {
     /// Looks up the central config from `LEGALIS_CENTRAL_CONFIG` or
     /// `<data_dir>/central.toml`, then applies env overrides.
     pub fn discover() -> Result<Self> {
+        Self::discover_with(&crate::paths::CliDirs::from_env())
+    }
+
+    /// Like [`CentralConfig::discover`], but looks for `central.toml` under
+    /// the data directory of `dirs`.
+    pub fn discover_with(dirs: &crate::paths::CliDirs) -> Result<Self> {
+        Self::discover_with_lookup(dirs, |key| std::env::var(key).ok())
+    }
+
+    /// Like [`CentralConfig::discover_with`], but reads every environment
+    /// variable (`LEGALIS_CENTRAL_CONFIG` and the `LEGALIS_*` overrides)
+    /// through `lookup` instead of the process environment.
+    pub fn discover_with_lookup<F>(dirs: &crate::paths::CliDirs, lookup: F) -> Result<Self>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
         let mut builder = CentralConfigBuilder::new();
-        if let Ok(env_path) = std::env::var(CENTRAL_CONFIG_ENV) {
+        if let Some(env_path) = lookup(CENTRAL_CONFIG_ENV) {
             builder = builder.with_central_file(Path::new(&env_path))?;
-        } else if let Ok(data_dir) = crate::paths::data_dir() {
-            let central = data_dir.join("central.toml");
-            if central.exists() {
-                builder = builder.with_central_file(&central)?;
-            }
+        } else if let Ok(central) = dirs.central_config_path()
+            && central.exists()
+        {
+            builder = builder.with_central_file(&central)?;
         }
-        Ok(builder.build())
+        Ok(builder.build_with(lookup))
     }
 
     /// Returns the resolved value for a key, if present.
@@ -354,155 +383,141 @@ mod tests {
         std::env::temp_dir().join(format!("legalis-central-{}.{}", uuid::Uuid::new_v4(), ext))
     }
 
-    fn clean_env<F: FnOnce()>(f: F) {
-        let keys = [
-            "LEGALIS_OUTPUT_FORMAT",
-            "LEGALIS_OUTPUT_COLORED",
-            "LEGALIS_THEME",
-            "LEGALIS_VERBOSITY",
-            "LEGALIS_VERIFY_STRICT",
-            "LEGALIS_JURISDICTION",
-        ];
-        let saved: Vec<(String, Option<String>)> = keys
-            .iter()
-            .map(|k| ((*k).to_string(), std::env::var(k).ok()))
-            .collect();
-        for k in &keys {
-            unsafe {
-                std::env::remove_var(k);
-            }
-        }
-        f();
-        for (k, v) in saved {
-            unsafe {
-                match v {
-                    Some(value) => std::env::set_var(&k, value),
-                    None => std::env::remove_var(&k),
-                }
-            }
-        }
+    /// A lookup that sees no environment variables at all.
+    fn no_env(_: &str) -> Option<String> {
+        None
+    }
+
+    /// A lookup in which only `LEGALIS_OUTPUT_FORMAT=csv` is set.
+    fn csv_format_env(key: &str) -> Option<String> {
+        (key == "LEGALIS_OUTPUT_FORMAT").then(|| "csv".to_string())
     }
 
     #[test]
     fn test_defaults_present() {
-        clean_env(|| {
-            let cfg = CentralConfigBuilder::new().build();
-            assert_eq!(cfg.value("output.format"), Some("text"));
-            assert_eq!(cfg.source("output.format"), Some(Layer::Default));
-            assert_eq!(cfg.bool("output.colored"), Some(true));
-        });
+        let cfg = CentralConfigBuilder::new().build_with(no_env);
+        assert_eq!(cfg.value("output.format"), Some("text"));
+        assert_eq!(cfg.source("output.format"), Some(Layer::Default));
+        assert_eq!(cfg.bool("output.colored"), Some(true));
     }
 
     #[test]
     fn test_precedence_central_over_default() {
-        clean_env(|| {
-            let mut central = SettingsMap::new();
-            central.set("output.format", "json");
-            let cfg = CentralConfigBuilder::new().with_central(central).build();
-            assert_eq!(cfg.value("output.format"), Some("json"));
-            assert_eq!(cfg.source("output.format"), Some(Layer::Central));
-        });
+        let mut central = SettingsMap::new();
+        central.set("output.format", "json");
+        let cfg = CentralConfigBuilder::new()
+            .with_central(central)
+            .build_with(no_env);
+        assert_eq!(cfg.value("output.format"), Some("json"));
+        assert_eq!(cfg.source("output.format"), Some(Layer::Central));
     }
 
     #[test]
     fn test_precedence_file_over_central() {
-        clean_env(|| {
-            let mut central = SettingsMap::new();
-            central.set("output.format", "json");
-            let mut file = SettingsMap::new();
-            file.set("output.format", "yaml");
-            let cfg = CentralConfigBuilder::new()
-                .with_central(central)
-                .with_file_settings(file)
-                .build();
-            assert_eq!(cfg.value("output.format"), Some("yaml"));
-            assert_eq!(cfg.source("output.format"), Some(Layer::File));
-        });
+        let mut central = SettingsMap::new();
+        central.set("output.format", "json");
+        let mut file = SettingsMap::new();
+        file.set("output.format", "yaml");
+        let cfg = CentralConfigBuilder::new()
+            .with_central(central)
+            .with_file_settings(file)
+            .build_with(no_env);
+        assert_eq!(cfg.value("output.format"), Some("yaml"));
+        assert_eq!(cfg.source("output.format"), Some(Layer::File));
     }
 
     #[test]
     fn test_precedence_env_over_file() {
-        clean_env(|| {
-            let mut file = SettingsMap::new();
-            file.set("output.format", "yaml");
-            unsafe {
-                std::env::set_var("LEGALIS_OUTPUT_FORMAT", "csv");
-            }
-            let cfg = CentralConfigBuilder::new().with_file_settings(file).build();
-            assert_eq!(cfg.value("output.format"), Some("csv"));
-            assert_eq!(cfg.source("output.format"), Some(Layer::Env));
-            unsafe {
-                std::env::remove_var("LEGALIS_OUTPUT_FORMAT");
-            }
-        });
+        let mut file = SettingsMap::new();
+        file.set("output.format", "yaml");
+        let cfg = CentralConfigBuilder::new()
+            .with_file_settings(file)
+            .build_with(csv_format_env);
+        assert_eq!(cfg.value("output.format"), Some("csv"));
+        assert_eq!(cfg.source("output.format"), Some(Layer::Env));
     }
 
     #[test]
     fn test_precedence_flags_win() {
-        clean_env(|| {
-            unsafe {
-                std::env::set_var("LEGALIS_OUTPUT_FORMAT", "csv");
-            }
-            let cfg = CentralConfigBuilder::new()
-                .with_flag("output.format", "html")
-                .build();
-            assert_eq!(cfg.value("output.format"), Some("html"));
-            assert_eq!(cfg.source("output.format"), Some(Layer::Flags));
-            unsafe {
-                std::env::remove_var("LEGALIS_OUTPUT_FORMAT");
-            }
-        });
+        let cfg = CentralConfigBuilder::new()
+            .with_flag("output.format", "html")
+            .build_with(csv_format_env);
+        assert_eq!(cfg.value("output.format"), Some("html"));
+        assert_eq!(cfg.source("output.format"), Some(Layer::Flags));
     }
 
     #[test]
     fn test_toml_central_file() {
-        clean_env(|| {
-            let path = temp_file("toml");
-            std::fs::write(
-                &path,
-                "\"output.format\" = \"toml\"\n\"verbosity\" = \"debug\"\n",
-            )
-            .expect("write");
-            let cfg = CentralConfigBuilder::new()
-                .with_central_file(&path)
-                .expect("load")
-                .build();
-            assert_eq!(cfg.value("output.format"), Some("toml"));
-            assert_eq!(cfg.value("verbosity"), Some("debug"));
-            let _ = std::fs::remove_file(&path);
-        });
+        let path = temp_file("toml");
+        std::fs::write(
+            &path,
+            "\"output.format\" = \"toml\"\n\"verbosity\" = \"debug\"\n",
+        )
+        .expect("write");
+        let cfg = CentralConfigBuilder::new()
+            .with_central_file(&path)
+            .expect("load")
+            .build_with(no_env);
+        assert_eq!(cfg.value("output.format"), Some("toml"));
+        assert_eq!(cfg.value("verbosity"), Some("debug"));
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
     fn test_validation_passes_on_defaults() {
-        clean_env(|| {
-            let cfg = CentralConfigBuilder::new().build();
-            assert!(cfg.validate().is_empty());
-        });
+        let cfg = CentralConfigBuilder::new().build_with(no_env);
+        assert!(cfg.validate().is_empty());
     }
 
     #[test]
     fn test_validation_rejects_bad_enum() {
-        clean_env(|| {
-            let cfg = CentralConfigBuilder::new()
-                .with_flag("output.format", "bogus")
-                .build();
-            let errors = cfg.validate();
-            assert_eq!(errors.len(), 1);
-            assert!(errors[0].contains("output.format"));
-        });
+        let cfg = CentralConfigBuilder::new()
+            .with_flag("output.format", "bogus")
+            .build_with(no_env);
+        let errors = cfg.validate();
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].contains("output.format"));
     }
 
     #[test]
     fn test_validation_rejects_bad_bool() {
-        clean_env(|| {
-            let cfg = CentralConfigBuilder::new()
-                .with_flag("output.colored", "maybe")
-                .build();
-            let errors = cfg.validate();
-            assert_eq!(errors.len(), 1);
-            assert!(errors[0].contains("boolean"));
-        });
+        let cfg = CentralConfigBuilder::new()
+            .with_flag("output.colored", "maybe")
+            .build_with(no_env);
+        let errors = cfg.validate();
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].contains("boolean"));
+    }
+
+    #[test]
+    fn test_discover_with_lookup_reads_central_env() {
+        let path = temp_file("toml");
+        std::fs::write(&path, "\"output.format\" = \"json\"\n").expect("write");
+        let root = std::env::temp_dir().join(format!("legalis-central-{}", uuid::Uuid::new_v4()));
+        let dirs = crate::paths::CliDirs::rooted_at(&root);
+        let central_path = path.to_string_lossy().into_owned();
+        let lookup = |key: &str| match key {
+            CENTRAL_CONFIG_ENV => Some(central_path.clone()),
+            "LEGALIS_VERBOSITY" => Some("debug".to_string()),
+            _ => None,
+        };
+        let cfg = CentralConfig::discover_with_lookup(&dirs, lookup).expect("discover");
+        assert_eq!(cfg.value("output.format"), Some("json"));
+        assert_eq!(cfg.source("output.format"), Some(Layer::Central));
+        assert_eq!(cfg.value("verbosity"), Some("debug"));
+        assert_eq!(cfg.source("verbosity"), Some(Layer::Env));
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_discover_with_lookup_without_central_file() {
+        let root = std::env::temp_dir().join(format!("legalis-central-{}", uuid::Uuid::new_v4()));
+        let dirs = crate::paths::CliDirs::rooted_at(&root);
+        let cfg = CentralConfig::discover_with_lookup(&dirs, no_env).expect("discover");
+        assert_eq!(cfg.value("output.format"), Some("text"));
+        assert_eq!(cfg.source("output.format"), Some(Layer::Default));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

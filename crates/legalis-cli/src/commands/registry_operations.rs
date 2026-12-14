@@ -343,9 +343,7 @@ pub fn handle_repl(load: Option<&str>, no_color: bool) -> Result<()> {
     use rustyline::{Editor, error::ReadlineError};
 
     let mut rl = Editor::<(), DefaultHistory>::new()?;
-    let history_path = dirs::home_dir()
-        .map(|p| p.join(".legalis_history"))
-        .unwrap_or_else(|| std::path::PathBuf::from(".legalis_history"));
+    let history_path = crate::paths::history_file();
 
     // Load history if it exists
     let _ = rl.load_history(&history_path);
@@ -1130,9 +1128,8 @@ pub fn handle_clean(all: bool, cache: bool, temp: bool, dry_run: bool) -> Result
     let mut total_size: u64 = 0;
 
     // Define paths to clean
-    let cache_dir = dirs::cache_dir()
-        .map(|p| p.join("legalis"))
-        .unwrap_or_else(|| std::path::PathBuf::from(".legalis_cache"));
+    let cache_dir =
+        crate::paths::cache_dir().unwrap_or_else(|| std::path::PathBuf::from(".legalis_cache"));
 
     let temp_dir = std::env::temp_dir().join("legalis");
 

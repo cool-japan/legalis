@@ -42,3 +42,9 @@ crates/legalis-api/proto/legalis_descriptor.bin
 rustc-ice-*.txt
 
 target
+
+# Leftover / merge / review artefacts
+*.rs.tmp
+*.snap.new
+*.orig
+*.rej

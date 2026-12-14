@@ -791,10 +791,9 @@ impl OfflineStore {
 
     /// Opens (or initializes) the store under the platform cache directory.
     pub fn open() -> Result<Self> {
-        let base_dir = dirs::cache_dir()
-            .context("Failed to determine cache directory")?
-            .join("legalis")
-            .join("offline");
+        let base_dir = crate::paths::CliDirs::from_env()
+            .offline_dir()
+            .context("Failed to determine cache directory")?;
         Self::open_at(base_dir)
     }
 

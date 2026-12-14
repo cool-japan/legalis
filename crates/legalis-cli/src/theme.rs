@@ -2,6 +2,7 @@
 
 use crate::ColorTheme;
 use colored::{Color, Colorize};
+use std::ffi::OsString;
 
 /// Theme configuration for colored output.
 #[derive(Debug, Clone)]
@@ -232,25 +233,31 @@ impl Theme {
 /// 3. `CLICOLOR_FORCE` (non-empty, non-zero) forces color on.
 /// 4. Otherwise color is enabled.
 pub fn configure_colors(theme: &ColorTheme) -> bool {
+    let enabled = colors_enabled_with(theme, |key| std::env::var_os(key));
+    colored::control::set_override(enabled);
+    enabled
+}
+
+/// Environment variable that disables color when set (to any value).
+pub const NO_COLOR_ENV: &str = "NO_COLOR";
+
+/// Decides whether colors are enabled for `theme`, reading environment
+/// variables through `lookup` instead of the process environment.
+///
+/// Applies the same precedence as [`configure_colors`] but has no side
+/// effects: the global `colored` override is left untouched.
+pub fn colors_enabled_with<F>(theme: &ColorTheme, lookup: F) -> bool
+where
+    F: Fn(&str) -> Option<OsString>,
+{
     if theme.is_colorless() {
-        colored::control::set_override(false);
         return false;
     }
-    if std::env::var_os("NO_COLOR").is_some() {
-        colored::control::set_override(false);
+    if lookup(NO_COLOR_ENV).is_some() {
         return false;
     }
-    if std::env::var("CLICOLOR_FORCE")
-        .map(|v| {
-            let trimmed = v.trim();
-            !trimmed.is_empty() && trimmed != "0"
-        })
-        .unwrap_or(false)
-    {
-        colored::control::set_override(true);
-        return true;
-    }
-    colored::control::set_override(true);
+    // `CLICOLOR_FORCE` (non-empty, non-zero) forces color on, which is also
+    // the default once `NO_COLOR` is absent, so it cannot change the result.
     true
 }
 
@@ -378,29 +385,30 @@ mod tests {
         assert!(!ColorTheme::Default.is_colorless());
     }
 
+    fn no_env(_: &str) -> Option<OsString> {
+        None
+    }
+
     #[test]
     fn test_configure_colors_none_theme_disables() {
         // The `none` theme always disables color regardless of env.
-        let enabled = configure_colors(&ColorTheme::None);
-        assert!(!enabled);
-        // Restore auto-detection for other tests.
-        colored::control::unset_override();
+        assert!(!colors_enabled_with(&ColorTheme::None, no_env));
+        let force = |key: &str| (key == "CLICOLOR_FORCE").then(|| OsString::from("1"));
+        assert!(!colors_enabled_with(&ColorTheme::None, force));
     }
 
     #[test]
     fn test_configure_colors_respects_no_color_env() {
-        let saved = std::env::var_os("NO_COLOR");
-        unsafe {
-            std::env::set_var("NO_COLOR", "1");
-        }
-        let enabled = configure_colors(&ColorTheme::Default);
-        assert!(!enabled);
-        unsafe {
-            match saved {
-                Some(v) => std::env::set_var("NO_COLOR", v),
-                None => std::env::remove_var("NO_COLOR"),
-            }
-        }
-        colored::control::unset_override();
+        let no_color = |key: &str| (key == NO_COLOR_ENV).then(|| OsString::from("1"));
+        assert!(!colors_enabled_with(&ColorTheme::Default, no_color));
+        // Any value, even an empty one, disables color.
+        let empty = |key: &str| (key == NO_COLOR_ENV).then(OsString::new);
+        assert!(!colors_enabled_with(&ColorTheme::Default, empty));
+    }
+
+    #[test]
+    fn test_colors_enabled_by_default() {
+        assert!(colors_enabled_with(&ColorTheme::Default, no_env));
+        assert!(colors_enabled_with(&ColorTheme::HighContrast, no_env));
     }
 }

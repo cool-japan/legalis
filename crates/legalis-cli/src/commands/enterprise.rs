@@ -9,6 +9,7 @@ use crate::OutputFormat;
 use crate::audit_log::AuditLogger;
 use crate::central_config::CentralConfig;
 use crate::diagnostics::{self, CheckpointStore};
+use crate::paths::CliDirs;
 use crate::policy::{LimitKind, Policy};
 use crate::suggest::{self, UsageStats};
 use anyhow::{Context, Result};
@@ -87,7 +88,12 @@ pub fn handle_audit_log_show(limit: usize, format: &OutputFormat) -> Result<()> 
 
 /// Handles `legalis audit-log verify`.
 pub fn handle_audit_log_verify() -> Result<()> {
-    let logger = AuditLogger::open()?;
+    handle_audit_log_verify_with(&CliDirs::from_env())
+}
+
+/// Handles `legalis audit-log verify` against the audit log in `dirs`.
+pub fn handle_audit_log_verify_with(dirs: &CliDirs) -> Result<()> {
+    let logger = AuditLogger::open_at(dirs.audit_log_path()?)?;
     let count = logger.count();
     if logger.verify_integrity()? {
         println!(
@@ -115,7 +121,16 @@ pub fn handle_audit_log_path() -> Result<()> {
 
 /// Handles `legalis policy show`.
 pub fn handle_policy_show(path: Option<&str>, format: &OutputFormat) -> Result<()> {
-    let policy = Policy::discover(path)?;
+    handle_policy_show_with(path, format, &CliDirs::from_env())
+}
+
+/// Handles `legalis policy show`, discovering the global policy in `dirs`.
+pub fn handle_policy_show_with(
+    path: Option<&str>,
+    format: &OutputFormat,
+    dirs: &CliDirs,
+) -> Result<()> {
+    let policy = Policy::discover_with(path, dirs)?;
     emit(&policy, format, || {
         let mut out = String::new();
         out.push_str(&format!("Policy: {}\n", policy.name.bold()));
@@ -203,9 +218,14 @@ pub fn handle_policy_check_limit(kind: LimitKind, value: usize, path: Option<&st
 
 /// Handles `legalis policy init`.
 pub fn handle_policy_init(output: Option<&str>, force: bool) -> Result<()> {
+    handle_policy_init_with(output, force, &CliDirs::from_env())
+}
+
+/// Handles `legalis policy init`, defaulting to the policy path in `dirs`.
+pub fn handle_policy_init_with(output: Option<&str>, force: bool, dirs: &CliDirs) -> Result<()> {
     let path = match output {
         Some(p) => std::path::PathBuf::from(p),
-        None => Policy::default_path()?,
+        None => dirs.policy_path()?,
     };
     if path.exists() && !force {
         anyhow::bail!(
@@ -391,10 +411,15 @@ pub fn handle_assistant_record(command: &str) -> Result<()> {
 /// Handles `legalis diagnose`. Honors the global verbosity for text output:
 /// quiet shows only problems; normal shows everything; verbose adds a footer.
 pub fn handle_diagnose(format: &OutputFormat) -> Result<()> {
+    handle_diagnose_with(format, &CliDirs::from_env())
+}
+
+/// Handles `legalis diagnose` against the directories in `dirs`.
+pub fn handle_diagnose_with(format: &OutputFormat, dirs: &CliDirs) -> Result<()> {
     use crate::diagnostics::CheckStatus;
     use crate::verbosity::Verbosity;
 
-    let report = diagnostics::run_diagnostics();
+    let report = diagnostics::run_diagnostics_with(dirs);
     match format {
         OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&report)?),
         OutputFormat::Yaml => println!("{}", serde_yaml::to_string(&report)?),
@@ -421,7 +446,7 @@ pub fn handle_diagnose(format: &OutputFormat) -> Result<()> {
                 );
             }
             if verbosity.shows_detail()
-                && let Ok(dir) = crate::paths::data_dir()
+                && let Ok(dir) = dirs.data_dir()
             {
                 println!("data directory: {}", dir.display());
             }
@@ -552,9 +577,15 @@ pub fn handle_recover_clean() -> Result<()> {
 /// Records a command invocation into the local usage-stats store, ignoring
 /// failures (usage learning must never break the CLI).
 pub fn record_usage(command: &str) -> Result<()> {
-    let mut stats = UsageStats::load()?;
+    record_usage_with(command, &CliDirs::from_env())
+}
+
+/// Records a command invocation into the usage-stats store of `dirs`.
+pub fn record_usage_with(command: &str, dirs: &CliDirs) -> Result<()> {
+    let path = dirs.usage_stats_path()?;
+    let mut stats = UsageStats::load_from(&path)?;
     stats.record(command);
-    stats.save()
+    stats.save_to(&path)
 }
 
 /// Best-effort usage recording that swallows all errors.
@@ -569,7 +600,18 @@ pub fn audit_operation_best_effort(
     outcome: crate::audit_log::OperationOutcome,
     detail: Option<&str>,
 ) {
-    if let Ok(mut logger) = AuditLogger::open() {
+    audit_operation_best_effort_with(command, args, outcome, detail, &CliDirs::from_env());
+}
+
+/// Records a CLI operation to the audit log in `dirs`, best-effort.
+pub fn audit_operation_best_effort_with(
+    command: &str,
+    args: &[String],
+    outcome: crate::audit_log::OperationOutcome,
+    detail: Option<&str>,
+    dirs: &CliDirs,
+) {
+    if let Ok(mut logger) = dirs.audit_log_path().and_then(AuditLogger::open_at) {
         let mut entry = crate::audit_log::OperationEntry::new(command, args.to_vec(), outcome);
         if let Some(detail) = detail {
             entry = entry.with_detail(detail);
@@ -655,63 +697,49 @@ impl From<&Vec<suggest::Recommendation>> for RecommendationView {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::paths;
-
-    /// Runs `f` with the data dir redirected to a fresh temp directory.
-    fn with_temp_data_dir<F: FnOnce()>(f: F) {
-        let dir = std::env::temp_dir().join(format!("legalis-ent-{}", uuid::Uuid::new_v4()));
-        let saved = std::env::var(paths::DATA_DIR_ENV).ok();
-        unsafe {
-            std::env::set_var(paths::DATA_DIR_ENV, &dir);
-        }
-        f();
-        unsafe {
-            match saved {
-                Some(v) => std::env::set_var(paths::DATA_DIR_ENV, v),
-                None => std::env::remove_var(paths::DATA_DIR_ENV),
-            }
-        }
-        let _ = std::fs::remove_dir_all(&dir);
+    /// Directories rooted at a fresh temporary directory.
+    fn temp_dirs() -> (tempfile::TempDir, CliDirs) {
+        let root = tempfile::TempDir::new().expect("tempdir");
+        let dirs = CliDirs::rooted_at(root.path());
+        (root, dirs)
     }
 
     #[test]
     fn test_record_usage_persists() {
-        with_temp_data_dir(|| {
-            record_usage("verify").expect("record");
-            record_usage("verify").expect("record");
-            let stats = UsageStats::load().expect("load");
-            assert_eq!(stats.counts.get("verify"), Some(&2));
-        });
+        let (_root, dirs) = temp_dirs();
+        record_usage_with("verify", &dirs).expect("record");
+        record_usage_with("verify", &dirs).expect("record");
+        let path = dirs.usage_stats_path().expect("path");
+        let stats = UsageStats::load_from(&path).expect("load");
+        assert_eq!(stats.counts.get("verify"), Some(&2));
     }
 
     #[test]
     fn test_audit_operation_best_effort_writes() {
-        with_temp_data_dir(|| {
-            audit_operation_best_effort(
-                "verify",
-                &["--input".into(), "x".into()],
-                crate::audit_log::OperationOutcome::Success,
-                None,
-            );
-            let logger = AuditLogger::open().expect("open");
-            assert_eq!(logger.count(), 1);
-        });
+        let (_root, dirs) = temp_dirs();
+        audit_operation_best_effort_with(
+            "verify",
+            &["--input".into(), "x".into()],
+            crate::audit_log::OperationOutcome::Success,
+            None,
+            &dirs,
+        );
+        let logger = AuditLogger::open_at(dirs.audit_log_path().expect("path")).expect("open");
+        assert_eq!(logger.count(), 1);
     }
 
     #[test]
     fn test_handle_diagnose_text_runs() {
-        with_temp_data_dir(|| {
-            // In a clean temp data dir this should at least run; healthiness may
-            // vary, so we only assert the call does not panic and returns.
-            let _ = handle_diagnose(&OutputFormat::Json);
-        });
+        let (_root, dirs) = temp_dirs();
+        // In a clean temp data dir this should at least run; healthiness may
+        // vary, so we only assert the call does not panic and returns.
+        let _ = handle_diagnose_with(&OutputFormat::Json, &dirs);
     }
 
     #[test]
     fn test_handle_audit_log_verify_empty_ok() {
-        with_temp_data_dir(|| {
-            handle_audit_log_verify().expect("empty log verifies");
-        });
+        let (_root, dirs) = temp_dirs();
+        handle_audit_log_verify_with(&dirs).expect("empty log verifies");
     }
 
     #[test]
@@ -724,12 +752,12 @@ mod tests {
 
     #[test]
     fn test_policy_init_and_show() {
-        with_temp_data_dir(|| {
-            handle_policy_init(None, false).expect("init");
-            // A second init without force should fail.
-            assert!(handle_policy_init(None, false).is_err());
-            // Show should succeed against the written policy.
-            handle_policy_show(None, &OutputFormat::Json).expect("show");
-        });
+        let (_root, dirs) = temp_dirs();
+        handle_policy_init_with(None, false, &dirs).expect("init");
+        assert!(dirs.policy_path().expect("path").exists());
+        // A second init without force should fail.
+        assert!(handle_policy_init_with(None, false, &dirs).is_err());
+        // Show should succeed against the written policy.
+        handle_policy_show_with(None, &OutputFormat::Json, &dirs).expect("show");
     }
 }

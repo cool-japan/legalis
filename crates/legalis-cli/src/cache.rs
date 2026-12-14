@@ -35,7 +35,12 @@ pub struct CacheManager {
 impl CacheManager {
     /// Create a new cache manager.
     pub fn new() -> Result<Self> {
-        let cache_dir = Self::cache_directory()?;
+        Self::new_at(Self::cache_directory()?)
+    }
+
+    /// Create a cache manager storing entries under `cache_dir`.
+    pub fn new_at(cache_dir: impl Into<PathBuf>) -> Result<Self> {
+        let cache_dir = cache_dir.into();
         fs::create_dir_all(&cache_dir).with_context(|| {
             format!("Failed to create cache directory: {}", cache_dir.display())
         })?;
@@ -55,10 +60,7 @@ impl CacheManager {
 
     /// Get the cache directory path.
     pub fn cache_directory() -> Result<PathBuf> {
-        let cache_dir = dirs::cache_dir()
-            .context("Failed to determine cache directory")?
-            .join("legalis");
-        Ok(cache_dir)
+        crate::paths::cache_dir().context("Failed to determine cache directory")
     }
 
     /// Generate a cache key from command name and parameters.
@@ -285,8 +287,11 @@ mod tests {
 
     #[test]
     fn test_cache_manager_creation() {
-        let manager = CacheManager::new();
+        let root = tempfile::TempDir::new().expect("tempdir");
+        let dir = root.path().join("cache");
+        let manager = CacheManager::new_at(&dir);
         assert!(manager.is_ok());
+        assert!(dir.is_dir());
     }
 
     #[test]
