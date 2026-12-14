@@ -2,12 +2,13 @@
 name = "statute-version-control"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 description = "Example: Statute version control, snapshots, and backup with legalis-registry"
-license = "Apache-2.0"
+license.workspace = true
 publish = false
 
 [dependencies]
-legalis-core = { path = "../../crates/legalis-core" }
-legalis-registry = { path = "../../crates/legalis-registry" }
+legalis-core.workspace = true
+legalis-registry.workspace = true
 
-tokio = { version = "1", features = ["full"] }
+tokio.workspace = true

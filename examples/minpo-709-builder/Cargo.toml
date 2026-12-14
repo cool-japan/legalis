@@ -2,6 +2,9 @@
 name = "minpo-709-builder"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
+description = "Example: Japanese Civil Code Article 709 tort liability builder using Legalis-RS"
+license.workspace = true
 publish = false
 
 [[bin]]
@@ -9,4 +12,4 @@ name = "minpo-709-builder"
 path = "src/main.rs"
 
 [dependencies]
-legalis-jp = { path = "../../jurisdictions/jp" }
+legalis-jp.workspace = true

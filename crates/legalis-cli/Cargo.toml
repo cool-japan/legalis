@@ -2,6 +2,7 @@
 name = "legalis"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 description = "Command-line interface for Legalis-RS"
 categories = ["command-line-utilities", "text-processing", "visualization"]
@@ -53,7 +54,7 @@ rayon.workspace = true
 glob.workspace = true
 num_cpus.workspace = true
 terminal_size.workspace = true
-mlua = { version = "0.11", features = ["lua54", "vendored", "serialize"] }
+mlua = { workspace = true, features = ["lua54", "vendored", "serialize"] }
 ratatui.workspace = true
 crossterm.workspace = true
 uuid.workspace = true

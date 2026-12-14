@@ -2,12 +2,13 @@
 name = "legal-knowledge-graph"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 description = "Example: Exporting statutes to Linked Open Data (RDF/TTL, JSON-LD, SPARQL)"
-license = "Apache-2.0"
+license.workspace = true
 publish = false
 
 [dependencies]
-legalis-core = { path = "../../crates/legalis-core" }
-legalis-lod = { path = "../../crates/legalis-lod" }
+legalis-core.workspace = true
+legalis-lod.workspace = true
 
-tokio = { version = "1", features = ["full"] }
+tokio.workspace = true

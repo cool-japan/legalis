@@ -2,6 +2,7 @@
 name = "legalis-diff"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 description = "Statute diffing and change detection for Legalis-RS"
 categories = ["algorithms", "text-processing"]
@@ -17,7 +18,7 @@ serde_json.workspace = true
 thiserror.workspace = true
 chrono.workspace = true
 rayon.workspace = true
-rhai = { version = "1.25", features = ["serde", "sync"] }
+rhai = { workspace = true, features = ["serde", "sync"] }
 lru.workspace = true
 uuid.workspace = true
 sha2.workspace = true

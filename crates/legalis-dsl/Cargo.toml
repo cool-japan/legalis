@@ -2,6 +2,7 @@
 name = "legalis-dsl"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 description = "Domain Specific Language for legal document parsing"
 categories = ["parser-implementations", "development-tools", "text-processing"]

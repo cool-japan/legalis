@@ -2,6 +2,7 @@
 name = "legalis-verifier"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 description = "Formal verification for Legalis-RS legal statutes"
 categories = ["algorithms", "mathematics"]
@@ -19,8 +20,8 @@ anyhow.workspace = true
 chrono.workspace = true
 rayon = { workspace = true, optional = true }
 fop-render = { workspace = true, optional = true }
-notify = { version = "8.2", optional = true }
-crossbeam-channel = { version = "0.5", optional = true }
+notify = { workspace = true, optional = true }
+crossbeam-channel = { workspace = true, optional = true }
 rand.workspace = true
 md5.workspace = true
 uuid.workspace = true

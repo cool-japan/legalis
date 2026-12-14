@@ -2,6 +2,7 @@
 name = "legalis-api"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 description = "REST/GraphQL API server for Legalis-RS"
 categories = ["web-programming::http-server", "web-programming::websocket", "network-programming", "asynchronous"]
@@ -9,6 +10,7 @@ keywords = ["legalis", "rest-api", "graphql", "grpc", "legal-tech"]
 repository.workspace = true
 homepage.workspace = true
 documentation = "https://docs.rs/legalis-api"
+exclude = ["sdk/**"]
 
 [features]
 default = ["grpc"]

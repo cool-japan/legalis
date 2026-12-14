@@ -2,12 +2,13 @@
 name = "multilingual-statute"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 description = "Example: Multilingual statute display with legalis-i18n"
-license = "Apache-2.0"
+license.workspace = true
 publish = false
 
 [dependencies]
-legalis-core = { path = "../../crates/legalis-core" }
-legalis-i18n = { path = "../../crates/legalis-i18n" }
+legalis-core.workspace = true
+legalis-i18n.workspace = true
 
-tokio = { version = "1", features = ["full"] }
+tokio.workspace = true

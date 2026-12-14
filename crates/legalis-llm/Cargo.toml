@@ -2,6 +2,7 @@
 name = "legalis-llm"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 description = "LLM integration layer for Legalis-RS"
 categories = ["artificial-intelligence", "api-bindings", "asynchronous"]

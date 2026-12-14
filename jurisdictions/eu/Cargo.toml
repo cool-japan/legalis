@@ -2,6 +2,7 @@
 name = "legalis-eu"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 description = "European Union jurisdiction support for Legalis-RS (GDPR, Consumer Rights, Competition, Treaties)"
 repository.workspace = true
@@ -24,7 +25,7 @@ serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt"] }
 uuid.workspace = true
-schemars = { version = "1.2", optional = true, features = ["chrono04"] }
+schemars = { workspace = true, features = ["chrono04"], optional = true }
 
 [features]
 default = []

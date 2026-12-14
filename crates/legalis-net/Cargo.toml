@@ -1,0 +1,15 @@
+[package]
+name = "legalis-net"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "TLS-correct HTTP client and protocol clients for Legalis-RS integrations"
+categories = ["network-programming", "web-programming::http-client"]
+keywords = ["legalis", "http", "tls", "client", "networking"]
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/legalis-net"
+readme = "README.md"
+
+[dependencies]

@@ -2,6 +2,7 @@
 name = "legalis-kr"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 description = "South Korea (대한민국) jurisdiction support for Legalis-RS - Civil law system with Korean characteristics"
 repository.workspace = true

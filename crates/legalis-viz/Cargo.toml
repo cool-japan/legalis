@@ -2,6 +2,7 @@
 name = "legalis-viz"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 description = "Visualization engine for legal statutes - decision trees, flowcharts, and dependency graphs"
 categories = ["visualization", "graphics"]
@@ -18,9 +19,9 @@ thiserror.workspace = true
 petgraph.workspace = true
 
 # Optional dependencies for advanced rendering
-resvg = { version = "0.47", optional = true }
-tiny-skia = { version = "0.12", optional = true }
-usvg = { version = "0.47", optional = true }
+resvg = { workspace = true, optional = true }
+tiny-skia = { workspace = true, optional = true }
+usvg = { workspace = true, optional = true }
 
 [features]
 default = []

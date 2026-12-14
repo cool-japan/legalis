@@ -3,6 +3,7 @@ name = "legalis-br"
 version.workspace = true
 description = "Brazilian law library - CDC, CLT, LGPD, Civil Code, Corporate Law"
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 readme = "README.md"
 repository.workspace = true

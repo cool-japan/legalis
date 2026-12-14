@@ -2,12 +2,14 @@
 name = "jp-constitution-3d"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
 publish = false
 description = "3D visualization of the Japanese Constitution structure"
 
 [dependencies]
-legalis-core = { path = "../../crates/legalis-core" }
-legalis-jp = { path = "../../jurisdictions/jp" }
-legalis-viz = { path = "../../crates/legalis-viz" }
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+legalis-core.workspace = true
+legalis-jp.workspace = true
+legalis-viz.workspace = true
+serde.workspace = true
+serde_json.workspace = true

@@ -24,6 +24,12 @@ members = [
     "crates/legalis-audit",
     "crates/legalis-api",
     "crates/legalis-cli",
+    # Cross-cutting building blocks
+    "crates/legalis-crypto",
+    "crates/legalis-net",
+    "crates/legalis-formal",
+    # Quarantine adapters (contain FFI; excluded from the Pure Rust gate in deny.toml)
+    "crates/legalis-adapter-lua",
     # Jurisdictions
     "jurisdictions/jp",
     "jurisdictions/de",
@@ -92,6 +98,7 @@ members = [
 [workspace.package]
 version = "0.1.7"
 edition = "2024"
+rust-version = "1.94"
 license = "Apache-2.0"
 documentation = "https://docs.rs/legalis"
 homepage = "https://github.com/cool-japan/legalis"
@@ -101,11 +108,13 @@ repository = "https://github.com/cool-japan/legalis"
 # Serialization
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-serde_yaml = "0.9"
-toml = "1.1"
+# serde_yaml is deprecated upstream; the maintained fork serde_yaml_ng is renamed
+# back to `serde_yaml` so crate-internal feature names and `serde_yaml::` paths keep working.
+serde_yaml = { package = "serde_yaml_ng", version = "0.10" }
+toml = "1.2"
 
 # Async runtime
-tokio = { version = "1.52", features = ["full"] }
+tokio = { version = "1.54", features = ["full"] }
 async-trait = "0.1"
 
 # Error handling
@@ -113,12 +122,12 @@ anyhow = "1.0"
 thiserror = "2.0"
 
 # Utilities
-uuid = { version = "1.23", features = ["v4", "serde"] }
+uuid = { version = "1.29", features = ["v4", "serde"] }
 chrono = { version = "0.4", features = ["serde"] }
-indexmap = { version = "2.14", features = ["serde"] }
-regex = "1.12"
+indexmap = { version = "2.15", features = ["serde"] }
+regex = "1.13"
 rayon = "1.12"
-rand = "0.10.1"
+rand = "0.10.5"
 hex = "0.4"
 tempfile = "3.27"
 sha2 = "0.11"
@@ -151,7 +160,7 @@ petgraph = "0.8"
 
 # Testing
 criterion = "0.8"
-proptest = "1.11"
+proptest = "1.12"
 
 # PDF Export (fop-render — COOLJAPAN pure-Rust PDF backend)
 fop-render = "0.1.2"
@@ -161,13 +170,14 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 # Internationalization
-rust-i18n = "4.1"
+rust-i18n = "4.2"
 unic-langid = "0.9"
 
 # SMT Solver (OxiZ - Pure Rust Z3 alternative)
 # Using published crates.io version
-oxiz-solver = "0.3.4"
-oxiz-core = "0.3.4"
+# default-features = false drops oxiz-core's default `scripting` feature (rhai).
+oxiz-solver = { version = "0.3.4", default-features = false, features = ["std", "nlsat"] }
+oxiz-core = { version = "0.3.4", default-features = false, features = ["std"] }
 num-bigint = "0.4"
 
 # GPU acceleration (NVIDIA CUDA driver + NVRTC runtime kernel compilation).
@@ -204,7 +214,7 @@ opentelemetry-otlp = { version = "0.32", features = ["grpc-tonic"] }
 tracing-opentelemetry = "0.33"
 
 # Caching / auth
-redis = { version = "1.3", features = ["tokio-comp", "connection-manager"] }
+redis = { version = "1.8", features = ["tokio-comp", "connection-manager"] }
 oauth2 = "5.0"
 
 # gRPC / Protobuf
@@ -239,13 +249,13 @@ insta = { version = "1", features = ["json", "yaml"] }
 tokio-test = "0.4"
 
 # Numerics
-ordered-float = "5.3"
+ordered-float = "5.4"
 
 # Hashing
 md5 = "0.8"
 
 # SIMD
-wide = "1.5"
+wide = "1.7"
 
 # CLI extras
 clap_complete = "4.6"
@@ -270,9 +280,72 @@ assert_cmd = "2.2"
 predicates = "3.1"
 once_cell = "1.21"
 
+# Optional / feature-gated and example-only dependencies (versions hoisted from member manifests)
+async-stream = "0.3"
+crossbeam-channel = "0.5"
+hostname = "0.4"
+mecrab = "0.1.0"
+mlua = "0.11"
+notify = "9.0"
+resvg = "0.47"
+rhai = "1.27"
+schemars = "1.2"
+sqlx = "0.9.1"
+tiny-skia = "0.12"
+tokio-postgres = "0.7"
+usvg = "0.47"
+walkdir = "2.5"
+
+# --- Reserved for upcoming 0.1.7 work (not yet used by any member) ---
+
+# Lean kernel checking (OxiLean — COOLJAPAN, Pure Rust)
+oxilean-elab = "0.1.7"
+oxilean-kernel = "0.1.7"
+oxilean-export = "0.1.7"
+oxilean-verify = "0.1.7"
+
+# TLS: rustls with the pure-Rust RustCrypto provider (no aws-lc-rs / ring).
+# rustls MUST stay default-features = false so it does not pull its `aws_lc_rs` default.
+oxitls-rustcrypto-provider = "0.3.0"
+webpki-roots = "1.0"
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
+
+# Pure-Rust PostgreSQL client and pooling (OxiSQL)
+oxisql-postgres = "0.4.1"
+oxisql-pool = { version = "0.4.1", features = ["postgres"] }
+
+# GPU (OxiCUDA — COOLJAPAN, Pure Rust CUDA driver / NVRTC bindings)
+oxicuda-driver = "0.5.5"
+oxicuda-nvrtc = "0.5.5"
+oxicuda-memory = "0.5.5"
+oxicuda-launch = "0.5.5"
+
+# Compression / archive / image (OxiArc — COOLJAPAN)
+oxiarc-http = "0.4.2"
+oxiarc-archive = "0.4.2"
+oxiarc-png = "0.4.2"
+
+# Pure-Rust protobuf compiler (no protoc binary); 0.10 is the prost 0.14 line
+protox = "0.10.0"
+
+# Cryptography (OxiCrypto — COOLJAPAN) and low-level primitives
+subtle = "2.6"
+curve25519-dalek = "5.1"
+oxicrypto-hash = "0.3.1"
+oxicrypto-mac = "0.3.1"
+oxicrypto-aead = "0.3.1"
+oxicrypto-kdf = "0.3.1"
+oxicrypto-kex = "0.3.1"
+oxicrypto-rand = "0.3.1"
+oxicrypto-sig = "0.3.1"
+oxicrypto-pq = "0.3.1"
+# `pure` forces the portable implementation: no C / assembly is built when
+# oxicrypto-mac (or anything else) pulls blake3.
+blake3 = { version = "1.8", features = ["pure"] }
+
 # Internal crates
 legalis-core = { version = "0.1.7", path = "crates/legalis-core" }
-legalis-dsl = { version = "0.1.7", path = "crates/legalis-dsl" }
+legalis-dsl = { version = "0.1.7", path = "crates/legalis-dsl", default-features = false }
 legalis-llm = { version = "0.1.7", path = "crates/legalis-llm" }
 legalis-sim = { version = "0.1.7", path = "crates/legalis-sim" }
 legalis-verifier = { version = "0.1.7", path = "crates/legalis-verifier" }
@@ -287,6 +360,10 @@ legalis-registry = { version = "0.1.7", path = "crates/legalis-registry" }
 legalis-diff = { version = "0.1.7", path = "crates/legalis-diff" }
 legalis-interop = { version = "0.1.7", path = "crates/legalis-interop" }
 legalis-lod = { version = "0.1.7", path = "crates/legalis-lod" }
+legalis-crypto = { version = "0.1.7", path = "crates/legalis-crypto" }
+legalis-net = { version = "0.1.7", path = "crates/legalis-net" }
+legalis-formal = { version = "0.1.7", path = "crates/legalis-formal" }
+legalis-adapter-lua = { version = "0.1.7", path = "crates/legalis-adapter-lua" }
 legalis-jp = { version = "0.1.7", path = "jurisdictions/jp" }
 legalis-de = { version = "0.1.7", path = "jurisdictions/de" }
 legalis-fr = { version = "0.1.7", path = "jurisdictions/fr" }

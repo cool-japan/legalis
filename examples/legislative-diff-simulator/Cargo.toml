@@ -2,6 +2,9 @@
 name = "legislative-diff-simulator"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
+description = "Example: Legislative diff and impact simulator using Legalis-RS"
+license.workspace = true
 publish = false
 
 [[bin]]
@@ -10,10 +13,10 @@ path = "src/main.rs"
 test = false
 
 [dependencies]
-legalis-core = { path = "../../crates/legalis-core" }
-legalis-diff = { path = "../../crates/legalis-diff" }
-legalis-registry = { path = "../../crates/legalis-registry" }
+legalis-core.workspace = true
+legalis-diff.workspace = true
+legalis-registry.workspace = true
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-regex = "1.12"
+regex.workspace = true

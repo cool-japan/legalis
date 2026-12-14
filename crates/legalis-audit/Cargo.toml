@@ -2,6 +2,7 @@
 name = "legalis-audit"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 description = "Audit trail and decision logging for Legalis-RS"
 categories = ["cryptography", "database"]
@@ -20,7 +21,7 @@ chrono.workspace = true
 tracing.workspace = true
 oxisql-core.workspace = true
 oxisql-sqlite-compat.workspace = true
-tokio-postgres = { version = "0.7", features = ["with-chrono-0_4", "with-uuid-1", "with-serde_json-1"] }
+tokio-postgres = { workspace = true, features = ["with-chrono-0_4", "with-uuid-1", "with-serde_json-1"] }
 tokio.workspace = true
 aes-gcm.workspace = true
 base64.workspace = true
@@ -29,7 +30,7 @@ fop-render.workspace = true
 rust_xlsxwriter.workspace = true
 oxiarc-deflate.workspace = true
 num_cpus.workspace = true
-hostname = "0.4"
+hostname.workspace = true
 
 [dev-dependencies]
 criterion = { workspace = true, features = ["html_reports"] }

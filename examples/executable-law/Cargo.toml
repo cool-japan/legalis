@@ -2,6 +2,9 @@
 name = "executable-law"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
+description = "Example: Executable law, compiling statute text into runnable checks with Legalis-RS"
+license.workspace = true
 publish = false
 
 [[bin]]
@@ -9,8 +12,8 @@ name = "executable-law"
 path = "src/main.rs"
 
 [dependencies]
-legalis-core = { path = "../../crates/legalis-core" }
+legalis-core.workspace = true
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-regex = "1.12"
+regex.workspace = true

@@ -2,6 +2,7 @@
 name = "legalis-za"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 description = "South Africa jurisdiction support for Legalis-RS - Constitution, Companies Act, POPIA, Labour Relations"
 repository.workspace = true

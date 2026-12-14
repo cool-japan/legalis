@@ -1,0 +1,15 @@
+[package]
+name = "legalis-crypto"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Audited cryptographic building blocks for Legalis-RS: hashing, MAC, signatures, AEAD, Merkle trees, zero-knowledge proofs"
+categories = ["cryptography", "algorithms"]
+keywords = ["legalis", "cryptography", "merkle-tree", "signatures", "zero-knowledge"]
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/legalis-crypto"
+readme = "README.md"
+
+[dependencies]

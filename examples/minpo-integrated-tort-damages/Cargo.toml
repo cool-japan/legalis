@@ -2,6 +2,9 @@
 name = "minpo-integrated-tort-damages"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
+description = "Example: Integrated Japanese tort liability and damages calculation (Civil Code Articles 709, 710, 715) using Legalis-RS"
+license.workspace = true
 publish = false
 
 [[bin]]
@@ -9,4 +12,4 @@ name = "minpo-integrated-tort-damages"
 path = "src/main.rs"
 
 [dependencies]
-legalis-jp = { path = "../../jurisdictions/jp" }
+legalis-jp.workspace = true

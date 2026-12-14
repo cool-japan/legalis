@@ -2,6 +2,7 @@
 name = "legalis-cn"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 description = "China (中国) jurisdiction support for Legalis-RS - Socialist civil law with Chinese characteristics"
 repository.workspace = true

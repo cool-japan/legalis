@@ -2,18 +2,19 @@
 name = "canada-healthcare"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 description = "Example: Canadian Healthcare (Canada Health Act) eligibility using Legalis-RS"
-license = "Apache-2.0"
+license.workspace = true
 publish = false
 
 [dependencies]
-legalis-core = { path = "../../crates/legalis-core" }
-legalis-dsl = { path = "../../crates/legalis-dsl" }
-legalis-verifier = { path = "../../crates/legalis-verifier" }
-legalis-sim = { path = "../../crates/legalis-sim" }
-legalis-viz = { path = "../../crates/legalis-viz" }
-legalis-audit = { path = "../../crates/legalis-audit" }
+legalis-core.workspace = true
+legalis-dsl.workspace = true
+legalis-verifier.workspace = true
+legalis-sim.workspace = true
+legalis-viz.workspace = true
+legalis-audit.workspace = true
 
-tokio = { version = "1", features = ["full"] }
-chrono = "0.4"
-uuid = "1"
+tokio.workspace = true
+chrono.workspace = true
+uuid.workspace = true

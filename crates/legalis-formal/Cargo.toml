@@ -1,0 +1,16 @@
+[package]
+name = "legalis-formal"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Formal verification back ends for Legalis-RS: SMT (OxiZ) and Lean kernel checking (OxiLean)"
+categories = ["science", "mathematics"]
+keywords = ["legalis", "formal-verification", "smt", "lean", "theorem-proving"]
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/legalis-formal"
+readme = "README.md"
+
+[dependencies]
+legalis-core.workspace = true

@@ -2,13 +2,16 @@
 name = "llm-hallucination-firewall"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
+description = "Example: Firewall that verifies LLM-cited statutes against a statute registry using Legalis-RS"
+license.workspace = true
 publish = false
 
 [dependencies]
-legalis-core = { path = "../../crates/legalis-core" }
-legalis-registry = { path = "../../crates/legalis-registry" }
-legalis-verifier = { path = "../../crates/legalis-verifier" }
-legalis-jp = { path = "../../jurisdictions/jp" }
-regex = "1.12"
-anyhow = "1.0"
-serde_json = "1.0"
+legalis-core.workspace = true
+legalis-registry.workspace = true
+legalis-verifier.workspace = true
+legalis-jp.workspace = true
+regex.workspace = true
+anyhow.workspace = true
+serde_json.workspace = true

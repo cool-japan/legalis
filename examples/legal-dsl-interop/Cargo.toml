@@ -2,12 +2,13 @@
 name = "legal-dsl-interop"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 description = "Example: Legal DSL interoperability - Catala, L4, Stipula conversion"
-license = "Apache-2.0"
+license.workspace = true
 publish = false
 
 [dependencies]
-legalis-core = { path = "../../crates/legalis-core" }
-legalis-interop = { path = "../../crates/legalis-interop" }
+legalis-core.workspace = true
+legalis-interop.workspace = true
 
-tokio = { version = "1", features = ["full"] }
+tokio.workspace = true

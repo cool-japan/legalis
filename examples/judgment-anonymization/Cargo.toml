@@ -2,16 +2,19 @@
 name = "judgment-anonymization"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
+description = "Example: Japanese court judgment anonymization using MeCab and Legalis-RS"
+license.workspace = true
 publish = false
 
 # NOTE: This example requires MeCab dictionary to be installed.
 # It is excluded from workspace tests as it has external dependencies.
 
 [dependencies]
-mecrab = "0.1.0"
-legalis-core = { path = "../../crates/legalis-core" }
-legalis-jp = { path = "../../jurisdictions/jp" }
-anyhow = "1.0"
+mecrab.workspace = true
+legalis-core.workspace = true
+legalis-jp.workspace = true
+anyhow.workspace = true
 
 [[bin]]
 name = "judgment-anonymization"

@@ -2,6 +2,7 @@
 name = "legalis-interop"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 description = "Interoperability layer for legal DSL formats (Catala, Stipula, L4, Akoma Ntoso)"
 categories = ["parser-implementations", "encoding", "text-processing"]
@@ -21,8 +22,8 @@ regex-lite.workspace = true
 quick-xml.workspace = true
 rayon = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
-walkdir = { version = "2.5", optional = true }
-notify = { version = "8.2", optional = true }
+walkdir = { workspace = true, optional = true }
+notify = { workspace = true, optional = true }
 serde_yaml = { workspace = true, optional = true }
 
 [features]

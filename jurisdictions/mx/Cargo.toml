@@ -3,6 +3,7 @@ name = "legalis-mx"
 version.workspace = true
 description = "Mexican law library - Federal Civil Code, CLT, LFPDPPP, Tax Code, Corporate Law"
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 readme = "README.md"
 repository.workspace = true

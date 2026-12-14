@@ -2,6 +2,7 @@
 name = "legalis-sg"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 description = "Singapore jurisdiction support for Legalis-RS (Companies Act, Employment Act, PDPA, Consumer Protection)"
 repository.workspace = true

@@ -2,6 +2,9 @@
 name = "cross-jurisdiction-demo"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
+description = "Example: Cross-jurisdiction statute comparison across Japan, Germany, the United States and the EU using Legalis-RS"
+license.workspace = true
 publish = false
 
 [[bin]]
@@ -9,9 +12,9 @@ name = "cross-jurisdiction-demo"
 path = "src/main.rs"
 
 [dependencies]
-legalis-core = { path = "../../crates/legalis-core" }
-legalis-jp = { path = "../../jurisdictions/jp" }
-legalis-de = { path = "../../jurisdictions/de" }
-legalis-us = { path = "../../jurisdictions/us" }
-legalis-eu = { path = "../../jurisdictions/eu" }
+legalis-core.workspace = true
+legalis-jp.workspace = true
+legalis-de.workspace = true
+legalis-us.workspace = true
+legalis-eu.workspace = true
 anyhow.workspace = true

@@ -2,14 +2,17 @@
 name = "comparative-tort-law"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
+description = "Example: Comparative tort law analysis across Japan, Germany, France and the United States using Legalis-RS"
+license.workspace = true
 publish = false
 
 [dependencies]
-legalis-core = { path = "../../crates/legalis-core" }
-legalis-jp = { path = "../../jurisdictions/jp" }
-legalis-de = { path = "../../jurisdictions/de" }
-legalis-fr = { path = "../../jurisdictions/fr" }
-legalis-us = { path = "../../jurisdictions/us" }
-legalis-sim = { path = "../../crates/legalis-sim" }
-tokio = { version = "1.52", features = ["full"] }
-uuid = "1.23"
+legalis-core.workspace = true
+legalis-jp.workspace = true
+legalis-de.workspace = true
+legalis-fr.workspace = true
+legalis-us.workspace = true
+legalis-sim.workspace = true
+tokio.workspace = true
+uuid.workspace = true

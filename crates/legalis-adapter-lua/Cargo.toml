@@ -1,0 +1,15 @@
+[package]
+name = "legalis-adapter-lua"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Quarantine adapter: Lua scripting engine for the Legalis CLI (contains FFI; not part of the Pure Rust default build)"
+categories = ["development-tools", "command-line-utilities"]
+keywords = ["legalis", "lua", "scripting", "adapter", "ffi"]
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/legalis-adapter-lua"
+readme = "README.md"
+
+[dependencies]

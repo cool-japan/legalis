@@ -1,0 +1,200 @@
+# =============================================================================
+# deny.toml — COOLJAPAN Pure Rust Policy v2, machine-checkable L1 invariant
+# (~/work/.pure-rust-governance.md §2, template §9) for Legalis-RS.
+#
+# Run in CI:   cargo deny check bans
+#
+# This is the executable form of the L1 invariant: every -sys / FFI crate listed
+# below is BANNED across the ENTIRE feature space (see [graph] all-features), so
+# feature-gated FFI cannot slip through (Quarantine model, §5). The OS-boundary
+# allowlist (§4) is the only exception and is documented at the bottom.
+# =============================================================================
+
+[graph]
+# Analyze the FULL feature space. This is what makes `cargo deny check bans`
+# equivalent to `cargo tree --all-features`. Without this, feature-gated -sys
+# dependencies are invisible to the gate.
+all-features = true
+# Quarantine crates (§5) are EXCLUDED from the L1 pure-set: they exist to hold
+# irreducible FFI. legalis-adapter-lua wraps a C Lua runtime (mlua-sys).
+exclude = ["legalis-adapter-lua"]
+
+[bans]
+# Duplicate versions are noise for the purity gate; the real gate is `deny`.
+multiple-versions = "allow"
+# Wildcard ("*") version requirements are forbidden (also see version policy §8).
+wildcards = "deny"
+# Internal path dependencies always carry an explicit version in the root
+# [workspace.dependencies], so they are not wildcards; keep path deps permitted.
+allow-wildcard-paths = true
+
+# ---------------------------------------------------------------------------
+# FORBIDDEN CRATES. Each `reason` names the COOLJAPAN replacement.
+# Adding any of these to a pure crate's dependency graph (under any feature) is
+# an L1 violation (§2).
+# ---------------------------------------------------------------------------
+deny = [
+  # === REPLACE_NOW (§6) — an oxi* replacement EXISTS ========================
+
+  # --- Crypto / TLS ---  -> oxicrypto-* / oxitls-*
+  { crate = "ring",            reason = "C/asm crypto — use oxicrypto-* / oxitls-*" },
+  { crate = "aws-lc-sys",      reason = "C crypto (aws-lc) — use oxicrypto-* / oxitls-*" },
+  { crate = "aws-lc-rs",       reason = "wraps aws-lc-sys (C) — use oxicrypto-* / oxitls-*" },
+  { crate = "openssl-sys",     reason = "OpenSSL C — use oxitls-*" },
+  { crate = "openssl",         reason = "binds openssl-sys (C) — use oxitls-*" },
+  { crate = "openssl-src",     reason = "builds OpenSSL C from source — use oxitls-*" },
+  { crate = "native-tls",      reason = "platform C TLS — use oxitls-*" },
+
+  # --- Databases / KV stores ---  -> oxisql-* / oxistore-*
+  { crate = "rusqlite",        reason = "binds libsqlite3-sys (C) — use oxisql-sqlite-compat" },
+  { crate = "libsqlite3-sys",  reason = "SQLite C — use oxisql-sqlite-compat" },
+  { crate = "rocksdb",         reason = "binds librocksdb-sys (C++) — use oxistore-*" },
+  { crate = "librocksdb-sys",  reason = "RocksDB C++ — use oxistore-*" },
+  { crate = "lmdb",            reason = "binds lmdb-sys (C) — use oxistore-*" },
+  { crate = "lmdb-sys",        reason = "LMDB C — use oxistore-*" },
+
+  # --- Big numbers ---  -> oxinum-*
+  { crate = "rug",             reason = "binds gmp-mpfr-sys (C) — use oxinum-*" },
+  { crate = "gmp-mpfr-sys",    reason = "GMP/MPFR/MPC C — use oxinum-*" },
+  { crate = "gmp",             reason = "GMP C — use oxinum-*" },
+
+  # --- Fonts / text shaping ---  -> oxifont-* / oxitext-*
+  { crate = "freetype",                reason = "binds freetype-sys (C) — use oxifont-*" },
+  { crate = "freetype-sys",            reason = "FreeType C — use oxifont-*" },
+  { crate = "fontconfig",              reason = "binds fontconfig C — use oxifont-*" },
+  { crate = "fontconfig-sys",          reason = "fontconfig C — use oxifont-*" },
+  { crate = "yeslogic-fontconfig-sys", reason = "fontconfig C — use oxifont-*" },
+  { crate = "harfbuzz",                reason = "binds harfbuzz-sys (C++) — use oxitext-*" },
+  { crate = "harfbuzz-sys",            reason = "HarfBuzz C++ — use oxitext-*" },
+
+  # --- Scientific data / numerics / solvers / ML ---  -> oxih5 / oxiblas / oxiz / oxifft / oxionnx
+  { crate = "hdf5",            reason = "binds hdf5-sys (C) — use oxih5" },
+  { crate = "hdf5-sys",        reason = "HDF5 C — use oxih5" },
+  { crate = "openblas",        reason = "OpenBLAS C/Fortran — use oxiblas" },
+  { crate = "openblas-src",    reason = "OpenBLAS C/Fortran — use oxiblas" },
+  { crate = "openblas-sys",    reason = "OpenBLAS C/Fortran — use oxiblas" },
+  { crate = "openblas-build",  reason = "builds OpenBLAS C/Fortran — use oxiblas" },
+  { crate = "blas-sys",        reason = "BLAS FFI — use oxiblas" },
+  { crate = "cblas-sys",       reason = "CBLAS FFI — use oxiblas" },
+  { crate = "lapack",          reason = "LAPACK Fortran FFI — use oxiblas" },
+  { crate = "lapack-sys",      reason = "LAPACK Fortran FFI — use oxiblas" },
+  { crate = "z3",              reason = "binds z3-sys (C++) — use oxiz" },
+  { crate = "z3-sys",          reason = "Z3 C++ — use oxiz" },
+  { crate = "rustfft",         reason = "policy: use oxifft (self-containment, §7)" },
+  { crate = "fftw-sys",        reason = "FFTW C — use oxifft" },
+  { crate = "ort-sys",         reason = "ONNX Runtime C++ — use oxionnx" },
+
+  # --- Audio codecs ---  -> oxiaudio-*
+  { crate = "minimp3",         reason = "binds minimp3-sys (C) — use oxiaudio-*" },
+  { crate = "minimp3-sys",     reason = "minimp3 C — use oxiaudio-*" },
+  { crate = "flac-sys",        reason = "FLAC C — use oxiaudio-*" },
+  { crate = "vorbis-sys",      reason = "Vorbis C — use oxiaudio-*" },
+
+  # --- Compression / archive (COOLJAPAN policy: all via oxiarc-*) ---
+  { crate = "zip",                 reason = "policy: use oxiarc-archive / oxiarc-*" },
+  # flate2 / miniz_oxide are tolerated ONLY when reached directly through the
+  # image/SVG decoders png, tiff or usvg. These come from the fop-render PDF
+  # backend (a non-optional dependency of legalis-audit, so png is in the
+  # DEFAULT graph; optional in legalis-verifier `pdf`) and from legalis-viz
+  # `png-export` (resvg / tiny-skia / usvg). Any other path is a violation.
+  { crate = "flate2",              reason = "policy: use oxiarc-deflate / oxiarc-http (deflate/gzip)", wrappers = ["png", "tiff", "usvg"] },
+  # miniz_oxide's only direct parent on those paths is flate2 (itself wrapper-gated
+  # above), so flate2 must be a wrapper here for png/tiff/usvg -> flate2 -> miniz_oxide.
+  { crate = "miniz_oxide",         reason = "policy: use oxiarc-deflate (deflate backend)", wrappers = ["png", "tiff", "usvg", "flate2"] },
+  { crate = "libz-sys",            reason = "zlib C — use oxiarc-deflate" },
+  { crate = "zstd",                reason = "policy: use oxiarc-* (zstd)" },
+  { crate = "zstd-safe",           reason = "policy: use oxiarc-* (zstd)" },
+  { crate = "zstd-sys",            reason = "zstd C — use oxiarc-* (zstd)" },
+  { crate = "bzip2",               reason = "policy: use oxiarc-* (bzip2)" },
+  { crate = "bzip2-sys",           reason = "bzip2 C — use oxiarc-* (bzip2)" },
+  { crate = "lz4",                 reason = "policy: use oxiarc-* (lz4)" },
+  { crate = "lz4-sys",             reason = "lz4 C — use oxiarc-* (lz4)" },
+  { crate = "tar",                 reason = "policy: use oxiarc-archive (tar)" },
+  { crate = "snap",                reason = "policy: use oxiarc-* (snappy)" },
+  { crate = "brotli",              reason = "policy: use oxiarc-* (brotli)" },
+  { crate = "brotli-sys",          reason = "brotli C — use oxiarc-* (brotli)" },
+  { crate = "brotli-decompressor", reason = "policy: use oxiarc-* (brotli)" },
+
+  # --- Serialization ---  -> oxicode
+  { crate = "bincode",         reason = "policy: use oxicode (replaces bincode)" },
+
+  # === REPLACE_NOW (review — confirm capability, §6) ========================
+  { crate = "lzma-sys",        reason = "xz/LZMA C — use oxiarc-* (confirm xz support)" },
+  { crate = "libduckdb-sys",   reason = "DuckDB C++ — use oxisql-* / oxistore-columnar" },
+
+  # === Observed but NOT allowlisted (§4) — remove / replace / quarantine =====
+  { crate = "gtk-sys",             reason = "GTK C stack — drop or quarantine (§4)" },
+  { crate = "gdk-sys",             reason = "GTK C stack — drop or quarantine (§4)" },
+  { crate = "gdk-pixbuf-sys",      reason = "GTK C stack — drop or quarantine (§4)" },
+  { crate = "gio-sys",             reason = "GLib C stack — drop or quarantine (§4)" },
+  { crate = "glib-sys",            reason = "GLib C stack — drop or quarantine (§4)" },
+  { crate = "gobject-sys",         reason = "GLib C stack — drop or quarantine (§4)" },
+  { crate = "atk-sys",             reason = "GTK C stack — drop or quarantine (§4)" },
+  { crate = "cairo-sys-rs",        reason = "cairo C — drop or quarantine (§4)" },
+  { crate = "pango-sys",           reason = "pango C — drop or quarantine (§4)" },
+  { crate = "libappindicator-sys", reason = "libappindicator C — drop or quarantine (§4)" },
+
+  # === IMPLEMENT (§6) — no pure replacement yet: quarantine in a separate
+  #     *-adapter-<ffi> crate (§5) until a pure implementation lands =========
+  { crate = "mlua",              reason = "binds mlua-sys (C Lua) — only inside the legalis-adapter-lua quarantine crate (§5)" },
+  { crate = "mlua-sys",          reason = "Lua C runtime — only inside the legalis-adapter-lua quarantine crate (§5)" },
+  { crate = "mp3lame-sys",       reason = "libmp3lame C — quarantine (*-mp3-lame, §5)" },
+  { crate = "mpi-sys",           reason = "MPI C — quarantine (§5)" },
+  { crate = "opencl-sys",        reason = "OpenCL C — quarantine (§5)" },
+  { crate = "shaderc-sys",       reason = "shaderc C++ — quarantine (§5)" },
+  { crate = "torch-sys",         reason = "libtorch C++ — quarantine (§5)" },
+  { crate = "secp256k1-sys",     reason = "libsecp256k1 C — quarantine (§5)" },
+  { crate = "rdkafka-sys",       reason = "librdkafka C — quarantine (§5)" },
+  { crate = "tesseract-sys",     reason = "Tesseract C++ — quarantine (§5)" },
+  { crate = "leptonica-sys",     reason = "Leptonica C — quarantine (§5)" },
+  { crate = "proj-sys",          reason = "PROJ C++ — quarantine (§5)" },
+  { crate = "geos-sys",          reason = "GEOS C++ — quarantine (§5)" },
+  { crate = "osqp-sys",          reason = "OSQP C — quarantine (§5)" },
+  { crate = "zmq-sys",           reason = "ZeroMQ C++ — quarantine (§5)" },
+  { crate = "sentencepiece-sys", reason = "SentencePiece C++ — quarantine (§5)" },
+  { crate = "mongocrypt-sys",    reason = "libmongocrypt C — quarantine (§5)" },
+  { crate = "pcsc-sys",          reason = "PC/SC C — quarantine (§5)" },
+  { crate = "sasl2-sys",         reason = "Cyrus SASL C — quarantine (§5)" },
+  { crate = "libmimalloc-sys",   reason = "mimalloc C — quarantine (§5)" },
+]
+
+# ---------------------------------------------------------------------------
+# OS-BOUNDARY ALLOWLIST (§4) — permitted ONLY inside OS-adapter crates (§3).
+#
+# cargo-deny bans ONLY the crates named in `deny` above; everything else is
+# allowed by default. So these OS-boundary crates are permitted simply by NOT
+# appearing in `deny`. Legalis-RS has no OS-adapter (Role B) crate, so none of
+# them is expected in a pure crate's graph except the system bindings that the
+# standard library ecosystem needs (libc, windows-sys, core-foundation-sys, ...).
+#
+# Pending classification (§4/§6, NOT allowlisted, NOT yet banned):
+# inotify-sys / kqueue-sys (via `notify` 9; notify 9 no longer pulls fsevent-sys)
+# and dirs-sys (via `dirs`, legalis-cli).
+# security-framework-sys (macOS Security.framework) and jni-sys (Android JNI),
+#   both via reqwest 0.13 -> rustls-platform-verifier, reached from legalis-api,
+#   legalis-cli, legalis-llm, legalis-porting and opentelemetry-http. Neither is
+#   in the §4 allowlist. reqwest 0.13 has no webpki-roots feature: both
+#   `rustls` and `rustls-no-provider` pull `dep:rustls-platform-verifier`, so
+#   this cannot be fixed by features alone. The fix is source-level (build a
+#   rustls ClientConfig with webpki-roots and hand it to reqwest via
+#   `use_preconfigured_tls`, or move to an oxi* HTTP client); then move both
+#   crates into `deny` above.
+#
+# Non-quarantine `cc` users (C/asm built from source in the DEFAULT graph of
+# legalis-api / legalis-cli): psm and stacker, via pest 2.9 -> pest_stack_guard.
+# Pending: disable pest's stack-guard path or replace it, then ban psm/stacker.
+#
+# `skip = [...]` from the §9 template is intentionally omitted: `skip` affects
+# only the duplicate-version check, and `multiple-versions = "allow"` above makes
+# it a no-op (and unmatched entries would only add warnings).
+#
+# Build-only: `cc` / `cmake` / `bindgen` / `clang-sys` are permitted ONLY in the
+# [build-dependencies] of a §5 quarantine crate. They are not banned here because
+# cargo-deny cannot scope a ban to "pure crates' build edges"; audit them with
+#   cargo tree --workspace -e build,normal -i cc
+# ---------------------------------------------------------------------------
+
+[sources]
+unknown-registry = "warn"
+unknown-git = "warn"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
