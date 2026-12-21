@@ -140,13 +140,17 @@ impl ScriptInput {
 }
 
 /// Read a script file of at most [`MAX_SOURCE_BYTES`] bytes as UTF-8.
+///
+/// Only regular files are read: a FIFO, device, socket or directory is
+/// refused with [`ScriptError::NotRegularFile`] before it is opened, so it
+/// cannot block the caller.
 pub fn read_source_file(path: &Path) -> Result<String, ScriptError> {
     use std::io::Read;
     let io_error = |source: std::io::Error| ScriptError::Io {
         path: path.display().to_string(),
         source,
     };
-    let file = std::fs::File::open(path).map_err(io_error)?;
+    let file = super::regular_file::open_regular(path)?;
     let mut bytes = Vec::new();
     file.take(MAX_SOURCE_BYTES + 1)
         .read_to_end(&mut bytes)
@@ -368,6 +372,27 @@ pub enum ScriptError {
     NotUtf8 {
         /// The file.
         script: String,
+    },
+    /// The script path names a FIFO, device, socket or directory instead of
+    /// a regular file (reading those could block forever or never end).
+    #[error("script {path} is not a regular file ({file_type})")]
+    NotRegularFile {
+        /// The path.
+        path: String,
+        /// What the path is instead (for example "a FIFO").
+        file_type: &'static str,
+    },
+    /// An installed script's manifest `main` does not name a file inside the
+    /// script's own directory (absolute, contains `..`, or resolves
+    /// elsewhere through a symbolic link).
+    #[error("script {script}: main = \"{main}\" is not allowed: {reason}")]
+    InvalidMain {
+        /// The script name.
+        script: String,
+        /// The manifest's `main` value.
+        main: String,
+        /// Why it was refused.
+        reason: String,
     },
     /// The `legalis-lua` binary was not found.
     #[error(

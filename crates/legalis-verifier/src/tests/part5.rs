@@ -442,7 +442,10 @@ fn test_differential_private_analysis() {
         Statute::new("test-3", "Test 3", Effect::new(EffectType::Grant, "Test")),
     ];
     let budget = PrivacyBudget::moderate();
-    let result = differential_private_analysis(&statutes, budget);
+    // Seeded: the thread-RNG entry point can legitimately put the noisy
+    // count anywhere, so range assertions need a fixed generator.
+    let mut rng = <rand::rngs::StdRng as rand::SeedableRng>::seed_from_u64(42);
+    let result = crate::differential_private_analysis_with_rng(&statutes, budget, &mut rng);
     assert!(result.count > 0.0);
     assert!(result.count < 10.0);
     assert!(result.error_rate >= 0.0);

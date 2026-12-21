@@ -27,11 +27,8 @@ graphql = ["dep:async-graphql", "dep:async-graphql-axum"]
 legalis-core.workspace = true
 legalis-dsl.workspace = true
 legalis-verifier.workspace = true
-legalis-registry.workspace = true
-legalis-audit.workspace = true
 legalis-sim.workspace = true
 legalis-viz.workspace = true
-legalis-llm.workspace = true
 legalis-net.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -56,7 +53,6 @@ tokio-stream = { workspace = true, features = ["sync"] }
 redis = { workspace = true, optional = true }
 oauth2 = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true }
-url.workspace = true
 opentelemetry = { workspace = true, optional = true }
 opentelemetry_sdk = { workspace = true, optional = true }
 opentelemetry-otlp = { workspace = true, optional = true }
@@ -73,9 +69,7 @@ tonic-health = { workspace = true, optional = true }
 tonic-web = { workspace = true, optional = true }
 
 [dev-dependencies]
-legalis-core.workspace = true
 proptest.workspace = true
-tokio-test.workspace = true
 oxiarc-deflate.workspace = true
 tower = { workspace = true, features = ["util"] }
 
@@ -98,3 +92,7 @@ tonic-prost-build.workspace = true
 [[test]]
 name = "oauth2_provider_test"
 required-features = ["oauth2-auth"]
+
+[[test]]
+name = "startup_otel_test"
+required-features = ["otel-tracing"]

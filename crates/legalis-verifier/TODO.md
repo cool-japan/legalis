@@ -1995,7 +1995,7 @@ All v0.1.x, v0.2.x, and v0.3.x features complete. OxiZ SMT solver (Z3), temporal
     - `test_tee_verification_report` - TEE report generation
 
 ### Dependencies Added
-- [x] **md5** (v0.7) - for cryptographic commitments in ZKP
+- [x] **sha2** (v0.11) - SHA-256 for ZKP commitments and proof-cache keys (replaced md5)
 - [x] **uuid** (v1.0, features: v4) - for unique proof and attestation IDs
 
 ### Build Quality

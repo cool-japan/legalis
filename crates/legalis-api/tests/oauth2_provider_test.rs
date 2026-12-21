@@ -113,6 +113,49 @@ async fn userinfo_redirect() -> Response {
         .into_response()
 }
 
+/// One byte more than the adapter's 1 MiB cap.
+const OVER_CAP: usize = 1024 * 1024 + 1;
+
+/// A user-info body over the cap, announced with Content-Length.
+async fn userinfo_huge_with_length(State(seen): State<Shared>, headers: HeaderMap) -> Response {
+    record(&seen, |s| s.userinfo_auth.push(authorization(&headers)));
+    let body = vec![b' '; OVER_CAP];
+    (
+        [(header::CONTENT_TYPE, "application/json")],
+        axum::body::Body::from(body),
+    )
+        .into_response()
+}
+
+/// A chunked user-info body (no Content-Length) that never ends: only a
+/// reader that stops at the cap returns.
+async fn userinfo_endless_chunked(State(seen): State<Shared>, headers: HeaderMap) -> Response {
+    record(&seen, |s| s.userinfo_auth.push(authorization(&headers)));
+    let chunk = axum::body::Bytes::from(vec![b' '; 64 * 1024]);
+    let stream = futures::stream::repeat_with(move || Ok::<_, std::io::Error>(chunk.clone()));
+    (
+        [(header::CONTENT_TYPE, "application/json")],
+        axum::body::Body::from_stream(stream),
+    )
+        .into_response()
+}
+
+/// A valid user-info document padded to exactly the cap, sent chunked.
+async fn userinfo_exactly_at_cap(State(seen): State<Shared>, headers: HeaderMap) -> Response {
+    record(&seen, |s| s.userinfo_auth.push(authorization(&headers)));
+    let mut body = br#"{"sub":"user-at-cap"}"#.to_vec();
+    body.resize(OVER_CAP - 1, b' ');
+    let chunks: Vec<Result<axum::body::Bytes, std::io::Error>> = body
+        .chunks(100_000)
+        .map(|c| Ok(axum::body::Bytes::copy_from_slice(c)))
+        .collect();
+    (
+        [(header::CONTENT_TYPE, "application/json")],
+        axum::body::Body::from_stream(futures::stream::iter(chunks)),
+    )
+        .into_response()
+}
+
 struct MockServer {
     addr: SocketAddr,
     seen: Shared,
@@ -129,6 +172,9 @@ impl MockServer {
             .route("/elsewhere", get(elsewhere).post(elsewhere))
             .route("/userinfo", get(userinfo))
             .route("/userinfo-redirect", get(userinfo_redirect))
+            .route("/userinfo-huge", get(userinfo_huge_with_length))
+            .route("/userinfo-endless", get(userinfo_endless_chunked))
+            .route("/userinfo-at-cap", get(userinfo_exactly_at_cap))
             .with_state(Arc::clone(&seen));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -339,4 +385,41 @@ async fn default_constructor_builds_without_a_process_crypto_provider() {
     let server = MockServer::start().await;
     let manager = OAuth2Manager::new(server.config("/token", "/userinfo"));
     assert!(manager.is_ok(), "new must build its HTTP client");
+}
+
+#[tokio::test]
+async fn oversized_user_info_with_content_length_is_refused() {
+    let server = MockServer::start().await;
+    let manager = manager(server.config("/token", "/userinfo-huge"));
+    let err = exchange(&manager, "good-code")
+        .await
+        .err()
+        .unwrap_or_else(|| panic!("a user-info body over 1 MiB must be an error"));
+    assert!(err.contains("Failed to fetch user info"), "{err}");
+    assert!(err.contains("exceeds 1048576 bytes"), "{err}");
+    assert_eq!(record(&server.seen, |s| s.userinfo_auth.len()), 1);
+}
+
+#[tokio::test]
+async fn endless_chunked_user_info_is_cut_off_at_the_cap() {
+    let server = MockServer::start().await;
+    let manager = manager(server.config("/token", "/userinfo-endless"));
+    // `exchange` bounds the call by DEADLINE: a reader without the cap
+    // would never finish.
+    let err = exchange(&manager, "good-code")
+        .await
+        .err()
+        .unwrap_or_else(|| panic!("an endless user-info body must be an error"));
+    assert!(err.contains("Failed to fetch user info"), "{err}");
+    assert!(err.contains("exceeds 1048576 bytes"), "{err}");
+}
+
+#[tokio::test]
+async fn user_info_of_exactly_the_cap_is_accepted() {
+    let server = MockServer::start().await;
+    let manager = manager(server.config("/token", "/userinfo-at-cap"));
+    let sub = exchange(&manager, "good-code")
+        .await
+        .unwrap_or_else(|e| panic!("a body of exactly 1 MiB must be accepted: {e}"));
+    assert_eq!(sub.1, "user-at-cap");
 }

@@ -273,6 +273,85 @@ fn installed_rhai_script_runs_by_name() {
     assert!(stdout.contains("named ran"), "{stdout}");
 }
 
+/// The manifest `memory_limit` bounds a Rhai script's total heap growth in
+/// the `legalis` binary (which registers its tracking allocator as the heap
+/// gauge), not only the size of each single value: 200 distinct 3 MB
+/// strings in separate variables (about 600 MB) under `memory_limit = 16` end with a
+/// memory_limit failure and exit code 3.
+#[test]
+fn installed_rhai_script_memory_limit_bounds_total_heap() {
+    let env = TestEnv::new();
+    let dir = work_dir(&env);
+    let src = dir.join("hog");
+    fs::create_dir_all(&src).expect("mkdir");
+    fs::write(
+        src.join("script.toml"),
+        "name = \"hog\"\nversion = \"0.1.0\"\ndescription = \"d\"\nauthor = \"a\"\nmain = \"main.rhai\"\n\n[permissions]\ntimeout = 30\nmemory_limit = 16\n",
+    )
+    .expect("manifest");
+    // Separate variables: Rhai sums the strings inside one array or map
+    // against the per-string cap, but not values in distinct variables.
+    let mut code = String::new();
+    for i in 0..200 {
+        code.push_str(&format!("let s{i} = \"x{i}\";\ns{i}.pad(3000000, 'a');\n"));
+    }
+    code.push_str("print(\"kept all\");\ns199.len()\n");
+    fs::write(src.join("main.rhai"), code).expect("main");
+
+    let mut install = cmd_in(&env, &dir, &missing_adapter(&env));
+    install.args(["script", "install", "--source", "hog"]);
+    let (output, stdout, stderr) = run(install);
+    assert!(output.status.success(), "{stdout} {stderr}");
+
+    let mut run_cmd = cmd_in(&env, &dir, &missing_adapter(&env));
+    run_cmd.args(["script", "run", "--script", "hog"]);
+    let (output, stdout, stderr) = run(run_cmd);
+    assert_eq!(output.status.code(), Some(3), "{stdout} {stderr}");
+    assert!(!stdout.contains("kept all"), "{stdout}");
+    assert!(
+        format!("{stdout}{stderr}").contains("memory_limit"),
+        "{stdout} {stderr}"
+    );
+}
+
+/// An installed manifest (for example one installed by 0.1.6) with an
+/// unknown `[permissions]` key is reported naming the key, and the script
+/// does not run with silently defaulted limits.
+#[test]
+fn installed_manifest_with_unknown_permission_key_names_the_key() {
+    let env = TestEnv::new();
+    let dir = work_dir(&env);
+    let src = dir.join("typo");
+    fs::create_dir_all(&src).expect("mkdir");
+    fs::write(
+        src.join("script.toml"),
+        "name = \"typo\"\nversion = \"0.1.0\"\ndescription = \"d\"\nauthor = \"a\"\nmain = \"main.rhai\"\n\n[permissions]\nenv = false\n",
+    )
+    .expect("manifest");
+    fs::write(src.join("main.rhai"), "print(\"typo ran\");\n").expect("main");
+    let mut install = cmd_in(&env, &dir, &missing_adapter(&env));
+    install.args(["script", "install", "--source", "typo"]);
+    let (output, stdout, stderr) = run(install);
+    assert!(output.status.success(), "{stdout} {stderr}");
+
+    // Edit the installed copy, as an older release would have accepted it.
+    let installed = env
+        .data_dir()
+        .join("scripts")
+        .join("typo")
+        .join("script.toml");
+    let mut manifest = fs::read_to_string(&installed).expect("installed manifest");
+    manifest.push_str("timout = 5\n");
+    fs::write(&installed, manifest).expect("edit manifest");
+
+    let mut run_cmd = cmd_in(&env, &dir, &missing_adapter(&env));
+    run_cmd.args(["script", "run", "--script", "typo"]);
+    let (output, stdout, stderr) = run(run_cmd);
+    assert!(!output.status.success(), "{stdout}");
+    assert!(!stdout.contains("typo ran"), "{stdout}");
+    assert!(stderr.contains("timout"), "{stderr}");
+}
+
 #[test]
 fn installed_script_with_network_permission_is_refused() {
     let env = TestEnv::new();

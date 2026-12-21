@@ -958,7 +958,9 @@ fn test_monte_carlo_verification_probabilistic() {
         .add_state(MarkovState::new("s3", "Reject"))
         .add_transition(MarkovTransition::new("s1", "s2", 0.5))
         .add_transition(MarkovTransition::new("s1", "s3", 0.5));
-    let result = monte_carlo_verification(&chain, 1000, 10);
+    // Seeded: with the thread RNG the estimate can leave any fixed band.
+    let mut rng = <rand::rngs::StdRng as rand::SeedableRng>::seed_from_u64(7);
+    let result = crate::monte_carlo_verification_with_rng(&chain, 1000, 10, &mut rng);
     assert_eq!(result.num_samples, 1000);
     assert!(result.estimated_probability > 0.4 && result.estimated_probability < 0.6);
 }

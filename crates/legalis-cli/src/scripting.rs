@@ -15,9 +15,14 @@
 //! refused with a typed [`ScriptError`].
 
 pub mod engine;
+#[cfg(test)]
+mod hardening_tests;
+mod heap_gauge;
 pub mod lua_external;
 pub mod lua_locate;
 pub mod lua_protocol;
+mod main_path;
+mod regular_file;
 pub mod rhai_engine;
 mod rhai_fs;
 pub mod templates;
@@ -71,9 +76,13 @@ pub struct ScriptManifest {
 ///
 /// Each permission either unlocks a confined host API or makes the engine
 /// refuse the script with a typed [`ScriptError`]; none is accepted and
-/// ignored. The default is the same as an empty `[permissions]` table:
-/// nothing granted, 30 s timeout, 100 MiB memory limit.
+/// ignored. A key that is not one of the six below (for example a
+/// misspelled `timout`) makes the manifest fail to load with an error
+/// naming the key, instead of silently falling back to a default. The
+/// default is the same as an empty `[permissions]` table: nothing granted,
+/// 30 s timeout, 100 MiB memory limit.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ScriptPermissions {
     /// Allow file access, confined to the script's working directory
     #[serde(default)]
@@ -97,7 +106,16 @@ pub struct ScriptPermissions {
     #[serde(default = "default_timeout")]
     pub timeout: u64,
 
-    /// Maximum memory usage in MB
+    /// Memory limit in MiB.
+    ///
+    /// Lua: the adapter's allocator limit for the whole Lua state. Rhai
+    /// (in-process, which has no per-engine allocator): when the host
+    /// program has registered a heap gauge with
+    /// [`rhai_engine::register_heap_gauge`] (the `legalis` binary does), the
+    /// growth of the live heap during the run is bounded by this value; in
+    /// every case each single string is capped at a quarter of it (at most
+    /// 16 MiB) and each array or map at one element per 64 bytes of it (at
+    /// most one million).
     #[serde(default = "default_memory_limit")]
     pub memory_limit: usize,
 }
@@ -221,8 +239,10 @@ impl ScriptManager {
                             count += 1;
                         }
                         Err(e) => {
+                            // `{:#}` prints the whole cause chain, so a
+                            // manifest error names the offending key.
                             eprintln!(
-                                "Warning: Failed to load script from {}: {}",
+                                "Warning: Failed to load script from {}: {:#}",
                                 path.display(),
                                 e
                             );
@@ -308,11 +328,9 @@ impl ScriptManager {
             .get_script(name)
             .ok_or_else(|| anyhow::anyhow!("Script '{}' not found", name))?;
 
-        let script_path = self.script_dir.join(name).join(&manifest.main);
-
-        if !script_path.exists() {
-            anyhow::bail!("Script file not found: {}", script_path.display());
-        }
+        let script_path =
+            main_path::resolve_main(&self.script_dir.join(name), name, &manifest.main)?;
+        regular_file::require_regular_path(&script_path)?;
 
         let kind = self.script_engine(name)?;
         let engine = engine::engine_for(kind)?;
@@ -369,6 +387,7 @@ impl ScriptManager {
         }
 
         let (manifest, engine) = self.load_script_manifest(&manifest_path)?;
+        main_path::check_main(&manifest.name, &manifest.main)?;
 
         let target_dir = self.script_dir.join(&manifest.name);
 

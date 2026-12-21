@@ -149,7 +149,7 @@ legalis-rs/
 - **Fuzzing Targets**: 3 libFuzzer-based fuzz targets
 - **Doc Tests**: 343 passing
 
-**Edition**: Rust 2024 | **MSRV**: 1.86
+**Edition**: Rust 2024 | **MSRV**: 1.95
 
 ## Crates
 
@@ -324,7 +324,7 @@ Legalis-RS:            Generic engine + data files (one engine for all jurisdict
 
 ### Prerequisites
 
-- Rust 1.85+ (Edition 2024)
+- Rust 1.95+ (Edition 2024)
 - Cargo
 
 ### Building

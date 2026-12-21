@@ -565,7 +565,7 @@ impl ZeroKnowledgeProof {
     pub fn new(statement: impl Into<String>, statute: &Statute) -> Self {
         use rand::RngExt;
         let mut rng = rand::rng();
-        let commitment = format!("{:x}", md5::compute(format!("{:?}", statute)));
+        let commitment = crate::content_hash::statute_content_hash(statute);
         let challenge: Vec<u8> = (0..32).map(|_| rng.random()).collect();
         let response: Vec<u8> = (0..32).map(|_| rng.random()).collect();
         Self {

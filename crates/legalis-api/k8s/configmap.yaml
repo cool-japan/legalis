@@ -6,6 +6,6 @@ metadata:
     app: legalis-api
 data:
   RUST_LOG: "info,legalis_api=debug"
-  LEGALIS_HOST: "0.0.0.0"
-  LEGALIS_PORT: "3000"
+  LEGALIS_API_HOST: "0.0.0.0"
+  LEGALIS_API_PORT: "3000"
   # Add other configuration values as needed

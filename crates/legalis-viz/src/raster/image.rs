@@ -1,8 +1,17 @@
-//! Embedded images (port of resvg 0.51 `image.rs`, Apache-2.0 OR MIT).
+//! Embedded images.
 //!
-//! Nested SVG documents are rendered recursively and PNG data is decoded with
-//! `oxiarc-png`. JPEG, GIF and WebP data would each need another decoder, so
-//! they are reported as errors rather than dropped from the output.
+//! Derived from resvg 0.51.0 (<https://github.com/linebender/resvg>):
+//! `src/image.rs`, Copyright 2018 the Resvg Authors.
+//! resvg is offered under a choice of two licences; this file uses it under
+//! the Apache License, Version 2.0 (SPDX: Apache-2.0), whose text is in the
+//! LICENSE file at the root of the legalis repository.
+//!
+//! Modified for legalis-viz: PNG data is decoded with `oxiarc-png` instead of
+//! tiny-skia's PNG codec, and undecodable images and pixmap allocation
+//! failures are typed `VizError` results instead of log messages. Nested SVG
+//! documents are rendered recursively. JPEG, GIF and WebP data would each
+//! need another decoder, so they are reported as errors rather than dropped
+//! from the output.
 
 use super::{new_pixmap, render_error, render_tree};
 use crate::VizResult;

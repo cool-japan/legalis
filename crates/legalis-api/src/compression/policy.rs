@@ -181,11 +181,24 @@ fn add_vary(headers: &mut HeaderMap) {
 
 /// The body size, when it is known exactly.
 fn known_size(headers: &HeaderMap, body: &Body) -> Option<u64> {
+    announced_size(headers).or_else(|| body.size_hint().exact())
+}
+
+/// The size a `Content-Length` header announces (for HEAD and 304, whose
+/// own body is empty and says nothing about the representation).
+fn announced_size(headers: &HeaderMap) -> Option<u64> {
     headers
         .get(header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.trim().parse::<u64>().ok())
-        .or_else(|| body.size_hint().exact())
+}
+
+/// An empty body whose size hint is not exact, so that no layer or server
+/// derives a `Content-Length` from it.
+fn empty_unsized_body() -> Body {
+    Body::from_stream(futures::stream::empty::<
+        Result<axum::body::Bytes, std::convert::Infallible>,
+    >())
 }
 
 /// A strong validator names the identity bytes; the encoded bytes need a
@@ -223,10 +236,20 @@ pub(crate) fn compress_response(
     let (mut parts, body) = response.into_parts();
     add_vary(&mut parts.headers);
 
-    if info.is_head || parts.status == StatusCode::NOT_MODIFIED {
-        return Response::from_parts(parts, body);
-    }
-    if let Some(size) = known_size(&parts.headers, &body)
+    // HEAD and 304 send no body, but their headers must be the ones the
+    // GET / 200 would carry (RFC 9110 §9.3.2, §8.6, §15.4.5), so the same
+    // decision is made. A HEAD response still holds the handler's body
+    // when this layer runs inside the router (axum strips it later), or
+    // the `Content-Length` axum derived from it when the layer wraps the
+    // whole router; `known_size` reads either. A 304 never has the 200's
+    // body, so only a `Content-Length` it announces counts.
+    let headers_only = info.is_head || parts.status == StatusCode::NOT_MODIFIED;
+    let size = if parts.status == StatusCode::NOT_MODIFIED {
+        announced_size(&parts.headers)
+    } else {
+        known_size(&parts.headers, &body)
+    };
+    if let Some(size) = size
         && (size == 0 || size < config.min_size)
     {
         return Response::from_parts(parts, body);
@@ -234,6 +257,31 @@ pub(crate) fn compress_response(
     let Some(coding) = choose_coding(info.accept_encoding.as_deref()) else {
         return Response::from_parts(parts, body);
     };
+    if parts.status == StatusCode::NOT_MODIFIED {
+        // Only the validator the 200 would carry. `Content-Encoding` is
+        // representation metadata a 304 should not generate (RFC 9110
+        // §15.4.5); a cache applying it to a stored identity body would
+        // mislabel that body (RFC 9111 §3.2).
+        // A 304 has no body; an unsized empty one keeps axum from adding a
+        // `Content-Length: 0` that would contradict the 200's length.
+        weaken_etag(&mut parts.headers);
+        parts.headers.remove(header::CONTENT_LENGTH);
+        return Response::from_parts(parts, empty_unsized_body());
+    }
+    if headers_only {
+        return match HeaderValue::from_str(coding.as_str()) {
+            Ok(value) => {
+                parts.headers.insert(header::CONTENT_ENCODING, value);
+                parts.headers.remove(header::CONTENT_LENGTH);
+                parts.headers.remove(header::ACCEPT_RANGES);
+                weaken_etag(&mut parts.headers);
+                // An empty body without an exact size: an exact `0` would
+                // make axum re-add `Content-Length: 0` after this layer.
+                Response::from_parts(parts, empty_unsized_body())
+            }
+            Err(_) => Response::from_parts(parts, body),
+        };
+    }
     let stream = match EncodingStream::new(body.into_data_stream(), &coding, config.level) {
         Ok(stream) => stream,
         Err(e) => {

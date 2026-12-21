@@ -156,6 +156,8 @@ pub mod retention;
 pub mod risk_scoring;
 pub mod scale;
 pub mod scheduler;
+#[cfg(test)]
+mod scheduler_pdf_tests;
 pub mod search;
 pub mod servicenow;
 pub mod siem;
@@ -601,6 +603,12 @@ impl AuditTrail {
     }
 
     /// Exports compliance report to PDF format.
+    ///
+    /// Requires the `pdf` cargo feature of legalis-audit (Pure Rust
+    /// rendering through `fop-render`). Without it this returns
+    /// [`AuditError::ExportError`] naming the feature and writes nothing;
+    /// a [`scheduler::ReportScheduler`] schedule in
+    /// [`scheduler::ReportFormat::Pdf`] fails the same way.
     pub fn export_pdf<P: AsRef<std::path::Path>>(&self, path: P, title: &str) -> AuditResult<()> {
         let records = self.storage.get_all()?;
         let report = self.generate_report()?;

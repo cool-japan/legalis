@@ -10,8 +10,8 @@ services:
       - "3000:3000"
     environment:
       - RUST_LOG=info
-      - LEGALIS_HOST=0.0.0.0
-      - LEGALIS_PORT=3000
+      - LEGALIS_API_HOST=0.0.0.0
+      - LEGALIS_API_PORT=3000
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:3000/health"]
       interval: 30s

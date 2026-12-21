@@ -1,4 +1,14 @@
-//! Masks (port of resvg 0.51 `mask.rs`, Apache-2.0 OR MIT).
+//! Masks.
+//!
+//! Derived from resvg 0.51.0 (<https://github.com/linebender/resvg>):
+//! `src/mask.rs`, Copyright 2019 the Resvg Authors.
+//! resvg is offered under a choice of two licences; this file uses it under
+//! the Apache License, Version 2.0 (SPDX: Apache-2.0), whose text is in the
+//! LICENSE file at the root of the legalis repository.
+//!
+//! Modified for legalis-viz: `unwrap()` calls and silently skipped failures
+//! were replaced by typed `VizError` results, and pixmaps are allocated
+//! through the crate's checked helpers.
 
 use super::{Context, new_pixmap, render_error, render_nodes};
 use crate::VizResult;

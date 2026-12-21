@@ -27,9 +27,9 @@ spec:
         env:
         - name: RUST_LOG
           value: "info"
-        - name: LEGALIS_HOST
+        - name: LEGALIS_API_HOST
           value: "0.0.0.0"
-        - name: LEGALIS_PORT
+        - name: LEGALIS_API_PORT
           value: "3000"
         resources:
           requests:

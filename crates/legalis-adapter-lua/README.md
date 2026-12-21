@@ -32,6 +32,13 @@ legalis-lua --version | --help
 | 4 | protocol error: `invalid_request`, `unsupported_protocol_version`, `unsupported_permission`, `io` |
 | 5 | internal error |
 
+`validate FILE`, `run --request FILE` and a request's `script.path` accept
+only regular files of at most 64 MiB. A FIFO, device, socket or directory is
+refused with `invalid_request` (exit code 4) instead of being opened, so the
+runner never blocks waiting for a writer or reads an endless device. The type
+is checked on the path and again on the opened handle; only a FIFO swapped in
+between those two steps can still block the open.
+
 `run` always writes exactly one response document to stdout, including for
 protocol errors (then `output` is empty). Script `print` output never goes to
 the process stdout; it is captured into the response.
@@ -191,12 +198,20 @@ Not available: `require`, `package`, `io`, `debug`, `dofile`, `loadfile`,
 
 ## Building and testing
 
-The crate is not part of the pure workspace gates. Build and test it on its
-own (a C compiler is required for the vendored Lua):
+The crate is not part of the pure workspace gates. They run on the pure set
+only: `cargo nextest run --workspace --exclude legalis-adapter-lua` (default
+and `--all-features`), `cargo tree --workspace --exclude legalis-adapter-lua
+-e normal,build -i cc` (must find nothing), and `cargo deny check bans`,
+whose `[graph] exclude` in `deny.toml` names this crate. This crate is built
+and tested separately (a C compiler is required for the vendored Lua):
 
 ```text
 cargo build -p legalis-adapter-lua
 cargo nextest run -p legalis-adapter-lua
 ```
+
+The CLI's Lua end-to-end test then runs against the built binary:
+`LEGALIS_LUA_BIN="$PWD/target/debug/legalis-lua" cargo nextest run -p legalis --test script_engines`
+(without the variable it reports SKIPPED and passes).
 
 License: Apache-2.0. Part of [Legalis-RS](https://github.com/cool-japan/legalis).

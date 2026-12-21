@@ -71,24 +71,33 @@ fn main() -> ExitCode {
 
 fn read_request(path: Option<&PathBuf>) -> Result<String, ErrorInfo> {
     let limit = legalis_adapter_lua::MAX_SOURCE_BYTES;
-    let mut bytes = Vec::new();
-    let result = match path {
-        Some(p) if p.as_os_str() != "-" => std::fs::File::open(p)
-            .and_then(|f| f.take(limit + 1).read_to_end(&mut bytes))
-            .map_err(|e| format!("cannot read request {}: {e}", p.display())),
-        _ => std::io::stdin()
-            .lock()
-            .take(limit + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|e| format!("cannot read request from stdin: {e}")),
+    let bytes = match path {
+        // A named request file must be a regular file: a FIFO or device
+        // would block here, before the watchdog is armed.
+        Some(p) if p.as_os_str() != "-" => {
+            legalis_adapter_lua::read_regular_file(p, limit, "request")?
+        }
+        _ => {
+            let mut bytes = Vec::new();
+            std::io::stdin()
+                .lock()
+                .take(limit + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|e| {
+                    ErrorInfo::new(
+                        ErrorKind::Io,
+                        format!("cannot read request from stdin: {e}"),
+                    )
+                })?;
+            if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > limit {
+                return Err(ErrorInfo::new(
+                    ErrorKind::InvalidRequest,
+                    format!("request is larger than {limit} bytes"),
+                ));
+            }
+            bytes
+        }
     };
-    result.map_err(|m| ErrorInfo::new(ErrorKind::Io, m))?;
-    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > limit {
-        return Err(ErrorInfo::new(
-            ErrorKind::InvalidRequest,
-            format!("request is larger than {limit} bytes"),
-        ));
-    }
     String::from_utf8(bytes)
         .map_err(|_| ErrorInfo::new(ErrorKind::InvalidRequest, "request is not UTF-8"))
 }

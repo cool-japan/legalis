@@ -16,12 +16,24 @@
 //! Limits: the wall-clock `timeout` is checked from Rhai's progress callback
 //! (and is sticky: once tripped every later operation stops the script, so
 //! `try`/`catch` cannot swallow it); an operation budget proportional to the
-//! timeout; call depth 64 and expression depth 64; and the data-size limits
-//! derived from `memory_limit` (Rhai has no allocator accounting, so the
-//! limit caps every single string, array and map instead of total heap:
-//! strings at a quarter of it, at most 16 MiB; arrays and maps at one
-//! element per 64 bytes, at most one million). Captured output is capped at
+//! timeout; call depth 64 and expression depth 64; and `memory_limit`,
+//! enforced in two ways:
+//!
+//! - on total heap growth, when the host program registered a heap gauge
+//!   with [`register_heap_gauge`] (the `legalis` binary registers its
+//!   tracking global allocator): the progress callback stops the script,
+//!   stickily like the timeout, as soon as the live heap has grown by more
+//!   than the limit since the run started;
+//! - on every single value, always (Rhai has no allocator of its own):
+//!   strings at a quarter of the limit, at most 16 MiB; arrays and maps at
+//!   one element per 64 bytes, at most one million. These caps also bound
+//!   how far one operation can overshoot the heap limit between two checks.
+//!
+//! Without a registered gauge (a library caller that installs no tracking
+//! allocator) only the per-value caps apply. Captured output is capped at
 //! 1 MiB.
+
+pub use super::heap_gauge::register_heap_gauge;
 
 use super::engine::{
     EffectiveLimits, EngineKind, FailureKind, ScriptEngine, ScriptError, ScriptFailure,
@@ -31,7 +43,7 @@ use super::rhai_fs::{DENIED_PREFIX, FsGrant};
 use super::{ScriptContext, ScriptPermissions};
 use rhai::module_resolvers::DummyModuleResolver;
 use rhai::{Array, Dynamic, Engine, EvalAltResult, Map, OptimizationLevel, Scope};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -59,6 +71,37 @@ struct RunState {
     deadline: Instant,
     timed_out: AtomicBool,
     denied: Arc<AtomicBool>,
+    heap: Option<HeapWatch>,
+    memory_exceeded: AtomicBool,
+}
+
+/// The heap gauge reading when the script starts running and the allowed
+/// growth.
+struct HeapWatch {
+    gauge: fn() -> u64,
+    baseline: AtomicU64,
+    limit: u64,
+}
+
+impl HeapWatch {
+    fn start(gauge: fn() -> u64, limit: u64) -> Self {
+        Self {
+            gauge,
+            baseline: AtomicU64::new(gauge()),
+            limit,
+        }
+    }
+
+    /// Take the baseline again, so that the engine, the compiled script and
+    /// the scope (built before evaluation) are not counted.
+    fn rebase(&self) {
+        self.baseline.store((self.gauge)(), Ordering::SeqCst);
+    }
+
+    /// Whether the heap grew by more than the limit since the baseline.
+    fn exceeded(&self) -> bool {
+        (self.gauge)().saturating_sub(self.baseline.load(Ordering::Relaxed)) > self.limit
+    }
 }
 
 #[derive(Default)]
@@ -169,6 +212,17 @@ impl RhaiEngine {
             if progress_state.output_exceeded.load(Ordering::Relaxed) {
                 return Some(Dynamic::from("output_limit"));
             }
+            if progress_state.memory_exceeded.load(Ordering::Relaxed)
+                || progress_state
+                    .heap
+                    .as_ref()
+                    .is_some_and(HeapWatch::exceeded)
+            {
+                progress_state
+                    .memory_exceeded
+                    .store(true, Ordering::Relaxed);
+                return Some(Dynamic::from("memory_limit"));
+            }
             if progress_state.timed_out.load(Ordering::Relaxed)
                 || (ops % 64 == 0 && Instant::now() >= progress_state.deadline)
             {
@@ -204,6 +258,8 @@ impl RhaiEngine {
             EvalAltResult::ErrorTerminated(..) => {
                 if state.output_exceeded.load(Ordering::SeqCst) {
                     FailureKind::OutputLimit
+                } else if state.memory_exceeded.load(Ordering::SeqCst) {
+                    FailureKind::MemoryLimit
                 } else {
                     FailureKind::Timeout
                 }
@@ -302,6 +358,25 @@ impl ScriptEngine for RhaiEngine {
         context: &ScriptContext,
         permissions: &ScriptPermissions,
     ) -> Result<ScriptOutcome, ScriptError> {
+        self.execute_with_gauge(
+            script,
+            context,
+            permissions,
+            super::heap_gauge::registered(),
+        )
+    }
+}
+
+impl RhaiEngine {
+    /// [`ScriptEngine::execute`] with an explicit heap gauge (`None`: only
+    /// the per-value caps).
+    fn execute_with_gauge(
+        &self,
+        script: &ScriptInput,
+        context: &ScriptContext,
+        permissions: &ScriptPermissions,
+        gauge: Option<fn() -> u64>,
+    ) -> Result<ScriptOutcome, ScriptError> {
         check_permissions(EngineKind::Rhai, permissions, context)?;
         let limits = EffectiveLimits::from_permissions(permissions)?;
         let source = script.load()?;
@@ -330,6 +405,8 @@ impl ScriptEngine for RhaiEngine {
             deadline: started + limits.timeout,
             timed_out: AtomicBool::new(false),
             denied,
+            heap: gauge.map(|gauge| HeapWatch::start(gauge, limits.memory_bytes)),
+            memory_exceeded: AtomicBool::new(false),
         });
         let engine = Self::runtime(&limits, &state, fs);
 
@@ -358,10 +435,16 @@ impl ScriptEngine for RhaiEngine {
             }
         };
         let mut scope = Self::scope(context, permissions);
+        if let Some(heap) = &state.heap {
+            heap.rebase();
+        }
         let result = engine.eval_ast_with_scope::<Dynamic>(&mut scope, &ast);
         // Output that overflowed in the last statement leaves no operation
         // for the progress callback to stop; report it here.
         let overflowed = state.output_exceeded.load(Ordering::SeqCst);
+        // Likewise for heap growth in the last statement.
+        let over_memory = state.memory_exceeded.load(Ordering::SeqCst)
+            || state.heap.as_ref().is_some_and(HeapWatch::exceeded);
         Ok(match result {
             Err(error) => {
                 let kind = Self::classify(&error, &state);
@@ -370,6 +453,16 @@ impl ScriptEngine for RhaiEngine {
                     Some(ScriptFailure::new(kind, error.to_string())),
                 )
             }
+            Ok(_) if over_memory => finish(
+                serde_json::Value::Null,
+                Some(ScriptFailure::new(
+                    FailureKind::MemoryLimit,
+                    format!(
+                        "the heap grew by more than the memory limit of {} bytes",
+                        limits.memory_bytes
+                    ),
+                )),
+            ),
             Ok(_) if overflowed => finish(
                 serde_json::Value::Null,
                 Some(ScriptFailure::new(
@@ -637,6 +730,50 @@ mod tests {
         assert_eq!(failure_kind(&outcome), Some(FailureKind::MemoryLimit));
         let outcome = run("let a = []; while true { a.push(1); }", root.path(), &perms);
         assert_eq!(failure_kind(&outcome), Some(FailureKind::MemoryLimit));
+    }
+
+    /// A fake gauge whose reading grows by 1 MiB per call.
+    fn growing_gauge() -> u64 {
+        static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        CALLS.fetch_add(1, Ordering::SeqCst) * 1024 * 1024
+    }
+
+    /// A gauge whose reading never changes.
+    fn flat_gauge() -> u64 {
+        7
+    }
+
+    #[test]
+    fn heap_gauge_growth_beyond_memory_limit_stops_the_script() {
+        let root = tempfile::TempDir::new().expect("tempdir");
+        let perms = ScriptPermissions {
+            memory_limit: 16,
+            ..ScriptPermissions::default()
+        };
+        let started = Instant::now();
+        // `try`/`catch` cannot swallow the stop.
+        let outcome = RhaiEngine::new()
+            .execute_with_gauge(
+                &ScriptInput::source("t", "loop { try { let x = 1; } catch { } }"),
+                &context(root.path()),
+                &perms,
+                Some(growing_gauge),
+            )
+            .expect("accepted");
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert_eq!(failure_kind(&outcome), Some(FailureKind::MemoryLimit));
+        assert_eq!(outcome.result.exit_code, 3);
+
+        let outcome = RhaiEngine::new()
+            .execute_with_gauge(
+                &ScriptInput::source("t", "let n = 0; for i in 0..1000 { n += i; } n"),
+                &context(root.path()),
+                &perms,
+                Some(flat_gauge),
+            )
+            .expect("accepted");
+        assert!(outcome.is_success(), "{:?}", outcome.failure);
+        assert_eq!(outcome.value, serde_json::json!(499500));
     }
 
     #[test]

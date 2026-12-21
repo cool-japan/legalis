@@ -16,7 +16,11 @@
 # dependencies are invisible to the gate.
 all-features = true
 # Quarantine crates (§5) are EXCLUDED from the L1 pure-set: they exist to hold
-# irreducible FFI. legalis-adapter-lua wraps a C Lua runtime (mlua-sys).
+# irreducible FFI. legalis-adapter-lua wraps a C Lua runtime (mlua-sys) and is
+# the only quarantine crate; nothing in the workspace depends on it. The other
+# gates treat it the same way: the pure set is tested and inspected with
+# `--workspace --exclude legalis-adapter-lua` (nextest, `cargo tree -i cc`),
+# and the adapter is built and tested on its own (`-p legalis-adapter-lua`).
 exclude = ["legalis-adapter-lua"]
 
 [bans]
@@ -169,7 +173,14 @@ deny = [
 # allowed by default. So these OS-boundary crates are permitted simply by NOT
 # appearing in `deny`. Legalis-RS has no OS-adapter (Role B) crate, so none of
 # them is expected in a pure crate's graph except the system bindings that the
-# standard library ecosystem needs (libc, windows-sys, core-foundation-sys, ...).
+# standard library ecosystem needs: libc, windows-sys, core-foundation-sys,
+# and three more that are Pure Rust bindings with no C build (no `cc`, no
+# build script compiling foreign code):
+# - js-sys and web-sys (wasm-bindgen bindings to JavaScript / Web APIs, only
+#   compiled for wasm32 targets), via reqwest, getrandom, chrono,
+#   opentelemetry, quanta and whoami;
+# - linux-raw-sys (raw Linux syscall and ioctl definitions in Rust), via
+#   rustix (tempfile, crossterm, polling and async-io, ...).
 #
 # Pending classification (§4/§6, NOT allowlisted, NOT yet banned):
 # inotify-sys / kqueue-sys (via `notify` 9; notify 9 no longer pulls fsevent-sys)
@@ -204,8 +215,10 @@ deny = [
 #
 # Build-only: `cc` / `cmake` / `bindgen` / `clang-sys` are permitted ONLY in the
 # [build-dependencies] of a §5 quarantine crate. They are not banned here because
-# cargo-deny cannot scope a ban to "pure crates' build edges"; audit them with
-#   cargo tree --workspace -e build,normal -i cc
+# cargo-deny cannot scope a ban to "pure crates' build edges"; audit the pure
+# set with
+#   cargo tree --workspace --exclude legalis-adapter-lua -e build,normal -i cc
+# (legalis-adapter-lua's own cc edge, for its vendored Lua, is expected).
 # ---------------------------------------------------------------------------
 
 [sources]

@@ -169,6 +169,7 @@ pub mod auth;
 pub mod cache;
 pub mod collaborative;
 pub mod config;
+mod config_lookup;
 pub mod contract_test;
 #[cfg(feature = "graphql")]
 pub mod dataloader;
@@ -242,6 +243,7 @@ pub mod sdk_generator;
 pub mod sdk_notifications;
 pub mod test_utils;
 
+mod bulk_stream;
 pub mod compression;
 mod functions;
 mod functions_2;

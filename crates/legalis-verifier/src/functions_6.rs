@@ -9,8 +9,8 @@ use super::functions::analyze_complexity;
 use super::functions_3::detect_ambiguities;
 use super::functions_4::analyze_regulatory_impact;
 use super::types::{
-    MarkovTransition, NaturalLanguageExplanation, RiskLevel, StatuteConflict, StatuteVerifier,
-    VerificationPathNode, WhatIfScenario,
+    NaturalLanguageExplanation, RiskLevel, StatuteConflict, StatuteVerifier, VerificationPathNode,
+    WhatIfScenario,
 };
 use super::types_3::{
     ConflictType, LazyVerificationConfig, MechanismAnalysis, MechanismProperty, PrivacyBudget,
@@ -314,51 +314,20 @@ pub fn mechanism_design_report(analysis: &MechanismAnalysis) -> String {
     report
 }
 /// Monte Carlo simulation for statute verification
+///
+/// Samples with the thread RNG; use
+/// [`monte_carlo_verification_with_rng`](crate::monte_carlo_verification_with_rng)
+/// to supply a (seeded) generator.
 pub fn monte_carlo_verification(
     chain: &MarkovChain,
     num_simulations: usize,
     max_steps: usize,
 ) -> StatisticalCheckResult {
-    use rand::RngExt;
-    let mut successes = 0;
-    for _ in 0..num_simulations {
-        let mut current_state = chain.initial_state.clone();
-        let mut reached_accepting = false;
-        for _ in 0..max_steps {
-            if let Some(state) = chain.states.iter().find(|s| s.id == current_state)
-                && state.accepting
-            {
-                reached_accepting = true;
-                break;
-            }
-            let outgoing: Vec<&MarkovTransition> = chain
-                .transitions
-                .iter()
-                .filter(|t| t.from == current_state)
-                .collect();
-            if outgoing.is_empty() {
-                break;
-            }
-            let mut rng = rand::rng();
-            let r: f64 = rng.random();
-            let mut cumulative = 0.0;
-            for transition in outgoing {
-                cumulative += transition.probability;
-                if r <= cumulative {
-                    current_state = transition.to.clone();
-                    break;
-                }
-            }
-        }
-        if reached_accepting {
-            successes += 1;
-        }
-    }
-    StatisticalCheckResult::from_samples(
-        "Reachability of accepting states",
+    crate::monte_carlo::monte_carlo_verification_with_rng(
+        chain,
         num_simulations,
-        successes,
-        0.5,
+        max_steps,
+        &mut rand::rng(),
     )
 }
 /// Analyzes statute risk using multiple factors
@@ -819,45 +788,19 @@ pub fn secure_multiparty_verification(
     MultiPartyVerificationResult::new(parties, result)
 }
 /// Performs differentially private aggregation analysis
+///
+/// Draws the Laplace noise from the thread RNG; use
+/// [`differential_private_analysis_with_rng`](crate::differential_private_analysis_with_rng)
+/// to supply a (seeded) generator.
 pub fn differential_private_analysis(
     statutes: &[Statute],
     privacy_budget: PrivacyBudget,
 ) -> PrivateAggregation {
-    use rand::RngExt;
-    let mut rng = rand::rng();
-    let count = statutes.len() as f64;
-    let verifier = StatuteVerifier::new();
-    let mut total_complexity = 0;
-    let mut total_errors = 0;
-    for statute in statutes {
-        let result = verifier.verify(std::slice::from_ref(statute));
-        total_complexity += statute.preconditions.len();
-        if !result.passed {
-            total_errors += 1;
-        }
-    }
-    let avg_complexity = if count > 0.0 {
-        total_complexity as f64 / count
-    } else {
-        0.0
-    };
-    let error_rate = if count > 0.0 {
-        total_errors as f64 / count
-    } else {
-        0.0
-    };
-    let sensitivity = 1.0;
-    let scale = sensitivity / privacy_budget.epsilon;
-    let mut laplace_noise = || -> f64 {
-        let u: f64 = rng.random::<f64>() - 0.5;
-        -scale * u.signum() * (1.0 - 2.0 * u.abs()).ln()
-    };
-    PrivateAggregation {
-        count: (count + laplace_noise()).max(0.0),
-        avg_complexity: (avg_complexity + laplace_noise()).max(0.0),
-        error_rate: (error_rate + laplace_noise() / count.max(1.0)).clamp(0.0, 1.0),
+    crate::differential_privacy::differential_private_analysis_with_rng(
+        statutes,
         privacy_budget,
-    }
+        &mut rand::rng(),
+    )
 }
 /// Performs verification in a trusted execution environment
 pub fn tee_verification(statute: &Statute, tee_config: TeeConfig) -> TeeVerificationResult {

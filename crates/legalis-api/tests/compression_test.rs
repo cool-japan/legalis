@@ -417,7 +417,7 @@ async fn already_encoded_is_untouched() {
 }
 
 #[tokio::test]
-async fn head_is_not_compressed() {
+async fn head_announces_the_get_encoding_without_a_body() {
     let res = request(
         simple_router(CompressionConfig::default()),
         Method::HEAD,
@@ -426,7 +426,11 @@ async fn head_is_not_compressed() {
     )
     .await;
     assert_eq!(res.status(), StatusCode::OK);
-    assert!(res.headers().get(header::CONTENT_ENCODING).is_none());
+    assert_eq!(
+        header_str(res.headers(), header::CONTENT_ENCODING),
+        Some("gzip")
+    );
+    assert!(res.headers().get(header::CONTENT_LENGTH).is_none());
     assert!(has_vary_accept_encoding(res.headers()));
     assert!(body_bytes(res).await.is_empty());
 }

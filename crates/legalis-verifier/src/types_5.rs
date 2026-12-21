@@ -235,7 +235,8 @@ pub struct CachedProof {
     pub result: VerificationResult,
     /// Proof timestamp
     pub timestamp: chrono::DateTime<chrono::Utc>,
-    /// Hash of statute content
+    /// SHA-256 (lower-case hex) of the statute's content; proofs cached by
+    /// releases before 0.1.7 hold an MD5 hash and are treated as stale.
     pub content_hash: String,
 }
 impl CachedProof {
@@ -245,12 +246,12 @@ impl CachedProof {
             statute_id: statute.id.clone(),
             result,
             timestamp: chrono::Utc::now(),
-            content_hash: format!("{:x}", md5::compute(format!("{:?}", statute))),
+            content_hash: crate::content_hash::statute_content_hash(statute),
         }
     }
     /// Checks if the proof is still valid for the given statute
     pub fn is_valid(&self, statute: &Statute) -> bool {
-        let current_hash = format!("{:x}", md5::compute(format!("{:?}", statute)));
+        let current_hash = crate::content_hash::statute_content_hash(statute);
         self.content_hash == current_hash
     }
 }

@@ -61,70 +61,11 @@ impl Default for Config {
 
 impl Config {
     /// Load configuration from environment variables.
+    ///
+    /// Reads `LEGALIS_API_HOST`, `LEGALIS_API_PORT` and the other
+    /// `LEGALIS_API_*` variables listed at [`Config::from_lookup`].
     pub fn from_env() -> Self {
-        let mut config = Self::default();
-
-        if let Ok(host) = env::var("LEGALIS_API_HOST") {
-            config.host = host;
-        }
-
-        if let Ok(port) = env::var("LEGALIS_API_PORT")
-            && let Ok(p) = port.parse::<u16>()
-        {
-            config.port = p;
-        }
-
-        if let Ok(structured) = env::var("LEGALIS_API_STRUCTURED_LOGGING") {
-            config.structured_logging = structured.to_lowercase() == "true" || structured == "1";
-        }
-
-        if let Ok(level) = env::var("LEGALIS_API_LOG_LEVEL") {
-            config.log_level = level;
-        }
-
-        if let Ok(origins) = env::var("LEGALIS_API_CORS_ORIGINS") {
-            config.cors_origins = Some(origins);
-        }
-
-        if let Ok(size) = env::var("LEGALIS_API_MAX_BODY_SIZE")
-            && let Ok(s) = size.parse::<usize>()
-        {
-            config.max_body_size = s;
-        }
-
-        if let Ok(timeout) = env::var("LEGALIS_API_REQUEST_TIMEOUT")
-            && let Ok(t) = timeout.parse::<u64>()
-        {
-            config.request_timeout_secs = t;
-        }
-
-        // Cache configuration
-        if let Ok(backend) = env::var("LEGALIS_API_CACHE_BACKEND") {
-            config.cache_backend = match backend.to_lowercase().as_str() {
-                "redis" => CacheBackend::Redis,
-                "memory" => CacheBackend::Memory,
-                _ => CacheBackend::Memory,
-            };
-        }
-
-        if let Ok(url) = env::var("LEGALIS_API_REDIS_URL") {
-            config.redis_url = Some(url);
-        } else if let Ok(url) = env::var("REDIS_URL") {
-            // Also check standard REDIS_URL env var
-            config.redis_url = Some(url);
-        }
-
-        if let Ok(ttl) = env::var("LEGALIS_API_CACHE_TTL")
-            && let Ok(t) = ttl.parse::<u64>()
-        {
-            config.cache_default_ttl = t;
-        }
-
-        if let Ok(compression) = env::var("LEGALIS_API_CACHE_COMPRESSION") {
-            config.cache_compression = compression.to_lowercase() == "true" || compression == "1";
-        }
-
-        config
+        Self::from_lookup(|name| env::var(name).ok())
     }
 
     /// Returns the bind address.

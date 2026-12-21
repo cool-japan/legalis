@@ -17,6 +17,13 @@ static GLOBAL_ALLOC: &legalis::profiling::TrackingAllocator<std::alloc::System> 
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // The tracking allocator above is this process's global allocator, so
+    // its live-byte count measures the real heap: let the Rhai engine
+    // enforce `memory_limit` on total heap growth with it.
+    legalis::scripting::rhai_engine::register_heap_gauge(|| {
+        legalis::profiling::GLOBAL_TRACKING_ALLOCATOR.live()
+    });
+
     // Load configuration early to support alias expansion
     let config = legalis::config::Config::load();
 

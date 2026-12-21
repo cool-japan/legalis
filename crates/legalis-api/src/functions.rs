@@ -11,7 +11,7 @@ use axum::{
     },
     routing::{get, post},
 };
-use futures::stream::{self, Stream};
+use futures::stream::Stream;
 use legalis_core::Statute;
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -1320,72 +1320,7 @@ async fn verify_bulk_stream(
         ));
     }
     let statutes = state.statutes.read().await.clone();
-    let stream = stream::unfold(
-        (req.jobs, statutes, 0usize),
-        |(mut jobs, statutes, processed)| async move {
-            if processed == 0 {
-                let event = Event::default()
-                    .event("start")
-                    .json_data(serde_json::json!(
-                        { "total_jobs" : jobs.len(), "status" : "started" }
-                    ))
-                    .ok()?;
-                return Some((Ok::<_, Infallible>(event), (jobs, statutes, processed)));
-            }
-            if jobs.is_empty() {
-                let event = Event::default()
-                    .event("complete")
-                    .json_data(serde_json::json!(
-                        { "status" : "completed", "total_processed" : processed }
-                    ))
-                    .ok()?;
-                return Some((Ok::<_, Infallible>(event), (jobs, statutes, processed)));
-            }
-            let job = jobs.remove(0);
-            let verifier = legalis_verifier::StatuteVerifier::new();
-            let to_verify: Vec<&Statute> = if job.statute_ids.is_empty() {
-                statutes.iter().collect()
-            } else {
-                statutes
-                    .iter()
-                    .filter(|s| job.statute_ids.contains(&s.id))
-                    .collect()
-            };
-            let to_verify_owned: Vec<Statute> = to_verify.into_iter().cloned().collect();
-            let statute_count = to_verify_owned.len();
-            let result = if statute_count == 0 {
-                BatchVerifyResult {
-                    job_id: job.job_id.clone(),
-                    passed: false,
-                    errors: vec!["No statutes found for verification".to_string()],
-                    warnings: vec![],
-                    statute_count: 0,
-                }
-            } else {
-                let verify_result = verifier.verify(&to_verify_owned);
-                BatchVerifyResult {
-                    job_id: job.job_id,
-                    passed: verify_result.passed,
-                    errors: verify_result.errors.iter().map(|e| e.to_string()).collect(),
-                    warnings: verify_result.warnings.clone(),
-                    statute_count,
-                }
-            };
-            let processed_count = processed + 1;
-            let event = Event::default()
-                .event("result")
-                .json_data(serde_json::json!(
-                    { "job_index" : processed_count, "total_jobs" : processed_count +
-                    jobs.len(), "result" : result, "progress" : (processed_count as
-                    f64 / (processed_count + jobs.len()) as f64) * 100.0 }
-                ))
-                .ok()?;
-            Some((
-                Ok::<_, Infallible>(event),
-                (jobs, statutes, processed_count),
-            ))
-        },
-    );
+    let stream = super::bulk_stream::bulk_verify_events(req.jobs, statutes);
     Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
 }
 /// Batch verification of multiple statute groups.

@@ -1,7 +1,7 @@
 # Development Dockerfile for Legalis-RS
 # Optimized for fast iteration with cargo-watch
 
-FROM rust:1.83-bookworm
+FROM rust:1.95-bookworm
 
 # Install development dependencies
 RUN apt-get update && apt-get install -y \

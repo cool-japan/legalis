@@ -188,9 +188,6 @@ tokio-stream = { version = "0.1", features = ["sync"] }
 tokio-util = "0.7"
 bytes = "1.12"
 
-# URL parsing
-url = "2.5"
-
 # OpenTelemetry
 opentelemetry = "0.33"
 opentelemetry_sdk = { version = "0.33", features = ["rt-tokio"] }
@@ -297,6 +294,29 @@ oxicuda-launch = "0.5.5"
 oxiarc-archive = "0.4.2"
 oxiarc-png = "0.4.2"
 
+# --- Internal crates (workspace members that other members depend on) ---
+legalis-core = { version = "0.1.7", path = "crates/legalis-core" }
+legalis-dsl = { version = "0.1.7", path = "crates/legalis-dsl", default-features = false }
+legalis-llm = { version = "0.1.7", path = "crates/legalis-llm" }
+legalis-sim = { version = "0.1.7", path = "crates/legalis-sim" }
+legalis-verifier = { version = "0.1.7", path = "crates/legalis-verifier" }
+legalis-chain = { version = "0.1.7", path = "crates/legalis-chain" }
+legalis-viz = { version = "0.1.7", path = "crates/legalis-viz" }
+legalis-i18n = { version = "0.1.7", path = "crates/legalis-i18n" }
+legalis-porting = { version = "0.1.7", path = "crates/legalis-porting" }
+legalis-api = { version = "0.1.7", path = "crates/legalis-api" }
+legalis-audit = { version = "0.1.7", path = "crates/legalis-audit" }
+legalis-registry = { version = "0.1.7", path = "crates/legalis-registry" }
+legalis-diff = { version = "0.1.7", path = "crates/legalis-diff" }
+legalis-interop = { version = "0.1.7", path = "crates/legalis-interop" }
+legalis-lod = { version = "0.1.7", path = "crates/legalis-lod" }
+legalis-net = { version = "0.1.7", path = "crates/legalis-net" }
+legalis-jp = { version = "0.1.7", path = "jurisdictions/jp" }
+legalis-de = { version = "0.1.7", path = "jurisdictions/de" }
+legalis-fr = { version = "0.1.7", path = "jurisdictions/fr" }
+legalis-us = { version = "0.1.7", path = "jurisdictions/us" }
+legalis-eu = { version = "0.1.7", path = "jurisdictions/eu" }
+
 # --- Reserved for upcoming 0.1.7 work (not yet used by any member) ---
 
 # Lean kernel checking (OxiLean — COOLJAPAN, Pure Rust)
@@ -323,32 +343,14 @@ oxicrypto-pq = "0.3.1"
 # oxicrypto-mac (or anything else) pulls blake3.
 blake3 = { version = "1.8", features = ["pure"] }
 
-# Internal crates
-legalis-core = { version = "0.1.7", path = "crates/legalis-core" }
-legalis-dsl = { version = "0.1.7", path = "crates/legalis-dsl", default-features = false }
-legalis-llm = { version = "0.1.7", path = "crates/legalis-llm" }
-legalis-sim = { version = "0.1.7", path = "crates/legalis-sim" }
-legalis-verifier = { version = "0.1.7", path = "crates/legalis-verifier" }
-legalis-chain = { version = "0.1.7", path = "crates/legalis-chain" }
-legalis-viz = { version = "0.1.7", path = "crates/legalis-viz" }
-legalis-i18n = { version = "0.1.7", path = "crates/legalis-i18n" }
-legalis-porting = { version = "0.1.7", path = "crates/legalis-porting" }
-legalis-api = { version = "0.1.7", path = "crates/legalis-api" }
+# Internal crates no member depends on yet (legalis-crypto and legalis-formal
+# are the 0.1.7 stubs; the CLI binary crate `legalis` and these jurisdiction
+# crates are leaves). legalis-adapter-lua is the FFI quarantine crate:
+# nothing in the workspace may depend on it (see deny.toml).
 legalis = { version = "0.1.7", path = "crates/legalis-cli" }
-legalis-audit = { version = "0.1.7", path = "crates/legalis-audit" }
-legalis-registry = { version = "0.1.7", path = "crates/legalis-registry" }
-legalis-diff = { version = "0.1.7", path = "crates/legalis-diff" }
-legalis-interop = { version = "0.1.7", path = "crates/legalis-interop" }
-legalis-lod = { version = "0.1.7", path = "crates/legalis-lod" }
 legalis-crypto = { version = "0.1.7", path = "crates/legalis-crypto" }
-legalis-net = { version = "0.1.7", path = "crates/legalis-net" }
 legalis-formal = { version = "0.1.7", path = "crates/legalis-formal" }
 legalis-adapter-lua = { version = "0.1.7", path = "crates/legalis-adapter-lua" }
-legalis-jp = { version = "0.1.7", path = "jurisdictions/jp" }
-legalis-de = { version = "0.1.7", path = "jurisdictions/de" }
-legalis-fr = { version = "0.1.7", path = "jurisdictions/fr" }
-legalis-us = { version = "0.1.7", path = "jurisdictions/us" }
-legalis-eu = { version = "0.1.7", path = "jurisdictions/eu" }
 legalis-sg = { version = "0.1.7", path = "jurisdictions/sg" }
 legalis-uk = { version = "0.1.7", path = "jurisdictions/uk" }
 legalis-ca = { version = "0.1.7", path = "jurisdictions/ca" }

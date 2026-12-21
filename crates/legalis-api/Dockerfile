@@ -1,6 +1,6 @@
 # Multi-stage Docker build for Legalis API
 # Stage 1: Builder
-FROM rust:1.75-slim as builder
+FROM rust:1.95-slim as builder
 
 WORKDIR /build
 
@@ -37,6 +37,11 @@ USER legalis
 
 # Expose the API port
 EXPOSE 3000
+
+# Bind on all interfaces inside the container (Config::from_env reads these;
+# the server's own default host is 127.0.0.1, unreachable from outside).
+ENV LEGALIS_API_HOST=0.0.0.0
+ENV LEGALIS_API_PORT=3000
 
 # Health check
 HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \

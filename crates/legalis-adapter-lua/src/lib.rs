@@ -26,7 +26,10 @@ mod hostfs;
 mod limits;
 mod output;
 pub mod protocol;
+mod regular_file;
 mod sandbox;
+
+pub use regular_file::read_regular_file;
 
 pub use engine::{
     MAX_SOURCE_BYTES, MESSAGE_CAP_CEILING, check_request, load_source, message_cap, run,

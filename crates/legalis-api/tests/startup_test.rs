@@ -2,8 +2,10 @@
 //! rustls crypto provider process-wide, so that third-party libraries that
 //! build their own rustls/reqwest clients do not panic.
 //!
-//! nextest runs every test in its own process, so each test starts with no
-//! process-wide provider installed.
+//! The precondition below needs a process in which nothing has installed a
+//! provider yet, so this binary holds exactly one test: nextest and plain
+//! `cargo test` alike run it alone in its process. The `init_telemetry` test
+//! lives in its own binary (`startup_otel_test.rs`) for the same reason.
 
 use legalis_net::rustls::crypto::CryptoProvider;
 
@@ -25,18 +27,4 @@ fn init_process_installs_the_crypto_provider() {
     // Idempotent: later calls report the first outcome.
     let again = legalis_api::init_process();
     assert_eq!(again.ok(), outcome.ok());
-}
-
-#[cfg(feature = "otel-tracing")]
-#[tokio::test]
-async fn init_telemetry_installs_the_crypto_provider_first() {
-    let config = legalis_api::telemetry::OtelConfig {
-        otlp_endpoint: Some("http://127.0.0.1:4317".to_string()),
-        ..legalis_api::telemetry::OtelConfig::default()
-    };
-    // The global subscriber may only be set once per process; this test
-    // process sets it here for the first time.
-    let result = legalis_api::telemetry::init_telemetry(config);
-    assert!(result.is_ok(), "{result:?}");
-    assert!(CryptoProvider::get_default().is_some());
 }

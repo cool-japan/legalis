@@ -16,7 +16,7 @@ Yes! legalis-eu is production-ready with:
 
 ### What Rust version is required?
 
-Rust 1.70.0 or later. The crate follows stable Rust and doesn't require nightly features.
+Rust 1.95 or later (the workspace `rust-version`). The crate follows stable Rust and doesn't require nightly features.
 
 ### How do I install it?
 

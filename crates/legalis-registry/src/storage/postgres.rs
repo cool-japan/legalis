@@ -118,7 +118,7 @@ async fn store_in(tx: &mut (dyn Transaction + '_), enc: &EncodedEntry) -> Regist
         "INSERT INTO statutes (registry_id, statute_id, version, etag, status, \
          effective_date, expiry_date, amends, jurisdiction, created_at, modified_at, \
          statute_data, tags, statute_references, supersedes, metadata) \
-         VALUES ($1::text::uuid, $2::text, $3::int4, $4::text, $5::text, \
+         VALUES ($1::text::uuid, $2::text, $3::int8, $4::text, $5::text, \
          $6::text::timestamptz, $7::text::timestamptz, $8::text, $9::text, \
          $10::text::timestamptz, $11::text::timestamptz, $12::text::jsonb, \
          $13::text::jsonb, $14::text::jsonb, $15::text::jsonb, $16::text::jsonb) \
@@ -152,7 +152,7 @@ async fn store_in(tx: &mut (dyn Transaction + '_), enc: &EncodedEntry) -> Regist
     .await
     .map_err(|e| err("store: upserting version", e))?;
     tx.execute(
-        "DELETE FROM statute_tags WHERE statute_id = $1::text AND version = $2::int4",
+        "DELETE FROM statute_tags WHERE statute_id = $1::text AND version = $2::int8",
         &[&enc.statute_id, &enc.version],
     )
     .await
@@ -160,14 +160,14 @@ async fn store_in(tx: &mut (dyn Transaction + '_), enc: &EncodedEntry) -> Regist
     for tag in &enc.distinct_tags {
         tx.execute(
             "INSERT INTO statute_tags (statute_id, version, tag) \
-             VALUES ($1::text, $2::int4, $3::text) ON CONFLICT DO NOTHING",
+             VALUES ($1::text, $2::int8, $3::text) ON CONFLICT DO NOTHING",
             &[&enc.statute_id, &enc.version, tag],
         )
         .await
         .map_err(|e| err("store: inserting tag", e))?;
     }
     tx.execute(
-        "INSERT INTO statute_heads (statute_id, latest_version) VALUES ($1::text, $2::int4) \
+        "INSERT INTO statute_heads (statute_id, latest_version) VALUES ($1::text, $2::int8) \
          ON CONFLICT (statute_id) DO UPDATE SET \
          latest_version = GREATEST(statute_heads.latest_version, EXCLUDED.latest_version)",
         &[&enc.statute_id, &enc.version],

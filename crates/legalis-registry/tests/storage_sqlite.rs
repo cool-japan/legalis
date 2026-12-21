@@ -481,3 +481,80 @@ async fn abandoned_operations_leave_the_database_consistent() {
     assert!(must("get final", reopened.get("final")).await.is_some());
     assert_eq!(must("count", reopened.count()).await, count);
 }
+
+#[tokio::test]
+async fn versions_above_i32_max_round_trip() {
+    let dir = temp_dir();
+    let backend = open(&dir).await;
+    for v in [3_000_000_000_u32, u32::MAX, 1] {
+        let mut e = full_entry("big", "JP");
+        e.version = v;
+        e.etag = format!("etag-v{v}");
+        must("store", backend.store(&e)).await;
+    }
+    assert_eq!(
+        must("list_versions", backend.list_versions("big")).await,
+        vec![1, 3_000_000_000, u32::MAX]
+    );
+    let latest = must("get", backend.get("big")).await;
+    assert_eq!(latest.map(|e| e.version), Some(u32::MAX));
+    let mid = must("get_version", backend.get_version("big", 3_000_000_000)).await;
+    assert_eq!(mid.map(|e| e.etag), Some("etag-v3000000000".to_string()));
+    let tagged = must("tag", backend.find_by_tag("tax")).await;
+    assert_eq!(
+        tagged.iter().map(|e| e.version).collect::<Vec<_>>(),
+        vec![u32::MAX]
+    );
+}
+
+/// A database recorded at schema 1 is brought up to the current schema
+/// when it is opened, and its rows survive.
+#[tokio::test]
+async fn schema_1_database_is_upgraded_on_open() {
+    use oxisql_core::Connection;
+
+    let dir = temp_dir();
+    let path = dir.path().join("registry.db");
+    {
+        let backend = match SqliteBackend::open(&path).await {
+            Ok(b) => b,
+            Err(e) => panic!("open: {e}"),
+        };
+        let mut e = full_entry("old", "JP");
+        e.version = 7;
+        must("store", backend.store(&e)).await;
+    }
+    {
+        // SQLite's schema 1 tables are already what later schemas use
+        // (INTEGER is a 64-bit storage class); only the record differs.
+        // (An equality match: oxisql-sqlite-compat 0.4.1 deletes every row
+        // for `WHERE version > 1` on this INTEGER PRIMARY KEY column.)
+        let raw =
+            match oxisql_sqlite_compat::SqliteConnection::open(&path.display().to_string()).await {
+                Ok(c) => c,
+                Err(e) => panic!("raw open: {e}"),
+            };
+        if let Err(e) = raw
+            .execute("DELETE FROM registry_schema_version WHERE version = 2", &[])
+            .await
+        {
+            panic!("raw delete: {e}");
+        }
+    }
+    let backend = match SqliteBackend::open(&path).await {
+        Ok(b) => b,
+        Err(e) => panic!("reopen: {e}"),
+    };
+    const { assert!(legalis_registry::storage::CURRENT_SCHEMA_VERSION >= 2) };
+    assert_eq!(
+        must("schema_version", backend.schema_version()).await,
+        legalis_registry::storage::CURRENT_SCHEMA_VERSION
+    );
+    let mut e = full_entry("old", "JP");
+    e.version = u32::MAX;
+    must("store", backend.store(&e)).await;
+    assert_eq!(
+        must("list_versions", backend.list_versions("old")).await,
+        vec![7, u32::MAX]
+    );
+}

@@ -74,7 +74,7 @@ docker build \
 
 | Stage | Base image | Purpose |
 |---|---|---|
-| `builder` | `rust:1.75-slim` | Compile `legalis-api-server` in release mode |
+| `builder` | `rust:1.95-slim` | Compile `legalis-api-server` in release mode |
 | runtime | `debian:bookworm-slim` | Minimal runtime with `ca-certificates` and `libssl3` |
 
 The compiled binary is copied from `/build/target/release/legalis-api-server` into `/app/legalis-api-server` in the runtime stage. A non-root user `legalis` (UID 1000) is created and owns `/app`; the container runs as that user.
@@ -86,16 +86,16 @@ These are the variables recognised by the server. Values shown are the defaults 
 | Variable | Default (K8s) | Description |
 |---|---|---|
 | `RUST_LOG` | `info,legalis_api=debug` (ConfigMap) / `info` (Deployment) | Tracing/log filter |
-| `LEGALIS_HOST` | `0.0.0.0` | Address the HTTP server binds to |
-| `LEGALIS_PORT` | `3000` | TCP port the HTTP server listens on |
+| `LEGALIS_API_HOST` | `0.0.0.0` | Address the HTTP server binds to |
+| `LEGALIS_API_PORT` | `3000` | TCP port the HTTP server listens on |
 
 In Docker Compose (`docker-compose.yml`) the defaults are:
 
 | Variable | Value |
 |---|---|
 | `RUST_LOG` | `info` |
-| `LEGALIS_HOST` | `0.0.0.0` |
-| `LEGALIS_PORT` | `3000` |
+| `LEGALIS_API_HOST` | `0.0.0.0` |
+| `LEGALIS_API_PORT` | `3000` |
 
 ---
 
@@ -152,8 +152,8 @@ kubectl apply -f crates/legalis-api/k8s/servicemonitor.yaml
 | Key | Value |
 |---|---|
 | `RUST_LOG` | `info,legalis_api=debug` |
-| `LEGALIS_HOST` | `0.0.0.0` |
-| `LEGALIS_PORT` | `3000` |
+| `LEGALIS_API_HOST` | `0.0.0.0` |
+| `LEGALIS_API_PORT` | `3000` |
 
 ### Deployment
 
@@ -266,7 +266,7 @@ The primary binary. Starts the HTTP/gRPC server. Build and run locally:
 
 ```bash
 cargo build --release --bin legalis-api-server
-LEGALIS_HOST=127.0.0.1 LEGALIS_PORT=3000 ./target/release/legalis-api-server
+LEGALIS_API_HOST=127.0.0.1 LEGALIS_API_PORT=3000 ./target/release/legalis-api-server
 ```
 
 ### `export-openapi`

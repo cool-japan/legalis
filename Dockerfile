@@ -4,7 +4,7 @@
 # =============================================================================
 # Stage 1: Builder - Compile Rust binaries
 # =============================================================================
-FROM rust:1.83-slim-bookworm AS builder
+FROM rust:1.95-slim-bookworm AS builder
 
 # Install build dependencies
 RUN apt-get update && apt-get install -y \
@@ -71,8 +71,8 @@ EXPOSE 3000
 
 # Set environment variables
 ENV RUST_LOG=info
-ENV LEGALIS_HOST=0.0.0.0
-ENV LEGALIS_PORT=3000
+ENV LEGALIS_API_HOST=0.0.0.0
+ENV LEGALIS_API_PORT=3000
 
 # Health check
 HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \

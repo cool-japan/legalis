@@ -56,7 +56,7 @@ let processing = DataProcessing::new()
 \`\`\`
 
 ## Environment
-- Rust version: 1.75.0
+- Rust version: 1.95.0
 - legalis-eu version: 0.5.9
 ```
 
@@ -98,7 +98,7 @@ Areas where we especially welcome contributions:
 ### Prerequisites
 
 ```bash
-# Rust toolchain (1.70.0 or later)
+# Rust toolchain (1.95 or later)
 rustup update stable
 
 # Nextest (recommended for testing)

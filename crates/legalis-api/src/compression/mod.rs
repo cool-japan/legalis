@@ -43,9 +43,24 @@
 //!
 //! Every other response gets `Vary: Accept-Encoding` (appended, never
 //! duplicated), whether or not this particular one ends up compressed. It is
-//! then still sent uncompressed when it answers a `HEAD` request, is a
-//! `304 Not Modified`, or has a body whose exact size is known and smaller
-//! than [`CompressionConfig::min_size`] (or is empty).
+//! then still sent uncompressed when it has a body whose exact size is
+//! known and smaller than [`CompressionConfig::min_size`] (or is empty).
+//!
+//! # HEAD and 304
+//!
+//! A `HEAD` response and a `304 Not Modified` carry no body, but carry the
+//! headers of the `GET` / `200` they stand for (RFC 9110 §9.3.2, §8.6 and
+//! §15.4.5). The same decision is made for them as for the `GET` (a `HEAD`
+//! from the size of the handler's body or its `Content-Length`; a `304`
+//! from a `Content-Length` it announces, if any). When that `GET` would be
+//! compressed, a `HEAD` gets the same header changes as below, with an
+//! empty body and no `Content-Length`; a `304` only gets the weakened
+//! `ETag` (RFC 9110 §15.4.5 asks a 304 for the validator, not for other
+//! representation metadata such as `Content-Encoding`). A `304` that
+//! announces no size is treated as compressible, so for a resource whose
+//! `200` is below [`CompressionConfig::min_size`] its `ETag` is weak while
+//! the `200`'s is strong; weak comparison, which `If-None-Match` uses,
+//! still matches the two.
 //!
 //! # What changes on a compressed response
 //!

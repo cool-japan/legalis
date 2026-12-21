@@ -99,11 +99,16 @@ Permissions in `script.toml` are enforced, never silently ignored:
 | `env = true` | Exposes the environment variables as `env` |
 | `network = true`, `process = true` | Not implemented: the script is refused with an error |
 | `timeout` (seconds, default 30) | Wall-clock limit. Rhai also gets an operation budget, and call and expression depth limits of 64 |
-| `memory_limit` (MiB, default 100) | Lua: the memory limit of the Lua state. Rhai has no heap accounting, so the value caps the size of each single string (a quarter of the limit, at most 16 MiB), array and map |
+| `memory_limit` (MiB, default 100) | Lua: the memory limit of the Lua state. Rhai: in the `legalis` command, the growth of the process heap during the run (measured by its tracking allocator); in addition, and for library callers that register no heap gauge, each single string is capped at a quarter of the limit (at most 16 MiB), and each array and map at one element per 64 bytes |
 
 Captured output is capped at 1 MiB. A script that hits a limit exits with
 code 3; a script error (syntax, runtime, refused file access) exits with
 code 1.
+
+Any other key under `[permissions]` (for example a misspelled `timout`)
+makes the manifest fail to load with an error naming the key. An installed
+script's `main` must be a regular file inside its own directory: absolute
+paths, `..` and symbolic links leading out of the directory are refused.
 
 ### Installing the Lua adapter
 

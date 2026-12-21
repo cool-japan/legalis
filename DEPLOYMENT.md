@@ -139,8 +139,8 @@ Create a `.env` file:
 
 ```bash
 # API Configuration
-LEGALIS_HOST=0.0.0.0
-LEGALIS_PORT=3000
+LEGALIS_API_HOST=0.0.0.0
+LEGALIS_API_PORT=3000
 RUST_LOG=info
 
 # Database Configuration
@@ -221,8 +221,8 @@ docker-compose -f docker-compose.yml -f docker-compose.prod.yml up -d
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `RUST_LOG` | `info` | Log level (trace, debug, info, warn, error) |
-| `LEGALIS_HOST` | `0.0.0.0` | API server bind address |
-| `LEGALIS_PORT` | `3000` | API server port |
+| `LEGALIS_API_HOST` | `0.0.0.0` | API server bind address |
+| `LEGALIS_API_PORT` | `3000` | API server port |
 | `RUST_BACKTRACE` | `0` | Enable backtrace (1 for full, 0 for disabled) |
 | `POSTGRES_DB` | `legalis` | PostgreSQL database name |
 | `POSTGRES_USER` | `legalis` | PostgreSQL username |
@@ -610,7 +610,7 @@ Use the `Dockerfile` directly with App Platform's Docker deployment.
 Edit `Dockerfile`:
 
 ```dockerfile
-FROM rust:1.84-slim-bookworm AS builder
+FROM rust:1.95-slim-bookworm AS builder
 ```
 
 Rebuild:

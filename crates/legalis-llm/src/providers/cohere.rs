@@ -356,7 +356,20 @@ mod tests {
             };
             assert!(err.downcast_ref::<crate::HttpClientError>().is_some());
         }
-        assert!(client.generate_text_stream("hello").await.is_err());
+        for _ in 0..2 {
+            let err = match client.generate_text_stream("hello").await {
+                Ok(_) => panic!("expected the stored construction error"),
+                Err(err) => err,
+            };
+            let typed = match err.downcast_ref::<crate::HttpClientError>() {
+                Some(typed) => typed,
+                None => panic!("expected HttpClientError, got {err:#}"),
+            };
+            assert!(matches!(
+                typed.net_error(),
+                legalis_net::NetError::NoTrustAnchors
+            ));
+        }
     }
 
     #[test]

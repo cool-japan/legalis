@@ -4,12 +4,25 @@
 
 use legalis_api::config::{CompressionConfig, Config};
 use legalis_api::{AppState, create_router_with_compression, logging};
+use std::process::ExitCode;
 use std::sync::Arc;
 use tokio::signal;
 use tracing::info;
 
+/// Run the server; a start-up or serve error is printed in its readable
+/// (`Display`) form and the process exits with status 1.
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn main() -> ExitCode {
+    match run().await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("legalis-api-server: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // Process-wide TLS set-up before anything can build a client.
     legalis_api::init_process()?;
 

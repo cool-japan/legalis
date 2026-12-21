@@ -5,7 +5,7 @@ This document explains how to publish Legalis-RS crates to crates.io.
 ## Prerequisites
 
 1. **crates.io account** with publish permissions
-2. **Rust toolchain** (1.86+ recommended)
+2. **Rust toolchain** (1.95 or later; the workspace declares `rust-version = "1.95"`)
 3. **Logged in to crates.io**:
    ```bash
    cargo login <your-api-token>

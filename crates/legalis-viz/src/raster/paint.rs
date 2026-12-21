@@ -1,4 +1,14 @@
-//! Path filling and stroking (port of resvg 0.51 `path.rs`, Apache-2.0 OR MIT).
+//! Path filling and stroking.
+//!
+//! Derived from resvg 0.51.0 (<https://github.com/linebender/resvg>):
+//! `src/path.rs`, Copyright 2019 the Resvg Authors.
+//! resvg is offered under a choice of two licences; this file uses it under
+//! the Apache License, Version 2.0 (SPDX: Apache-2.0), whose text is in the
+//! LICENSE file at the root of the legalis repository.
+//!
+//! Modified for legalis-viz: `unwrap()` calls and silently skipped failures
+//! were replaced by typed `VizError` results, and pixmaps are allocated
+//! through the crate's checked helpers.
 
 use super::{Context, full_rect, new_pixmap, render_nodes};
 use crate::VizResult;

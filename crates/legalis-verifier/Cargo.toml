@@ -23,7 +23,7 @@ fop-render = { workspace = true, optional = true }
 notify = { workspace = true, optional = true }
 crossbeam-channel = { workspace = true, optional = true }
 rand.workspace = true
-md5.workspace = true
+sha2.workspace = true
 uuid.workspace = true
 
 # SMT Solver (OxiZ - Pure Rust Z3 alternative)

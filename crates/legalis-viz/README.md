@@ -36,6 +36,17 @@ fonts to shape it with, and `to_png()` currently provides none, so labels are
 not rasterised; when an exported SVG contains text, a `tracing` warning says
 so (it is not dropped silently).
 
+**Provenance of the rasteriser.** The files under `src/raster/` other than
+`encode.rs` and `text_probe.rs` are derived from the rendering half of
+[resvg](https://github.com/linebender/resvg) 0.51.0 (`src/lib.rs`,
+`src/render.rs`, `src/geom.rs`, `src/clip.rs`, `src/mask.rs`, `src/path.rs`
+and `src/image.rs`; Copyright 2017-2023 the Resvg Authors). resvg is offered
+under a choice of two licences; legalis-viz uses it under the Apache License,
+Version 2.0, the licence of this crate. The derived files were modified (no
+`png`-format feature of tiny-skia, PNG decoding through `oxiarc-png`, typed
+errors instead of panics and skipped content), and each one names its
+upstream source file and copyright line in its header.
+
 ## Usage
 
 ```rust

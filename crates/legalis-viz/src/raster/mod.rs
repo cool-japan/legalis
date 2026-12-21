@@ -1,8 +1,17 @@
 //! Built-in SVG rasteriser for the `png-export` feature.
 //!
-//! Draws a parsed [`usvg::Tree`] onto a [`tiny_skia`] pixmap. It is a port of
-//! the rendering half of resvg 0.51 (Copyright 2017-2023 the Resvg Authors,
-//! licensed Apache-2.0 OR MIT), adapted so that:
+//! Draws a parsed [`usvg::Tree`] onto a [`tiny_skia`] pixmap. This module and
+//! `clip.rs`, `image.rs`, `mask.rs` and `paint.rs` are derived from the
+//! rendering half of resvg 0.51.0 (<https://github.com/linebender/resvg>).
+//! This file is derived from resvg's `src/lib.rs` (Copyright 2017 the Resvg
+//! Authors), `src/render.rs` (Copyright 2018 the Resvg Authors) and
+//! `src/geom.rs` (Copyright 2023 the Resvg Authors). resvg is offered under a
+//! choice of two licences; it is used here under the Apache License,
+//! Version 2.0 (SPDX: Apache-2.0), whose text is in the LICENSE file at the
+//! root of the legalis repository. `encode.rs` and `text_probe.rs` are not
+//! derived from resvg.
+//!
+//! Modified for legalis-viz so that:
 //!
 //! * it depends on `tiny-skia` with its `png-format` feature off — resvg
 //!   enables that feature unconditionally, which compiled the `png` crate and
@@ -10,7 +19,8 @@
 //! * embedded PNG images are decoded with the Pure-Rust `oxiarc-png` codec;
 //! * content it cannot draw (SVG filter effects, embedded JPEG/GIF/WebP
 //!   images) is reported as a [`VizError::RenderError`] instead of being
-//!   silently left out of the image.
+//!   silently left out of the image;
+//! * `unwrap()` calls are replaced by typed `VizError` results.
 //!
 //! Supported: paths (fill and stroke with solid colours, linear and radial
 //! gradients and patterns), groups (transform, opacity, blend modes,

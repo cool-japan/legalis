@@ -9,7 +9,7 @@ services:
       context: .
       dockerfile: Dockerfile.dev
       args:
-        - RUST_VERSION=1.83
+        - RUST_VERSION=1.95
     image: legalis-rs:dev
     container_name: legalis-api-dev
     # Override command for development with auto-reload
@@ -17,8 +17,8 @@ services:
     environment:
       - RUST_LOG=debug
       - RUST_BACKTRACE=1
-      - LEGALIS_HOST=0.0.0.0
-      - LEGALIS_PORT=3000
+      - LEGALIS_API_HOST=0.0.0.0
+      - LEGALIS_API_PORT=3000
     volumes:
       # Mount source code for live reload
       - .:/app:cached

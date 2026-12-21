@@ -12,7 +12,11 @@
 //! * functions, coroutines and userdata are errors; so are cycles and nesting
 //!   deeper than [`MAX_DEPTH`]. Shared (non-cyclic) subtables are copied.
 //! * the encoded size is budgeted against the output cap while converting,
-//!   so shared subtables cannot blow up exponentially.
+//!   so shared subtables cannot blow up exponentially. Tables are walked
+//!   twice without collecting their pairs (a counting pass, then the
+//!   conversion), and the counting pass stops as soon as the number of
+//!   entries alone cannot fit in the remaining budget, so the adapter's own
+//!   memory stays proportional to the output cap, not to the table.
 
 use crate::protocol::ErrorKind;
 use mlua::{Table, Value};
@@ -21,6 +25,10 @@ use std::ffi::c_void;
 
 /// Maximum table nesting depth of a return value.
 pub(crate) const MAX_DEPTH: usize = 128;
+
+/// The least budget any table entry spends: one separator byte plus the
+/// shortest encoded value (`""` or `{}`, two bytes).
+const MIN_ENTRY_BYTES: u64 = 3;
 
 /// Conversion failure.
 #[derive(Debug, Clone)]
@@ -50,13 +58,7 @@ impl Converter {
             .used
             .saturating_add(u64::try_from(bytes).unwrap_or(u64::MAX));
         if self.used > self.budget {
-            return Err(ConvertError {
-                kind: ErrorKind::OutputLimit,
-                message: format!(
-                    "returned value exceeds the output cap of {} bytes",
-                    self.budget
-                ),
-            });
+            return Err(self.limit_error());
         }
         Ok(())
     }
@@ -115,19 +117,43 @@ impl Converter {
         result
     }
 
+    /// Count the entries of `table` without storing them, and tell whether
+    /// its keys are exactly `1..=raw_len`. Stops with an output-limit error
+    /// as soon as the count alone proves the encoded table cannot fit: every
+    /// entry costs at least [`MIN_ENTRY_BYTES`] (one separator plus the
+    /// shortest encoded value), so no value that fits is refused.
+    fn scan(&mut self, table: &Table) -> Result<bool, ConvertError> {
+        let len = table.raw_len();
+        let remaining = self.budget.saturating_sub(self.used);
+        let mut count: u64 = 0;
+        let mut keys_in_range = true;
+        for pair in table.pairs::<Value, Value>() {
+            let (key, _) = pair.map_err(|e| ConvertError::value(e.to_string()))?;
+            count += 1;
+            if count.saturating_mul(MIN_ENTRY_BYTES) > remaining {
+                return Err(self.limit_error());
+            }
+            if keys_in_range {
+                keys_in_range = matches!(key, Value::Integer(i) if i >= 1 && usize::try_from(i).is_ok_and(|i| i <= len));
+            }
+        }
+        Ok(len > 0 && keys_in_range && usize::try_from(count).is_ok_and(|count| count == len))
+    }
+
+    fn limit_error(&self) -> ConvertError {
+        ConvertError {
+            kind: ErrorKind::OutputLimit,
+            message: format!(
+                "returned value exceeds the output cap of {} bytes",
+                self.budget
+            ),
+        }
+    }
+
     fn table_body(&mut self, table: &Table) -> Result<Json, ConvertError> {
         self.spend(2)?;
-        let mut entries = Vec::new();
-        for pair in table.pairs::<Value, Value>() {
-            let pair = pair.map_err(|e| ConvertError::value(e.to_string()))?;
-            entries.push(pair);
-        }
         let len = table.raw_len();
-        let is_array = len > 0
-            && entries.len() == len
-            && entries.iter().all(|(k, _)| {
-                matches!(k, Value::Integer(i) if *i >= 1 && usize::try_from(*i).is_ok_and(|i| i <= len))
-            });
+        let is_array = self.scan(table)?;
         if is_array {
             let mut items = Vec::with_capacity(len);
             for index in 1..=len {
@@ -140,7 +166,8 @@ impl Converter {
             return Ok(Json::Array(items));
         }
         let mut map = Map::new();
-        for (key, item) in entries {
+        for pair in table.pairs::<Value, Value>() {
+            let (key, item) = pair.map_err(|e| ConvertError::value(e.to_string()))?;
             let key = match &key {
                 Value::String(s) => self.string(s)?,
                 Value::Integer(i) => {
@@ -184,3 +211,7 @@ pub(crate) fn returned_values(values: &[Value], budget: u64) -> Result<Json, Con
             .map(Json::Array),
     }
 }
+
+#[cfg(test)]
+#[path = "convert_tests.rs"]
+mod tests;

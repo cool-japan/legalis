@@ -233,6 +233,31 @@ async fn postgres_backend_round_trip() {
     );
     assert_eq!(must("count", backend.count()).await, 84);
 
+    // Versions above i32::MAX (anywhere in the u32 range) round-trip.
+    for v in [3_000_000_000_u32, u32::MAX] {
+        let mut e = full_entry("big", "JP");
+        e.version = v;
+        e.etag = format!("etag-v{v}");
+        must("store big version", backend.store(&e)).await;
+    }
+    assert_eq!(
+        must("big versions", backend.list_versions("big")).await,
+        vec![3_000_000_000, u32::MAX]
+    );
+    assert_eq!(
+        must("big latest", backend.get("big"))
+            .await
+            .map(|e| e.version),
+        Some(u32::MAX)
+    );
+    assert_eq!(
+        must("big v", backend.get_version("big", 3_000_000_000))
+            .await
+            .map(|e| e.etag),
+        Some("etag-v3000000000".to_string())
+    );
+    must("delete big", backend.delete("big")).await;
+
     // A database written by a newer release is refused.
     {
         let pool = match oxisql_pool::postgres::OxidbPgPool::try_from_url(&url) {
@@ -259,5 +284,107 @@ async fn postgres_backend_round_trip() {
         Err(e) => assert!(e.to_string().contains("schema version"), "{e}"),
     }
 
+    upgrade_from_schema_1(&url).await;
+
     reset_database(&url).await;
+}
+
+async fn raw_connection(url: &str) -> Box<dyn oxisql_core::Connection + Send> {
+    let pool = match oxisql_pool::postgres::OxidbPgPool::try_from_url(url) {
+        Ok(p) => p,
+        Err(e) => panic!("pool: {e}"),
+    };
+    match ConnectionPool::get(&pool).await {
+        Ok(c) => c,
+        Err(e) => panic!("connect: {e}"),
+    }
+}
+
+/// `data_type` of every version column, as PostgreSQL reports it.
+async fn version_column_types(url: &str) -> Vec<String> {
+    let conn = raw_connection(url).await;
+    let rows = match conn
+        .query(
+            "SELECT data_type FROM information_schema.columns \
+             WHERE table_schema = current_schema() AND \
+             ((table_name = 'statutes' AND column_name = 'version') OR \
+              (table_name = 'statute_heads' AND column_name = 'latest_version') OR \
+              (table_name = 'statute_tags' AND column_name = 'version')) \
+             ORDER BY table_name",
+            &[],
+        )
+        .await
+    {
+        Ok(rows) => rows,
+        Err(e) => panic!("information_schema: {e}"),
+    };
+    rows.iter()
+        .map(|r| match r.get_by_index(0) {
+            Some(oxisql_core::Value::Text(t)) => t.clone(),
+            other => panic!("unexpected data_type {other:?}"),
+        })
+        .collect()
+}
+
+/// A database left at schema 1 (version columns INTEGER) is upgraded in
+/// place when a newer release opens it; stored rows survive.
+async fn upgrade_from_schema_1(url: &str) {
+    reset_database(url).await;
+    {
+        let backend = must("create", PostgresBackend::new(url)).await;
+        let mut e = full_entry("old", "JP");
+        e.version = 7;
+        must("store old", backend.store(&e)).await;
+    }
+    {
+        // Put the database back into the exact state schema 1 created.
+        let conn = raw_connection(url).await;
+        if let Err(e) = conn
+            .execute_batch(
+                "ALTER TABLE statute_tags ALTER COLUMN version TYPE INTEGER; \
+                 ALTER TABLE statutes ALTER COLUMN version TYPE INTEGER; \
+                 ALTER TABLE statute_heads ALTER COLUMN latest_version TYPE INTEGER; \
+                 DELETE FROM registry_schema_version WHERE version > 1",
+            )
+            .await
+        {
+            panic!("downgrade to schema 1: {e}");
+        }
+    }
+    assert_eq!(
+        version_column_types(url).await,
+        vec!["integer", "integer", "integer"]
+    );
+
+    let backend = must("upgrade", PostgresBackend::new(url)).await;
+    assert_eq!(
+        must("schema_version", backend.schema_version()).await,
+        CURRENT_SCHEMA_VERSION
+    );
+    const { assert!(CURRENT_SCHEMA_VERSION >= 2) };
+    assert_eq!(
+        version_column_types(url).await,
+        vec!["bigint", "bigint", "bigint"]
+    );
+    assert_eq!(
+        must("old survives", backend.get("old"))
+            .await
+            .map(|e| e.version),
+        Some(7)
+    );
+    let mut e = full_entry("old", "JP");
+    e.version = u32::MAX;
+    must("store above i32::MAX", backend.store(&e)).await;
+    assert_eq!(
+        must("versions after upgrade", backend.list_versions("old")).await,
+        vec![7, u32::MAX]
+    );
+    assert_eq!(
+        must("tag after upgrade", backend.find_by_tag("tax"))
+            .await
+            .iter()
+            .map(|e| e.version)
+            .collect::<Vec<_>>(),
+        vec![u32::MAX]
+    );
 }

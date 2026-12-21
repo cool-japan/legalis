@@ -11,13 +11,20 @@
 //! and no database created by them can exist. Version 1 is therefore the
 //! first schema that was ever written; it names the column
 //! `statute_references`.
+//!
+//! Version 2 widens the statute version columns (`statutes.version`,
+//! `statute_heads.latest_version`, `statute_tags.version`) to PostgreSQL
+//! `BIGINT`: version 1 declared them `INTEGER` (int4), which cannot hold
+//! `u32` versions above 2^31 - 1. SQLite's `INTEGER` storage class is
+//! already 64-bit, so version 2 has no SQLite statements; it is still
+//! recorded so both backends report the same schema version.
 
 use super::codec::{db_error, format_timestamp};
 use super::*;
 use oxisql_core::{Connection, Transaction, Value};
 
 /// The schema version written by this release.
-pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+pub const CURRENT_SCHEMA_VERSION: u32 = 2;
 
 /// SQL dialect of a backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,10 +75,11 @@ const VERSION_TABLE: &str = "CREATE TABLE IF NOT EXISTS registry_schema_version 
 const PG_MIGRATION_LOCK: &str = "SELECT pg_advisory_xact_lock(7305863541906042881)";
 
 /// All migrations in ascending version order.
-const MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    sqlite: &[
-        "CREATE TABLE statutes (\
+const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        sqlite: &[
+            "CREATE TABLE statutes (\
             statute_id TEXT NOT NULL, \
             version INTEGER NOT NULL, \
             registry_id TEXT NOT NULL, \
@@ -89,19 +97,19 @@ const MIGRATIONS: &[Migration] = &[Migration {
             supersedes TEXT NOT NULL, \
             metadata TEXT NOT NULL, \
             PRIMARY KEY (statute_id, version))",
-        "CREATE TABLE statute_heads (\
+            "CREATE TABLE statute_heads (\
             statute_id TEXT NOT NULL PRIMARY KEY, \
             latest_version INTEGER NOT NULL)",
-        "CREATE TABLE statute_tags (\
+            "CREATE TABLE statute_tags (\
             statute_id TEXT NOT NULL, \
             version INTEGER NOT NULL, \
             tag TEXT NOT NULL, \
             PRIMARY KEY (statute_id, version, tag))",
-        "CREATE INDEX legalis_registry_statutes_jurisdiction ON statutes (jurisdiction)",
-        "CREATE INDEX legalis_registry_statute_tags_tag ON statute_tags (tag)",
-    ],
-    postgres: &[
-        "CREATE TABLE statutes (\
+            "CREATE INDEX legalis_registry_statutes_jurisdiction ON statutes (jurisdiction)",
+            "CREATE INDEX legalis_registry_statute_tags_tag ON statute_tags (tag)",
+        ],
+        postgres: &[
+            "CREATE TABLE statutes (\
             statute_id TEXT NOT NULL, \
             version INTEGER NOT NULL, \
             registry_id UUID NOT NULL, \
@@ -119,21 +127,32 @@ const MIGRATIONS: &[Migration] = &[Migration {
             supersedes JSONB NOT NULL, \
             metadata JSONB NOT NULL, \
             PRIMARY KEY (statute_id, version))",
-        "CREATE TABLE statute_heads (\
+            "CREATE TABLE statute_heads (\
             statute_id TEXT NOT NULL PRIMARY KEY, \
             latest_version INTEGER NOT NULL)",
-        "CREATE TABLE statute_tags (\
+            "CREATE TABLE statute_tags (\
             statute_id TEXT NOT NULL, \
             version INTEGER NOT NULL, \
             tag TEXT NOT NULL, \
             PRIMARY KEY (statute_id, version, tag), \
             FOREIGN KEY (statute_id, version) \
                 REFERENCES statutes (statute_id, version) ON DELETE CASCADE)",
-        "CREATE INDEX legalis_registry_statutes_jurisdiction ON statutes (jurisdiction)",
-        "CREATE INDEX legalis_registry_statutes_status ON statutes (status)",
-        "CREATE INDEX legalis_registry_statute_tags_tag ON statute_tags (tag)",
-    ],
-}];
+            "CREATE INDEX legalis_registry_statutes_jurisdiction ON statutes (jurisdiction)",
+            "CREATE INDEX legalis_registry_statutes_status ON statutes (status)",
+            "CREATE INDEX legalis_registry_statute_tags_tag ON statute_tags (tag)",
+        ],
+    },
+    Migration {
+        version: 2,
+        // SQLite INTEGER columns already store 64-bit values.
+        sqlite: &[],
+        postgres: &[
+            "ALTER TABLE statute_tags ALTER COLUMN version TYPE BIGINT",
+            "ALTER TABLE statutes ALTER COLUMN version TYPE BIGINT",
+            "ALTER TABLE statute_heads ALTER COLUMN latest_version TYPE BIGINT",
+        ],
+    },
+];
 
 fn max_version(dialect: Dialect, rows: &[oxisql_core::Row]) -> RegistryResult<u32> {
     let backend = dialect.backend_name();

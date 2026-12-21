@@ -11,7 +11,6 @@ use crate::protocol::{
 use crate::sandbox;
 use mlua::chunk::ChunkMode;
 use mlua::{Lua, MultiValue, Table, Value};
-use std::io::Read;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -138,21 +137,11 @@ pub fn load_source(script: &ScriptSource) -> Result<String, ErrorInfo> {
     match script {
         ScriptSource::Source(text) => Ok(text.clone()),
         ScriptSource::Path(path) => {
-            let file = std::fs::File::open(path).map_err(|e| {
-                ErrorInfo::new(ErrorKind::Io, format!("cannot open script {path}: {e}"))
-            })?;
-            let mut bytes = Vec::new();
-            file.take(MAX_SOURCE_BYTES + 1)
-                .read_to_end(&mut bytes)
-                .map_err(|e| {
-                    ErrorInfo::new(ErrorKind::Io, format!("cannot read script {path}: {e}"))
-                })?;
-            if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_SOURCE_BYTES {
-                return Err(ErrorInfo::new(
-                    ErrorKind::InvalidRequest,
-                    format!("script {path} is larger than {MAX_SOURCE_BYTES} bytes"),
-                ));
-            }
+            let bytes = crate::regular_file::read_regular_file(
+                std::path::Path::new(path),
+                MAX_SOURCE_BYTES,
+                "script",
+            )?;
             String::from_utf8(bytes).map_err(|_| {
                 ErrorInfo::new(
                     ErrorKind::InvalidRequest,

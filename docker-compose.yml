@@ -12,7 +12,7 @@ services:
       context: .
       dockerfile: Dockerfile
       args:
-        - RUST_VERSION=1.83
+        - RUST_VERSION=1.95
     image: legalis-rs:latest
     container_name: legalis-api
     restart: unless-stopped
@@ -20,8 +20,8 @@ services:
       - "3000:3000"
     environment:
       - RUST_LOG=info
-      - LEGALIS_HOST=0.0.0.0
-      - LEGALIS_PORT=3000
+      - LEGALIS_API_HOST=0.0.0.0
+      - LEGALIS_API_PORT=3000
     volumes:
       # Mount examples directory for easy access
       - ./examples:/app/examples:ro

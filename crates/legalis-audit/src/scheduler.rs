@@ -91,7 +91,9 @@ pub enum ReportFormat {
     JsonLd,
     /// Excel format
     Excel,
-    /// PDF format
+    /// PDF format (requires the `pdf` cargo feature; without it
+    /// [`ReportScheduler::generate_report`] returns
+    /// [`AuditError::ExportError`])
     Pdf,
     /// HTML format
     Html,
