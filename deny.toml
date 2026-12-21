@@ -197,9 +197,14 @@ deny = [
 #   banning these crates needs a reqwest build without rustls-platform-verifier
 #   (upstream change) or a different, Pure Rust HTTP client.
 #
-# Non-quarantine `cc` users. The DEFAULT graph has none on the host targets
-# (`cargo tree --workspace --exclude legalis-adapter-lua -e normal,build -i cc`
-# prints nothing). Under non-default features:
+# Non-quarantine `cc` users. In the DEFAULT graph the only parent of `cc` is
+# blake3 (`cargo tree --workspace --exclude legalis-adapter-lua -e normal,build
+# -i cc`): blake3 lists `cc` as a build-dependency unconditionally, and the
+# workspace builds it with its `pure` feature (set on the root Cargo.toml
+# entry that both crates inherit, and repeated in legalis-crypto's manifest),
+# in which its build script compiles no C or assembly. It arrives through legalis-crypto /
+# legalis-net directly and through oxicrypto-hash / oxicrypto-mac.
+# Under non-default features:
 # - psm and stacker (C/asm), via async-graphql -> async-graphql-parser ->
 #   pest 2.9 -> pest_stack_guard, only with the opt-in `graphql` features of
 #   legalis-api, legalis-registry and legalis (CLI).

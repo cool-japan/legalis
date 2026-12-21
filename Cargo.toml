@@ -279,6 +279,31 @@ walkdir = "3.1"
 oxitls-rustcrypto-provider = "0.3.0"
 webpki-roots = "1.0"
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
+# legalis-net: HTTP-date parsing for Retry-After; its `test-util` feature uses
+# a run-time test PKI (OxiTLS, Pure Rust) and zero-linger connection resets.
+httpdate = "1.0.4"
+# The `Mac` / `Hash` traits implemented by oxicrypto-mac / oxicrypto-hash.
+oxicrypto-core = "0.3.1"
+oxitls-rcgen = "0.3.0"
+# socket2 is also a normal dependency of legalis-net: the non-blocking
+# liveness probe of syslog connections (not only the test-util resets).
+socket2 = "0.6.7"
+# legalis-net SMTP / syslog / memcached clients: async TLS over the rustls
+# configuration above. Default features are off because they enable rustls'
+# aws-lc-rs provider.
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["logging", "tls12"] }
+# legalis-net RFC 3161 time-stamp verification: X.509 path validation of the
+# TSA certificate (no ring / aws-lc: signature algorithms come from the Pure
+# Rust provider), SHA-1 for ESS signing-certificate v1 hashes, and rcgen for
+# the mock TSA's purpose-built certificates (test-util only, no crypto
+# backend features).
+rustls-webpki = { version = "0.103.17", default-features = false, features = ["std"] }
+sha1 = { version = "0.11.0", default-features = false }
+rcgen = { version = "0.14.12", default-features = false, features = ["pem"] }
+# legalis-net object storage (features blob-s3 / blob-azure / blob-gcs) is
+# implemented on the crate's own HTTP client. oxistore-blob-azure is a
+# dev-dependency only: a test cross-checks the Shared Key signature against it.
+oxistore-blob-azure = "0.3.0"
 
 # Pure-Rust PostgreSQL pooling (OxiSQL), used by legalis-registry
 oxisql-pool = { version = "0.4.1", features = ["postgres"] }
@@ -311,11 +336,48 @@ legalis-diff = { version = "0.1.7", path = "crates/legalis-diff" }
 legalis-interop = { version = "0.1.7", path = "crates/legalis-interop" }
 legalis-lod = { version = "0.1.7", path = "crates/legalis-lod" }
 legalis-net = { version = "0.1.7", path = "crates/legalis-net" }
+legalis-crypto = { version = "0.1.7", path = "crates/legalis-crypto" }
 legalis-jp = { version = "0.1.7", path = "jurisdictions/jp" }
 legalis-de = { version = "0.1.7", path = "jurisdictions/de" }
 legalis-fr = { version = "0.1.7", path = "jurisdictions/fr" }
 legalis-us = { version = "0.1.7", path = "jurisdictions/us" }
 legalis-eu = { version = "0.1.7", path = "jurisdictions/eu" }
+
+# Cryptography used by legalis-crypto (Pure Rust). oxicrypto-hash / -mac /
+# -rand and blake3 are shared with legalis-net; oxicrypto-core is listed with
+# the legalis-net entries above.
+oxicrypto-hash = "0.3.1"
+oxicrypto-mac = "0.3.1"
+oxicrypto-rand = "0.3.1"
+# `pure` forces the portable implementation: no C / assembly is built when
+# oxicrypto-mac (or anything else) pulls blake3.
+blake3 = { version = "1.8", features = ["pure"] }
+subtle = "2.6"
+oxicrypto-aead = "0.3.1"
+oxicrypto-kdf = "0.3.1"
+# Keccak-256 (Ethereum variant; oxicrypto-hash has none).
+sha3 = { version = "0.12", default-features = false }
+# Argon2id with secret / associated data (RFC 9106 inputs); oxicrypto-kdf's
+# wrapper exposes neither.
+argon2 = { version = "0.6", default-features = false, features = ["alloc", "zeroize"] }
+zeroize = { version = "1.9", features = ["derive"] }
+# ECMAScript number serialisation for RFC 8785 (JCS).
+ryu-js = "1.0.4"
+# Asymmetric layer of legalis-crypto: Ed25519 / RSA / ECDSA P-256 (sig),
+# ML-DSA / ML-KEM (pq), X25519 (kex); curve25519-dalek derives Ed25519 and
+# X25519 public keys from stored seeds; k256 is secp256k1 ECDSA with public
+# key recovery (oxicrypto-sig only offers BIP-340 Schnorr on secp256k1);
+# rand_chacha feeds the infallible RNG the ML-DSA / ML-KEM APIs require,
+# seeded per operation from legalis-crypto's CSPRNG.
+oxicrypto-sig = "0.3.1"
+oxicrypto-pq = "0.3.1"
+oxicrypto-kex = "0.3.1"
+curve25519-dalek = { version = "5.1", default-features = false, features = ["alloc", "zeroize", "precomputed-tables"] }
+k256 = { version = "0.14", default-features = false, features = ["ecdsa", "alloc"] }
+rand_chacha = { version = "0.10.1", default-features = false }
+# ML-KEM-768 encapsulation key from a stored 64-byte seed (oxicrypto-pq only
+# exposes that derivation behind its hazmat-test-vectors feature).
+ml-kem = { version = "0.3.8", default-features = false, features = ["alloc", "zeroize"] }
 
 # --- Reserved for upcoming 0.1.7 work (not yet used by any member) ---
 
@@ -328,27 +390,11 @@ oxilean-verify = "0.1.7"
 # Pure-Rust PostgreSQL client (OxiSQL)
 oxisql-postgres = "0.4.1"
 
-# Cryptography (OxiCrypto — COOLJAPAN) and low-level primitives
-subtle = "2.6"
-curve25519-dalek = "5.1"
-oxicrypto-hash = "0.3.1"
-oxicrypto-mac = "0.3.1"
-oxicrypto-aead = "0.3.1"
-oxicrypto-kdf = "0.3.1"
-oxicrypto-kex = "0.3.1"
-oxicrypto-rand = "0.3.1"
-oxicrypto-sig = "0.3.1"
-oxicrypto-pq = "0.3.1"
-# `pure` forces the portable implementation: no C / assembly is built when
-# oxicrypto-mac (or anything else) pulls blake3.
-blake3 = { version = "1.8", features = ["pure"] }
-
-# Internal crates no member depends on yet (legalis-crypto and legalis-formal
-# are the 0.1.7 stubs; the CLI binary crate `legalis` and these jurisdiction
+# Internal crates no member depends on yet (legalis-formal is the 0.1.7 stub
+# for the formal track; the CLI binary crate `legalis` and these jurisdiction
 # crates are leaves). legalis-adapter-lua is the FFI quarantine crate:
 # nothing in the workspace may depend on it (see deny.toml).
 legalis = { version = "0.1.7", path = "crates/legalis-cli" }
-legalis-crypto = { version = "0.1.7", path = "crates/legalis-crypto" }
 legalis-formal = { version = "0.1.7", path = "crates/legalis-formal" }
 legalis-adapter-lua = { version = "0.1.7", path = "crates/legalis-adapter-lua" }
 legalis-sg = { version = "0.1.7", path = "jurisdictions/sg" }

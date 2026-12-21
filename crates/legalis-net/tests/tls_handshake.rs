@@ -1,6 +1,7 @@
-//! Real in-process TLS handshakes against a rustls server presenting a
-//! certificate issued by the private test CA in `tests/data/`. The leaf
-//! certificate is valid for `127.0.0.1` and `localhost` only.
+//! Real in-process TLS handshakes against the `test_util` HTTPS mock
+//! server, which presents a certificate issued by a CA generated at run
+//! time (`TestPki`). The server certificate is valid for `127.0.0.1` and
+//! `localhost` only.
 
 mod common;
 
@@ -9,14 +10,36 @@ use std::net::TcpStream;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use legalis_net::test_util::{MockHttpServer, MockResponse, TestPki};
 use legalis_net::{HttpClientOptions, NetError, TlsOptions, is_certificate_error};
 
-/// Options trusting the private test CA, proxies off.
-fn ca_trusting_options() -> HttpClientOptions {
+const WAIT: Duration = Duration::from_secs(5);
+
+fn tls_server(body: &str) -> MockHttpServer {
+    let server = MockHttpServer::start_tls().expect("TLS mock server must start");
+    server.on("*", "/").respond(MockResponse::text(200, body));
+    server
+        .on("GET", "/greeting")
+        .respond(MockResponse::text(200, body));
+    server
+}
+
+/// Options trusting the server's CA (and the public roots), proxies off.
+fn ca_trusting_options(server: &MockHttpServer) -> HttpClientOptions {
+    let pki = server.pki().expect("TLS server has a PKI");
     HttpClientOptions::new()
-        .add_root_certificates_pem(&common::ca_pem())
+        .add_root_certificates_pem(pki.ca_pem().as_bytes())
         .expect("CA PEM must parse")
         .no_proxy()
+}
+
+/// The server saw a failed handshake and no request.
+fn assert_handshake_refused(server: &MockHttpServer) {
+    let failures = server
+        .wait_for_failures(1, WAIT)
+        .expect("a failed handshake");
+    assert!(failures[0].contains("TLS handshake"), "{failures:?}");
+    assert_eq!(server.request_count(), 0, "no request may be served");
 }
 
 fn expect_certificate_error(result: Result<reqwest::Response, reqwest::Error>, what: &str) {
@@ -31,36 +54,33 @@ fn expect_certificate_error(result: Result<reqwest::Response, reqwest::Error>, w
 
 #[tokio::test]
 async fn client_trusting_private_ca_completes_handshake_and_reads_body() {
-    let server = common::spawn_tls_server("hello over tls");
-    let client = common::client(ca_trusting_options());
+    let server = tls_server("hello over tls");
+    let client = common::client(ca_trusting_options(&server));
 
-    let url = format!("https://127.0.0.1:{}/greeting", server.addr.port());
+    let url = server.url("/greeting");
     let response = client.get(&url).send().await.expect("GET must succeed");
     assert_eq!(response.status(), reqwest::StatusCode::OK);
     assert_eq!(response.version(), reqwest::Version::HTTP_11);
     let body = response.text().await.expect("body must be readable");
     assert_eq!(body, "hello over tls");
 
-    let head = server.join().expect("server must see a request");
-    assert!(head.starts_with("GET /greeting HTTP/1.1\r\n"), "{head}");
+    let requests = server.requests();
+    assert_eq!(requests[0].method(), "GET");
+    assert_eq!(requests[0].path(), "/greeting");
+    assert!(requests[0].is_tls());
 }
 
 #[tokio::test]
 async fn client_trusting_private_ca_via_der_completes_handshake() {
-    use rustls::pki_types::CertificateDer;
-    use rustls::pki_types::pem::PemObject;
-
-    let server = common::spawn_tls_server("der ok");
-    let der = CertificateDer::from_pem_slice(&common::ca_pem()).expect("CA PEM must parse");
+    let server = tls_server("der ok");
+    let der = server.pki().expect("pki").ca_der().to_vec();
     let client = common::client(
         HttpClientOptions::new()
             .without_public_roots()
-            .add_root_certificate_der(der.as_ref().to_vec()),
+            .add_root_certificate_der(der),
     );
-
-    let url = format!("https://127.0.0.1:{}/", server.addr.port());
     let body = client
-        .get(&url)
+        .get(server.url("/"))
         .send()
         .await
         .expect("GET must succeed")
@@ -68,37 +88,40 @@ async fn client_trusting_private_ca_via_der_completes_handshake() {
         .await
         .expect("body must be readable");
     assert_eq!(body, "der ok");
-    assert!(server.join().is_ok());
 }
 
 #[tokio::test]
 async fn default_client_rejects_certificate_from_unknown_ca() {
-    let server = common::spawn_tls_server("must not be served");
+    let server = tls_server("must not be served");
     let client = common::client(HttpClientOptions::new());
+    expect_certificate_error(client.get(server.url("/")).send().await, "unknown CA");
+    assert_handshake_refused(&server);
+}
 
-    let url = format!("https://127.0.0.1:{}/", server.addr.port());
-    expect_certificate_error(client.get(&url).send().await, "unknown CA");
-    assert!(
-        server.join().is_err(),
-        "server must not complete the exchange"
-    );
+#[tokio::test]
+async fn certificate_from_another_test_ca_is_rejected() {
+    let server = tls_server("must not be served");
+    let other = TestPki::generate().expect("pki");
+    let client = common::client(other.http_client_options());
+    expect_certificate_error(client.get(server.url("/")).send().await, "other CA");
+    assert_handshake_refused(&server);
 }
 
 /// The CA is trusted but the certificate does not name the host: hostname
 /// verification must reject it.
 #[tokio::test]
 async fn certificate_for_another_name_is_rejected() {
-    let server = common::spawn_tls_server("must not be served");
-    let client = ca_trusting_options()
+    let server = tls_server("must not be served");
+    let client = ca_trusting_options(&server)
         .client_builder()
         .expect("builder must build")
-        .resolve("wrong.test", server.addr)
+        .resolve("wrong.test", server.addr())
         .build()
         .expect("client must build");
 
-    let url = format!("https://wrong.test:{}/", server.addr.port());
+    let url = format!("https://wrong.test:{}/", server.addr().port());
     expect_certificate_error(client.get(&url).send().await, "wrong host name");
-    assert!(server.join().is_err());
+    assert_handshake_refused(&server);
 }
 
 /// reqwest's `danger_accept_invalid_certs` does not apply to the
@@ -106,7 +129,7 @@ async fn certificate_for_another_name_is_rejected() {
 /// rejected.
 #[tokio::test]
 async fn danger_accept_invalid_certs_on_the_builder_is_ignored() {
-    let server = common::spawn_tls_server("must not be served");
+    let server = tls_server("must not be served");
     let client = HttpClientOptions::new()
         .no_proxy()
         .client_builder()
@@ -114,31 +137,32 @@ async fn danger_accept_invalid_certs_on_the_builder_is_ignored() {
         .danger_accept_invalid_certs(true)
         .build()
         .expect("client must build");
-
-    let url = format!("https://127.0.0.1:{}/", server.addr.port());
-    expect_certificate_error(client.get(&url).send().await, "danger_accept_invalid_certs");
-    assert!(server.join().is_err());
+    expect_certificate_error(
+        client.get(server.url("/")).send().await,
+        "danger_accept_invalid_certs",
+    );
+    assert_handshake_refused(&server);
 }
 
 /// reqwest's `danger_accept_invalid_hostnames` does not apply to the
 /// preconfigured rustls configuration: a wrong name is still rejected.
 #[tokio::test]
 async fn danger_accept_invalid_hostnames_on_the_builder_is_ignored() {
-    let server = common::spawn_tls_server("must not be served");
-    let client = ca_trusting_options()
+    let server = tls_server("must not be served");
+    let client = ca_trusting_options(&server)
         .client_builder()
         .expect("builder must build")
         .danger_accept_invalid_hostnames(true)
-        .resolve("wrong.test", server.addr)
+        .resolve("wrong.test", server.addr())
         .build()
         .expect("client must build");
 
-    let url = format!("https://wrong.test:{}/", server.addr.port());
+    let url = format!("https://wrong.test:{}/", server.addr().port());
     expect_certificate_error(
         client.get(&url).send().await,
         "danger_accept_invalid_hostnames",
     );
-    assert!(server.join().is_err());
+    assert_handshake_refused(&server);
 }
 
 /// The connect timeout covers the TLS handshake: a server that accepts the
@@ -148,7 +172,7 @@ async fn danger_accept_invalid_hostnames_on_the_builder_is_ignored() {
 async fn connect_timeout_covers_a_stalled_tls_handshake() {
     let server = common::spawn_silent_server();
     let client = common::client(
-        ca_trusting_options()
+        HttpClientOptions::new()
             .no_timeout()
             .connect_timeout(Duration::from_millis(300)),
     );
@@ -174,11 +198,13 @@ async fn connect_timeout_covers_a_stalled_tls_handshake() {
 /// `TlsOptions` with no ALPN completes a handshake and exchanges data.
 #[test]
 fn tls_options_without_alpn_drive_a_non_http_handshake() {
-    let server = common::spawn_tls_server("raw tls ok");
-    let config = TlsOptions::new()
-        .without_public_roots()
-        .add_root_certificates_pem(&common::ca_pem())
-        .expect("CA PEM must parse")
+    let server = MockHttpServer::start_tls().expect("server");
+    server
+        .on("PING", "/")
+        .respond(MockResponse::text(200, "raw tls ok"));
+    let config = server
+        .tls_options()
+        .expect("TLS server")
         .client_config(&[])
         .expect("config must build");
     assert!(config.alpn_protocols.is_empty());
@@ -186,7 +212,7 @@ fn tls_options_without_alpn_drive_a_non_http_handshake() {
     let name = rustls::pki_types::ServerName::try_from("localhost").expect("valid name");
     let conn = rustls::ClientConnection::new(Arc::new(config), name).expect("client connection");
     assert_eq!(conn.alpn_protocol(), None);
-    let tcp = TcpStream::connect(server.addr).expect("connect");
+    let tcp = TcpStream::connect(server.addr()).expect("connect");
     tcp.set_read_timeout(Some(Duration::from_secs(10)))
         .expect("read timeout");
     let mut tls = rustls::StreamOwned::new(conn, tcp);
@@ -197,15 +223,18 @@ fn tls_options_without_alpn_drive_a_non_http_handshake() {
     std::io::Read::read_to_string(&mut tls, &mut reply).expect("read reply");
     assert!(reply.ends_with("raw tls ok"), "{reply}");
     assert_eq!(tls.conn.alpn_protocol(), None);
-    assert!(server.join().is_ok());
 }
 
 /// ALPN passed to `TlsOptions::client_config` is offered and negotiated.
 #[test]
 fn tls_options_offer_the_given_alpn() {
-    let server = common::spawn_tls_server_with_alpn("alpn ok", vec![b"legalis-test/1".to_vec()]);
+    let pki = TestPki::generate().expect("pki");
+    let server = MockHttpServer::start_tls_with(pki.clone(), &[b"legalis-test/1"]).expect("server");
+    server
+        .on("GET", "/")
+        .respond(MockResponse::text(200, "alpn ok"));
     let config = TlsOptions::new()
-        .add_root_certificates_pem(&common::ca_pem())
+        .add_root_certificates_pem(pki.ca_pem().as_bytes())
         .expect("CA PEM must parse")
         .client_config(&[b"legalis-test/1"])
         .expect("config must build");
@@ -213,7 +242,7 @@ fn tls_options_offer_the_given_alpn() {
 
     let name = rustls::pki_types::ServerName::try_from("127.0.0.1").expect("valid name");
     let conn = rustls::ClientConnection::new(Arc::new(config), name).expect("client connection");
-    let tcp = TcpStream::connect(server.addr).expect("connect");
+    let tcp = TcpStream::connect(server.addr()).expect("connect");
     tcp.set_read_timeout(Some(Duration::from_secs(10)))
         .expect("read timeout");
     let mut tls = rustls::StreamOwned::new(conn, tcp);
@@ -223,7 +252,6 @@ fn tls_options_offer_the_given_alpn() {
     let mut reply = String::new();
     std::io::Read::read_to_string(&mut tls, &mut reply).expect("read reply");
     assert!(reply.ends_with("alpn ok"), "{reply}");
-    assert!(server.join().is_ok());
 }
 
 #[test]

@@ -3,9 +3,20 @@
 
 mod common;
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use legalis_net::test_util::{MockHttpServer, MockResponse};
 use legalis_net::{HttpClientOptions, USER_AGENT};
+
+fn http_server(body: &str) -> MockHttpServer {
+    let server = MockHttpServer::start().expect("mock server must start");
+    server
+        .on_prefix("GET", "/")
+        .respond(MockResponse::text(200, body));
+    server
+}
 
 #[test]
 fn user_agent_constant_names_crate_and_version() {
@@ -17,9 +28,9 @@ fn user_agent_constant_names_crate_and_version() {
 
 #[tokio::test]
 async fn default_client_sends_crate_user_agent() {
-    let server = common::spawn_http_server("plain ok");
+    let server = http_server("plain ok");
     let client = common::client(HttpClientOptions::new());
-    let url = format!("http://127.0.0.1:{}/ua", server.addr.port());
+    let url = server.url("/ua");
     let body = client
         .get(&url)
         .send()
@@ -30,33 +41,34 @@ async fn default_client_sends_crate_user_agent() {
         .expect("body must be readable");
     assert_eq!(body, "plain ok");
 
-    let head = server.join().expect("server must see a request");
-    let expected = format!("user-agent: legalis-net/{}\r\n", env!("CARGO_PKG_VERSION"));
-    assert!(
-        head.to_ascii_lowercase().contains(&expected),
-        "request head lacks {expected:?}: {head}"
-    );
+    let requests = server.requests();
+    let expected = format!("legalis-net/{}", env!("CARGO_PKG_VERSION"));
+    assert_eq!(requests[0].header("user-agent"), Some(expected.as_str()));
 }
 
 #[tokio::test]
 async fn custom_user_agent_is_sent() {
-    let server = common::spawn_http_server("ok");
+    let server = http_server("ok");
     let client = common::client(HttpClientOptions::new().user_agent("legalis-test-agent/9"));
-    let url = format!("http://127.0.0.1:{}/", server.addr.port());
-    client.get(&url).send().await.expect("GET must succeed");
-    let head = server.join().expect("server must see a request");
-    assert!(
-        head.to_ascii_lowercase()
-            .contains("user-agent: legalis-test-agent/9\r\n"),
-        "{head}"
+    client
+        .get(server.url("/"))
+        .send()
+        .await
+        .expect("GET must succeed");
+    assert_eq!(
+        server.requests()[0].header("user-agent"),
+        Some("legalis-test-agent/9")
     );
 }
 
 #[tokio::test]
 async fn total_timeout_fires_against_silent_server() {
-    let server = common::spawn_silent_server();
+    let server = MockHttpServer::start().expect("server");
+    server
+        .on("GET", "/slow")
+        .respond(MockResponse::ok().delay(Duration::from_secs(30)));
     let client = common::client(HttpClientOptions::new().timeout(Duration::from_millis(300)));
-    let url = format!("http://127.0.0.1:{}/slow", server.addr.port());
+    let url = server.url("/slow");
     let started = Instant::now();
     let err = client
         .get(&url)
@@ -64,7 +76,7 @@ async fn total_timeout_fires_against_silent_server() {
         .await
         .expect_err("a silent server must time out");
     let elapsed = started.elapsed();
-    server.finish();
+    drop(server);
     assert!(err.is_timeout(), "expected a timeout, got: {err:?}");
     assert!(
         elapsed < Duration::from_secs(5),
@@ -74,15 +86,26 @@ async fn total_timeout_fires_against_silent_server() {
 
 #[tokio::test]
 async fn redirect_loop_is_cut_off() {
-    let addr = common::spawn_redirect_loop_server();
+    let server = MockHttpServer::start().expect("server");
+    let hops = Arc::new(AtomicU64::new(0));
+    let counter = Arc::clone(&hops);
+    server.on_prefix("GET", "/").respond_with(move |_| {
+        let hop = counter.fetch_add(1, Ordering::SeqCst) + 1;
+        MockResponse::new(302).header("Location", &format!("/hop{hop}"))
+    });
     let client = common::client(HttpClientOptions::new().max_redirects(3));
-    let url = format!("http://127.0.0.1:{}/", addr.port());
+    let url = server.url("/");
     let err = client
         .get(&url)
         .send()
         .await
         .expect_err("an endless redirect loop must fail");
     assert!(err.is_redirect(), "expected a redirect error, got: {err:?}");
+    assert_eq!(
+        hops.load(Ordering::SeqCst),
+        4,
+        "the first request and 3 redirects"
+    );
 }
 
 #[test]
@@ -106,16 +129,14 @@ fn defaults_are_documented_values() {
     );
 }
 
-/// A client routed to a proxy never reaches the test server; the server's
-/// accept deadline must still let `join` return (with an error) instead of
-/// hanging the test.
+/// A client routed to a refusing proxy never reaches the server.
 #[tokio::test]
-async fn server_helper_terminates_when_client_is_sent_to_a_proxy() {
+async fn client_sent_to_a_refusing_proxy_never_reaches_the_server() {
     let refusing = std::net::TcpListener::bind("127.0.0.1:0").expect("bind 127.0.0.1:0");
     let proxy_addr = refusing.local_addr().expect("local addr");
     drop(refusing);
 
-    let server = common::spawn_http_server_with_deadline("unreached", Duration::from_secs(1));
+    let server = http_server("unreached");
     let proxy = reqwest::Proxy::all(format!("http://{proxy_addr}")).expect("proxy URL must parse");
     let client = HttpClientOptions::new()
         .client_builder()
@@ -123,22 +144,19 @@ async fn server_helper_terminates_when_client_is_sent_to_a_proxy() {
         .proxy(proxy)
         .build()
         .expect("client must build");
-    let url = format!("http://127.0.0.1:{}/", server.addr.port());
     let err = client
-        .get(&url)
+        .get(server.url("/"))
         .send()
         .await
         .expect_err("the refusing proxy must fail the request");
     assert!(err.is_connect(), "expected a connect error, got: {err:?}");
-
     let started = Instant::now();
-    let joined = server.join();
-    assert!(joined.is_err(), "server must report that nobody connected");
     assert!(
-        started.elapsed() < Duration::from_secs(5),
-        "join took {:?}",
-        started.elapsed()
+        server
+            .wait_for_requests(1, Duration::from_millis(200))
+            .is_err()
     );
+    assert!(started.elapsed() < Duration::from_secs(5));
 }
 
 /// Re-run this test binary with proxy variables pointing at a refusing port;

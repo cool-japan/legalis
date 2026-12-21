@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "TLS-correct HTTP client and protocol clients for Legalis-RS integrations"
+description = "TLS-correct HTTP client, resilient requests, signed webhooks, SigV4, JSON-RPC and mock servers for Legalis-RS integrations"
 categories = ["network-programming", "web-programming::http-client"]
 keywords = ["legalis", "http", "tls", "client", "networking"]
 repository.workspace = true
@@ -19,9 +19,53 @@ oxitls-rustcrypto-provider.workspace = true
 webpki-roots.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+tokio = { workspace = true }
+serde.workspace = true
+serde_json.workspace = true
+httpdate.workspace = true
+hex.workspace = true
+oxicrypto-core.workspace = true
+oxicrypto-hash.workspace = true
+oxicrypto-mac.workspace = true
+oxicrypto-rand.workspace = true
+# Not used directly: oxicrypto-hash / oxicrypto-mac depend on blake3, and the
+# workspace entry enables blake3's `pure` feature so its build script compiles
+# no C or assembly. Depending on it here makes that feature part of every
+# build of this crate.
+blake3.workspace = true
+# SMTP / syslog / memcached: async TLS streams and base64 (SMTP AUTH, MIME).
+tokio-rustls.workspace = true
+base64.workspace = true
+# Non-blocking liveness probe of syslog connections (a real read system
+# call; tokio's readiness can be stale). Also zero-linger resets in the
+# test-util mocks.
+socket2.workspace = true
+# RFC 3161 time-stamp tokens: signature verification of the CMS SignedData
+# (RSA, ECDSA, Ed25519), chain validation of the TSA certificate, and SHA-1
+# for ESS signing-certificate (v1) hashes.
+oxicrypto-sig.workspace = true
+rustls-webpki.workspace = true
+sha1.workspace = true
+# OpenID Connect ID-token verification (JWS / JWKS) and Ethereum transaction
+# signing (secp256k1, Keccak-256).
+legalis-crypto.workspace = true
+# test-util only
+oxitls-rcgen = { workspace = true, optional = true }
+# test-util only: certificates with custom purposes and validity for the
+# mock time-stamp authority.
+rcgen = { workspace = true, optional = true }
 
 [dev-dependencies]
 tokio.workspace = true
+tracing-subscriber.workspace = true
+# Proves the RESP2 mock against a real Redis client.
+redis.workspace = true
+# Property tests of the BER / DER decoders.
+proptest.workspace = true
+legalis-net = { path = ".", features = ["test-util"] }
+# Cross-checks this crate's Azure Shared Key signer against an independently
+# written one (tests only).
+oxistore-blob-azure.workspace = true
 
 [features]
 default = []
@@ -29,3 +73,17 @@ default = []
 # "http/1.1". Without it the client only ever offers HTTP/1.1, which is the
 # only protocol the workspace reqwest build is guaranteed to speak.
 http2 = ["reqwest/http2"]
+# In-process mock servers (HTTP/HTTPS, scripted TCP line protocols with
+# STARTTLS, UDP, and stateful SMTP, syslog, memcached, RESP2, LDAP, OpenID
+# Connect, Neo4j, Kubernetes, S3 and Ethereum servers, and an RFC 3161
+# time-stamp authority) and a run-time test PKI, for the integration tests of
+# every crate that talks to the network. Enable it as a dev-dependency
+# feature only.
+test-util = ["dep:oxitls-rcgen", "dep:rcgen"]
+# Object storage backends for `blob::BlobClient`, each off by default. All
+# three are implemented on this crate's HTTP client (SigV4, Shared Key, and
+# OAuth 2.0 service-account tokens signed with oxicrypto-sig); none adds a
+# dependency.
+blob-s3 = []
+blob-azure = []
+blob-gcs = []

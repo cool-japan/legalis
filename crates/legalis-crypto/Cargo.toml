@@ -4,12 +4,59 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Audited cryptographic building blocks for Legalis-RS: hashing, MAC, signatures, AEAD, Merkle trees, zero-knowledge proofs"
+description = "Audited cryptographic building blocks for Legalis-RS: hashing, RFC 8785 canonical JSON, MAC, KDF, AEAD envelopes, Merkle trees, hash chains, hybrid post-quantum signatures and encryption, key storage, JWT and secp256k1"
 categories = ["cryptography", "algorithms"]
-keywords = ["legalis", "cryptography", "merkle-tree", "signatures", "zero-knowledge"]
+keywords = ["legalis", "cryptography", "merkle-tree", "aead", "canonical-json"]
 repository.workspace = true
 homepage.workspace = true
 documentation = "https://docs.rs/legalis-crypto"
 readme = "README.md"
 
 [dependencies]
+oxicrypto-core.workspace = true
+oxicrypto-hash.workspace = true
+oxicrypto-mac.workspace = true
+oxicrypto-aead.workspace = true
+oxicrypto-kdf.workspace = true
+# `std` enables the fork-safe, thread-local ChaCha20 generator
+# (`with_thread_rng`) that backs `legalis_crypto::rand`.
+oxicrypto-rand = { workspace = true, features = ["std"] }
+# BLAKE3 is used directly, and oxicrypto-hash / oxicrypto-mac also pull it.
+# `pure` is declared here (not only in the workspace entry) so the setting
+# reaches every downstream user of this crate: blake3's build script then
+# compiles no C and no assembly.
+blake3 = { workspace = true, features = ["pure"] }
+sha3.workspace = true
+argon2.workspace = true
+subtle.workspace = true
+zeroize.workspace = true
+serde.workspace = true
+# `float_roundtrip`: without it serde_json's fast float parser can land one
+# ULP away from the correctly rounded double (it parses 333333333.33333329
+# as ...325), which would make canonical digests of parsed JSON wrong.
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+ryu-js.workspace = true
+thiserror.workspace = true
+oxicrypto-sig = { workspace = true, features = ["std"] }
+oxicrypto-pq.workspace = true
+oxicrypto-kex.workspace = true
+curve25519-dalek.workspace = true
+k256.workspace = true
+rand_chacha.workspace = true
+ml-kem.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true
+# `raw_value` is enabled elsewhere in the workspace; the tests check that
+# `Box<RawValue>` canonicalises correctly.
+serde_json = { workspace = true, features = ["raw_value"] }
+# Integration tests use the deterministic generator.
+legalis-crypto = { path = ".", features = ["test-util"] }
+
+[features]
+default = []
+# Exposes `rand::DeterministicRng`, a seeded, reproducible generator for the
+# tests of this and downstream crates. Never enable it in a production build:
+# it is not a source of secrets.
+test-util = []
