@@ -338,6 +338,60 @@ mod tests {
         None
     }
 
+    /// Pins the default locations to the platform conventions themselves,
+    /// not to whatever the `dirs` crate currently returns, so a `dirs`
+    /// upgrade that moved a directory (and with it users' config, audit log,
+    /// plugins, scripts and cache) would fail here.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_defaults_pinned_to_macos_conventions() {
+        let Some(home) = dirs::home_dir() else {
+            return;
+        };
+        let resolved = CliDirs::from_lookup(no_env);
+        let support = home.join("Library").join("Application Support");
+        let caches = home.join("Library").join("Caches");
+        assert_eq!(resolved.data_root(), support.join("legalis"));
+        assert_eq!(
+            resolved.config_dir().map(Path::to_path_buf),
+            Some(support.join("legalis"))
+        );
+        assert_eq!(
+            resolved.cache_dir().map(Path::to_path_buf),
+            Some(caches.join("legalis"))
+        );
+        assert_eq!(resolved.history_file(), home.join(".legalis_history"));
+    }
+
+    /// Linux counterpart of the macOS pin: with no XDG variables set, the
+    /// XDG base-directory defaults under $HOME apply.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_defaults_pinned_to_xdg_conventions() {
+        let xdg_set = ["XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME"]
+            .iter()
+            .any(|key| std::env::var_os(key).is_some());
+        let Some(home) = dirs::home_dir() else {
+            return;
+        };
+        if xdg_set {
+            return;
+        }
+        let resolved = CliDirs::from_lookup(no_env);
+        assert_eq!(
+            resolved.data_root(),
+            home.join(".local").join("share").join("legalis")
+        );
+        assert_eq!(
+            resolved.config_dir().map(Path::to_path_buf),
+            Some(home.join(".config").join("legalis"))
+        );
+        assert_eq!(
+            resolved.cache_dir().map(Path::to_path_buf),
+            Some(home.join(".cache").join("legalis"))
+        );
+    }
+
     #[test]
     fn test_defaults_match_platform_dirs() {
         // These expressions are exactly what each call site used before the

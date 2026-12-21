@@ -4,7 +4,8 @@
 //! [Legalis-RS](https://github.com/cool-japan/legalis) legal framework.
 //! It exposes every core capability — statute CRUD, formal verification,
 //! simulation, registry queries and governance reporting — over three transport
-//! protocols: REST (Axum), GraphQL, and gRPC (optional, `grpc` feature).
+//! protocols: REST (Axum), GraphQL (optional, `graphql` feature), and gRPC
+//! (optional, `grpc` feature).
 //!
 //! ## Features
 //!
@@ -13,7 +14,7 @@
 //! | Statute management | Full CRUD, versioning, batch operations, field selection |
 //! | Verification | Single and batch verification, async jobs, detailed diagnostics |
 //! | Simulation | Run legal simulations, save/restore runs, what-if analysis |
-//! | GraphQL | Schema stitching, persisted queries, live queries, batching |
+//! | GraphQL | `/graphql` endpoint, persisted queries, live queries, batching (`graphql` feature) |
 //! | gRPC | Reflection, health checks, server-streaming (`grpc` feature) |
 //! | OpenAPI | Auto-generated OpenAPI 3.0 specification at `/api/openapi.json` |
 //! | Auth | JWT Bearer tokens, API-key auth, RBAC + ReBAC |
@@ -22,6 +23,7 @@
 //! | Compliance | Consent ledger, data-classification registry, audit export, GDPR/SOX |
 //! | Caching | In-memory (default) or Redis (`redis-cache` feature), predictive prefetch |
 //! | Real-time | WebSocket push, Server-Sent Events, collaborative editing, presence |
+//! | Compression | gzip / deflate responses via Pure Rust `oxiarc-http`, streaming-safe ([`compression`]) |
 //!
 //! ## Architecture
 //!
@@ -123,14 +125,22 @@
 //! | `LEGALIS_API_CORS_ORIGINS` | *(none)* | Comma-separated allowed origins |
 //! | `LEGALIS_API_STRUCTURED_LOGGING` | `false` | Emit JSON log lines when `true` |
 //! | `LEGALIS_API_MAX_BODY_SIZE` | `10485760` | Max request body in bytes |
+//! | `LEGALIS_API_COMPRESSION` | `true` | Compress responses (gzip / deflate) |
+//! | `LEGALIS_API_COMPRESSION_LEVEL` | `6` | Compression level, `0..=9` |
+//! | `LEGALIS_API_COMPRESSION_MIN_SIZE` | `1024` | Smallest body (bytes) worth compressing |
+//!
+//! The compression variables are read by
+//! [`config::CompressionConfig::from_env`] and applied with
+//! [`create_router_with_compression`]; [`create_router`] uses the defaults.
 //!
 //! ## Feature Flags
 //!
 //! | Feature | Description |
 //! |---------|-------------|
 //! | `grpc` *(default)* | gRPC transport via Tonic with reflection and health checks |
+//! | `graphql` | GraphQL endpoint (`POST /graphql`, `GET /graphql/playground`) and the `graphql`, `dataloader`, `live_queries`, `persisted_queries` and `query_batch` modules, via `async-graphql`. Off by default because `async-graphql` builds C/assembly (`psm`/`stacker`) through `cc`; without it the server has no GraphQL routes |
 //! | `redis-cache` | Swap in-memory [`cache`] for a Redis-backed store |
-//! | `oauth2-auth` | OAuth2 provider endpoints (requires `oauth2` + `reqwest`) |
+//! | `oauth2-auth` | OAuth2 provider endpoints (`oauth2` driven over a `legalis-net` client, redirects disabled) |
 //! | `otel-tracing` | Export spans to an OpenTelemetry collector via OTLP |
 //!
 //! ## Security
@@ -160,6 +170,7 @@ pub mod cache;
 pub mod collaborative;
 pub mod config;
 pub mod contract_test;
+#[cfg(feature = "graphql")]
 pub mod dataloader;
 pub mod edge_cache;
 pub mod field_selection;
@@ -182,21 +193,27 @@ pub mod regulatory_reporting;
 pub mod usage_policy;
 // AI-Powered API (v0.3.0) — pure-Rust algorithmic
 pub mod abuse_detection;
+#[cfg(feature = "graphql")]
 pub mod graphql;
 #[cfg(feature = "grpc")]
 pub mod grpc;
 pub mod intelligent_rate_limit;
+#[cfg(feature = "graphql")]
 pub mod live_queries;
 pub mod load_test;
 pub mod logging;
 mod metrics;
 pub mod multitenancy;
+#[cfg(feature = "oauth2-auth")]
+mod oauth2_http;
 pub mod oauth2_provider;
 pub mod observability;
 pub mod openapi;
+#[cfg(feature = "graphql")]
 pub mod persisted_queries;
 pub mod predictive_cache;
 pub mod presence;
+#[cfg(feature = "graphql")]
 pub mod query_batch;
 pub mod query_cost;
 pub mod rate_limit;
@@ -205,6 +222,7 @@ pub mod sampling;
 pub mod schema_stitching;
 pub mod security;
 pub mod slo;
+pub mod startup;
 pub mod telemetry;
 pub mod versioning;
 pub mod websocket;
@@ -224,10 +242,14 @@ pub mod sdk_generator;
 pub mod sdk_notifications;
 pub mod test_utils;
 
+pub mod compression;
 mod functions;
 mod functions_2;
+#[cfg(feature = "graphql")]
+mod graphql_routes;
 mod trait_impls;
 mod types;
 
 pub use functions::*;
+pub use startup::init_process;
 pub use types::*;

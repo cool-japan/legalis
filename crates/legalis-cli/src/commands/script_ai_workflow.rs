@@ -1,59 +1,22 @@
 //! Script, AI, and workflow CLI command handlers.
 
-use anyhow::{Context, Result};
-use std::fs;
+use anyhow::Result;
 use std::path::Path;
 
-/// Handles the script run command.
+/// Handles the script run command: `.rhai` files run in the built-in Rhai
+/// engine, `.lua` files through the `legalis-lua` adapter; installed scripts
+/// use the engine and permissions of their manifest.
 pub fn handle_script_run(script: &str, args: &[String], _debug: bool) -> Result<()> {
-    use crate::scripting::{ScriptContext, ScriptManager};
     use colored::Colorize;
-    use std::collections::HashMap;
 
     println!("{}", "Executing script...".cyan().bold());
     println!("  Script: {}", script.yellow());
 
-    let mut manager = ScriptManager::new()?;
-    manager.discover_scripts()?;
+    let outcome = super::script_engines::run_script(script, args)?;
+    super::script_engines::print_outcome(&outcome);
 
-    let context = ScriptContext {
-        args: args.to_vec(),
-        env: HashMap::new(),
-        cwd: std::env::current_dir()?,
-    };
-
-    let result = if Path::new(script).exists() {
-        // Execute script file directly
-        let script_content = fs::read_to_string(script)?;
-        let permissions = crate::scripting::ScriptPermissions::default();
-        manager.execute_lua_script(&script_content, context, &permissions)?
-    } else {
-        // Execute installed script by name
-        manager.execute_script(script, context)?
-    };
-
-    if !result.stdout.is_empty() {
-        println!("\n{}", "Output:".bold());
-        println!("{}", result.stdout);
-    }
-
-    if !result.stderr.is_empty() {
-        eprintln!("\n{}", "Errors:".red().bold());
-        eprintln!("{}", result.stderr);
-    }
-
-    println!(
-        "\n{} Execution completed in {}ms",
-        if result.exit_code == 0 {
-            "✓".green()
-        } else {
-            "✗".red()
-        },
-        result.execution_time_ms
-    );
-
-    if result.exit_code != 0 {
-        std::process::exit(result.exit_code);
+    if outcome.result.exit_code != 0 {
+        std::process::exit(outcome.result.exit_code);
     }
 
     Ok(())
@@ -126,6 +89,10 @@ pub fn handle_script_info(name: &str) -> Result<()> {
     println!("  {}: {}", "Author".bold(), script.author);
     println!("  {}: {}", "Description".bold(), script.description);
     println!("  {}: {}", "Main file".bold(), script.main);
+    match manager.script_engine(name) {
+        Ok(engine) => println!("  {}: {}", "Engine".bold(), engine),
+        Err(e) => println!("  {}: {}", "Engine".bold(), e.to_string().red()),
+    }
 
     if let Some(ref req) = script.requires {
         println!("  {}: {}", "Requires".bold(), req);
@@ -231,102 +198,24 @@ pub fn handle_script_uninstall(name: &str, yes: bool) -> Result<()> {
     Ok(())
 }
 
-/// Handles the script new command.
+/// Handles the script new command (Rhai template; see
+/// [`handle_script_new_with_engine`] for Lua).
 pub fn handle_script_new(
     name: &str,
     template: &crate::ScriptTemplate,
     output: Option<&str>,
 ) -> Result<()> {
-    use colored::Colorize;
+    handle_script_new_with_engine(name, template, crate::scripting::EngineKind::Rhai, output)
+}
 
-    let output_dir = output.unwrap_or(".");
-    let script_dir = Path::new(output_dir).join(name);
-
-    if script_dir.exists() {
-        anyhow::bail!("Script directory already exists: {}", script_dir.display());
-    }
-
-    fs::create_dir_all(&script_dir)?;
-
-    // Create script.toml manifest
-    let manifest_content = format!(
-        r#"name = "{}"
-version = "0.1.0"
-description = "A new Legalis script"
-author = "Your Name"
-main = "main.lua"
-
-[permissions]
-filesystem = false
-network = false
-process = false
-env = false
-timeout = 30
-memory_limit = 100
-"#,
-        name
-    );
-
-    fs::write(script_dir.join("script.toml"), manifest_content)?;
-
-    // Create main.lua script
-    let script_content = match template {
-        crate::ScriptTemplate::Basic => {
-            r#"-- Basic Legalis Script
-print("Hello from", args[1] or "Legalis")
-print("Arguments:", table.concat(args, ", "))
-"#
-        }
-        crate::ScriptTemplate::Batch => {
-            r#"-- Batch Processing Script
-print("Batch processing script")
-print("Processing", #args, "items...")
-
-for i, item in ipairs(args) do
-    print("Processing item", i, ":", item)
-end
-
-print("Batch processing complete!")
-"#
-        }
-        crate::ScriptTemplate::Report => {
-            r#"-- Report Generation Script
-print("=== Legalis Report ===")
-print("Generated at:", os.date())
-print("Working directory:", cwd)
-print()
-print("Arguments provided:", #args)
-for i, arg in ipairs(args) do
-    print("  " .. i .. ". " .. arg)
-end
-print()
-print("=== End of Report ===")
-"#
-        }
-        crate::ScriptTemplate::Transform => {
-            r#"-- Data Transformation Script
-print("Data transformation script")
-print("Input:", args[1] or "none")
-print("Output:", args[2] or "none")
-print()
-print("Transformation complete!")
-"#
-        }
-    };
-
-    fs::write(script_dir.join("main.lua"), script_content)?;
-
-    println!("{}", "✓ Script created successfully!".green().bold());
-    println!("  Location: {}", script_dir.display().to_string().yellow());
-    println!("\n{}", "Next steps:".cyan());
-    println!("  1. Edit the script.toml to configure permissions");
-    println!("  2. Edit main.lua to implement your script logic");
-    println!(
-        "  3. Run {} to test",
-        format!("legalis script run --script {}/main.lua", name).bold()
-    );
-
-    Ok(())
+/// Handles the script new command for an explicit engine.
+pub fn handle_script_new_with_engine(
+    name: &str,
+    template: &crate::ScriptTemplate,
+    engine: crate::scripting::EngineKind,
+    output: Option<&str>,
+) -> Result<()> {
+    super::script_engines::new_script(name, template, engine, output)
 }
 
 /// Handles the script builtin command.
@@ -360,30 +249,10 @@ pub fn handle_script_builtin(show_code: bool) -> Result<()> {
     Ok(())
 }
 
-/// Handles the script validate command.
+/// Handles the script validate command. The script is only compiled, never
+/// executed (Rhai: `Engine::compile`; Lua: `legalis-lua validate`).
 pub fn handle_script_validate(script: &str) -> Result<()> {
-    use colored::Colorize;
-    use mlua::Lua;
-
-    println!("{}", "Validating script...".cyan().bold());
-    println!("  Script: {}", script.yellow());
-
-    let script_content = fs::read_to_string(script)
-        .with_context(|| format!("Failed to read script file: {}", script))?;
-
-    let lua = Lua::new();
-
-    match lua.load(&script_content).exec() {
-        Ok(_) => {
-            println!("\n{} Script is valid!", "✓".green().bold());
-            Ok(())
-        }
-        Err(e) => {
-            println!("\n{} Script validation failed:", "✗".red().bold());
-            println!("{}", format!("  {}", e).red());
-            anyhow::bail!("Script validation failed")
-        }
-    }
+    super::script_engines::validate_script(script)
 }
 
 // ============================================================================
@@ -831,15 +700,14 @@ pub fn handle_workflow_info(file: &str) -> Result<()> {
 pub fn handle_cloud_status() -> Result<()> {
     use crate::cloud::{AwsProvider, AzureProvider, GcpProvider};
     use colored::Colorize;
-    use comfy_table::{Cell, Color, Table, modifiers::UTF8_ROUND_CORNERS, presets::UTF8_FULL};
+    use comfy_table::{Cell, Color, Table, presets::UTF8_FULL};
 
     println!("{}", "Cloud CLI Status".cyan().bold());
     println!();
 
     let mut table = Table::new();
     table
-        .load_preset(UTF8_FULL)
-        .apply_modifier(UTF8_ROUND_CORNERS)
+        .load_style(UTF8_FULL.with_rounded_corners())
         .set_header(vec![
             Cell::new("Provider").fg(Color::Cyan),
             Cell::new("CLI Tool").fg(Color::Cyan),

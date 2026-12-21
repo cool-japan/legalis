@@ -236,7 +236,7 @@ one-line reason.
 - [x] Add environment-specific overrides
 
 ### Scripting (v0.1.9)
-- [x] Add Lua scripting for custom commands
+- [x] Add scripting for custom commands (Rhai built in; Lua through the legalis-lua adapter)
 - [x] Add script execution with sandbox
 - [x] Add built-in script library
 - [x] Add script debugging support

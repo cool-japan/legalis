@@ -1,7 +1,7 @@
 //! Auto-generated module: functions for legalis-api.
 
 use axum::{
-    Extension, Json, Router,
+    Json, Router,
     extract::{Path, Query, State},
     http::StatusCode,
     middleware,
@@ -15,7 +15,7 @@ use futures::stream::{self, Stream};
 use legalis_core::Statute;
 use std::convert::Infallible;
 use std::sync::Arc;
-use tower_http::{compression::CompressionLayer, cors::CorsLayer};
+use tower_http::cors::CorsLayer;
 use tracing::info;
 
 use super::functions_2::{
@@ -500,26 +500,21 @@ async fn audit_stats(
     );
     Ok(Json(ApiResponse::new(stats)))
 }
-/// GraphQL handler.
-async fn graphql_handler(
-    schema: axum::extract::Extension<crate::graphql::LegalisSchema>,
-    req: async_graphql_axum::GraphQLRequest,
-) -> async_graphql_axum::GraphQLResponse {
-    schema.execute(req.into_inner()).await.into()
-}
-/// GraphQL playground handler.
-async fn graphql_playground() -> impl IntoResponse {
-    axum::response::Html(async_graphql::http::playground_source(
-        async_graphql::http::GraphQLPlaygroundConfig::new("/graphql"),
-    ))
-}
-/// Creates the API router.
+/// Creates the API router with the default response compression settings
+/// ([`CompressionConfig::default`](crate::compression::CompressionConfig)).
 pub fn create_router(state: Arc<AppState>) -> Router {
+    create_router_with_compression(state, crate::compression::CompressionConfig::default())
+}
+/// Creates the API router with explicit response compression settings.
+///
+/// With the `graphql` feature the router also serves `/graphql` and
+/// `/graphql/playground`; without it those routes do not exist.
+pub fn create_router_with_compression(
+    state: Arc<AppState>,
+    compression: crate::compression::CompressionConfig,
+) -> Router {
     crate::metrics::init();
-    let graphql_state =
-        crate::graphql::GraphQLState::with_broadcaster(state.ws_broadcaster.clone());
-    let graphql_schema = crate::graphql::create_schema(graphql_state);
-    Router::new()
+    let router = Router::new()
         .route("/health", get(health_check))
         .route("/health/ready", get(readiness_check))
         .route("/metrics", get(metrics_endpoint))
@@ -569,8 +564,6 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/visualize/{id}", get(visualize_statute))
         .route("/api-docs/openapi.json", get(openapi_spec))
         .route("/api-docs", get(swagger_ui))
-        .route("/graphql", post(graphql_handler))
-        .route("/graphql/playground", get(graphql_playground))
         .route("/ws", get(crate::websocket::ws_handler))
         .route("/api/v1/audit", get(query_audit_logs))
         .route("/api/v1/audit/stats", get(audit_stats))
@@ -586,10 +579,14 @@ pub fn create_router(state: Arc<AppState>) -> Router {
             get(get_api_key).delete(revoke_api_key),
         )
         .route("/api/v1/api-keys/{id}/rotate", post(rotate_api_key))
-        .merge(crate::governance_routes::governance_router())
-        .layer(Extension(graphql_schema))
+        .merge(crate::governance_routes::governance_router());
+    #[cfg(feature = "graphql")]
+    let router = crate::graphql_routes::mount(router, &state);
+    router
         .layer(middleware::from_fn(crate::logging::log_request))
-        .layer(CompressionLayer::new())
+        .layer(crate::compression::ResponseCompressionLayer::new(
+            compression,
+        ))
         .layer(CorsLayer::permissive())
         .with_state(state)
 }

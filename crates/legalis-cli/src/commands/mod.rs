@@ -8,6 +8,7 @@ pub mod profiling_offline;
 pub mod registry_operations;
 pub mod registry_plugin_config;
 pub mod script_ai_workflow;
+pub mod script_engines;
 
 // Re-export all public handler functions for backwards-compatibility.
 pub use analysis::{
@@ -61,9 +62,9 @@ pub use script_ai_workflow::{
     handle_cloud_aws, handle_cloud_azure, handle_cloud_configure, handle_cloud_gcp,
     handle_cloud_list, handle_cloud_provision, handle_cloud_status, handle_dashboard,
     handle_script_builtin, handle_script_info, handle_script_install, handle_script_list,
-    handle_script_new, handle_script_run, handle_script_uninstall, handle_script_validate,
-    handle_workflow_info, handle_workflow_list_templates, handle_workflow_new, handle_workflow_run,
-    handle_workflow_validate,
+    handle_script_new, handle_script_new_with_engine, handle_script_run, handle_script_uninstall,
+    handle_script_validate, handle_workflow_info, handle_workflow_list_templates,
+    handle_workflow_new, handle_workflow_run, handle_workflow_validate,
 };
 
 // Shared internal helpers used by multiple submodules.

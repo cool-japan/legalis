@@ -4,12 +4,29 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Quarantine adapter: Lua scripting engine for the Legalis CLI (contains FFI; not part of the Pure Rust default build)"
+description = "Quarantine adapter containing FFI: sandboxed Lua 5.4 script runner (C Lua via mlua) for the Legalis CLI, driven over a versioned JSON protocol; not part of the Pure Rust default build"
 categories = ["development-tools", "command-line-utilities"]
-keywords = ["legalis", "lua", "scripting", "adapter", "ffi"]
+keywords = ["legalis", "lua", "sandbox", "quarantine", "ffi"]
 repository.workspace = true
 homepage.workspace = true
 documentation = "https://docs.rs/legalis-adapter-lua"
 readme = "README.md"
 
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "legalis-lua"
+path = "src/main.rs"
+
 [dependencies]
+mlua = { workspace = true, features = ["lua54", "vendored", "serialize"] }
+serde.workspace = true
+serde_json.workspace = true
+clap.workspace = true
+tempfile.workspace = true
+
+[dev-dependencies]
+assert_cmd.workspace = true
+predicates.workspace = true
+tempfile.workspace = true

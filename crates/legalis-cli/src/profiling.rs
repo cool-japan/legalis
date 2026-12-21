@@ -1181,12 +1181,11 @@ impl ProfileReport {
 
     /// Renders the phase table using `comfy-table`.
     fn render_table(&self) -> String {
-        use comfy_table::{Cell, Table, modifiers::UTF8_ROUND_CORNERS, presets::UTF8_FULL};
+        use comfy_table::{Cell, Table, presets::UTF8_FULL};
 
         let mut table = Table::new();
         table
-            .load_preset(UTF8_FULL)
-            .apply_modifier(UTF8_ROUND_CORNERS)
+            .load_style(UTF8_FULL.with_rounded_corners())
             .set_header(vec![
                 Cell::new("Phase"),
                 Cell::new("Samples"),

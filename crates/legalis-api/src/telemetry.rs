@@ -38,25 +38,38 @@ impl Default for OtelConfig {
 }
 
 impl OtelConfig {
-    /// Load configuration from environment variables.
+    /// Load configuration from environment variables
+    /// (`OTEL_SERVICE_NAME`, `OTEL_EXPORTER_OTLP_ENDPOINT`,
+    /// `OTEL_TRACE_SAMPLE_RATE`, `OTEL_CONSOLE_EXPORTER`).
     pub fn from_env() -> Self {
+        Self::from_lookup(|name| std::env::var(name).ok())
+    }
+
+    /// Load configuration from the variables `lookup` returns, with the
+    /// same names and rules as [`Self::from_env`]. Unset variables and an
+    /// unparsable sample rate keep the defaults; the sample rate is clamped
+    /// to `0.0..=1.0`.
+    pub fn from_lookup<F>(lookup: F) -> Self
+    where
+        F: Fn(&str) -> Option<String>,
+    {
         let mut config = Self::default();
 
-        if let Ok(name) = std::env::var("OTEL_SERVICE_NAME") {
+        if let Some(name) = lookup("OTEL_SERVICE_NAME") {
             config.service_name = name;
         }
 
-        if let Ok(endpoint) = std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT") {
+        if let Some(endpoint) = lookup("OTEL_EXPORTER_OTLP_ENDPOINT") {
             config.otlp_endpoint = Some(endpoint);
         }
 
-        if let Ok(rate) = std::env::var("OTEL_TRACE_SAMPLE_RATE")
+        if let Some(rate) = lookup("OTEL_TRACE_SAMPLE_RATE")
             && let Ok(r) = rate.parse::<f64>()
         {
             config.sample_rate = r.clamp(0.0, 1.0);
         }
 
-        if let Ok(console) = std::env::var("OTEL_CONSOLE_EXPORTER") {
+        if let Some(console) = lookup("OTEL_CONSOLE_EXPORTER") {
             config.console_exporter = console.to_lowercase() == "true" || console == "1";
         }
 
@@ -65,11 +78,20 @@ impl OtelConfig {
 }
 
 /// Initialize OpenTelemetry tracing (requires "otel-tracing" feature).
+///
+/// Installs the Pure Rust rustls crypto provider first
+/// ([`crate::init_process`]), because the OTLP exporter libraries build
+/// their own TLS/HTTP clients.
 #[cfg(feature = "otel-tracing")]
 pub fn init_telemetry(config: OtelConfig) -> Result<(), Box<dyn std::error::Error>> {
     use opentelemetry::trace::TracerProvider;
     use opentelemetry_otlp::WithExportConfig;
     use opentelemetry_sdk::trace::Sampler;
+
+    // opentelemetry-otlp / opentelemetry-http build their own rustls and
+    // reqwest clients; install the Pure Rust provider before any of them
+    // is constructed (see `crate::startup`).
+    crate::startup::init_process()?;
 
     // Create resource with service information
     let resource = Resource::builder()
@@ -185,20 +207,39 @@ mod tests {
     }
 
     #[test]
-    fn test_otel_config_from_env() {
-        unsafe {
-            std::env::set_var("OTEL_SERVICE_NAME", "test-service");
-            std::env::set_var("OTEL_TRACE_SAMPLE_RATE", "0.5");
-        }
+    fn test_otel_config_from_lookup() {
+        let vars: std::collections::HashMap<&str, &str> = [
+            ("OTEL_SERVICE_NAME", "test-service"),
+            ("OTEL_TRACE_SAMPLE_RATE", "0.5"),
+            ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://collector:4317"),
+            ("OTEL_CONSOLE_EXPORTER", "TRUE"),
+        ]
+        .into_iter()
+        .collect();
 
-        let config = OtelConfig::from_env();
+        let config = OtelConfig::from_lookup(|name| vars.get(name).map(|v| v.to_string()));
         assert_eq!(config.service_name, "test-service");
         assert_eq!(config.sample_rate, 0.5);
+        assert_eq!(
+            config.otlp_endpoint.as_deref(),
+            Some("http://collector:4317")
+        );
+        assert!(config.console_exporter);
+    }
 
-        unsafe {
-            std::env::remove_var("OTEL_SERVICE_NAME");
-            std::env::remove_var("OTEL_TRACE_SAMPLE_RATE");
-        }
+    #[test]
+    fn test_otel_config_from_lookup_clamps_and_ignores_bad_rates() {
+        let high = OtelConfig::from_lookup(|name| {
+            (name == "OTEL_TRACE_SAMPLE_RATE").then(|| "7.5".to_string())
+        });
+        assert_eq!(high.sample_rate, 1.0);
+        let bad = OtelConfig::from_lookup(|name| {
+            (name == "OTEL_TRACE_SAMPLE_RATE").then(|| "often".to_string())
+        });
+        assert_eq!(bad.sample_rate, 1.0);
+        let empty = OtelConfig::from_lookup(|_| None);
+        assert_eq!(empty.service_name, "legalis-api");
+        assert!(empty.otlp_endpoint.is_none());
     }
 
     #[test]

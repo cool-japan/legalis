@@ -2,15 +2,20 @@
 //!
 //! Standalone HTTP server for the Legalis REST API.
 
-use legalis_api::{AppState, config::Config, create_router, logging};
+use legalis_api::config::{CompressionConfig, Config};
+use legalis_api::{AppState, create_router_with_compression, logging};
 use std::sync::Arc;
 use tokio::signal;
 use tracing::info;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Process-wide TLS set-up before anything can build a client.
+    legalis_api::init_process()?;
+
     // Load configuration from environment
     let config = Config::from_env();
+    let compression = CompressionConfig::from_env()?;
 
     // Initialize logging
     logging::init_logging();
@@ -23,12 +28,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     info!("  Log level: {}", config.log_level);
     info!("  Max body size: {} bytes", config.max_body_size);
     info!("  Request timeout: {}s", config.request_timeout_secs);
+    info!(
+        "  Compression: {} (level {}, min size {} bytes)",
+        if compression.enabled { "on" } else { "off" },
+        compression.level,
+        compression.min_size
+    );
 
     // Create application state
     let state = Arc::new(AppState::new());
 
     // Create router
-    let app = create_router(state);
+    let app = create_router_with_compression(state, compression);
 
     // Create TCP listener
     let listener = tokio::net::TcpListener::bind(&bind_addr).await?;
@@ -49,17 +60,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// Wait for shutdown signal (Ctrl+C or SIGTERM).
 async fn shutdown_signal() {
     let ctrl_c = async {
-        signal::ctrl_c()
-            .await
-            .expect("Failed to install Ctrl+C handler");
+        if let Err(e) = signal::ctrl_c().await {
+            // Without a Ctrl+C handler, wait for the other signal instead.
+            tracing::error!("Failed to install Ctrl+C handler: {e}");
+            std::future::pending::<()>().await;
+        }
     };
 
     #[cfg(unix)]
     let terminate = async {
-        signal::unix::signal(signal::unix::SignalKind::terminate())
-            .expect("Failed to install SIGTERM handler")
-            .recv()
-            .await;
+        match signal::unix::signal(signal::unix::SignalKind::terminate()) {
+            Ok(mut sigterm) => {
+                sigterm.recv().await;
+            }
+            Err(e) => {
+                tracing::error!("Failed to install SIGTERM handler: {e}");
+                std::future::pending::<()>().await;
+            }
+        }
     };
 
     #[cfg(not(unix))]

@@ -98,7 +98,7 @@ members = [
 [workspace.package]
 version = "0.1.7"
 edition = "2024"
-rust-version = "1.94"
+rust-version = "1.95"
 license = "Apache-2.0"
 documentation = "https://docs.rs/legalis"
 homepage = "https://github.com/cool-japan/legalis"
@@ -131,9 +131,8 @@ rand = "0.10.5"
 hex = "0.4"
 tempfile = "3.27"
 sha2 = "0.11"
-lru = "0.18"
-base64 = "0.22"
-num_cpus = "1.17"
+lru = "0.19"
+base64 = "0.23"
 oxiarc-deflate = "0.4.2"
 quick-xml = { package = "oxixml-quickxml-compat", version = "0.1.3", features = ["serialize"] }
 
@@ -145,7 +144,9 @@ oxisql-sqlite-compat = "0.4.1"
 reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "rustls-no-provider"] }
 axum = "0.8"
 tower = "0.5"
-tower-http = { version = "0.7", features = ["cors", "trace", "compression-gzip", "compression-deflate"] }
+tower-http = { version = "0.7", features = ["cors", "trace"] }
+# HTTP response content coding (OxiArc — COOLJAPAN), used by legalis-api compression
+oxiarc-http = "0.4.2"
 governor = "0.10"
 
 # GraphQL
@@ -169,10 +170,6 @@ fop-render = "0.1.2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
-# Internationalization
-rust-i18n = "4.2"
-unic-langid = "0.9"
-
 # SMT Solver (OxiZ - Pure Rust Z3 alternative)
 # Using published crates.io version
 # default-features = false drops oxiz-core's default `scripting` feature (rhai).
@@ -184,7 +181,6 @@ num-bigint = "0.4"
 
 # Monitoring / metrics
 prometheus = "0.14"
-lazy_static = "1.5"
 
 # Async utilities
 futures = "0.3"
@@ -196,14 +192,14 @@ bytes = "1.12"
 url = "2.5"
 
 # OpenTelemetry
-opentelemetry = "0.32"
-opentelemetry_sdk = { version = "0.32", features = ["rt-tokio"] }
-opentelemetry-otlp = { version = "0.32", features = ["grpc-tonic"] }
-tracing-opentelemetry = "0.33"
+opentelemetry = "0.33"
+opentelemetry_sdk = { version = "0.33", features = ["rt-tokio"] }
+opentelemetry-otlp = { version = "0.33", features = ["grpc-tonic"] }
+tracing-opentelemetry = "0.34"
 
 # Caching / auth
 redis = { version = "1.8", features = ["tokio-comp", "connection-manager"] }
-oauth2 = "5.0"
+oauth2 = { version = "5.0", default-features = false }
 
 # gRPC / Protobuf
 tonic = "0.14"
@@ -212,8 +208,9 @@ prost = "0.14"
 tonic-reflection = "0.14"
 tonic-health = "0.14"
 tonic-web = "0.14"
-tonic-build = "0.14"
 tonic-prost-build = "0.14"
+# Pure-Rust protobuf compiler (no protoc binary); 0.10 is the prost 0.14 line
+protox = "0.10.0"
 
 # Text matching / search
 regex-lite = "0.1"
@@ -226,7 +223,7 @@ aes-gcm = "0.11"
 env_logger = "0.11"
 
 # REPL / LSP
-rustyline = "18"
+rustyline = "19"
 tower-lsp = "0.20"
 
 # Testing / snapshots
@@ -234,20 +231,20 @@ insta = { version = "1", features = ["json", "yaml"] }
 tokio-test = "0.4"
 
 # Numerics
-ordered-float = "5.4"
+ordered-float = "5.5"
 
 # Hashing
 md5 = "0.8"
 
 # SIMD
-wide = "1.7"
+wide = "1.8"
 
 # CLI extras
 clap_complete = "4.6"
 clap_mangen = "0.3"
-dirs = "6.0"
+dirs = "7.0"
 colored = "3.1"
-comfy-table = "7.2"
+comfy-table = "8.0"
 indicatif = "0.18"
 csv = "1.4"
 glob = "0.3"
@@ -270,14 +267,14 @@ async-stream = "0.3"
 crossbeam-channel = "0.5"
 hostname = "0.4"
 mecrab = "0.1.0"
-mlua = "0.11"
+mlua = "0.12"
 notify = "9.0"
 rhai = "1.27"
 schemars = "1.2"
 tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
 tokio-postgres = "0.7"
 usvg = { version = "0.51", default-features = false, features = ["text"] }
-walkdir = "2.5"
+walkdir = "3.1"
 
 # TLS: rustls with the pure-Rust RustCrypto provider (no aws-lc-rs / ring),
 # used by legalis-net. rustls MUST stay default-features = false so it does
@@ -310,12 +307,6 @@ oxilean-verify = "0.1.7"
 
 # Pure-Rust PostgreSQL client (OxiSQL)
 oxisql-postgres = "0.4.1"
-
-# HTTP content coding (OxiArc — COOLJAPAN)
-oxiarc-http = "0.4.2"
-
-# Pure-Rust protobuf compiler (no protoc binary); 0.10 is the prost 0.14 line
-protox = "0.10.0"
 
 # Cryptography (OxiCrypto — COOLJAPAN) and low-level primitives
 subtle = "2.6"

@@ -163,7 +163,9 @@ pub struct BatchProcessor {
 impl BatchProcessor {
     /// Create a new batch processor.
     pub fn new(workers: Option<usize>) -> Self {
-        let workers = workers.unwrap_or_else(num_cpus::get);
+        let workers = workers.unwrap_or_else(|| {
+            std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
+        });
         Self {
             workers,
             multi_progress: MultiProgress::new(),
@@ -372,6 +374,14 @@ pub fn expand_glob_pattern(pattern: &str) -> Result<Vec<PathBuf>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_default_workers_follow_available_parallelism() {
+        let expected = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+        assert_eq!(BatchProcessor::new(None).workers, expected);
+        assert!(BatchProcessor::new(None).workers >= 1);
+        assert_eq!(BatchProcessor::new(Some(3)).workers, 3);
+    }
 
     #[test]
     fn test_journal_creation() {

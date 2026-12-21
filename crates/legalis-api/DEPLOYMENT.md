@@ -24,7 +24,7 @@ For workspace-level deployment context see [/DEPLOYMENT.md](../../DEPLOYMENT.md)
 `legalis-api` is the REST/GraphQL/gRPC API server for Legalis-RS. It exposes:
 
 - REST endpoints via [axum](https://github.com/tokio-rs/axum)
-- GraphQL via [async-graphql](https://github.com/async-graphql/async-graphql)
+- GraphQL via [async-graphql](https://github.com/async-graphql/async-graphql) (enabled by the optional `graphql` feature; off by default)
 - gRPC via [tonic](https://github.com/hyperium/tonic) (enabled by the `grpc` default feature)
 - Prometheus metrics at `/metrics`
 - Health endpoints at `/health` (liveness) and `/health/ready` (readiness)
@@ -218,7 +218,7 @@ Defined in `Cargo.toml` under `[features]`:
 
 ### `grpc` (default)
 
-Enabled by default. Pulls in the full gRPC stack:
+Enabled by default. The `.proto` file is compiled at build time by `protox` (Pure Rust), so build images need no `protoc`. Pulls in the full gRPC stack:
 
 - `tonic` — async gRPC framework
 - `tonic-prost` — protobuf codec
@@ -227,7 +227,7 @@ Enabled by default. Pulls in the full gRPC stack:
 - `tonic-health` — standard health protocol
 - `tonic-web` — gRPC-Web transcoding
 
-Disable with `--no-default-features` if you only need the REST/GraphQL surface.
+Disable with `--no-default-features` if you only need the REST surface (add `--features graphql` for GraphQL).
 
 ### `redis-cache`
 
@@ -235,18 +235,26 @@ Enables the `redis` dependency (`redis = { version = "1.2", features = ["tokio-c
 
 ### `oauth2-auth`
 
-Enables OAuth 2.0 authentication middleware via the `oauth2` and `reqwest` crates.
+Enables OAuth 2.0 authentication via the `oauth2` crate (built without its own HTTP client). Token and user-info requests use a `legalis-net` HTTP client: Pure Rust TLS with the Mozilla roots, proxy environment variables honoured, redirects never followed.
 
 ### `otel-tracing`
 
 Enables OpenTelemetry distributed tracing:
 
-- `opentelemetry` 0.32
-- `opentelemetry_sdk` 0.32 (with `rt-tokio`)
-- `opentelemetry-otlp` 0.32 (exported over gRPC/tonic)
-- `tracing-opentelemetry` 0.33
+- `opentelemetry` 0.33
+- `opentelemetry_sdk` 0.33 (with `rt-tokio`)
+- `opentelemetry-otlp` 0.33 (exported over gRPC/tonic; since 0.33 a failed export is retried up to 3 times with exponential backoff)
+- `tracing-opentelemetry` 0.34
 
 Requires an OTLP-compatible collector (Jaeger, Grafana Tempo, etc.) reachable from the pod.
+
+### `graphql`
+
+Enables `async-graphql` and `async-graphql-axum`, the `POST /graphql` and `GET /graphql/playground` routes, and the `graphql`, `dataloader`, `live_queries`, `persisted_queries` and `query_batch` modules. Off by default: `async-graphql` pulls `pest` -> `psm` / `stacker`, which compile C and assembly through `cc` at build time. Without the feature the server has no GraphQL routes.
+
+### Response compression
+
+Not a feature flag: responses are compressed with gzip or deflate (Pure Rust `oxiarc-http`) when the client sends `Accept-Encoding`. Tune it with `LEGALIS_API_COMPRESSION` (`true`/`false`), `LEGALIS_API_COMPRESSION_LEVEL` (`0`-`9`, default `6`) and `LEGALIS_API_COMPRESSION_MIN_SIZE` (bytes, default `1024`). Server-Sent Events, WebSocket upgrades, already-encoded and already-compressed media types are never compressed; streamed bodies are compressed frame by frame without buffering.
 
 ---
 

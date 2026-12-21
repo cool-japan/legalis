@@ -1,7 +1,34 @@
-//! Lua scripting support for custom commands and automation.
+//! Scripting support for custom commands and automation.
+//!
+//! Two engines run scripts, chosen per script by the manifest's `engine`
+//! field or by file extension:
+//!
+//! - **Rhai** (`.rhai`, the default): Pure Rust, built in, see
+//!   [`rhai_engine`];
+//! - **Lua** (`.lua`): runs in the sandboxed `legalis-lua` binary of the
+//!   `legalis-adapter-lua` crate (a separate install, because it links C
+//!   Lua), see [`lua_external`].
+//!
+//! Permissions are enforced the same way by both: `filesystem = true`
+//! unlocks file functions confined to the working directory, `env = true`
+//! exposes the supplied environment entries, and `network` / `process` are
+//! refused with a typed [`ScriptError`].
+
+pub mod engine;
+pub mod lua_external;
+pub mod lua_locate;
+pub mod lua_protocol;
+pub mod rhai_engine;
+mod rhai_fs;
+pub mod templates;
+
+pub use engine::{
+    EngineKind, FailureKind, ScriptEngine, ScriptError, ScriptFailure, ScriptInput, ScriptOutcome,
+};
+pub use lua_external::ExternalLuaEngine;
+pub use rhai_engine::RhaiEngine;
 
 use anyhow::{Context, Result};
-use mlua::{Lua, Value};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
@@ -22,7 +49,9 @@ pub struct ScriptManifest {
     /// Script author
     pub author: String,
 
-    /// Main script file
+    /// Main script file. Its extension selects the engine (`.rhai` or
+    /// `.lua`) unless the manifest has an `engine = "rhai" | "lua"` field;
+    /// see [`ScriptManager::script_engine`].
     pub main: String,
 
     /// Required Legalis version
@@ -39,17 +68,24 @@ pub struct ScriptManifest {
 }
 
 /// Script permissions for sandboxing.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+///
+/// Each permission either unlocks a confined host API or makes the engine
+/// refuse the script with a typed [`ScriptError`]; none is accepted and
+/// ignored. The default is the same as an empty `[permissions]` table:
+/// nothing granted, 30 s timeout, 100 MiB memory limit.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScriptPermissions {
-    /// Allow file system access
+    /// Allow file access, confined to the script's working directory
     #[serde(default)]
     pub filesystem: bool,
 
-    /// Allow network access
+    /// Allow network access (not implemented: scripts asking for it are
+    /// refused)
     #[serde(default)]
     pub network: bool,
 
-    /// Allow process execution
+    /// Allow process execution (not implemented: scripts asking for it are
+    /// refused)
     #[serde(default)]
     pub process: bool,
 
@@ -72,6 +108,28 @@ fn default_timeout() -> u64 {
 
 fn default_memory_limit() -> usize {
     100
+}
+
+impl Default for ScriptPermissions {
+    fn default() -> Self {
+        Self {
+            filesystem: false,
+            network: false,
+            process: false,
+            env: false,
+            timeout: default_timeout(),
+            memory_limit: default_memory_limit(),
+        }
+    }
+}
+
+/// The optional `engine` field of `script.toml`, read next to
+/// [`ScriptManifest`] (which ignores unknown keys) so that the manifest type
+/// keeps its fields.
+#[derive(Debug, Default, Deserialize)]
+struct EngineHint {
+    #[serde(default)]
+    engine: Option<EngineKind>,
 }
 
 /// Script execution context.
@@ -103,10 +161,11 @@ pub struct ScriptResult {
     pub execution_time_ms: u128,
 }
 
-/// Script manager for discovering and executing Lua scripts.
+/// Script manager for discovering and executing scripts (Rhai and Lua).
 pub struct ScriptManager {
     script_dir: PathBuf,
     scripts: HashMap<String, ScriptManifest>,
+    engines: HashMap<String, Option<EngineKind>>,
 }
 
 impl ScriptManager {
@@ -131,6 +190,7 @@ impl ScriptManager {
         Ok(Self {
             script_dir,
             scripts: HashMap::new(),
+            engines: HashMap::new(),
         })
     }
 
@@ -155,7 +215,8 @@ impl ScriptManager {
                 let manifest_path = path.join("script.toml");
                 if manifest_path.exists() {
                     match self.load_script_manifest(&manifest_path) {
-                        Ok(manifest) => {
+                        Ok((manifest, engine)) => {
+                            self.engines.insert(manifest.name.clone(), engine);
                             self.scripts.insert(manifest.name.clone(), manifest);
                             count += 1;
                         }
@@ -174,8 +235,11 @@ impl ScriptManager {
         Ok(count)
     }
 
-    /// Load a script manifest from a file.
-    fn load_script_manifest(&self, manifest_path: &Path) -> Result<ScriptManifest> {
+    /// Load a script manifest and its optional `engine` field from a file.
+    fn load_script_manifest(
+        &self,
+        manifest_path: &Path,
+    ) -> Result<(ScriptManifest, Option<EngineKind>)> {
         let content = fs::read_to_string(manifest_path).with_context(|| {
             format!(
                 "Failed to read script manifest: {}",
@@ -190,7 +254,14 @@ impl ScriptManager {
             )
         })?;
 
-        Ok(manifest)
+        let hint: EngineHint = toml::from_str(&content).with_context(|| {
+            format!(
+                "Invalid `engine` in script manifest {} (expected \"rhai\" or \"lua\")",
+                manifest_path.display()
+            )
+        })?;
+
+        Ok((manifest, hint.engine))
     }
 
     /// Get a script by name.
@@ -203,8 +274,36 @@ impl ScriptManager {
         self.scripts.values().collect()
     }
 
+    /// The engine of an installed script: the manifest's `engine` field when
+    /// present, otherwise inferred from the extension of `main`.
+    pub fn script_engine(&self, name: &str) -> Result<EngineKind, ScriptError> {
+        let manifest = self
+            .get_script(name)
+            .ok_or_else(|| ScriptError::UnknownEngine {
+                script: name.to_string(),
+            })?;
+        match self.engines.get(name).copied().flatten() {
+            Some(kind) => Ok(kind),
+            None => EngineKind::for_path(Path::new(&manifest.main)),
+        }
+    }
+
     /// Execute a script with the given context.
+    ///
+    /// The engine is chosen by the manifest (see [`Self::script_engine`]);
+    /// Lua scripts need the `legalis-lua` adapter binary.
     pub fn execute_script(&self, name: &str, context: ScriptContext) -> Result<ScriptResult> {
+        self.execute_script_outcome(name, context)
+            .map(|outcome| outcome.result)
+    }
+
+    /// Execute an installed script and return the full outcome (including
+    /// the return value and the failure kind).
+    pub fn execute_script_outcome(
+        &self,
+        name: &str,
+        context: ScriptContext,
+    ) -> Result<ScriptOutcome> {
         let manifest = self
             .get_script(name)
             .ok_or_else(|| anyhow::anyhow!("Script '{}' not found", name))?;
@@ -215,119 +314,50 @@ impl ScriptManager {
             anyhow::bail!("Script file not found: {}", script_path.display());
         }
 
-        let script_content = fs::read_to_string(&script_path)?;
-
-        self.execute_lua_script(&script_content, context, &manifest.permissions)
+        let kind = self.script_engine(name)?;
+        let engine = engine::engine_for(kind)?;
+        Ok(engine.execute(
+            &ScriptInput::file(script_path),
+            &context,
+            &manifest.permissions,
+        )?)
     }
 
-    /// Execute Lua script content with sandboxing.
+    /// Execute a script file; the engine is chosen by its extension.
+    pub fn execute_file(
+        &self,
+        path: &Path,
+        context: ScriptContext,
+        permissions: &ScriptPermissions,
+    ) -> Result<ScriptOutcome> {
+        let engine = engine::engine_for(EngineKind::for_path(path)?)?;
+        Ok(engine.execute(&ScriptInput::file(path), &context, permissions)?)
+    }
+
+    /// Execute Lua script content.
+    ///
+    /// Lua now runs in the sandboxed `legalis-lua` binary of the
+    /// `legalis-adapter-lua` crate; this returns an error (a
+    /// [`ScriptError::AdapterNotFound`] inside the `anyhow::Error`) when the
+    /// adapter is not installed. Captured `print` output is in
+    /// [`ScriptResult::stdout`].
+    #[deprecated(
+        since = "0.1.7",
+        note = "Lua runs through the external legalis-lua adapter; use ScriptManager::execute_file or scripting::engine::engine_for(EngineKind::Lua). Rhai (.rhai) is the built-in engine."
+    )]
     pub fn execute_lua_script(
         &self,
         script: &str,
         context: ScriptContext,
         permissions: &ScriptPermissions,
     ) -> Result<ScriptResult> {
-        let start_time = std::time::Instant::now();
-        let lua = Lua::new();
-
-        // Set up sandbox environment
-        self.setup_sandbox(&lua, permissions)?;
-
-        // Inject context into Lua
-        let globals = lua.globals();
-        let args_table = lua.create_table().map_err(|e| anyhow::anyhow!("{}", e))?;
-        for (i, arg) in context.args.iter().enumerate() {
-            args_table
-                .set(i + 1, arg.as_str())
-                .map_err(|e| anyhow::anyhow!("{}", e))?;
-        }
-        globals
-            .set("args", args_table)
-            .map_err(|e| anyhow::anyhow!("{}", e))?;
-
-        let env_table = lua.create_table().map_err(|e| anyhow::anyhow!("{}", e))?;
-        for (key, value) in &context.env {
-            env_table
-                .set(key.as_str(), value.as_str())
-                .map_err(|e| anyhow::anyhow!("{}", e))?;
-        }
-        globals
-            .set("env", env_table)
-            .map_err(|e| anyhow::anyhow!("{}", e))?;
-
-        globals
-            .set("cwd", context.cwd.to_string_lossy().to_string())
-            .map_err(|e| anyhow::anyhow!("{}", e))?;
-
-        // Add print function that captures output
-        let print_fn = lua
-            .create_function(move |_lua, args: mlua::MultiValue| {
-                let output: Vec<String> = args.iter().map(|v| format!("{:?}", v)).collect();
-                println!("{}", output.join("\t"));
-                Ok(())
-            })
-            .map_err(|e| anyhow::anyhow!("{}", e))?;
-        globals
-            .set("print", print_fn)
-            .map_err(|e| anyhow::anyhow!("{}", e))?;
-
-        // Execute the script
-        let result = lua.load(script).exec();
-
-        let execution_time_ms = start_time.elapsed().as_millis();
-
-        match result {
-            Ok(_) => Ok(ScriptResult {
-                exit_code: 0,
-                stdout: String::new(),
-                stderr: String::new(),
-                execution_time_ms,
-            }),
-            Err(e) => Ok(ScriptResult {
-                exit_code: 1,
-                stdout: String::new(),
-                stderr: format!("Script error: {}", e),
-                execution_time_ms,
-            }),
-        }
-    }
-
-    /// Set up Lua sandbox based on permissions.
-    fn setup_sandbox(&self, lua: &Lua, permissions: &ScriptPermissions) -> Result<()> {
-        let globals = lua.globals();
-
-        // Disable dangerous functions by default
-        if !permissions.filesystem {
-            globals
-                .set("io", Value::Nil)
-                .map_err(|e| anyhow::anyhow!("{}", e))?;
-            globals
-                .set("dofile", Value::Nil)
-                .map_err(|e| anyhow::anyhow!("{}", e))?;
-            globals
-                .set("loadfile", Value::Nil)
-                .map_err(|e| anyhow::anyhow!("{}", e))?;
-        }
-
-        if !permissions.process {
-            globals
-                .set("os", Value::Nil)
-                .map_err(|e| anyhow::anyhow!("{}", e))?;
-        }
-
-        if !permissions.network {
-            // Network functions would be blocked here if we exposed them
-        }
-
-        // Always disable debug and package to prevent sandbox escape
-        globals
-            .set("debug", Value::Nil)
-            .map_err(|e| anyhow::anyhow!("{}", e))?;
-        globals
-            .set("package", Value::Nil)
-            .map_err(|e| anyhow::anyhow!("{}", e))?;
-
-        Ok(())
+        let engine = ExternalLuaEngine::locate()?;
+        let outcome = engine.execute(
+            &ScriptInput::source("script.lua", script),
+            &context,
+            permissions,
+        )?;
+        Ok(outcome.result)
     }
 
     /// Install a script from a directory.
@@ -338,7 +368,7 @@ impl ScriptManager {
             anyhow::bail!("No script.toml found in {}", source_dir.display());
         }
 
-        let manifest = self.load_script_manifest(&manifest_path)?;
+        let (manifest, engine) = self.load_script_manifest(&manifest_path)?;
 
         let target_dir = self.script_dir.join(&manifest.name);
 
@@ -349,6 +379,7 @@ impl ScriptManager {
         // Copy script directory to scripts folder
         copy_dir_all(source_dir, &target_dir)?;
 
+        self.engines.insert(manifest.name.clone(), engine);
         self.scripts.insert(manifest.name.clone(), manifest);
 
         Ok(())
@@ -372,53 +403,27 @@ impl ScriptManager {
         }
 
         self.scripts.remove(name);
+        self.engines.remove(name);
 
         Ok(())
     }
 
-    /// Get built-in scripts library.
+    /// Get built-in scripts library (Rhai scripts).
     pub fn get_builtin_scripts() -> Vec<BuiltinScript> {
-        vec![
-            BuiltinScript {
-                name: "hello".to_string(),
-                description: "Hello world example script".to_string(),
-                code: r#"
-print("Hello from Legalis Lua script!")
-print("Arguments:", table.concat(args, ", "))
-"#
-                .to_string(),
-            },
-            BuiltinScript {
-                name: "batch-verify".to_string(),
-                description: "Batch verify multiple statute files".to_string(),
-                code: r#"
--- Batch verification script
-print("Batch verifying statutes...")
-for i, file in ipairs(args) do
-    print("Verifying:", file)
-end
-print("Done!")
-"#
-                .to_string(),
-            },
-            BuiltinScript {
-                name: "report-gen".to_string(),
-                description: "Generate custom reports".to_string(),
-                code: r#"
--- Report generation script
-print("Generating report...")
-print("Working directory:", cwd)
-print("Report generated successfully!")
-"#
-                .to_string(),
-            },
-        ]
+        templates::builtin_scripts()
     }
 }
 
 impl Default for ScriptManager {
+    /// A manager for the default script directory. If that directory cannot
+    /// be created, the manager starts empty (discovery then finds nothing)
+    /// instead of panicking.
     fn default() -> Self {
-        Self::new().expect("Failed to create script manager")
+        Self::new().unwrap_or_else(|_| Self {
+            script_dir: crate::paths::script_dir(),
+            scripts: HashMap::new(),
+            engines: HashMap::new(),
+        })
     }
 }
 
@@ -462,9 +467,10 @@ mod tests {
     }
 
     #[test]
-    fn test_lua_execution() {
+    #[allow(deprecated)]
+    fn test_lua_execution_goes_through_the_adapter() {
         let root = tempfile::TempDir::new().expect("tempdir");
-        let manager = ScriptManager::new_at(root.path().join("scripts")).unwrap();
+        let manager = ScriptManager::new_at(root.path().join("scripts")).expect("manager");
         let context = ScriptContext {
             args: vec!["test".to_string()],
             env: HashMap::new(),
@@ -477,10 +483,126 @@ mod tests {
             return 42
         "#;
 
-        let result = manager.execute_lua_script(script, context, &permissions);
-        assert!(result.is_ok());
-        let res = result.unwrap();
-        assert_eq!(res.exit_code, 0);
+        match (
+            ExternalLuaEngine::locate(),
+            manager.execute_lua_script(script, context, &permissions),
+        ) {
+            // The adapter is installed: the script really runs.
+            (Ok(_), Ok(result)) => {
+                assert_eq!(result.exit_code, 0, "{}", result.stderr);
+                assert!(result.stdout.contains("Hello from Lua!"));
+            }
+            // Not installed: a typed error, never a fake success.
+            (Err(_), Err(error)) => {
+                assert!(matches!(
+                    error.downcast_ref::<ScriptError>(),
+                    Some(ScriptError::AdapterNotFound { .. })
+                ));
+            }
+            (located, result) => panic!("inconsistent: {located:?} / {result:?}"),
+        }
+    }
+
+    fn install(
+        manager: &mut ScriptManager,
+        root: &Path,
+        name: &str,
+        manifest_extra: &str,
+        main: &str,
+        code: &str,
+    ) {
+        let src = root.join(format!("src-{name}"));
+        fs::create_dir_all(&src).expect("mkdir");
+        fs::write(
+            src.join("script.toml"),
+            format!(
+                "name = \"{name}\"\nversion = \"0.1.0\"\ndescription = \"d\"\nauthor = \"a\"\nmain = \"{main}\"\n{manifest_extra}"
+            ),
+        )
+        .expect("manifest");
+        fs::write(src.join(main), code).expect("main");
+        manager.install_script(&src).expect("install");
+    }
+
+    #[test]
+    fn engine_comes_from_manifest_or_main_extension() {
+        let root = tempfile::TempDir::new().expect("tempdir");
+        let mut manager = ScriptManager::new_at(root.path().join("scripts")).expect("manager");
+        install(
+            &mut manager,
+            root.path(),
+            "legacy",
+            "",
+            "main.lua",
+            "print('x')",
+        );
+        install(
+            &mut manager,
+            root.path(),
+            "modern",
+            "",
+            "main.rhai",
+            "print(\"x\");",
+        );
+        install(
+            &mut manager,
+            root.path(),
+            "explicit",
+            "engine = \"rhai\"\n",
+            "entry.script",
+            "40 + 2",
+        );
+        assert_eq!(manager.script_engine("legacy").ok(), Some(EngineKind::Lua));
+        assert_eq!(manager.script_engine("modern").ok(), Some(EngineKind::Rhai));
+        assert_eq!(
+            manager.script_engine("explicit").ok(),
+            Some(EngineKind::Rhai)
+        );
+
+        // Discovery from disk sees the same.
+        let mut fresh = ScriptManager::new_at(root.path().join("scripts")).expect("manager");
+        assert_eq!(fresh.discover_scripts().expect("discover"), 3);
+        assert_eq!(fresh.script_engine("legacy").ok(), Some(EngineKind::Lua));
+        assert_eq!(fresh.script_engine("explicit").ok(), Some(EngineKind::Rhai));
+
+        let context = ScriptContext {
+            args: Vec::new(),
+            env: HashMap::new(),
+            cwd: root.path().to_path_buf(),
+        };
+        let outcome = fresh
+            .execute_script_outcome("explicit", context.clone())
+            .expect("runs");
+        assert_eq!(outcome.value, serde_json::json!(42));
+        let result = fresh.execute_script("modern", context).expect("runs");
+        assert_eq!(result.exit_code, 0);
+        assert_eq!(result.stdout, "x\n");
+    }
+
+    #[test]
+    fn invalid_engine_field_is_rejected() {
+        let root = tempfile::TempDir::new().expect("tempdir");
+        let src = root.path().join("bad");
+        fs::create_dir_all(&src).expect("mkdir");
+        fs::write(
+            src.join("script.toml"),
+            "name = \"bad\"\nversion = \"0.1.0\"\ndescription = \"d\"\nauthor = \"a\"\nmain = \"main.rhai\"\nengine = \"python\"\n",
+        )
+        .expect("manifest");
+        let mut manager = ScriptManager::new_at(root.path().join("scripts")).expect("manager");
+        let error = manager.install_script(&src).expect_err("rejected");
+        assert!(error.to_string().contains("engine"), "{error}");
+    }
+
+    #[test]
+    fn default_permissions_match_an_empty_table() {
+        let parsed: ScriptPermissions = toml::from_str("").expect("parse");
+        let default = ScriptPermissions::default();
+        assert_eq!(parsed.timeout, default.timeout);
+        assert_eq!(parsed.memory_limit, default.memory_limit);
+        assert_eq!(default.timeout, 30);
+        assert_eq!(default.memory_limit, 100);
+        assert!(!default.filesystem && !default.network && !default.process && !default.env);
     }
 
     #[test]

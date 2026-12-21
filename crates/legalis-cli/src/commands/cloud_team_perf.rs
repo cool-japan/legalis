@@ -59,7 +59,7 @@ pub fn handle_team_create_workspace(
 pub fn handle_team_list_workspaces(verbose: bool) -> Result<()> {
     use crate::team::TeamManager;
     use colored::Colorize;
-    use comfy_table::{Cell, Color, Table, modifiers::UTF8_ROUND_CORNERS, presets::UTF8_FULL};
+    use comfy_table::{Cell, Color, Table, presets::UTF8_FULL};
 
     let team_manager = TeamManager::new()?;
     let workspaces = team_manager.list_workspaces()?;
@@ -70,9 +70,7 @@ pub fn handle_team_list_workspaces(verbose: bool) -> Result<()> {
     }
 
     let mut table = Table::new();
-    table
-        .load_preset(UTF8_FULL)
-        .apply_modifier(UTF8_ROUND_CORNERS);
+    table.load_style(UTF8_FULL.with_rounded_corners());
 
     if verbose {
         table.set_header(vec![
@@ -149,7 +147,7 @@ pub fn handle_team_show_history(
 ) -> Result<()> {
     use crate::team::TeamManager;
     use colored::Colorize;
-    use comfy_table::{Cell, Color, Table, modifiers::UTF8_ROUND_CORNERS, presets::UTF8_FULL};
+    use comfy_table::{Cell, Color, Table, presets::UTF8_FULL};
 
     let team_manager = TeamManager::new()?;
 
@@ -169,8 +167,7 @@ pub fn handle_team_show_history(
 
     let mut table = Table::new();
     table
-        .load_preset(UTF8_FULL)
-        .apply_modifier(UTF8_ROUND_CORNERS)
+        .load_style(UTF8_FULL.with_rounded_corners())
         .set_header(vec![
             Cell::new("Time").fg(Color::Cyan),
             Cell::new("User").fg(Color::Cyan),
@@ -251,7 +248,7 @@ pub fn handle_team_start_session(
 pub fn handle_team_list_sessions(workspace: Option<&str>, all: bool) -> Result<()> {
     use crate::team::TeamManager;
     use colored::Colorize;
-    use comfy_table::{Cell, Color, Table, modifiers::UTF8_ROUND_CORNERS, presets::UTF8_FULL};
+    use comfy_table::{Cell, Color, Table, presets::UTF8_FULL};
 
     let team_manager = TeamManager::new()?;
 
@@ -287,8 +284,7 @@ pub fn handle_team_list_sessions(workspace: Option<&str>, all: bool) -> Result<(
 
     let mut table = Table::new();
     table
-        .load_preset(UTF8_FULL)
-        .apply_modifier(UTF8_ROUND_CORNERS)
+        .load_style(UTF8_FULL.with_rounded_corners())
         .set_header(vec![
             Cell::new("Name").fg(Color::Cyan),
             Cell::new("Owner").fg(Color::Cyan),
@@ -386,7 +382,7 @@ pub fn handle_team_list_notifications(
 ) -> Result<()> {
     use crate::team::TeamManager;
     use colored::Colorize;
-    use comfy_table::{Cell, Color, Table, modifiers::UTF8_ROUND_CORNERS, presets::UTF8_FULL};
+    use comfy_table::{Cell, Color, Table, presets::UTF8_FULL};
 
     let team_manager = TeamManager::new()?;
     let current_user = whoami::username().unwrap_or_else(|_| "unknown".to_string());
@@ -425,8 +421,7 @@ pub fn handle_team_list_notifications(
 
     let mut table = Table::new();
     table
-        .load_preset(UTF8_FULL)
-        .apply_modifier(UTF8_ROUND_CORNERS)
+        .load_style(UTF8_FULL.with_rounded_corners())
         .set_header(vec![
             Cell::new("ID").fg(Color::Cyan),
             Cell::new("From").fg(Color::Cyan),
@@ -573,7 +568,7 @@ pub fn handle_team_access_revoke(workspace: &str, user: &str, _yes: bool) -> Res
 #[allow(dead_code)]
 pub fn handle_team_access_list(workspace: &str, _verbose: bool) -> Result<()> {
     use crate::team::TeamManager;
-    use comfy_table::{Cell, Color, Table, modifiers::UTF8_ROUND_CORNERS, presets::UTF8_FULL};
+    use comfy_table::{Cell, Color, Table, presets::UTF8_FULL};
 
     let team_manager = TeamManager::new()?;
 
@@ -586,8 +581,7 @@ pub fn handle_team_access_list(workspace: &str, _verbose: bool) -> Result<()> {
 
     let mut table = Table::new();
     table
-        .load_preset(UTF8_FULL)
-        .apply_modifier(UTF8_ROUND_CORNERS)
+        .load_style(UTF8_FULL.with_rounded_corners())
         .set_header(vec![
             Cell::new("User").fg(Color::Cyan),
             Cell::new("Role").fg(Color::Cyan),
@@ -717,7 +711,7 @@ pub fn handle_perf_stop(generate_report: bool) -> Result<()> {
 pub fn handle_perf_list(verbose: bool) -> Result<()> {
     use crate::perf::PerformanceProfiler;
     use colored::Colorize;
-    use comfy_table::{Cell, Color, Table, modifiers::UTF8_ROUND_CORNERS, presets::UTF8_FULL};
+    use comfy_table::{Cell, Color, Table, presets::UTF8_FULL};
 
     let profiler = PerformanceProfiler::new()?;
     let sessions = profiler.list_sessions()?;
@@ -728,9 +722,7 @@ pub fn handle_perf_list(verbose: bool) -> Result<()> {
     }
 
     let mut table = Table::new();
-    table
-        .load_preset(UTF8_FULL)
-        .apply_modifier(UTF8_ROUND_CORNERS);
+    table.load_style(UTF8_FULL.with_rounded_corners());
 
     if verbose {
         table.set_header(vec![
@@ -1010,7 +1002,7 @@ fn format_markdown_report(report: &crate::perf::PerformanceReport) -> String {
 #[allow(dead_code)]
 pub fn handle_perf_stats(session_id: Option<&str>, command_filter: Option<&str>) -> Result<()> {
     use crate::perf::PerformanceProfiler;
-    use comfy_table::{Cell, Color, Table, modifiers::UTF8_ROUND_CORNERS, presets::UTF8_FULL};
+    use comfy_table::{Cell, Color, Table, presets::UTF8_FULL};
 
     let profiler = PerformanceProfiler::new()?;
 
@@ -1029,8 +1021,7 @@ pub fn handle_perf_stats(session_id: Option<&str>, command_filter: Option<&str>)
 
     let mut table = Table::new();
     table
-        .load_preset(UTF8_FULL)
-        .apply_modifier(UTF8_ROUND_CORNERS)
+        .load_style(UTF8_FULL.with_rounded_corners())
         .set_header(vec![
             Cell::new("Command").fg(Color::Cyan),
             Cell::new("Count").fg(Color::Cyan),
@@ -1073,7 +1064,7 @@ pub fn handle_perf_bottlenecks(
 ) -> Result<()> {
     use crate::perf::{PerformanceProfiler, Severity};
     use colored::Colorize;
-    use comfy_table::{Cell, Color, Table, modifiers::UTF8_ROUND_CORNERS, presets::UTF8_FULL};
+    use comfy_table::{Cell, Color, Table, presets::UTF8_FULL};
 
     let profiler = PerformanceProfiler::new()?;
 
@@ -1121,8 +1112,7 @@ pub fn handle_perf_bottlenecks(
 
     let mut table = Table::new();
     table
-        .load_preset(UTF8_FULL)
-        .apply_modifier(UTF8_ROUND_CORNERS)
+        .load_style(UTF8_FULL.with_rounded_corners())
         .set_header(vec![
             Cell::new("Command").fg(Color::Cyan),
             Cell::new("Type").fg(Color::Cyan),
@@ -1161,7 +1151,7 @@ pub fn handle_perf_optimize(
 ) -> Result<()> {
     use crate::perf::{Impact, PerformanceProfiler};
     use colored::Colorize;
-    use comfy_table::{Cell, Color, Table, modifiers::UTF8_ROUND_CORNERS, presets::UTF8_FULL};
+    use comfy_table::{Cell, Color, Table, presets::UTF8_FULL};
 
     let profiler = PerformanceProfiler::new()?;
 
@@ -1207,8 +1197,7 @@ pub fn handle_perf_optimize(
 
     let mut table = Table::new();
     table
-        .load_preset(UTF8_FULL)
-        .apply_modifier(UTF8_ROUND_CORNERS)
+        .load_style(UTF8_FULL.with_rounded_corners())
         .set_header(vec![
             Cell::new("Title").fg(Color::Cyan),
             Cell::new("Impact").fg(Color::Cyan),

@@ -938,3 +938,7 @@ mod tests {
         assert_eq!(output_path, output.join("subdir/test.l4"));
     }
 }
+
+#[cfg(test)]
+#[path = "batch_collect_tests.rs"]
+mod collect_tests;

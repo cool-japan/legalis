@@ -577,6 +577,7 @@ mod tests {
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert!(!json["data"]["statutes"].as_array().unwrap().is_empty());
     }
+    #[cfg(feature = "graphql")]
     #[tokio::test]
     async fn test_graphql_integration() {
         let state = crate::graphql::GraphQLState::new();

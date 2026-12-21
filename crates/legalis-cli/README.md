@@ -57,7 +57,80 @@ cargo install --path crates/legalis-cli
 |---------|-------------|
 | `serve` | Start API server |
 | `init` | Initialize new project |
+| `script` | Run, create, install and validate scripts |
 | `completions` | Generate shell completions |
+
+## Scripting
+
+Scripts are written in **Rhai by default**. Rhai is built into `legalis`
+(Pure Rust), so `.rhai` scripts need nothing else. **Lua** scripts (`.lua`)
+run through the separate `legalis-lua` binary of the
+[`legalis-adapter-lua`](../legalis-adapter-lua) crate, which contains the C
+Lua runtime and is therefore not part of the default build.
+
+```bash
+# Create a script (Rhai template) and run it
+legalis script new --name report --template report
+legalis script run --script report/main.rhai first.legalis second.legalis
+
+# Create a Lua script instead (needs the legalis-lua adapter)
+legalis script new --name report-lua --template report --engine lua
+
+# Validate: compiles only, never runs the script
+legalis script validate --script report/main.rhai
+
+# List the built-in (Rhai) script library
+legalis script builtin --show-code
+```
+
+The engine is chosen per script: by the `engine = "rhai" | "lua"` field of
+`script.toml`, otherwise by the extension of its `main` file (`.rhai` or
+`.lua`). Manifests with `main = "main.lua"` keep working unchanged.
+
+Both engines give scripts `args` (Rhai: 0-based array; Lua: 1-based table),
+`env`, `cwd`, a captured `print`, and a return value that is shown as JSON.
+Rhai scripts also get `date()` (Lua: `os.date()`).
+
+Permissions in `script.toml` are enforced, never silently ignored:
+
+| Permission | Effect |
+|------------|--------|
+| `filesystem = true` | Rhai: `fs::read`, `fs::write`, `fs::list`, `fs::exists`; Lua: `fs.read`, `fs.write`, `fs.list`, `fs.exists`. Access is confined to the working directory; `..` and symlinks leading out of it are refused. Rhai reads and writes only regular files (FIFOs, sockets and devices are refused), and a single read is capped at a quarter of `memory_limit` |
+| `env = true` | Exposes the environment variables as `env` |
+| `network = true`, `process = true` | Not implemented: the script is refused with an error |
+| `timeout` (seconds, default 30) | Wall-clock limit. Rhai also gets an operation budget, and call and expression depth limits of 64 |
+| `memory_limit` (MiB, default 100) | Lua: the memory limit of the Lua state. Rhai has no heap accounting, so the value caps the size of each single string (a quarter of the limit, at most 16 MiB), array and map |
+
+Captured output is capped at 1 MiB. A script that hits a limit exits with
+code 3; a script error (syntax, runtime, refused file access) exits with
+code 1.
+
+### Installing the Lua adapter
+
+`legalis` looks for `legalis-lua` in this order: the `LEGALIS_LUA_BIN`
+environment variable (when set, it must point to the binary), the directory
+of the `legalis` executable, then `PATH`. Install it with
+`cargo install legalis-adapter-lua`, or build it inside the Legalis
+workspace with `cargo build -p legalis-adapter-lua`. A C compiler is
+required. Without the adapter, Lua scripts fail with an error that explains
+how to install it. Rhai scripts are not affected.
+
+Compared with the Lua support of 0.1.6, scripts run in a sandbox. `io`,
+`require`, `load` and `debug` are gone, and `os` keeps only `date`, `time`,
+`clock` and `difftime`. Use `fs.*` with `filesystem = true` for files.
+
+## GraphQL
+
+`legalis serve` starts the REST API. The GraphQL endpoint (`/graphql`,
+`/graphql/playground`) is an opt-in cargo feature, because its dependencies
+compile C and assembly:
+
+```bash
+cargo install legalis --features graphql
+```
+
+On startup, `legalis serve` says whether GraphQL is available in the
+running build.
 
 ## Usage Examples
 
@@ -124,7 +197,7 @@ legalis completions powershell > legalis.ps1
 | `0` | Success |
 | `1` | General error |
 | `2` | Parse error |
-| `3` | Verification failed |
+| `3` | Verification failed (`verify`), or a script hit a resource limit (`script run`, see Scripting) |
 | `4` | I/O error |
 
 ## License

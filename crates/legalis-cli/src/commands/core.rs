@@ -6,7 +6,7 @@ use crate::{
 };
 use anyhow::{Context, Result};
 use colored::Colorize;
-use comfy_table::{Cell, Color, Table, modifiers::UTF8_ROUND_CORNERS, presets::UTF8_FULL};
+use comfy_table::{Cell, Color, Table, presets::UTF8_FULL};
 use legalis_core::Statute;
 use legalis_dsl::LegalDslParser;
 use legalis_i18n::JurisdictionRegistry;
@@ -148,8 +148,7 @@ pub fn handle_verify(inputs: &[String], strict: bool, format: &OutputFormat) -> 
         OutputFormat::Table => {
             let mut table = Table::new();
             table
-                .load_preset(UTF8_FULL)
-                .apply_modifier(UTF8_ROUND_CORNERS)
+                .load_style(UTF8_FULL.with_rounded_corners())
                 .set_header(vec![
                     Cell::new("Type").fg(Color::Cyan),
                     Cell::new("Status").fg(Color::Cyan),

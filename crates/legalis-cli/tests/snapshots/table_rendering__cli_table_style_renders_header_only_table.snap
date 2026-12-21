@@ -1,0 +1,8 @@
+---
+source: crates/legalis-cli/tests/table_rendering.rs
+expression: table.to_string()
+---
+╭──────┬───────╮
+│ Name ┆ Value │
+╞══════╪═══════╡
+╰──────┴───────╯

@@ -1,0 +1,14 @@
+{
+  "protocol_version": 1,
+  "success": true,
+  "output": "items:\t2\n1\tstatute-a.legalis\n2\tstatute-b.legalis\n",
+  "output_truncated": false,
+  "value": {
+    "count": 2,
+    "cwd": ".",
+    "items": ["statute-a.legalis", "statute-b.legalis"],
+    "lang": "en"
+  },
+  "error": null,
+  "duration_ms": 1
+}

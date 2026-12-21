@@ -2,6 +2,9 @@
 
 use std::env;
 
+/// Response compression settings; see [`crate::compression`].
+pub use crate::compression::{CompressionConfig, CompressionConfigError};
+
 /// API server configuration.
 #[derive(Debug, Clone)]
 pub struct Config {

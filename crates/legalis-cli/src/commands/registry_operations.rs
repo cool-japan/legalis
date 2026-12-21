@@ -991,12 +991,11 @@ pub fn handle_list(directory: &str, verbose: bool) -> Result<()> {
             println!();
         }
     } else {
-        use comfy_table::{Cell, Color, Table, modifiers::UTF8_ROUND_CORNERS, presets::UTF8_FULL};
+        use comfy_table::{Cell, Color, Table, presets::UTF8_FULL};
 
         let mut table = Table::new();
         table
-            .load_preset(UTF8_FULL)
-            .apply_modifier(UTF8_ROUND_CORNERS)
+            .load_style(UTF8_FULL.with_rounded_corners())
             .set_header(vec![
                 Cell::new("ID").fg(Color::Cyan),
                 Cell::new("Title").fg(Color::Cyan),
@@ -1237,7 +1236,7 @@ pub fn handle_search(
     tags: &[String],
     limit: usize,
 ) -> Result<()> {
-    use comfy_table::{Cell, Color, Table, modifiers::UTF8_ROUND_CORNERS, presets::UTF8_FULL};
+    use comfy_table::{Cell, Color, Table, presets::UTF8_FULL};
     use legalis_registry::StatuteRegistry;
 
     // For now, we'll use an in-memory registry
@@ -1296,8 +1295,7 @@ pub fn handle_search(
     // Display results in a table
     let mut table = Table::new();
     table
-        .load_preset(UTF8_FULL)
-        .apply_modifier(UTF8_ROUND_CORNERS)
+        .load_style(UTF8_FULL.with_rounded_corners())
         .set_header(vec![
             Cell::new("ID").fg(Color::Cyan),
             Cell::new("Title").fg(Color::Cyan),
@@ -1326,7 +1324,7 @@ pub fn handle_search(
 
 /// Handles the outdated command.
 pub fn handle_outdated(directory: &str, _registry_path: &str, show_all: bool) -> Result<()> {
-    use comfy_table::{Cell, Color, Table, modifiers::UTF8_ROUND_CORNERS, presets::UTF8_FULL};
+    use comfy_table::{Cell, Color, Table, presets::UTF8_FULL};
 
     println!(
         "{} {}",
@@ -1383,8 +1381,7 @@ pub fn handle_outdated(directory: &str, _registry_path: &str, show_all: bool) ->
         println!("{}", "Outdated statutes:".red().bold());
         let mut table = Table::new();
         table
-            .load_preset(UTF8_FULL)
-            .apply_modifier(UTF8_ROUND_CORNERS)
+            .load_style(UTF8_FULL.with_rounded_corners())
             .set_header(vec![
                 Cell::new("ID").fg(Color::Cyan),
                 Cell::new("Current").fg(Color::Cyan),
@@ -1414,8 +1411,7 @@ pub fn handle_outdated(directory: &str, _registry_path: &str, show_all: bool) ->
         println!("{}", "Up-to-date statutes:".green().bold());
         let mut table = Table::new();
         table
-            .load_preset(UTF8_FULL)
-            .apply_modifier(UTF8_ROUND_CORNERS)
+            .load_style(UTF8_FULL.with_rounded_corners())
             .set_header(vec![
                 Cell::new("ID").fg(Color::Cyan),
                 Cell::new("Version").fg(Color::Cyan),

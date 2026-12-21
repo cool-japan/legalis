@@ -14,7 +14,7 @@ use crate::policy::{LimitKind, Policy};
 use crate::suggest::{self, UsageStats};
 use anyhow::{Context, Result};
 use colored::Colorize;
-use comfy_table::{Cell, Table, modifiers::UTF8_ROUND_CORNERS, presets::UTF8_FULL};
+use comfy_table::{Cell, Table, presets::UTF8_FULL};
 
 /// Emits a serializable value in the requested format, falling back to `text`.
 fn emit<T: serde::Serialize>(
@@ -49,8 +49,7 @@ pub fn handle_audit_log_show(limit: usize, format: &OutputFormat) -> Result<()> 
     emit(&records, format, || {
         let mut table = Table::new();
         table
-            .load_preset(UTF8_FULL)
-            .apply_modifier(UTF8_ROUND_CORNERS)
+            .load_style(UTF8_FULL.with_rounded_corners())
             .set_header(vec![
                 Cell::new("Timestamp"),
                 Cell::new("Actor"),
@@ -275,8 +274,7 @@ pub fn handle_central_config_show(format: &OutputFormat) -> Result<()> {
     emit(&entries, format, || {
         let mut table = Table::new();
         table
-            .load_preset(UTF8_FULL)
-            .apply_modifier(UTF8_ROUND_CORNERS)
+            .load_style(UTF8_FULL.with_rounded_corners())
             .set_header(vec![
                 Cell::new("Key"),
                 Cell::new("Value"),
@@ -502,8 +500,7 @@ pub fn handle_recover_list(format: &OutputFormat) -> Result<()> {
     emit(&checkpoints, format, || {
         let mut table = Table::new();
         table
-            .load_preset(UTF8_FULL)
-            .apply_modifier(UTF8_ROUND_CORNERS)
+            .load_style(UTF8_FULL.with_rounded_corners())
             .set_header(vec![
                 Cell::new("ID"),
                 Cell::new("Operation"),

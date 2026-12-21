@@ -776,8 +776,7 @@ pub mod service {
         // Build reflection service
         let reflection_service = ReflectionBuilder::configure()
             .register_encoded_file_descriptor_set(pb::FILE_DESCRIPTOR_SET)
-            .build_v1()
-            .expect("gRPC reflection service build should not fail with valid file descriptor set");
+            .build_v1()?;
 
         Ok(Server::builder()
             .add_service(service)

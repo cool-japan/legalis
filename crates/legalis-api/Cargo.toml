@@ -18,6 +18,10 @@ redis-cache = ["redis"]
 oauth2-auth = ["oauth2", "reqwest"]
 otel-tracing = ["opentelemetry", "opentelemetry_sdk", "opentelemetry-otlp", "tracing-opentelemetry"]
 grpc = ["tonic", "tonic-prost", "prost", "tonic-reflection", "tonic-health", "tonic-web"]
+# GraphQL endpoint (/graphql, /graphql/playground) and the async-graphql based
+# modules. Off by default: async-graphql pulls pest -> psm/stacker, which
+# compile C and assembly through `cc` at build time.
+graphql = ["dep:async-graphql", "dep:async-graphql-axum"]
 
 [dependencies]
 legalis-core.workspace = true
@@ -28,12 +32,13 @@ legalis-audit.workspace = true
 legalis-sim.workspace = true
 legalis-viz.workspace = true
 legalis-llm.workspace = true
+legalis-net.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 async-trait.workspace = true
-axum.workspace = true
+axum = { workspace = true, features = ["ws"] }
 tower.workspace = true
 tower-http.workspace = true
 governor.workspace = true
@@ -42,11 +47,11 @@ tracing-subscriber.workspace = true
 uuid.workspace = true
 chrono.workspace = true
 prometheus.workspace = true
-lazy_static.workspace = true
 futures.workspace = true
 base64.workspace = true
-async-graphql.workspace = true
-async-graphql-axum.workspace = true
+async-graphql = { workspace = true, optional = true }
+async-graphql-axum = { workspace = true, optional = true }
+oxiarc-http.workspace = true
 tokio-stream = { workspace = true, features = ["sync"] }
 redis = { workspace = true, optional = true }
 oauth2 = { workspace = true, optional = true }
@@ -71,7 +76,25 @@ tonic-web = { workspace = true, optional = true }
 legalis-core.workspace = true
 proptest.workspace = true
 tokio-test.workspace = true
+oxiarc-deflate.workspace = true
+tower = { workspace = true, features = ["util"] }
+
+[[test]]
+name = "dataloader_test"
+required-features = ["graphql"]
+
+[[test]]
+name = "grpc_descriptor_test"
+required-features = ["grpc"]
 
 [build-dependencies]
-tonic-build.workspace = true
+# Pure Rust protobuf pipeline: protox parses legalis.proto (no protoc binary),
+# prost encodes the descriptor set for reflection, tonic-prost-build emits the
+# message types and service stubs.
+protox.workspace = true
+prost.workspace = true
 tonic-prost-build.workspace = true
+
+[[test]]
+name = "oauth2_provider_test"
+required-features = ["oauth2-auth"]

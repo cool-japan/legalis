@@ -155,12 +155,7 @@ async fn main() -> Result<()> {
                 commands::handle_export(input, output, export_format)?;
             }
             Commands::Serve { host, port } => {
-                println!("Starting Legalis API server on {}:{}...", host, port);
-                let state = std::sync::Arc::new(legalis_api::AppState::new());
-                let app = legalis_api::create_router(state);
-                let listener = tokio::net::TcpListener::bind(format!("{}:{}", host, port)).await?;
-                println!("Server listening on http://{}:{}", host, port);
-                axum::serve(listener, app).await?;
+                legalis::serve::run(host, *port).await?;
             }
             Commands::Init { path, dry_run } => {
                 commands::handle_init(path, *dry_run)?;
@@ -691,9 +686,15 @@ async fn main() -> Result<()> {
                     ScriptOperation::New {
                         name,
                         template,
+                        engine,
                         output,
                     } => {
-                        commands::handle_script_new(name, template, output.as_deref())?;
+                        commands::handle_script_new_with_engine(
+                            name,
+                            template,
+                            *engine,
+                            output.as_deref(),
+                        )?;
                     }
                     ScriptOperation::Builtin { show_code } => {
                         commands::handle_script_builtin(*show_code)?;

@@ -186,9 +186,17 @@ deny = [
 #   banning these crates needs a reqwest build without rustls-platform-verifier
 #   (upstream change) or a different, Pure Rust HTTP client.
 #
-# Non-quarantine `cc` users (C/asm built from source in the DEFAULT graph of
-# legalis-api / legalis-cli): psm and stacker, via pest 2.9 -> pest_stack_guard.
-# Pending: disable pest's stack-guard path or replace it, then ban psm/stacker.
+# Non-quarantine `cc` users. The DEFAULT graph has none on the host targets
+# (`cargo tree --workspace --exclude legalis-adapter-lua -e normal,build -i cc`
+# prints nothing). Under non-default features:
+# - psm and stacker (C/asm), via async-graphql -> async-graphql-parser ->
+#   pest 2.9 -> pest_stack_guard, only with the opt-in `graphql` features of
+#   legalis-api, legalis-registry and legalis (CLI).
+#   Pending: disable pest's stack-guard path or replace it, then ban psm/stacker.
+# Target-specific `cc` build edges that never build on the supported hosts:
+# walkdir 3 (legalis-interop `batch`) only on DragonFly BSD,
+# iana-time-zone-haiku (chrono) only on Haiku, and libfuzzer-sys only via
+# rav1e (fop-render -> image, the non-default `pdf` features) when fuzzing.
 #
 # `skip = [...]` from the §9 template is intentionally omitted: `skip` affects
 # only the duplicate-version check, and `multiple-versions = "allow"` above makes

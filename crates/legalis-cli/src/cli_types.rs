@@ -471,16 +471,14 @@ pub enum ConfigShowFormat {
 /// Script operation types.
 #[derive(Subcommand)]
 pub enum ScriptOperation {
-    /// Execute a Lua script
+    /// Execute a script: .rhai runs in the built-in Rhai engine, .lua through the legalis-lua adapter
     Run {
         /// Script name or path to script file
         #[arg(short, long)]
         script: String,
-
         /// Arguments to pass to the script
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
-
         /// Enable debug mode
         #[arg(short, long)]
         debug: bool,
@@ -523,11 +521,12 @@ pub enum ScriptOperation {
         /// Script name
         #[arg(short, long)]
         name: String,
-
         /// Script template type
         #[arg(short, long, default_value = "basic")]
         template: ScriptTemplate,
-
+        /// Script engine: rhai (built in, the default) or lua (runs through the legalis-lua adapter)
+        #[arg(long, value_enum, default_value = "rhai")]
+        engine: crate::scripting::EngineKind,
         /// Output directory (defaults to current directory)
         #[arg(short, long)]
         output: Option<String>,
@@ -540,7 +539,7 @@ pub enum ScriptOperation {
         show_code: bool,
     },
 
-    /// Validate a script without executing it
+    /// Validate a script by compiling it, never running it (.rhai built in, .lua via legalis-lua)
     Validate {
         /// Script file path
         #[arg(short, long)]

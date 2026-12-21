@@ -11,7 +11,7 @@ use crate::offline::{
 use crate::profiling::Profiler;
 use anyhow::{Context, Result};
 use colored::Colorize;
-use comfy_table::{Cell, Table, modifiers::UTF8_ROUND_CORNERS, presets::UTF8_FULL};
+use comfy_table::{Cell, Table, presets::UTF8_FULL};
 use legalis_dsl::LegalDslParser;
 use legalis_verifier::StatuteVerifier;
 use std::time::Duration;
@@ -137,8 +137,7 @@ pub fn handle_offline_list(status: Option<QueueStatus>, format: &OutputFormat) -
     emit(&owned, format, || {
         let mut table = Table::new();
         table
-            .load_preset(UTF8_FULL)
-            .apply_modifier(UTF8_ROUND_CORNERS)
+            .load_style(UTF8_FULL.with_rounded_corners())
             .set_header(vec![
                 Cell::new("ID"),
                 Cell::new("Command"),
@@ -253,8 +252,7 @@ pub fn handle_offline_conflicts(format: &OutputFormat) -> Result<()> {
     emit(&conflicts.to_vec(), format, || {
         let mut table = Table::new();
         table
-            .load_preset(UTF8_FULL)
-            .apply_modifier(UTF8_ROUND_CORNERS)
+            .load_style(UTF8_FULL.with_rounded_corners())
             .set_header(vec![
                 Cell::new("ID"),
                 Cell::new("Resource"),

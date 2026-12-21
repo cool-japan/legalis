@@ -209,18 +209,51 @@ pub struct OAuth2Manager {
     redirect_url: RedirectUrl,
     /// Pending authorization states (keyed by CSRF token)
     auth_states: Arc<RwLock<HashMap<String, AuthState>>>,
+    /// HTTP client for the token and user-info endpoints (legalis-net,
+    /// Pure Rust TLS, redirects disabled).
+    http_client: reqwest::Client,
 }
 
 #[cfg(feature = "oauth2-auth")]
 impl OAuth2Manager {
     /// Create a new OAuth2 manager.
+    ///
+    /// The token and user-info requests use a [`legalis_net`] HTTP client
+    /// with its defaults (Mozilla roots, environment proxies honoured,
+    /// 10 s connect / 120 s total timeout) and redirects disabled.
+    ///
+    /// # Errors
+    ///
+    /// A message when a URL in `config` is invalid or the HTTP client
+    /// cannot be built.
     pub fn new(config: OAuth2Config) -> Result<Self, String> {
+        Self::with_http_options(config, legalis_net::HttpClientOptions::new())
+    }
+
+    /// Create a new OAuth2 manager whose HTTP client is built from
+    /// `http_options`, for example to trust a private CA, to bypass proxies
+    /// or to change timeouts.
+    ///
+    /// Redirects are always disabled for OAuth2 requests, whatever
+    /// `http_options` says: a 3xx answer from the token or user-info
+    /// endpoint is reported as an error.
+    ///
+    /// # Errors
+    ///
+    /// A message when a URL in `config` is invalid or the HTTP client
+    /// cannot be built.
+    pub fn with_http_options(
+        config: OAuth2Config,
+        http_options: legalis_net::HttpClientOptions,
+    ) -> Result<Self, String> {
         let auth_url = AuthUrl::new(config.auth_url.clone())
             .map_err(|e| format!("Invalid auth URL: {}", e))?;
         let token_url = TokenUrl::new(config.token_url.clone())
             .map_err(|e| format!("Invalid token URL: {}", e))?;
         let redirect_url = RedirectUrl::new(config.redirect_url.clone())
             .map_err(|e| format!("Invalid redirect URL: {}", e))?;
+        let http_client = crate::oauth2_http::build_client(http_options)
+            .map_err(|e| format!("Failed to build OAuth2 HTTP client: {}", e))?;
 
         Ok(Self {
             config,
@@ -228,6 +261,7 @@ impl OAuth2Manager {
             token_url,
             redirect_url,
             auth_states: Arc::new(RwLock::new(HashMap::new())),
+            http_client,
         })
     }
 
@@ -307,11 +341,17 @@ impl OAuth2Manager {
             token_request = token_request.set_pkce_verifier(PkceCodeVerifier::new(verifier));
         }
 
-        let http_client = oauth2::reqwest::Client::new();
+        let http_client =
+            |request: oauth2::HttpRequest| crate::oauth2_http::execute(&self.http_client, request);
         let token_result = token_request
             .request_async(&http_client)
             .await
-            .map_err(|e| format!("Token exchange failed: {}", e))?;
+            .map_err(|e| {
+                format!(
+                    "Token exchange failed: {}",
+                    crate::oauth2_http::error_chain(&e)
+                )
+            })?;
 
         let access_token = token_result.access_token().secret().clone();
 
@@ -329,21 +369,36 @@ impl OAuth2Manager {
             .as_ref()
             .ok_or("UserInfo URL not configured")?;
 
-        let client = reqwest::Client::new();
-        let response = client
+        let response = self
+            .http_client
             .get(userinfo_url)
             .bearer_auth(access_token)
+            .header(reqwest::header::ACCEPT, "application/json")
             .send()
             .await
-            .map_err(|e| format!("Failed to fetch user info: {}", e))?;
+            .map_err(|e| {
+                format!(
+                    "Failed to fetch user info: {}",
+                    crate::oauth2_http::error_chain(&e)
+                )
+            })?;
 
+        crate::oauth2_http::reject_redirect(&response)
+            .map_err(|e| format!("UserInfo request failed: {}", e))?;
         if !response.status().is_success() {
             return Err(format!("UserInfo request failed: {}", response.status()));
         }
 
-        let user_info: OAuth2UserInfo = response
-            .json()
-            .await
+        let body =
+            crate::oauth2_http::read_limited(response, crate::oauth2_http::MAX_RESPONSE_BYTES)
+                .await
+                .map_err(|e| {
+                    format!(
+                        "Failed to fetch user info: {}",
+                        crate::oauth2_http::error_chain(&e)
+                    )
+                })?;
+        let user_info: OAuth2UserInfo = serde_json::from_slice(&body)
             .map_err(|e| format!("Failed to parse user info: {}", e))?;
 
         Ok(user_info)

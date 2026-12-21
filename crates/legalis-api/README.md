@@ -13,6 +13,8 @@ REST API server for Legalis-RS.
 - **Evaluation Endpoints**: Check eligibility for entities
 - **Health Checks**: Kubernetes-ready health endpoints
 - **OpenAPI Compatible**: Standard REST conventions
+- **Response Compression**: gzip / deflate with RFC 9110 `Accept-Encoding` negotiation, built on the Pure Rust `oxiarc-http` codecs; streamed bodies stay streamed, Server-Sent Events and WebSocket upgrades are never touched
+- **GraphQL** (optional `graphql` feature): `POST /graphql` and `GET /graphql/playground`
 
 ## Endpoints
 
@@ -93,18 +95,37 @@ curl -X POST http://localhost:3000/api/v1/evaluate \
 
 | Environment Variable | Default | Description |
 |---------------------|---------|-------------|
-| `HOST` | `127.0.0.1` | Server bind address |
-| `PORT` | `3000` | Server port |
-| `LOG_LEVEL` | `info` | Logging level |
+| `LEGALIS_API_HOST` | `127.0.0.1` | Server bind address |
+| `LEGALIS_API_PORT` | `3000` | Server port |
+| `LEGALIS_API_LOG_LEVEL` | `info` | Logging level |
+| `LEGALIS_API_COMPRESSION` | `true` | Compress responses (gzip / deflate) |
+| `LEGALIS_API_COMPRESSION_LEVEL` | `6` | Compression level, `0` to `9` |
+| `LEGALIS_API_COMPRESSION_MIN_SIZE` | `1024` | Bodies of known size below this many bytes are sent uncompressed |
+
+The server binary (`legalis-api-server`) reads the compression variables with
+`CompressionConfig::from_env()` and refuses to start on an invalid value. As a
+library, `create_router(state)` uses the defaults and
+`create_router_with_compression(state, config)` takes explicit settings.
+
+Responses are compressed only when the client asks for it (`Accept-Encoding`),
+and never when they already carry `Content-Encoding`, are `text/event-stream`,
+`101`/`204`/`206`, answers to `HEAD`, images/audio/video/archives/PDF, or
+smaller than the threshold. Compressed responses carry `Vary: Accept-Encoding`.
 
 ## Cargo Features
 
 The following features are available:
 
-- **grpc** (enabled by default): gRPC API server with reflection and health checking
+- **grpc** (enabled by default): gRPC API server with reflection and health checking. The protobuf code is generated at build time by the Pure Rust `protox` compiler; no `protoc` binary is needed
+- **graphql**: GraphQL endpoint (`POST /graphql`, `GET /graphql/playground`) and the `graphql`, `dataloader`, `live_queries`, `persisted_queries` and `query_batch` modules. Off by default, because `async-graphql` compiles C and assembly (`psm` / `stacker`) at build time; without it the server has no GraphQL routes
 - **redis-cache**: Redis-based caching support for improved performance
-- **oauth2-auth**: OAuth2 authentication and authorization
+- **oauth2-auth**: OAuth2 authentication and authorization (`OAuth2Manager`). Token and user-info requests go through a `legalis-net` client (Pure Rust TLS, redirects never followed); `OAuth2Manager::with_http_options` takes custom client options such as a private CA or timeouts
 - **otel-tracing**: OpenTelemetry tracing integration for observability
+
+Programs that serve the API should call `legalis_api::init_process()` once at
+start-up (the bundled `legalis-api-server` does). It installs the Pure Rust
+rustls crypto provider process-wide, so that libraries which build their own
+TLS or HTTP clients (such as the OpenTelemetry exporters) do not panic.
 
 ### Default Build (Includes gRPC)
 
@@ -131,6 +152,13 @@ cargo build --no-default-features
 ```toml
 [dependencies]
 legalis-api = { version = "0.1", default-features = false, features = ["redis-cache", "oauth2-auth"] }
+```
+
+### With GraphQL
+
+```toml
+[dependencies]
+legalis-api = { version = "0.1", features = ["graphql"] }
 ```
 
 ## License

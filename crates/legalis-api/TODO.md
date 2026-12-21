@@ -114,7 +114,7 @@ Deferred (require external infra/services/hardware unavailable in-crate): mTLS, 
 - [x] Create cache invalidation strategy (pattern-based, TTL, write-through)
 
 ### Optimization
-- [x] Add request compression (gzip, brotli)
+- [x] Add response compression (gzip, deflate; Pure Rust oxiarc-http, streaming-safe)
 - [x] Implement pagination (offset-based, see search endpoint)
 - [x] Implement pagination with cursors
 - [x] Add field selection (GraphQL-style) for REST API endpoints

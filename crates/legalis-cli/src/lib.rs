@@ -32,6 +32,7 @@ pub mod profiling;
 pub mod progress;
 pub mod recovery;
 pub mod scripting;
+pub mod serve;
 pub mod suggest;
 pub mod team;
 pub mod theme;
@@ -880,7 +881,7 @@ pub enum Commands {
         operation: ConfigOperation,
     },
 
-    /// Script management and execution (Lua scripting)
+    /// Script management and execution (Rhai by default; Lua through the legalis-lua adapter)
     Script {
         /// Script operation to perform
         #[command(subcommand)]

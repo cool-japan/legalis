@@ -307,15 +307,13 @@ fn test_complexity_report_snapshot() {
 #[test]
 fn test_table_format_output_snapshot() {
     use comfy_table::Table;
-    use comfy_table::modifiers::UTF8_ROUND_CORNERS;
     use comfy_table::presets::UTF8_FULL;
 
     let statutes = vec![create_simple_statute(), create_complex_statute()];
 
     let mut table = Table::new();
     table
-        .load_preset(UTF8_FULL)
-        .apply_modifier(UTF8_ROUND_CORNERS)
+        .load_style(UTF8_FULL.with_rounded_corners())
         .set_header(vec!["ID", "Title", "Jurisdiction", "Version"]);
 
     for statute in statutes {

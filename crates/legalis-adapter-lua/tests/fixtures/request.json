@@ -1,0 +1,21 @@
+{
+  "protocol_version": 1,
+  "script_name": "summary",
+  "script": {
+    "source": "print(\"items:\", #args)\nfor i, item in ipairs(args) do\n  print(i, item)\nend\nreturn { count = #args, items = args, lang = env.LANG, cwd = cwd }\n"
+  },
+  "args": ["statute-a.legalis", "statute-b.legalis"],
+  "env": { "LANG": "en" },
+  "cwd": ".",
+  "permissions": {
+    "env": true,
+    "filesystem": { "read": [], "write": [] },
+    "network": false,
+    "process": false
+  },
+  "limits": {
+    "timeout_ms": 5000,
+    "memory_bytes": 16777216,
+    "max_output_bytes": 65536
+  }
+}
