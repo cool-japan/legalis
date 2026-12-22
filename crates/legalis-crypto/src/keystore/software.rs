@@ -9,6 +9,7 @@ use std::time::Duration;
 use super::backend::{
     KeyBackend, KeyInfo, KeySpec, PublicKeyMaterial, StoredSecret, not_found, retired,
 };
+use super::check::{self, CheckRecord};
 use super::fsutil::{ensure_dir, lock_dir, write_atomic};
 use super::wrapped::{WrappedKey, unix_now, wrap};
 use crate::aead::{AeadAlgorithm, SymmetricKey};
@@ -20,6 +21,9 @@ use crate::sign::{PublicKeyId, Signature, SigningKey};
 
 /// File-name extension of wrapped key files.
 pub const KEY_FILE_EXTENSION: &str = "lgkey";
+
+/// Name of the passphrase check record inside a key-store directory.
+pub const PASSPHRASE_CHECK_FILE: &str = ".passphrase-check";
 
 /// Settings of a [`SoftwareKeyStore`].
 ///
@@ -98,12 +102,28 @@ impl SoftwareKeyStoreOptions {
 /// * Writers take an exclusive lock on `<dir>/.lock` (waiting at most
 ///   [`SoftwareKeyStoreOptions::lock_timeout`]), so concurrent processes
 ///   cannot interleave updates. Readers need no lock.
-/// * A wrong passphrase is [`CryptoError::VerificationFailed`] (detected
-///   when the store is opened, if it already holds keys); a corrupted file is
-///   [`CryptoError::Malformed`] or [`CryptoError::VerificationFailed`].
+/// * The passphrase is recorded when the store is initialised, before any
+///   key is written: an empty directory gets a passphrase check record
+///   ([`PASSPHRASE_CHECK_FILE`], created atomically under the writer lock).
+///   Opening checks the passphrase against that record, so a wrong
+///   passphrase is [`CryptoError::VerificationFailed`] at open even for a
+///   store without keys, and two processes can never initialise one
+///   directory under different passphrases. A store written before the
+///   record existed is checked against one of its keys and then gets the
+///   record.
+/// * The metadata that [`KeyBackend::key_info`] and [`KeyBackend::list`]
+///   report (retired flag, creation time, public key) is authenticated
+///   first: the key file's AEAD tag, which covers the header, is checked
+///   with the passphrase-derived key, so a header edited without the
+///   passphrase is [`CryptoError::VerificationFailed`], never shown.
+/// * A corrupted file is [`CryptoError::Malformed`] or
+///   [`CryptoError::VerificationFailed`].
 ///
 /// Key-wrapping keys are cached per Argon2id salt for the life of the
-/// value, so each salt costs one Argon2id run per process.
+/// value. Keys written by this crate share the salt of the check record, so
+/// opening, listing and signing cost one Argon2id run per process (key
+/// files written by older versions of the store cost one more run per
+/// distinct salt).
 ///
 /// # Example
 ///
@@ -134,15 +154,21 @@ pub struct SoftwareKeyStore {
 impl SoftwareKeyStore {
     /// Opens (creating if needed) the store in `dir`.
     ///
-    /// When the directory already holds keys, the passphrase is checked
-    /// against one of them.
+    /// The passphrase is checked against the store's check record; an empty
+    /// directory is initialised with a record for this passphrase (under the
+    /// writer lock, so concurrent initialisations admit exactly one
+    /// passphrase). A store that holds keys but no record (written by an
+    /// older version) is checked against one of its keys first and then
+    /// gets the record.
     ///
     /// # Errors
     ///
-    /// [`CryptoError::Malformed`] for an empty passphrase;
-    /// [`CryptoError::VerificationFailed`] for a wrong passphrase;
-    /// [`CryptoError::Io`] when the directory cannot be created, read or
-    /// restricted to mode 0700, or the path is not a directory.
+    /// [`CryptoError::Malformed`] for an empty passphrase or a damaged check
+    /// record; [`CryptoError::VerificationFailed`] for a wrong passphrase;
+    /// [`CryptoError::UnsupportedVersion`] for a check record of an unknown
+    /// version; [`CryptoError::Io`] when the directory cannot be created,
+    /// read, written or restricted to mode 0700, the path is not a
+    /// directory, or the writer lock times out.
     pub fn open(
         dir: impl AsRef<Path>,
         passphrase: &[u8],
@@ -163,11 +189,54 @@ impl SoftwareKeyStore {
             keks: Mutex::new(HashMap::new()),
             session_spec: Mutex::new(None),
         };
-        if let Some(first) = store.key_file_ids()?.first() {
-            let wrapped = store.read(first)?;
-            wrapped.unwrap_secret(&store.kek_for(wrapped.spec())?)?;
+        if !store.check_passphrase()? {
+            let _lock = lock_dir(&store.dir, store.options.lock_timeout)?;
+            store.ensure_check_record_locked()?;
         }
         Ok(store)
+    }
+
+    /// Reads the check record, if present, and verifies the passphrase
+    /// against it. Returns `false` when there is no record.
+    fn check_passphrase(&self) -> Result<bool> {
+        let bytes = match std::fs::read(self.dir.join(PASSPHRASE_CHECK_FILE)) {
+            Ok(b) => b,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(CryptoError::io("read key store check record", &e)),
+        };
+        let record = CheckRecord::parse(&bytes)?;
+        record.verify(&self.kek_for(record.spec())?)?;
+        // New key files share the record's salt: one Argon2id run serves
+        // the check, the writes and the reads of this process.
+        self.set_session_spec(record.spec().clone())?;
+        Ok(true)
+    }
+
+    /// Creates the check record if it is missing. The caller holds the
+    /// writer lock. Keys already present are checked first, so a wrong
+    /// passphrase never gets recorded for a store that has keys.
+    fn ensure_check_record_locked(&self) -> Result<()> {
+        if self.check_passphrase()? {
+            return Ok(());
+        }
+        if let Some(first) = self.key_file_ids()?.first() {
+            let wrapped = self.read(first)?;
+            wrapped.unwrap_secret(&self.kek_for(wrapped.spec())?)?;
+        }
+        let spec = self.session_spec()?;
+        let bytes = check::create(&spec, &self.kek_for(&spec)?)?;
+        write_atomic(&self.dir, PASSPHRASE_CHECK_FILE, &bytes)
+    }
+
+    fn set_session_spec(&self, spec: PasswordKeySpec) -> Result<()> {
+        let mut guard = self
+            .session_spec
+            .lock()
+            .map_err(|_| CryptoError::Internal {
+                context: "key store cache lock poisoned",
+            })?;
+        *guard = Some(spec);
+        Ok(())
     }
 
     /// The directory of the store.
@@ -261,6 +330,9 @@ impl SoftwareKeyStore {
     fn store(&self, secret: &StoredSecret) -> Result<KeyInfo> {
         let id = secret.public().key_id();
         let _lock = lock_dir(&self.dir, self.options.lock_timeout)?;
+        // The record may have been removed since this store was opened; no
+        // key is ever written to a directory without one.
+        self.ensure_check_record_locked()?;
         if self.dir.join(Self::file_name(&id)).exists() {
             // Same key id means the same public key, hence the same key.
             return self.key_info(&id);
@@ -297,7 +369,10 @@ impl KeyBackend for SoftwareKeyStore {
     }
 
     fn key_info(&self, id: &PublicKeyId) -> Result<KeyInfo> {
-        Ok(self.read(id)?.info())
+        // Authenticate the header (it is the AEAD associated data) before
+        // reporting anything it says.
+        let (wrapped, _secret) = self.unwrap_key(id)?;
+        Ok(wrapped.info())
     }
 
     fn list(&self) -> Result<Vec<KeyInfo>> {

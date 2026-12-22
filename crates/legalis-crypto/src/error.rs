@@ -122,6 +122,49 @@ pub enum CryptoError {
         kind: std::io::ErrorKind,
     },
 
+    /// The operation is well-formed but outside what this crate implements
+    /// (for example a zero-knowledge predicate that needs a general
+    /// circuit). Returned instead of an approximation.
+    #[error("unsupported: {what}")]
+    Unsupported {
+        /// The construct that is not supported, in words.
+        what: Cow<'static, str>,
+    },
+
+    /// A proof was requested for a statement that the supplied secret
+    /// inputs do not satisfy (the predicate is false for the witness, or an
+    /// opening does not match its commitment). No proof is produced. The
+    /// message never contains the secret inputs.
+    #[error("statement not satisfied: {what}")]
+    NotSatisfied {
+        /// What is not satisfied, in words.
+        what: &'static str,
+    },
+
+    /// A differential-privacy accountant refused a release: charging
+    /// `requested` would exceed the budget. Nothing was charged and nothing
+    /// was released. Both amounts are public privacy parameters.
+    #[error("privacy budget exhausted: requested {requested}, remaining {remaining}")]
+    BudgetExhausted {
+        /// The cost of the refused release.
+        requested: Box<crate::dp::PrivacyCost>,
+        /// What the budget still allows, in the budget's own terms.
+        remaining: Box<crate::dp::PrivacyCost>,
+    },
+
+    /// A threshold protocol cannot go on: fewer participants than its
+    /// threshold remain (for example a secure-aggregation round in which
+    /// too many clients dropped out). No partial result is produced.
+    #[error("{what}: {available} participants, at least {required} required")]
+    QuorumNotReached {
+        /// Which step could not reach its threshold.
+        what: &'static str,
+        /// The threshold.
+        required: usize,
+        /// How many participants were available.
+        available: usize,
+    },
+
     /// The operating system's randomness source failed.
     #[error("randomness source unavailable")]
     RandomnessUnavailable,
@@ -147,6 +190,16 @@ impl CryptoError {
     /// Builds a [`CryptoError::VerificationFailed`].
     pub(crate) fn verification(what: &'static str) -> Self {
         Self::VerificationFailed { what }
+    }
+
+    /// Builds a [`CryptoError::Unsupported`].
+    pub(crate) fn unsupported(what: impl Into<Cow<'static, str>>) -> Self {
+        Self::Unsupported { what: what.into() }
+    }
+
+    /// Builds a [`CryptoError::NotSatisfied`].
+    pub(crate) fn not_satisfied(what: &'static str) -> Self {
+        Self::NotSatisfied { what }
     }
 
     /// Builds a [`CryptoError::LimitExceeded`].
@@ -225,14 +278,40 @@ impl CryptoError {
         matches!(self, Self::Io { .. })
     }
 
-    /// `true` for [`CryptoError::UnsupportedAlgorithm`] and
-    /// [`CryptoError::UnsupportedVersion`].
+    /// `true` for [`CryptoError::UnsupportedAlgorithm`],
+    /// [`CryptoError::UnsupportedVersion`] and [`CryptoError::Unsupported`].
     #[must_use]
     pub fn is_unsupported(&self) -> bool {
         matches!(
             self,
-            Self::UnsupportedAlgorithm { .. } | Self::UnsupportedVersion { .. }
+            Self::UnsupportedAlgorithm { .. }
+                | Self::UnsupportedVersion { .. }
+                | Self::Unsupported { .. }
         )
+    }
+
+    /// `true` for [`CryptoError::NotSatisfied`].
+    #[must_use]
+    pub fn is_not_satisfied(&self) -> bool {
+        matches!(self, Self::NotSatisfied { .. })
+    }
+
+    /// `true` for [`CryptoError::LimitExceeded`].
+    #[must_use]
+    pub fn is_limit_exceeded(&self) -> bool {
+        matches!(self, Self::LimitExceeded { .. })
+    }
+
+    /// `true` for [`CryptoError::QuorumNotReached`].
+    #[must_use]
+    pub fn is_quorum_not_reached(&self) -> bool {
+        matches!(self, Self::QuorumNotReached { .. })
+    }
+
+    /// `true` for [`CryptoError::BudgetExhausted`].
+    #[must_use]
+    pub fn is_budget_exhausted(&self) -> bool {
+        matches!(self, Self::BudgetExhausted { .. })
     }
 }
 
@@ -256,6 +335,16 @@ mod tests {
             CryptoError::from_backend("x", B::Internal("boom")),
             CryptoError::Internal { context: "x" }
         ));
+    }
+
+    #[test]
+    fn zero_knowledge_variants_classify() {
+        let e = CryptoError::unsupported("regular-expression match");
+        assert!(e.is_unsupported());
+        assert_eq!(e.to_string(), "unsupported: regular-expression match");
+        let e = CryptoError::not_satisfied("the witness does not satisfy the predicate");
+        assert!(e.is_not_satisfied() && !e.is_verification_failure());
+        assert!(CryptoError::limit("x").is_limit_exceeded());
     }
 
     #[test]

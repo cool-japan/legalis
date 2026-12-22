@@ -81,7 +81,7 @@ mod udp;
 pub use clock::{ManualClock, ScriptedRandom};
 pub use http_server::{MockHttpServer, MockResponse, RecordedRequest, RouteBuilder};
 pub use line_server::{LineMatch, MockLineServer, MockLineServerBuilder, Transcript};
-pub use pki::{DEFAULT_SERVER_NAMES, TestPki};
+pub use pki::{DEFAULT_SERVER_NAMES, TestClientCertificate, TestPki};
 pub use udp::{Datagram, MockUdpSink};
 
 pub mod smtp;

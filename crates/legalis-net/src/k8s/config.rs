@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use super::error::KubeError;
 use crate::error::NetError;
 use crate::redact::REDACTED;
+use crate::tls::ClientIdentity;
 
 /// The service-account directory Kubernetes mounts into every pod (a
 /// fixed location defined by Kubernetes, not a local path).
@@ -68,6 +69,9 @@ pub(crate) enum TokenSource {
     Static(String),
     /// A file re-read when it may have rotated.
     File(PathBuf),
+    /// No bearer token: the client authenticates with its certificate
+    /// (kubeconfig `client-certificate-data` / `client-key-data`).
+    None,
 }
 
 impl fmt::Debug for TokenSource {
@@ -75,18 +79,26 @@ impl fmt::Debug for TokenSource {
         match self {
             Self::Static(_) => write!(f, "Static({REDACTED})"),
             Self::File(path) => f.debug_tuple("File").field(path).finish(),
+            Self::None => f.write_str("None"),
         }
     }
 }
 
 /// Connection settings for [`super::KubeClient`]. `Debug` output never
-/// shows the token.
+/// shows the token or the client key.
+///
+/// Authentication is a bearer token, a client certificate (mutual TLS, as
+/// with a kubeconfig's `client-certificate-data` / `client-key-data`), or
+/// both. Two configurations are equal when server, credentials, CA bundle
+/// and namespace are equal (client identities compare by certificate
+/// chain, see [`ClientIdentity`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KubeConfig {
     server: String,
     pub(crate) token: TokenSource,
     ca_pem: Vec<u8>,
     namespace: String,
+    client_identity: Option<ClientIdentity>,
 }
 
 fn config_error(reason: impl Into<String>) -> NetError {
@@ -132,6 +144,32 @@ impl KubeConfig {
             token: TokenSource::Static(token.trim().to_string()),
             ca_pem: ca_pem.to_vec(),
             namespace: "default".to_string(),
+            client_identity: None,
+        })
+    }
+
+    /// An explicit API server (`https://...`) authenticated by a client
+    /// certificate alone (no bearer token), and a PEM CA bundle, which
+    /// becomes the only trust anchor. Namespace `default`.
+    ///
+    /// # Errors
+    ///
+    /// [`NetError::NotConfigured`] for an empty CA bundle;
+    /// [`NetError::Kube`] for a server that is not an `https` URL.
+    pub fn explicit_client_certificate(
+        server: &str,
+        identity: ClientIdentity,
+        ca_pem: &[u8],
+    ) -> Result<Self, NetError> {
+        if ca_pem.is_empty() {
+            return Err(NetError::not_configured("Kubernetes CA bundle"));
+        }
+        Ok(Self {
+            server: check_server(server)?,
+            token: TokenSource::None,
+            ca_pem: ca_pem.to_vec(),
+            namespace: "default".to_string(),
+            client_identity: Some(identity),
         })
     }
 
@@ -187,6 +225,7 @@ impl KubeConfig {
             } else {
                 namespace
             },
+            client_identity: None,
         })
     }
 
@@ -194,6 +233,23 @@ impl KubeConfig {
     pub fn with_namespace(mut self, namespace: &str) -> Self {
         self.namespace = namespace.to_string();
         self
+    }
+
+    /// Also present `identity` as a client certificate (in addition to any
+    /// bearer token).
+    pub fn with_client_identity(mut self, identity: ClientIdentity) -> Self {
+        self.client_identity = Some(identity);
+        self
+    }
+
+    /// The client certificate presented to the API server, if any.
+    pub fn client_identity(&self) -> Option<&ClientIdentity> {
+        self.client_identity.as_ref()
+    }
+
+    /// Whether requests carry a bearer token.
+    pub fn uses_bearer_token(&self) -> bool {
+        !matches!(self.token, TokenSource::None)
     }
 
     /// The API server base URL.

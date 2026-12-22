@@ -43,6 +43,25 @@
 //!   authenticated.
 //! * On load the key id is recomputed from the public key, and the
 //!   decrypted private key must derive the stored public key.
+//! * Metadata (retired flag, creation time) is reported by `list` and
+//!   `key_info` only after the AEAD tag has authenticated it.
+//!
+//! # Passphrase check record (version 1)
+//!
+//! The file [`PASSPHRASE_CHECK_FILE`] is created, atomically and under the
+//! writer lock, when a store is initialised and before any key is written:
+//!
+//! | Offset | Length | Field |
+//! |---|---|---|
+//! | 0 | 4 | magic `"LGKC"` |
+//! | 4 | 1 | format version `0x01` |
+//! | 5 | 2 | length `L` of the Argon2id parameters, big-endian |
+//! | 7 | L | Argon2id parameters and salt, PHC text without hash |
+//! | 7+L | 24 | XChaCha20-Poly1305 nonce |
+//! | 31+L | 16 | tag over an empty plaintext, associated data `F("legalis-crypto/keystore/passphrase-check/v1") \|\| F(header)` |
+//!
+//! Only the passphrase that created it reproduces the tag. Key files written
+//! later use the same Argon2id salt.
 //!
 //! # Example
 //!
@@ -61,6 +80,7 @@
 //! ```
 
 mod backend;
+mod check;
 mod fsutil;
 mod memory;
 mod software;
@@ -70,7 +90,9 @@ pub use backend::{
     BackendDecapsulator, BackendSigner, KeyBackend, KeyInfo, KeySpec, KeyStatus, PublicKeyMaterial,
 };
 pub use memory::MemoryKeyStore;
-pub use software::{KEY_FILE_EXTENSION, SoftwareKeyStore, SoftwareKeyStoreOptions};
+pub use software::{
+    KEY_FILE_EXTENSION, PASSPHRASE_CHECK_FILE, SoftwareKeyStore, SoftwareKeyStoreOptions,
+};
 pub use wrapped::{WRAPPED_KEY_MAGIC, WRAPPED_KEY_VERSION};
 
 #[cfg(test)]

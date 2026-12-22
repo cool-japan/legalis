@@ -194,7 +194,9 @@ fn file_format_header_and_permissions() {
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
     assert!(
-        names.iter().all(|n| n == ".lock" || n.ends_with(".lgkey")),
+        names
+            .iter()
+            .all(|n| n == ".lock" || n == PASSPHRASE_CHECK_FILE || n.ends_with(".lgkey")),
         "{names:?}"
     );
     #[cfg(unix)]
@@ -321,4 +323,132 @@ fn existing_directory_is_tightened_to_owner_only() {
             .unwrap_err()
             .is_io()
     );
+}
+
+#[test]
+fn an_empty_store_cannot_be_opened_under_two_passphrases() {
+    let dir = tempfile::tempdir().unwrap();
+    // Initialising an empty directory records the passphrase at once.
+    let first = SoftwareKeyStore::open(dir.path(), b"first", options()).unwrap();
+    let err = SoftwareKeyStore::open(dir.path(), b"second", options()).unwrap_err();
+    assert!(err.is_verification_failure(), "{err}");
+    drop(first);
+    // Nothing was written by the refused open, and the first passphrase
+    // still opens the store.
+    let reopened = SoftwareKeyStore::open(dir.path(), b"first", options()).unwrap();
+    assert!(reopened.list().unwrap().is_empty());
+    assert!(dir.path().join(PASSPHRASE_CHECK_FILE).exists());
+}
+
+#[test]
+fn key_metadata_is_authenticated_before_it_is_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SoftwareKeyStore::open(dir.path(), b"pw", options()).unwrap();
+    let id = store
+        .generate(KeySpec::Signing(SignatureAlgorithm::Ed25519))
+        .unwrap()
+        .key_id();
+    let path = dir.path().join(format!("{id}.lgkey"));
+    let good = std::fs::read(&path).unwrap();
+    assert_eq!(store.key_info(&id).unwrap().status(), KeyStatus::Active);
+
+    // Retired flag set without the passphrase.
+    let mut c = good.clone();
+    c[7] = 0x01;
+    std::fs::write(&path, &c).unwrap();
+    assert!(store.key_info(&id).unwrap_err().is_verification_failure());
+    assert!(store.list().unwrap_err().is_verification_failure());
+    // Creation time rewritten.
+    let mut c = good.clone();
+    c[15] ^= 0x01;
+    std::fs::write(&path, &c).unwrap();
+    assert!(store.key_info(&id).unwrap_err().is_verification_failure());
+    // Restored: reported again.
+    std::fs::write(&path, &good).unwrap();
+    assert_eq!(store.list().unwrap().len(), 1);
+}
+
+#[test]
+fn a_store_without_a_check_record_is_migrated_on_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SoftwareKeyStore::open(dir.path(), b"pw", options()).unwrap();
+    let id = store.generate(KeySpec::signing()).unwrap().key_id();
+    drop(store);
+    // A store written before the check record existed.
+    std::fs::remove_file(dir.path().join(PASSPHRASE_CHECK_FILE)).unwrap();
+    // A wrong passphrase is checked against a key and creates nothing.
+    assert!(
+        SoftwareKeyStore::open(dir.path(), b"wrong", options())
+            .unwrap_err()
+            .is_verification_failure()
+    );
+    assert!(!dir.path().join(PASSPHRASE_CHECK_FILE).exists());
+    // The right one creates the record.
+    let store = SoftwareKeyStore::open(dir.path(), b"pw", options()).unwrap();
+    assert!(dir.path().join(PASSPHRASE_CHECK_FILE).exists());
+    store.sign(&id, CTX, b"m").unwrap();
+    drop(store);
+    assert!(
+        SoftwareKeyStore::open(dir.path(), b"wrong", options())
+            .unwrap_err()
+            .is_verification_failure()
+    );
+}
+
+#[test]
+fn a_damaged_check_record_is_a_typed_error() {
+    let dir = tempfile::tempdir().unwrap();
+    drop(SoftwareKeyStore::open(dir.path(), b"pw", options()).unwrap());
+    let path = dir.path().join(PASSPHRASE_CHECK_FILE);
+    let good = std::fs::read(&path).unwrap();
+    assert_eq!(&good[..4], b"LGKC");
+    let mut cases: Vec<(Vec<u8>, &str)> = Vec::new();
+    let mut c = good.clone();
+    let last = c.len() - 1;
+    c[last] ^= 1;
+    cases.push((c, "verification"));
+    let mut c = good.clone();
+    c[0] = b'X';
+    cases.push((c, "malformed"));
+    cases.push((good[..good.len() - 17].to_vec(), "malformed"));
+    let mut c = good.clone();
+    c[4] = 2;
+    cases.push((c, "unsupported"));
+    for (bytes, expected) in cases {
+        std::fs::write(&path, &bytes).unwrap();
+        let err = SoftwareKeyStore::open(dir.path(), b"pw", options()).unwrap_err();
+        let ok = match expected {
+            "verification" => err.is_verification_failure(),
+            "malformed" => err.is_malformed(),
+            _ => err.is_unsupported(),
+        };
+        assert!(ok, "expected {expected}, got {err}");
+    }
+    std::fs::write(&path, &good).unwrap();
+    SoftwareKeyStore::open(dir.path(), b"pw", options()).unwrap();
+}
+
+#[test]
+fn concurrent_initialisation_admits_one_passphrase() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_path_buf();
+    let handles: Vec<_> = (0..4u8)
+        .map(|i| {
+            let path = path.clone();
+            std::thread::spawn(move || {
+                SoftwareKeyStore::open(&path, &[b'p', i], options()).map(|_| i)
+            })
+        })
+        .collect();
+    let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    let winners: Vec<u8> = results
+        .iter()
+        .filter_map(|r| r.as_ref().ok().copied())
+        .collect();
+    assert_eq!(winners.len(), 1, "{results:?}");
+    for r in &results {
+        if let Err(e) = r {
+            assert!(e.is_verification_failure(), "{e}");
+        }
+    }
 }

@@ -49,6 +49,13 @@ sha1.workspace = true
 # OpenID Connect ID-token verification (JWS / JWKS) and Ethereum transaction
 # signing (secp256k1, Keccak-256).
 legalis-crypto.workspace = true
+# Hybrid post-quantum TLS key exchange (X25519MLKEM768): ML-KEM-768 from
+# RustCrypto (`hazmat` documents the deterministic encapsulation the group
+# runs with its own random message), X25519 with a constant-time all-zero
+# check from oxicrypto-kex, and zeroisation of every secret.
+ml-kem = { workspace = true, features = ["hazmat"] }
+oxicrypto-kex.workspace = true
+zeroize.workspace = true
 # test-util only
 oxitls-rcgen = { workspace = true, optional = true }
 # test-util only: certificates with custom purposes and validity for the

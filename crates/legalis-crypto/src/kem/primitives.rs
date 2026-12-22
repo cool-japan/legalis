@@ -3,11 +3,13 @@
 use curve25519_dalek::montgomery::MontgomeryPoint;
 use ml_kem::kem::KeyExport as _;
 use oxicrypto_core::KeyAgreement as _;
-use oxicrypto_pq::mlkem::{Ciphertext768, DecapKey768, EncapKey768};
+use oxicrypto_pq::mlkem::{
+    Ciphertext768, Ciphertext1024, DecapKey768, DecapKey1024, EncapKey768, EncapKey1024,
+};
 use rand_chacha::rand_core::CryptoRng;
 use zeroize::Zeroizing;
 
-use super::algorithm::{KemAlgorithm, MLKEM_SEED_LEN, X25519_LEN};
+use super::algorithm::{KemAlgorithm, MLKEM_SEED_LEN, MlKemLevel, X25519_LEN};
 use crate::error::{CryptoError, Result};
 use crate::hash::frame;
 use crate::kdf::hkdf_sha256;
@@ -64,53 +66,100 @@ pub(crate) fn x25519_check_public(public: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// ML-KEM-768 encapsulation key of a 64-byte seed `d || z` (FIPS 203
+/// ML-KEM encapsulation key of a 64-byte seed `d || z` (FIPS 203
 /// `ML-KEM.KeyGen_internal`).
-pub(crate) fn mlkem768_public_from_seed(seed: &[u8; MLKEM_SEED_LEN]) -> Vec<u8> {
-    let dk = ml_kem::DecapsulationKey::<ml_kem::MlKem768>::from_seed((*seed).into());
-    dk.encapsulation_key().to_bytes().to_vec()
+pub(crate) fn mlkem_public_from_seed(level: MlKemLevel, seed: &[u8; MLKEM_SEED_LEN]) -> Vec<u8> {
+    match level {
+        MlKemLevel::L768 => {
+            let dk = ml_kem::DecapsulationKey::<ml_kem::MlKem768>::from_seed((*seed).into());
+            dk.encapsulation_key().to_bytes().to_vec()
+        }
+        MlKemLevel::L1024 => {
+            let dk = ml_kem::DecapsulationKey::<ml_kem::MlKem1024>::from_seed((*seed).into());
+            dk.encapsulation_key().to_bytes().to_vec()
+        }
+    }
 }
 
-/// Validates an ML-KEM-768 encapsulation key (FIPS 203 §7.2 checks).
-pub(crate) fn mlkem768_check_public(public: &[u8]) -> Result<()> {
-    EncapKey768::from_bytes(public).map(|_| ()).map_err(|_| {
-        CryptoError::malformed(
-            "ML-KEM-768 public key",
-            "wrong length or fails the FIPS 203 modulus check",
-        )
-    })
+/// Validates an ML-KEM encapsulation key (FIPS 203 §7.2 checks).
+pub(crate) fn mlkem_check_public(level: MlKemLevel, public: &[u8]) -> Result<()> {
+    let ok = match level {
+        MlKemLevel::L768 => EncapKey768::from_bytes(public).is_ok(),
+        MlKemLevel::L1024 => EncapKey1024::from_bytes(public).is_ok(),
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(CryptoError::malformed(
+            "ML-KEM public key",
+            format!(
+                "{} key: wrong length or fails the FIPS 203 modulus check",
+                level.name()
+            ),
+        ))
+    }
 }
 
-/// ML-KEM-768 encapsulation: `(ciphertext, shared secret)`.
-pub(crate) fn mlkem768_encapsulate<R: CryptoRng>(
+/// ML-KEM encapsulation: `(ciphertext, shared secret)`.
+pub(crate) fn mlkem_encapsulate<R: CryptoRng>(
+    level: MlKemLevel,
     public: &[u8],
     rng: &mut R,
 ) -> Result<(Vec<u8>, Zeroizing<[u8; 32]>)> {
-    let ek = EncapKey768::from_bytes(public)
-        .map_err(|e| CryptoError::from_backend("ML-KEM-768 public key", e))?;
-    let (ct, ss) = ek
-        .encapsulate(rng)
-        .map_err(|e| CryptoError::from_backend("ML-KEM-768 encapsulate", e))?;
     let mut out = Zeroizing::new([0u8; 32]);
-    out.copy_from_slice(ss.as_slice());
-    Ok((ct.to_bytes(), out))
+    let ct = match level {
+        MlKemLevel::L768 => {
+            let ek = EncapKey768::from_bytes(public)
+                .map_err(|e| CryptoError::from_backend("ML-KEM-768 public key", e))?;
+            let (ct, ss) = ek
+                .encapsulate(rng)
+                .map_err(|e| CryptoError::from_backend("ML-KEM-768 encapsulate", e))?;
+            out.copy_from_slice(ss.as_slice());
+            ct.to_bytes()
+        }
+        MlKemLevel::L1024 => {
+            let ek = EncapKey1024::from_bytes(public)
+                .map_err(|e| CryptoError::from_backend("ML-KEM-1024 public key", e))?;
+            let (ct, ss) = ek
+                .encapsulate(rng)
+                .map_err(|e| CryptoError::from_backend("ML-KEM-1024 encapsulate", e))?;
+            out.copy_from_slice(ss.as_slice());
+            ct.to_bytes()
+        }
+    };
+    Ok((ct, out))
 }
 
-/// ML-KEM-768 decapsulation (implicit rejection: a tampered ciphertext gives
+/// ML-KEM decapsulation (implicit rejection: a tampered ciphertext gives
 /// an unrelated secret, never an error).
-pub(crate) fn mlkem768_decapsulate(
+pub(crate) fn mlkem_decapsulate(
+    level: MlKemLevel,
     seed: &[u8; MLKEM_SEED_LEN],
     ciphertext: &[u8],
 ) -> Result<Zeroizing<[u8; 32]>> {
-    let dk = DecapKey768::from_bytes(seed)
-        .map_err(|e| CryptoError::from_backend("ML-KEM-768 secret key", e))?;
-    let ct = Ciphertext768::from_bytes(ciphertext)
-        .map_err(|_| CryptoError::malformed("ML-KEM-768 ciphertext", "wrong length"))?;
-    let ss = dk
-        .decapsulate(&ct)
-        .map_err(|e| CryptoError::from_backend("ML-KEM-768 decapsulate", e))?;
     let mut out = Zeroizing::new([0u8; 32]);
-    out.copy_from_slice(ss.as_slice());
+    match level {
+        MlKemLevel::L768 => {
+            let dk = DecapKey768::from_bytes(seed)
+                .map_err(|e| CryptoError::from_backend("ML-KEM-768 secret key", e))?;
+            let ct = Ciphertext768::from_bytes(ciphertext)
+                .map_err(|_| CryptoError::malformed("ML-KEM-768 ciphertext", "wrong length"))?;
+            let ss = dk
+                .decapsulate(&ct)
+                .map_err(|e| CryptoError::from_backend("ML-KEM-768 decapsulate", e))?;
+            out.copy_from_slice(ss.as_slice());
+        }
+        MlKemLevel::L1024 => {
+            let dk = DecapKey1024::from_bytes(seed)
+                .map_err(|e| CryptoError::from_backend("ML-KEM-1024 secret key", e))?;
+            let ct = Ciphertext1024::from_bytes(ciphertext)
+                .map_err(|_| CryptoError::malformed("ML-KEM-1024 ciphertext", "wrong length"))?;
+            let ss = dk
+                .decapsulate(&ct)
+                .map_err(|e| CryptoError::from_backend("ML-KEM-1024 decapsulate", e))?;
+            out.copy_from_slice(ss.as_slice());
+        }
+    }
     Ok(out)
 }
 

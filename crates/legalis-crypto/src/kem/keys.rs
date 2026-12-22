@@ -6,8 +6,8 @@ use zeroize::Zeroizing;
 
 use super::algorithm::{KemAlgorithm, MLKEM_SEED_LEN, X25519_LEN};
 use super::primitives::{
-    CombinerInput, combine, mlkem768_check_public, mlkem768_decapsulate, mlkem768_encapsulate,
-    mlkem768_public_from_seed, x25519_check_public, x25519_dh, x25519_public,
+    CombinerInput, combine, mlkem_check_public, mlkem_decapsulate, mlkem_encapsulate,
+    mlkem_public_from_seed, x25519_check_public, x25519_dh, x25519_public,
 };
 use crate::codec::{Reader, base64url_text_impls};
 use crate::error::{CryptoError, Result};
@@ -31,7 +31,7 @@ pub const KEM_FORMAT_VERSION: u8 = 1;
 /// | 0 | 4 | magic `"LGEK"` |
 /// | 4 | 1 | format version `0x01` |
 /// | 5 | 1 | algorithm id ([`KemAlgorithm::id`]) |
-/// | 6 | n | X25519 public key (32) and/or ML-KEM-768 encapsulation key (1184), X25519 first |
+/// | 6 | n | X25519 public key (32) and/or ML-KEM encapsulation key (768: 1184, 1024: 1568), X25519 first |
 ///
 /// Text form: unpadded base64url. Parsing rejects a low-order X25519
 /// component (RFC 7748 §6.1: a DH with it would give the all-zero secret)
@@ -71,13 +71,13 @@ impl RecipientPublicKey {
         if algorithm.has_x25519() {
             x25519_check_public(&material[..X25519_LEN])?;
         }
-        if algorithm.has_mlkem() {
+        if let Some(level) = algorithm.mlkem_level() {
             let offset = if algorithm.has_x25519() {
                 X25519_LEN
             } else {
                 0
             };
-            mlkem768_check_public(&material[offset..])?;
+            mlkem_check_public(level, &material[offset..])?;
         }
         let mut encoded = Vec::with_capacity(6 + material.len());
         encoded.extend_from_slice(&RECIPIENT_PUBLIC_KEY_MAGIC);
@@ -286,9 +286,9 @@ pub fn encapsulate_with(
         ct.extend_from_slice(&x25519_public(&eph));
         ss_x.extend_from_slice(x25519_dh(&eph, pk_x)?.as_slice());
     }
-    if algorithm.has_mlkem() {
+    if let Some(level) = algorithm.mlkem_level() {
         let mut op_rng = crate::rng_bridge::operation_rng(rng)?;
-        let (c, s) = mlkem768_encapsulate(pk_m, &mut op_rng)?;
+        let (c, s) = mlkem_encapsulate(level, pk_m, &mut op_rng)?;
         ct.extend_from_slice(&c);
         ss_m.extend_from_slice(s.as_slice());
     }
@@ -347,7 +347,7 @@ pub trait Decapsulator: Send + Sync {
 /// | 0 | 4 | magic `"LGDK"` |
 /// | 4 | 1 | format version `0x01` |
 /// | 5 | 1 | algorithm id |
-/// | 6 | 32 / 64 / 96 | X25519 scalar, then ML-KEM-768 seed |
+/// | 6 | 32 / 64 / 96 | X25519 scalar, then ML-KEM seed `d‖z` |
 ///
 /// # Example
 ///
@@ -409,10 +409,10 @@ impl RecipientSecretKey {
             x25519 = Some(s);
             offset = X25519_LEN;
         }
-        if algorithm.has_mlkem() {
+        if let Some(level) = algorithm.mlkem_level() {
             let mut s = Zeroizing::new([0u8; MLKEM_SEED_LEN]);
             s.copy_from_slice(&secret[offset..offset + MLKEM_SEED_LEN]);
-            material.extend_from_slice(&mlkem768_public_from_seed(&s));
+            material.extend_from_slice(&mlkem_public_from_seed(level, &s));
             mlkem_seed = Some(s);
         }
         let public = RecipientPublicKey::from_material(algorithm, material)?;
@@ -507,8 +507,8 @@ impl Decapsulator for RecipientSecretKey {
         if let Some(s) = &self.x25519 {
             ss_x.extend_from_slice(x25519_dh(s, ct_x)?.as_slice());
         }
-        if let Some(s) = &self.mlkem_seed {
-            ss_m.extend_from_slice(mlkem768_decapsulate(s, ct_m)?.as_slice());
+        if let (Some(s), Some(level)) = (&self.mlkem_seed, self.algorithm.mlkem_level()) {
+            ss_m.extend_from_slice(mlkem_decapsulate(level, s, ct_m)?.as_slice());
         }
         let ss = combine(&CombinerInput {
             algorithm: self.algorithm,

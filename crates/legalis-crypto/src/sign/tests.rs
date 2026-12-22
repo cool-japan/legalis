@@ -5,9 +5,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rand_chacha::rand_core::{TryCryptoRng, TryRng};
 
+use super::algorithm::MlDsaLevel;
 use super::primitives::{
     MLDSA_CONTEXT, ed25519_check_public, ed25519_public_from_seed, ed25519_sign, ed25519_verify,
-    mldsa65_public_from_seed, mldsa65_sign, mldsa65_verify,
+    mldsa_public_from_seed, mldsa_sign, mldsa_verify,
 };
 use super::*;
 use crate::encoding::{hex_decode, hex_decode_array};
@@ -98,9 +99,7 @@ fn ed25519_rejects_small_order_and_non_points() {
 
 // ---------------------------------------------------- ML-DSA-65 (Wycheproof)
 
-#[test]
-fn wycheproof_mldsa65_keygen_and_deterministic_sign() {
-    let data = include_str!("../../tests/data/mldsa65_sign_seed.txt");
+fn wycheproof_mldsa_keygen_and_deterministic_sign(level: MlDsaLevel, data: &str) {
     let mut n = 0;
     for line in data.lines().filter(|l| !l.is_empty()) {
         let f: Vec<&str> = line.split(' ').collect();
@@ -108,29 +107,27 @@ fn wycheproof_mldsa65_keygen_and_deterministic_sign() {
         let public = field(f[2]);
         let (msg, ctx, sig) = (field(f[3]), field(f[4]), field(f[5]));
         assert_eq!(
-            mldsa65_public_from_seed(&seed).unwrap(),
+            mldsa_public_from_seed(level, &seed).unwrap(),
             public,
             "tc {}",
             f[0]
         );
-        assert_eq!(public.len(), 1952);
-        assert_eq!(sig.len(), 3309);
-        let ours = mldsa65_sign(&seed, &msg, &ctx, &mut ZeroRng).unwrap();
+        assert_eq!(public.len(), level.public_len());
+        assert_eq!(sig.len(), level.signature_len());
+        let ours = mldsa_sign(level, &seed, &msg, &ctx, &mut ZeroRng).unwrap();
         assert_eq!(ours, sig, "tc {}", f[0]);
-        mldsa65_verify(&public, &msg, &ctx, &sig).unwrap();
+        mldsa_verify(level, &public, &msg, &ctx, &sig).unwrap();
         n += 1;
     }
     assert!(n >= 8, "{n}");
 }
 
-#[test]
-fn wycheproof_mldsa65_verify() {
-    let data = include_str!("../../tests/data/mldsa65_verify.txt");
+fn wycheproof_mldsa_verify(level: MlDsaLevel, data: &str) {
     let (mut valid, mut invalid) = (0, 0);
     for line in data.lines().filter(|l| !l.is_empty()) {
         let f: Vec<&str> = line.split(' ').collect();
         let (public, msg, ctx, sig) = (field(f[2]), field(f[3]), field(f[4]), field(f[5]));
-        let result = mldsa65_verify(&public, &msg, &ctx, &sig);
+        let result = mldsa_verify(level, &public, &msg, &ctx, &sig);
         match f[1] {
             "valid" => {
                 result.unwrap_or_else(|e| panic!("tc {}: {e}", f[0]));
@@ -147,19 +144,95 @@ fn wycheproof_mldsa65_verify() {
 }
 
 #[test]
+fn wycheproof_mldsa65_keygen_and_deterministic_sign() {
+    wycheproof_mldsa_keygen_and_deterministic_sign(
+        MlDsaLevel::L65,
+        include_str!("../../tests/data/mldsa65_sign_seed.txt"),
+    );
+}
+
+#[test]
+fn wycheproof_mldsa65_verify() {
+    wycheproof_mldsa_verify(
+        MlDsaLevel::L65,
+        include_str!("../../tests/data/mldsa65_verify.txt"),
+    );
+}
+
+#[test]
+fn wycheproof_mldsa87_keygen_and_deterministic_sign() {
+    wycheproof_mldsa_keygen_and_deterministic_sign(
+        MlDsaLevel::L87,
+        include_str!("../../tests/data/mldsa87_sign_seed.txt"),
+    );
+}
+
+#[test]
+fn wycheproof_mldsa87_verify() {
+    wycheproof_mldsa_verify(
+        MlDsaLevel::L87,
+        include_str!("../../tests/data/mldsa87_verify.txt"),
+    );
+}
+
+#[test]
+fn ml_dsa_87_runs_on_a_small_stack_thread() {
+    // A 256 KiB thread overflows if ML-DSA-87 runs on the caller's stack;
+    // the primitives move it to a worker thread with a 2 MiB stack.
+    let handle = std::thread::Builder::new()
+        .stack_size(256 * 1024)
+        .spawn(|| {
+            let key = SigningKey::generate_with(
+                SignatureAlgorithm::Ed25519MlDsa87,
+                &mut DeterministicRng::from_seed([0x87; 32]),
+            )
+            .unwrap();
+            let sig = key.sign(CTX, b"m").unwrap();
+            key.public_key().verify(CTX, b"m", &sig).unwrap();
+            sig.material().len()
+        })
+        .unwrap();
+    assert_eq!(handle.join().unwrap(), 4691);
+}
+
+#[test]
+fn parameter_sets_do_not_cross_verify() {
+    // The same ML-DSA seed under 65 and 87 gives unrelated keys, and a
+    // signature of one parameter set never parses or verifies as the other.
+    let mut e65 = b"LGSK\x01\x02".to_vec();
+    e65.extend_from_slice(&[0x55; 32]);
+    let mut e87 = b"LGSK\x01\x04".to_vec();
+    e87.extend_from_slice(&[0x55; 32]);
+    let k65 = SigningKey::from_secret_bytes(&e65).unwrap();
+    let k87 = SigningKey::from_secret_bytes(&e87).unwrap();
+    assert_ne!(k65.key_id(), k87.key_id());
+    let sig = k65.sign(CTX, b"m").unwrap();
+    assert!(
+        Signature::new(
+            SignatureAlgorithm::MlDsa87,
+            k87.key_id(),
+            sig.material().to_vec()
+        )
+        .unwrap_err()
+        .is_malformed()
+    );
+    assert!(k87.public_key().verify(CTX, b"m", &sig).is_err());
+}
+
+#[test]
 fn hedged_mldsa_signatures_differ_but_verify() {
     let seed = [5u8; 32];
-    let public = mldsa65_public_from_seed(&seed).unwrap();
+    let public = mldsa_public_from_seed(MlDsaLevel::L65, &seed).unwrap();
     let mut rng_a =
         crate::rng_bridge::operation_rng(&mut DeterministicRng::from_seed([1; 32])).unwrap();
     let mut rng_b =
         crate::rng_bridge::operation_rng(&mut DeterministicRng::from_seed([2; 32])).unwrap();
-    let a = mldsa65_sign(&seed, b"m", MLDSA_CONTEXT, &mut rng_a).unwrap();
-    let b = mldsa65_sign(&seed, b"m", MLDSA_CONTEXT, &mut rng_b).unwrap();
+    let a = mldsa_sign(MlDsaLevel::L65, &seed, b"m", MLDSA_CONTEXT, &mut rng_a).unwrap();
+    let b = mldsa_sign(MlDsaLevel::L65, &seed, b"m", MLDSA_CONTEXT, &mut rng_b).unwrap();
     assert_ne!(a, b);
-    mldsa65_verify(&public, b"m", MLDSA_CONTEXT, &a).unwrap();
-    mldsa65_verify(&public, b"m", MLDSA_CONTEXT, &b).unwrap();
-    assert!(mldsa65_verify(&public, b"m", b"other", &a).is_err());
+    mldsa_verify(MlDsaLevel::L65, &public, b"m", MLDSA_CONTEXT, &a).unwrap();
+    mldsa_verify(MlDsaLevel::L65, &public, b"m", MLDSA_CONTEXT, &b).unwrap();
+    assert!(mldsa_verify(MlDsaLevel::L65, &public, b"m", b"other", &a).is_err());
 }
 
 // ------------------------------------------------------------- public API

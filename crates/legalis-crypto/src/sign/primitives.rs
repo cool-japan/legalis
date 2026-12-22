@@ -7,11 +7,11 @@
 
 use curve25519_dalek::edwards::{CompressedEdwardsY, EdwardsPoint};
 use oxicrypto_core::{Signer as _, Verifier as _};
-use oxicrypto_pq::mldsa::{SigningKey65, VerifyingKey65};
+use oxicrypto_pq::mldsa::{SigningKey65, SigningKey87, VerifyingKey65, VerifyingKey87};
 use rand_chacha::rand_core::CryptoRng;
 use zeroize::Zeroizing;
 
-use super::algorithm::{ED25519_SIG_LEN, MLDSA65_SIG_LEN};
+use super::algorithm::{ED25519_SIG_LEN, MlDsaLevel};
 use crate::error::{CryptoError, Result};
 use crate::hash::sha512;
 
@@ -71,57 +71,101 @@ pub(crate) fn ed25519_verify(public: &[u8], message: &[u8], signature: &[u8]) ->
         })
 }
 
-/// ML-DSA-65 key pair from the 32-byte seed `ξ` (FIPS 204 Algorithm 6).
-fn mldsa65_signing_key(seed: &[u8; 32]) -> Result<SigningKey65> {
-    SigningKey65::from_bytes(seed).map_err(|e| CryptoError::from_backend("ML-DSA-65 seed", e))
+/// Runs an ML-DSA operation: ML-DSA-65 on the calling thread, ML-DSA-87 on
+/// a worker thread with a 2 MiB stack (its transient buffers overflow the
+/// default stack of a test or worker thread).
+fn on_stack_for<T: Send>(level: MlDsaLevel, f: impl FnOnce() -> Result<T> + Send) -> Result<T> {
+    match level {
+        MlDsaLevel::L65 => f(),
+        MlDsaLevel::L87 => {
+            oxicrypto_pq::run_on_large_stack(f).map_err(|_| CryptoError::Internal {
+                context: "ML-DSA-87 worker thread",
+            })?
+        }
+    }
 }
 
-/// ML-DSA-65 public key of a seed.
-pub(crate) fn mldsa65_public_from_seed(seed: &[u8; 32]) -> Result<Vec<u8>> {
-    Ok(mldsa65_signing_key(seed)?.verifying_key().to_bytes())
+/// ML-DSA public key of a 32-byte seed `ξ` (FIPS 204 Algorithm 6).
+pub(crate) fn mldsa_public_from_seed(level: MlDsaLevel, seed: &[u8; 32]) -> Result<Vec<u8>> {
+    on_stack_for(level, || match level {
+        MlDsaLevel::L65 => Ok(SigningKey65::from_bytes(seed)
+            .map_err(|e| CryptoError::from_backend("ML-DSA-65 seed", e))?
+            .verifying_key()
+            .to_bytes()),
+        MlDsaLevel::L87 => Ok(SigningKey87::from_bytes(seed)
+            .map_err(|e| CryptoError::from_backend("ML-DSA-87 seed", e))?
+            .verifying_key()
+            .to_bytes()),
+    })
 }
 
-/// Checks the length of an ML-DSA-65 public key and that it decodes.
-pub(crate) fn mldsa65_check_public(public: &[u8]) -> Result<()> {
-    VerifyingKey65::from_bytes(public)
-        .map(|_| ())
-        .map_err(|_| CryptoError::malformed("ML-DSA-65 public key", "wrong length"))
+/// Checks the length of an ML-DSA public key and that it decodes.
+pub(crate) fn mldsa_check_public(level: MlDsaLevel, public: &[u8]) -> Result<()> {
+    let ok = match level {
+        MlDsaLevel::L65 => VerifyingKey65::from_bytes(public).is_ok(),
+        MlDsaLevel::L87 => VerifyingKey87::from_bytes(public).is_ok(),
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(CryptoError::malformed(
+            "ML-DSA public key",
+            format!(
+                "{} public key must be {} bytes",
+                level.name(),
+                level.public_len()
+            ),
+        ))
+    }
 }
 
-/// ML-DSA-65 signature (FIPS 204 Algorithm 2, `ML-DSA.Sign`) with context
+/// ML-DSA signature (FIPS 204 Algorithm 2, `ML-DSA.Sign`) with context
 /// `ctx`. The 32-byte `rnd` is drawn from `rng`: hedged signing with a
 /// CSPRNG, deterministic signing with an all-zero generator (tests only).
-pub(crate) fn mldsa65_sign<R: CryptoRng>(
+pub(crate) fn mldsa_sign<R: CryptoRng + Send>(
+    level: MlDsaLevel,
     seed: &[u8; 32],
     message: &[u8],
     ctx: &[u8],
     rng: &mut R,
 ) -> Result<Vec<u8>> {
-    let mut out = vec![0u8; MLDSA65_SIG_LEN];
-    let n = oxicrypto_pq::mldsa65_sign_ctx(seed, message, ctx, &mut out, rng)
-        .map_err(|e| CryptoError::from_backend("ML-DSA-65 sign", e))?;
-    out.truncate(n);
-    Ok(out)
+    on_stack_for(level, || {
+        let mut out = vec![0u8; level.signature_len()];
+        let n = match level {
+            MlDsaLevel::L65 => oxicrypto_pq::mldsa65_sign_ctx(seed, message, ctx, &mut out, rng),
+            MlDsaLevel::L87 => oxicrypto_pq::mldsa87_sign_ctx(seed, message, ctx, &mut out, rng),
+        }
+        .map_err(|e| CryptoError::from_backend("ML-DSA sign", e))?;
+        out.truncate(n);
+        Ok(out)
+    })
 }
 
-/// ML-DSA-65 verification (FIPS 204 Algorithm 3) with context `ctx`.
-pub(crate) fn mldsa65_verify(
+/// ML-DSA verification (FIPS 204 Algorithm 3) with context `ctx`.
+pub(crate) fn mldsa_verify(
+    level: MlDsaLevel,
     public: &[u8],
     message: &[u8],
     ctx: &[u8],
     signature: &[u8],
 ) -> Result<()> {
-    oxicrypto_pq::mldsa65_verify_ctx(public, message, ctx, signature).map_err(|e| match e {
+    let result = on_stack_for(level, || {
+        Ok(match level {
+            MlDsaLevel::L65 => oxicrypto_pq::mldsa65_verify_ctx(public, message, ctx, signature),
+            MlDsaLevel::L87 => oxicrypto_pq::mldsa87_verify_ctx(public, message, ctx, signature),
+        })
+    })?;
+    result.map_err(|e| match e {
         oxicrypto_core::CryptoError::Encoding => {
-            if signature.len() == MLDSA65_SIG_LEN {
-                CryptoError::malformed("ML-DSA-65 public key", "wrong length")
+            if signature.len() == level.signature_len() {
+                CryptoError::malformed("ML-DSA public key", "wrong length")
             } else {
-                CryptoError::verification("ML-DSA-65 signature")
+                CryptoError::verification("ML-DSA signature")
             }
         }
         oxicrypto_core::CryptoError::InvalidKey => {
-            CryptoError::malformed("ML-DSA-65 context", "longer than 255 bytes")
+            CryptoError::malformed("ML-DSA context", "longer than 255 bytes")
         }
-        _ => CryptoError::verification("ML-DSA-65 signature"),
+        _ => CryptoError::verification("ML-DSA signature"),
     })
 }

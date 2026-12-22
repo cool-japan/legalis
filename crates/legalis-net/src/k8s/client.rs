@@ -31,9 +31,17 @@ pub struct KubeClientBuilder {
     attempt_timeout: Duration,
     max_response_bytes: u64,
     token_refresh: Duration,
+    follow_redirects: bool,
 }
 
 impl KubeClientBuilder {
+    /// Follow HTTP redirects (off by default: a redirect would hand the
+    /// bearer token to whatever origin the server names).
+    pub fn follow_redirects(mut self, follow: bool) -> Self {
+        self.follow_redirects = follow;
+        self
+    }
+
     /// Base HTTP options (proxy, timeouts, user agent). Whatever they
     /// trust, the client trusts only the configuration's CA bundle.
     pub fn http_options(mut self, options: HttpClientOptions) -> Self {
@@ -80,11 +88,18 @@ impl KubeClientBuilder {
     /// Everything [`HttpClientOptions::build`] reports, including a CA
     /// bundle that is not valid PEM.
     pub fn build(self) -> Result<KubeClient, NetError> {
-        let options = self
+        let mut options = self
             .options
             .without_public_roots()
-            .add_root_certificates_pem(self.config.ca_pem())?
-            .max_redirects(0);
+            .add_root_certificates_pem(self.config.ca_pem())?;
+        if let Some(identity) = self.config.client_identity() {
+            options = options.client_identity(identity.clone());
+        }
+        // The bearer token and the client certificate go to the configured
+        // API server only, unless the caller opted in to redirects.
+        if !self.follow_redirects {
+            options = options.max_redirects(0);
+        }
         let mut builder = HttpClient::builder(options)
             .retry_policy(self.retry)
             .attempt_timeout(self.attempt_timeout)
@@ -132,6 +147,7 @@ impl KubeClient {
             attempt_timeout: DEFAULT_ATTEMPT_TIMEOUT,
             max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
             token_refresh: DEFAULT_TOKEN_REFRESH,
+            follow_redirects: false,
         }
     }
 
@@ -244,19 +260,21 @@ impl KubeClient {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// The bearer token; a file token is re-read after `token_refresh`,
-    /// or always when `force` is set.
-    fn token(&self, force: bool) -> Result<String, NetError> {
+    /// The bearer token (`None` with certificate-only authentication); a
+    /// file token is re-read after `token_refresh`, or always when `force`
+    /// is set.
+    fn token(&self, force: bool) -> Result<Option<String>, NetError> {
         let path = match &self.config.token {
-            TokenSource::Static(token) => return Ok(token.clone()),
+            TokenSource::Static(token) => return Ok(Some(token.clone())),
             TokenSource::File(path) => path,
+            TokenSource::None => return Ok(None),
         };
         let now = self.http.clock().now();
         if !force
             && let Some((token, read_at)) = self.lock().as_ref()
             && now.saturating_duration_since(*read_at) < self.token_refresh
         {
-            return Ok(token.clone());
+            return Ok(Some(token.clone()));
         }
         let bytes = std::fs::read(path).map_err(|e| NetError::Io {
             context: "reading the service-account token".to_string(),
@@ -270,7 +288,7 @@ impl KubeClient {
             .into());
         }
         *self.lock() = Some((token.clone(), now));
-        Ok(token)
+        Ok(Some(token))
     }
 
     fn request(
@@ -278,12 +296,13 @@ impl KubeClient {
         method: Method,
         path: &str,
         body: Option<&(Vec<u8>, &str)>,
-        token: &str,
+        token: Option<&str>,
     ) -> Result<Request, NetError> {
         let url = format!("{}{path}", self.config.server());
-        let mut request = Request::new(method, &url)?
-            .header("accept", "application/json")?
-            .bearer_auth(token)?;
+        let mut request = Request::new(method, &url)?.header("accept", "application/json")?;
+        if let Some(token) = token {
+            request = request.bearer_auth(token)?;
+        }
         if let Some((bytes, content_type)) = body {
             request = request.body(bytes.clone(), content_type)?.idempotent(true);
         }
@@ -299,7 +318,7 @@ impl KubeClient {
         let token = self.token(false)?;
         let mut response = self
             .http
-            .send_any_status(self.request(method, path, body.as_ref(), &token)?)
+            .send_any_status(self.request(method, path, body.as_ref(), token.as_deref())?)
             .await?;
         if response.status() == 401 && matches!(self.config.token, TokenSource::File(_)) {
             // The token may have rotated since it was cached.
@@ -307,7 +326,7 @@ impl KubeClient {
             if fresh != token {
                 response = self
                     .http
-                    .send_any_status(self.request(method, path, body.as_ref(), &fresh)?)
+                    .send_any_status(self.request(method, path, body.as_ref(), fresh.as_deref())?)
                     .await?;
             }
         }

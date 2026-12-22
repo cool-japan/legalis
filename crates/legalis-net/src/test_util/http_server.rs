@@ -27,6 +27,8 @@ pub struct RecordedRequest {
     headers: Vec<(String, String)>,
     body: Vec<u8>,
     tls: bool,
+    key_exchange_group: Option<rustls::NamedGroup>,
+    client_certificate: Option<Vec<u8>>,
 }
 
 impl RecordedRequest {
@@ -84,6 +86,18 @@ impl RecordedRequest {
     /// Whether the request arrived over TLS.
     pub fn is_tls(&self) -> bool {
         self.tls
+    }
+
+    /// The key-exchange group of the TLS connection that carried the
+    /// request (`None` over plain HTTP).
+    pub fn key_exchange_group(&self) -> Option<rustls::NamedGroup> {
+        self.key_exchange_group
+    }
+
+    /// The verified client certificate (DER) of the TLS connection, when
+    /// the server required one and the client presented it.
+    pub fn client_certificate(&self) -> Option<&[u8]> {
+        self.client_certificate.as_deref()
     }
 }
 
@@ -614,6 +628,8 @@ fn read_request(
         headers,
         body,
         tls: conn.is_tls(),
+        key_exchange_group: conn.key_exchange_group(),
+        client_certificate: conn.client_certificate(),
     }))
 }
 

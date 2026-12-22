@@ -40,6 +40,16 @@ pub enum NetError {
     #[error("no trust anchors configured: enable the public roots or add a root certificate")]
     NoTrustAnchors,
 
+    /// A client certificate and key could not be used: no key, an
+    /// unsupported or malformed key, or a key that does not belong to the
+    /// certificate. The key itself is never shown.
+    #[error("invalid client identity: {reason}")]
+    #[non_exhaustive]
+    InvalidClientIdentity {
+        /// What is wrong.
+        reason: String,
+    },
+
     /// The configured user agent is not a valid HTTP header value.
     #[error("invalid user agent {0:?}: not a valid HTTP header value")]
     InvalidUserAgent(String),
@@ -381,6 +391,14 @@ pub enum TransportKind {
     Io,
     /// Too many redirects, or a redirect to an unusable location.
     Redirect,
+    /// The peers found no key-exchange group in common. With
+    /// [`crate::tls::KeyExchangePolicy::RequirePostQuantum`] this is how a
+    /// peer without post-quantum key exchange shows up: the client offered
+    /// only X25519MLKEM768 and the server refused the handshake
+    /// (`handshake_failure` / `insufficient_security`, which a server could
+    /// in principle also send for another incompatibility) or chose a
+    /// group that was not offered.
+    KeyExchange,
     /// Anything else reported by the HTTP stack.
     Other,
 }
@@ -399,6 +417,7 @@ impl std::fmt::Display for TransportKind {
             Self::Tls => "TLS",
             Self::Io => "connection",
             Self::Redirect => "redirect",
+            Self::KeyExchange => "TLS key exchange",
             Self::Other => "HTTP",
         })
     }

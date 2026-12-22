@@ -52,6 +52,7 @@ pub struct OidcClientBuilder {
     jwks_max_age: Duration,
     jwks_refetch_interval: Duration,
     allow_http: bool,
+    follow_redirects: bool,
 }
 
 impl fmt::Debug for OidcClientBuilder {
@@ -87,10 +88,20 @@ impl OidcClientBuilder {
         self
     }
 
-    /// Options of the back-channel HTTP client. Redirects are always
-    /// disabled whatever these options say.
+    /// Options of the back-channel HTTP client. Redirects are not
+    /// followed whatever these options say, unless
+    /// [`Self::follow_redirects`] opts in.
     pub fn http_options(mut self, options: HttpClientOptions) -> Self {
         self.http_options = options;
+        self
+    }
+
+    /// Follow HTTP redirects (off by default: a followed redirect would
+    /// hand the credentials of every request to whatever origin the server
+    /// names). With the opt-in, the redirect limit of the HTTP options
+    /// applies.
+    pub fn follow_redirects(mut self, follow: bool) -> Self {
+        self.follow_redirects = follow;
         self
     }
 
@@ -186,7 +197,12 @@ impl OidcClientBuilder {
         if self.allowed.is_empty() {
             return Err(NetError::not_configured("OIDC allowed ID-token algorithms"));
         }
-        let mut builder = HttpClient::builder(self.http_options.max_redirects(0))
+        let options = if self.follow_redirects {
+            self.http_options
+        } else {
+            self.http_options.max_redirects(0)
+        };
+        let mut builder = HttpClient::builder(options)
             .retry_policy(self.retry)
             .random_source(self.random.clone())
             .attempt_timeout(self.attempt_timeout)
@@ -286,6 +302,7 @@ impl OidcClient {
             jwks_max_age: DEFAULT_JWKS_MAX_AGE,
             jwks_refetch_interval: DEFAULT_JWKS_REFETCH_INTERVAL,
             allow_http: false,
+            follow_redirects: false,
         }
     }
 

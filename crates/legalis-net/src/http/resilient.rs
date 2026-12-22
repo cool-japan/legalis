@@ -56,6 +56,10 @@ pub struct HttpClient {
     total_timeout: Option<Duration>,
     max_response_bytes: u64,
     max_redirects: usize,
+    post_quantum_required: bool,
+    /// The options the client was built from, kept to derive variants
+    /// ([`HttpClient::without_redirects`]).
+    options: HttpClientOptions,
 }
 
 /// Builder for [`HttpClient`].
@@ -153,9 +157,15 @@ impl HttpClientBuilder {
             random: self.random,
             connect_timeout: self.options.connect_timeout_value(),
             max_redirects: self.options.max_redirects_value(),
+            post_quantum_required: self
+                .options
+                .tls_options_value()
+                .key_exchange_policy()
+                .requires_post_quantum(),
             attempt_timeout: self.attempt_timeout,
             total_timeout: self.total_timeout,
             max_response_bytes: self.max_response_bytes,
+            options: self.options,
         })
     }
 }
@@ -218,6 +228,30 @@ impl HttpClient {
     /// then returned as it is).
     pub fn max_redirects(&self) -> usize {
         self.max_redirects
+    }
+
+    /// A client like this one that never follows redirects: a `3xx`
+    /// answer is returned as it is (and is an error for [`Self::send`]).
+    /// Clients of this crate that carry credentials or signed payloads use
+    /// it unless the caller opts in to redirects, so a redirect cannot hand
+    /// them to another origin. Returns a clone when redirects are already
+    /// off; otherwise a new connection pool with the same options, retry
+    /// policy, clock, random source, timeouts and size limit.
+    ///
+    /// # Errors
+    ///
+    /// Everything [`HttpClientOptions::build`] reports.
+    pub fn without_redirects(&self) -> Result<Self, NetError> {
+        if self.max_redirects == 0 {
+            return Ok(self.clone());
+        }
+        let options = self.options.clone().max_redirects(0);
+        Ok(Self {
+            inner: options.clone().no_timeout().build()?,
+            max_redirects: 0,
+            options,
+            ..self.clone()
+        })
     }
 
     /// Send `request`, retrying as its policy allows; a final non-2xx
@@ -486,7 +520,12 @@ impl HttpClient {
                 after: self.connect_timeout,
             };
         }
-        let kind = if is_certificate_error(&err) || rustls_error_in_chain(&err).is_some() {
+        let tls = rustls_error_in_chain(&err);
+        let kind = if tls
+            .is_some_and(|tls| crate::tls::is_key_exchange_refusal(tls, self.post_quantum_required))
+        {
+            TransportKind::KeyExchange
+        } else if is_certificate_error(&err) || tls.is_some() {
             TransportKind::Tls
         } else if err.is_connect() {
             TransportKind::Connect

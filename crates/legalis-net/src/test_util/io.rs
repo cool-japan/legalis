@@ -18,6 +18,9 @@ pub(crate) const IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) const POLL: Duration = Duration::from_millis(5);
 /// Socket read timeout used to interleave shutdown checks with reads.
 const READ_SLICE: Duration = Duration::from_millis(100);
+/// Largest single read of a request body (header lines are read bytewise so
+/// that nothing past the header is consumed).
+const BODY_BLOCK: usize = 64 * 1024;
 
 /// The background thread of a mock server; dropping it stops the thread.
 #[derive(Debug)]
@@ -128,6 +131,26 @@ impl Conn {
         matches!(self, Self::Tls(_))
     }
 
+    /// The negotiated key-exchange group of a TLS connection.
+    pub(crate) fn key_exchange_group(&self) -> Option<rustls::NamedGroup> {
+        match self {
+            Self::Plain(_) => None,
+            Self::Tls(tls) => tls.conn.negotiated_key_exchange_group().map(|g| g.name()),
+        }
+    }
+
+    /// The client's verified end-entity certificate (DER), if it sent one.
+    pub(crate) fn client_certificate(&self) -> Option<Vec<u8>> {
+        match self {
+            Self::Plain(_) => None,
+            Self::Tls(tls) => tls
+                .conn
+                .peer_certificates()
+                .and_then(|chain| chain.first())
+                .map(|cert| cert.as_ref().to_vec()),
+        }
+    }
+
     /// Drive a pending TLS handshake to completion, so handshake failures
     /// are reported as such.
     pub(crate) fn complete_handshake(&mut self, shutdown: &AtomicBool) -> io::Result<()> {
@@ -215,24 +238,57 @@ impl Conn {
         }
     }
 
-    /// Read exactly `len` bytes.
+    /// Read exactly `len` bytes, in blocks of up to [`BODY_BLOCK`] bytes and
+    /// never past `len` (whatever follows stays unread for the next request).
+    /// Each block waits up to [`IDLE_TIMEOUT`] for data and re-checks the
+    /// shutdown flag between socket read slices, like [`Self::read_byte`].
     pub(crate) fn read_exact_patient(
         &mut self,
         len: usize,
         shutdown: &AtomicBool,
     ) -> io::Result<Vec<u8>> {
-        let mut out = Vec::with_capacity(len.min(1 << 20));
-        while out.len() < len {
-            match self.read_byte(shutdown)? {
-                Some(b) => out.push(b),
-                None => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "connection closed inside a body",
-                    ));
+        let mut out = vec![0_u8; len.min(BODY_BLOCK)];
+        let mut filled = 0;
+        while filled < len {
+            let want = (len - filled).min(BODY_BLOCK);
+            if out.len() < filled + want {
+                out.resize(filled + want, 0);
+            }
+            let deadline = Instant::now() + IDLE_TIMEOUT;
+            loop {
+                match self.read(&mut out[filled..filled + want]) {
+                    Ok(0) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "connection closed inside a body",
+                        ));
+                    }
+                    Ok(n) => {
+                        filled += n;
+                        break;
+                    }
+                    Err(e) if is_retry(&e) => {
+                        if shutdown.load(Ordering::SeqCst) {
+                            return Err(io::Error::new(
+                                io::ErrorKind::Interrupted,
+                                "server stopped",
+                            ));
+                        }
+                        if Instant::now() >= deadline {
+                            return Err(io::Error::new(io::ErrorKind::TimedOut, "idle timeout"));
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "connection closed inside a body",
+                        ));
+                    }
+                    Err(e) => return Err(e),
                 }
             }
         }
+        out.truncate(filled);
         Ok(out)
     }
 }
@@ -296,5 +352,78 @@ pub(crate) fn wait_until<T>(
             });
         }
         std::thread::sleep(POLL);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A connected pair: the client end and the server end as a [`Conn`].
+    fn pair() -> (TcpStream, Conn) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(addr).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        server.set_nonblocking(false).unwrap();
+        (client, Conn::new(server).unwrap())
+    }
+
+    fn body(len: usize) -> Vec<u8> {
+        (0..len).map(|i| (i % 251) as u8).collect()
+    }
+
+    #[test]
+    fn large_bodies_are_read_in_blocks_without_over_reading() {
+        // 8 MiB: one syscall and one clock read per byte took several
+        // seconds in an unoptimised build (the blob client's 5 MiB parts
+        // hit their 5 s attempt timeout); block reads take milliseconds.
+        const LEN: usize = 8 << 20;
+        let (mut client, mut conn) = pair();
+        let writer = std::thread::spawn(move || {
+            client.write_all(b"HEAD\r\n").unwrap();
+            client.write_all(&body(LEN)).unwrap();
+            client.write_all(b"TAIL\r\n").unwrap();
+            client
+        });
+        let shutdown = AtomicBool::new(false);
+        let started = Instant::now();
+        assert_eq!(conn.read_line(&shutdown, 64).unwrap().unwrap(), b"HEAD");
+        let got = conn.read_exact_patient(LEN, &shutdown).unwrap();
+        let elapsed = started.elapsed();
+        assert!(got == body(LEN), "body differs");
+        // The body read stops exactly at its length: the next line is intact.
+        assert_eq!(conn.read_line(&shutdown, 64).unwrap().unwrap(), b"TAIL");
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "reading 8 MiB took {elapsed:?}"
+        );
+        drop(writer.join().unwrap());
+    }
+
+    #[test]
+    fn slow_bodies_survive_pauses_and_eof_inside_a_body_is_an_error() {
+        let (mut client, mut conn) = pair();
+        let writer = std::thread::spawn(move || {
+            for chunk in body(1000).chunks(300) {
+                client.write_all(chunk).unwrap();
+                // Longer than the socket read slice: the reader must retry.
+                std::thread::sleep(READ_SLICE + Duration::from_millis(50));
+            }
+            client.write_all(b"xyz").unwrap();
+            // Closing here leaves a 10-byte body 3 bytes short.
+        });
+        let shutdown = AtomicBool::new(false);
+        assert!(conn.read_exact_patient(1000, &shutdown).unwrap() == body(1000));
+        writer.join().unwrap();
+        let err = conn.read_exact_patient(10, &shutdown).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
+    fn a_zero_length_body_reads_nothing() {
+        let (_client, mut conn) = pair();
+        let shutdown = AtomicBool::new(false);
+        assert!(conn.read_exact_patient(0, &shutdown).unwrap().is_empty());
     }
 }

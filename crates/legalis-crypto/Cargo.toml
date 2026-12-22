@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Audited cryptographic building blocks for Legalis-RS: hashing, RFC 8785 canonical JSON, MAC, KDF, AEAD envelopes, Merkle trees, hash chains, hybrid post-quantum signatures and encryption, key storage, JWT and secp256k1"
+description = "Cryptographic building blocks for Legalis-RS: hashing, RFC 8785 canonical JSON, MAC, KDF, AEAD envelopes, Merkle trees, hash chains, hybrid post-quantum signatures and encryption, key storage, JWT, secp256k1, zero-knowledge proofs for statute predicates, selective disclosure, secret sharing and MPC, Paillier encryption, quorum signatures, differential privacy and secure aggregation"
 categories = ["cryptography", "algorithms"]
 keywords = ["legalis", "cryptography", "merkle-tree", "aead", "canonical-json"]
 repository.workspace = true
@@ -42,6 +42,8 @@ oxicrypto-pq.workspace = true
 oxicrypto-kex.workspace = true
 curve25519-dalek.workspace = true
 k256.workspace = true
+# Paillier arithmetic and EIP-712 256-bit integers. Pure Rust.
+num-bigint.workspace = true
 rand_chacha.workspace = true
 ml-kem.workspace = true
 
@@ -60,3 +62,7 @@ default = []
 # tests of this and downstream crates. Never enable it in a production build:
 # it is not a source of secrets.
 test-util = []
+# FROST(Ed25519, SHA-512) threshold signatures (`sign::frost`). Classical
+# only (not post-quantum), so it is opt-in; `sign::quorum` is the default
+# for multi-party approval.
+frost-ed25519 = []

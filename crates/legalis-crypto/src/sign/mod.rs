@@ -12,6 +12,10 @@
 //!   verifying against it reports which key verified.
 //! * [`Signer`] / [`Verifier`]: object-safe traits, so key-store backends and
 //!   hardware or remote signers plug in where a [`SigningKey`] does.
+//! * [`quorum`]: k-of-n certificates of signatures by distinct registered
+//!   keys (post-quantum by default).
+//! * `frost` (feature `frost-ed25519`, off by default): FROST threshold
+//!   Ed25519 signatures (RFC 9591), classical only.
 //!
 //! # What is signed
 //!
@@ -45,9 +49,12 @@
 //! ```
 
 mod algorithm;
+#[cfg(feature = "frost-ed25519")]
+pub mod frost;
 mod key_id;
 mod keys;
 pub(crate) mod primitives;
+pub mod quorum;
 mod signature;
 mod tbs;
 mod traits;

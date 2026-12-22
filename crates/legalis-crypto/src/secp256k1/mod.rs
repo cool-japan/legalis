@@ -7,6 +7,10 @@
 //! * [`RecoverableSignature::recover_prehash`]: public-key recovery.
 //! * [`EthereumAddress`] with the EIP-55 checksum, and
 //!   [`eip191_personal_digest`] for `personal_sign` messages.
+//! * EIP-155 `v` values of legacy transactions
+//!   ([`RecoverableSignature::eip155_v`], [`RecoverableSignature::from_eip155`]).
+//! * EIP-712 typed structured data ([`TypedData`]: domain separator, struct
+//!   hashing, signing digest; [`Secp256k1SigningKey::sign_typed_data`]).
 //!
 //! The backend is the pure-Rust `k256` crate (the COOLJAPAN `oxicrypto-sig`
 //! crate has no secp256k1 ECDSA). These formats are fixed by the external
@@ -32,14 +36,21 @@
 //! # Ok::<(), legalis_crypto::CryptoError>(())
 //! ```
 
+mod eip712;
 mod ethereum;
 mod keys;
 
+pub use eip712::{
+    MAX_TYPED_DATA_DEPTH, MAX_TYPED_DATA_JSON, MAX_TYPED_DATA_TYPES, MAX_TYPED_DATA_VALUES,
+    TypedData,
+};
 pub use ethereum::{EthereumAddress, eip191_personal_digest};
 pub use keys::{
     RecoverableSignature, SECP256K1_COMPRESSED_LEN, SECP256K1_UNCOMPRESSED_LEN, Secp256k1PublicKey,
     Secp256k1SigningKey,
 };
 
+#[cfg(test)]
+mod eip_tests;
 #[cfg(test)]
 mod tests;

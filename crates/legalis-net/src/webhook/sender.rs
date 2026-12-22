@@ -161,19 +161,18 @@ impl DeliveryReport {
 /// transient failures (deliveries carry an idempotency key, so `POST` is
 /// retried).
 ///
-/// Redirects are never followed: a followed redirect would hand a signed,
-/// replayable delivery to another origin and report it as delivered. The
-/// client must therefore be built with
-/// [`HttpClientOptions::max_redirects(0)`](crate::HttpClientOptions::max_redirects),
-/// and a `3xx` answer is a failed delivery ([`NetError::Status`]).
+/// Redirects are not followed, whatever the client was built with: a
+/// followed redirect would hand a signed, replayable delivery to another
+/// origin and report it as delivered. A `3xx` answer is a failed delivery
+/// ([`NetError::Status`]). [`WebhookSender::follow_redirects`] opts in, for
+/// subscribers known to redirect within their own control.
 ///
 /// ```no_run
 /// # async fn run() -> Result<(), legalis_net::NetError> {
 /// use legalis_net::http::HttpClient;
 /// use legalis_net::webhook::{WebhookEvent, WebhookSecret, WebhookSender};
 ///
-/// let options = legalis_net::HttpClientOptions::new().max_redirects(0);
-/// let client = HttpClient::new(&options)?;
+/// let client = HttpClient::new(&legalis_net::HttpClientOptions::new())?;
 /// let sender = WebhookSender::new(client, WebhookSecret::new(vec![1_u8; 32])?)?;
 /// let event = WebhookEvent::json(&serde_json::json!({ "type": "statute.updated" }))?;
 /// let report = sender.deliver("https://subscriber.example/hooks", &event).await?;
@@ -183,27 +182,45 @@ impl DeliveryReport {
 /// ```
 #[derive(Debug, Clone)]
 pub struct WebhookSender {
-    client: HttpClient,
+    /// The caller's client, used with [`Self::follow_redirects`].
+    following: HttpClient,
+    /// The same client with redirects off (the default).
+    strict: HttpClient,
+    follow_redirects: bool,
     signer: Arc<WebhookSigner>,
 }
 
 impl WebhookSender {
     /// A sender delivering through `client`, signing with `secret`.
+    /// Redirects are not followed even if `client` would follow them.
     ///
     /// # Errors
     ///
-    /// [`NetError::InvalidRequest`] if `client` follows redirects.
+    /// The errors of [`HttpClient::without_redirects`].
     pub fn new(client: HttpClient, secret: WebhookSecret) -> Result<Self, NetError> {
-        if client.max_redirects() != 0 {
-            return Err(NetError::invalid_request(
-                "webhook delivery needs an HTTP client that does not follow redirects \
-                 (HttpClientOptions::max_redirects(0))",
-            ));
-        }
         Ok(Self {
-            client,
+            strict: client.without_redirects()?,
+            following: client,
+            follow_redirects: false,
             signer: Arc::new(WebhookSigner::new(secret)),
         })
+    }
+
+    /// Follow redirects as the client given to [`Self::new`] is configured
+    /// to (off by default). The signed delivery then goes wherever the
+    /// subscriber redirects it, and a redirected delivery counts as
+    /// delivered.
+    pub fn follow_redirects(mut self, follow: bool) -> Self {
+        self.follow_redirects = follow;
+        self
+    }
+
+    fn client(&self) -> &HttpClient {
+        if self.follow_redirects {
+            &self.following
+        } else {
+            &self.strict
+        }
     }
 
     /// Deliver `event` to `url`.
@@ -225,9 +242,13 @@ impl WebhookSender {
             .header(EVENT_ID_HEADER, event.id())?
             .idempotency_key(event.id())?
             .signer(self.signer.clone());
-        let started = self.client.clock().now();
-        let response = self.client.send(request).await?;
-        let elapsed = self.client.clock().now().saturating_duration_since(started);
+        let started = self.client().clock().now();
+        let response = self.client().send(request).await?;
+        let elapsed = self
+            .client()
+            .clock()
+            .now()
+            .saturating_duration_since(started);
         tracing::debug!(
             event_id = event.id(),
             attempts = response.attempts(),

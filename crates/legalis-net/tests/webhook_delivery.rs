@@ -239,32 +239,48 @@ async fn captured_delivery_with_a_renamed_event_id_is_rejected() {
     ));
 }
 
-/// The sender refuses an HTTP client that follows redirects, and a
-/// subscriber's redirect is a failed delivery that never reaches the
-/// redirect target.
+/// A subscriber's redirect is a failed delivery that never reaches the
+/// redirect target, even through an HTTP client that follows redirects;
+/// the explicit opt-in follows it.
 #[tokio::test]
-async fn redirects_are_never_followed() {
+async fn redirects_are_not_followed_without_the_opt_in() {
     let thief = MockHttpServer::start().expect("thief");
     thief.on("POST", "/steal").respond(MockResponse::new(204));
     let subscriber = MockHttpServer::start().expect("subscriber");
     subscriber
         .on("POST", "/hooks")
         .respond(MockResponse::new(307).header("Location", &thief.url("/steal")));
-
-    let following = HttpClient::new(&subscriber.client_options()).expect("client");
-    let refused = WebhookSender::new(following, secret()).expect_err("redirects on");
-    assert!(
-        matches!(refused, NetError::InvalidRequest { .. }),
-        "{refused:?}"
-    );
+    let event = WebhookEvent::json(&serde_json::json!({"type": "x"})).expect("event");
 
     let clock = Arc::new(ManualClock::new());
-    let event = WebhookEvent::json(&serde_json::json!({"type": "x"})).expect("event");
     let err = sender(&subscriber, &clock)
         .deliver(&subscriber.url("/hooks"), &event)
         .await
         .expect_err("a redirect is not a delivery");
     assert_eq!(err.status(), Some(307), "{err:?}");
-    assert_eq!(subscriber.request_count(), 1);
+
+    // A client built to follow redirects is made strict by the sender.
+    let following = HttpClient::new(&subscriber.client_options()).expect("client");
+    assert_ne!(following.max_redirects(), 0);
+    let strict = WebhookSender::new(following.clone(), secret()).expect("sender");
+    let err = strict
+        .deliver(&subscriber.url("/hooks"), &event)
+        .await
+        .expect_err("a redirect is not a delivery");
+    assert!(
+        matches!(err, NetError::Status { status: 307, .. }),
+        "{err:?}"
+    );
+    assert_eq!(subscriber.request_count(), 2);
     assert_eq!(thief.request_count(), 0, "nothing reaches the other origin");
+
+    // The opt-in follows the redirect.
+    let report = WebhookSender::new(following, secret())
+        .expect("sender")
+        .follow_redirects(true)
+        .deliver(&subscriber.url("/hooks"), &event)
+        .await
+        .expect("followed");
+    assert_eq!(report.status(), 204);
+    assert_eq!(thief.request_count(), 1);
 }

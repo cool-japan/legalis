@@ -3,9 +3,9 @@
 
 use std::time::SystemTime;
 
+use super::algorithm::MlKemLevel;
 use super::primitives::{
-    CombinerInput, combine, mlkem768_decapsulate, mlkem768_public_from_seed, x25519_dh,
-    x25519_public,
+    CombinerInput, combine, mlkem_decapsulate, mlkem_public_from_seed, x25519_dh, x25519_public,
 };
 use super::*;
 use crate::encoding::{hex_decode, hex_decode_array};
@@ -54,9 +54,7 @@ fn rfc7748_x25519_vectors() {
     assert!(x25519_dh(&a, &[0u8; 32]).unwrap_err().is_malformed());
 }
 
-#[test]
-fn wycheproof_mlkem768_keygen_and_decapsulation() {
-    let data = include_str!("../../tests/data/mlkem768.txt");
+fn wycheproof_mlkem_keygen_and_decapsulation(level: MlKemLevel, data: &str) {
     let mut n = 0;
     for line in data.lines().filter(|l| !l.is_empty()) {
         let f: Vec<&str> = line.split(' ').collect();
@@ -65,9 +63,11 @@ fn wycheproof_mlkem768_keygen_and_decapsulation() {
         let ek = hex_decode(f[3]).unwrap();
         let c = hex_decode(f[4]).unwrap();
         let k = hex_decode(f[5]).unwrap();
-        assert_eq!(mlkem768_public_from_seed(&seed), ek, "tc {}", f[0]);
+        assert_eq!(ek.len(), level.public_len());
+        assert_eq!(c.len(), level.ciphertext_len());
+        assert_eq!(mlkem_public_from_seed(level, &seed), ek, "tc {}", f[0]);
         assert_eq!(
-            mlkem768_decapsulate(&seed, &c).unwrap().as_slice(),
+            mlkem_decapsulate(level, &seed, &c).unwrap().as_slice(),
             k.as_slice(),
             "tc {}",
             f[0]
@@ -75,6 +75,46 @@ fn wycheproof_mlkem768_keygen_and_decapsulation() {
         n += 1;
     }
     assert!(n >= 10, "{n}");
+}
+
+#[test]
+fn wycheproof_mlkem768_keygen_and_decapsulation() {
+    wycheproof_mlkem_keygen_and_decapsulation(
+        MlKemLevel::L768,
+        include_str!("../../tests/data/mlkem768.txt"),
+    );
+}
+
+#[test]
+fn wycheproof_mlkem1024_keygen_and_decapsulation() {
+    wycheproof_mlkem_keygen_and_decapsulation(
+        MlKemLevel::L1024,
+        include_str!("../../tests/data/mlkem1024.txt"),
+    );
+}
+
+#[test]
+fn mlkem1024_cross_implementation_round_trip() {
+    // Key from the `ml-kem` crate (seed expansion), encapsulation through
+    // `oxicrypto-pq`, decapsulation back through the seed: both libraries
+    // must agree on every byte format.
+    let seed = [0x24u8; 64];
+    let ek = mlkem_public_from_seed(MlKemLevel::L1024, &seed);
+    let mut rng =
+        crate::rng_bridge::operation_rng(&mut DeterministicRng::from_seed([7; 32])).unwrap();
+    let (ct, ss) = super::primitives::mlkem_encapsulate(MlKemLevel::L1024, &ek, &mut rng).unwrap();
+    assert_eq!(ct.len(), 1568);
+    assert_eq!(
+        mlkem_decapsulate(MlKemLevel::L1024, &seed, &ct)
+            .unwrap()
+            .as_slice(),
+        ss.as_slice()
+    );
+    // The 768 and 1024 keys of one seed are different keys.
+    assert_ne!(
+        mlkem_public_from_seed(MlKemLevel::L768, &seed)[..32],
+        ek[..32]
+    );
 }
 
 #[test]
@@ -146,6 +186,18 @@ fn sizes_match_fips_203_and_the_layout() {
     }
     assert_eq!(KemAlgorithm::MlKem768.public_key_len(), 1184);
     assert_eq!(KemAlgorithm::MlKem768.ciphertext_len(), 1088);
+    assert_eq!(KemAlgorithm::MlKem1024.public_key_len(), 1568);
+    assert_eq!(KemAlgorithm::MlKem1024.ciphertext_len(), 1568);
+    assert_eq!(KemAlgorithm::MlKem1024.secret_len(), 64);
+    assert_eq!(KemAlgorithm::X25519MlKem1024.public_key_len(), 1600);
+    assert_eq!(KemAlgorithm::X25519MlKem1024.ciphertext_len(), 1600);
+    assert_eq!(KemAlgorithm::X25519MlKem1024.secret_len(), 96);
+    assert_eq!(KemAlgorithm::from_id(4).unwrap(), KemAlgorithm::MlKem1024);
+    assert_eq!(
+        KemAlgorithm::from_id(5).unwrap(),
+        KemAlgorithm::X25519MlKem1024
+    );
+    assert!(KemAlgorithm::from_id(6).unwrap_err().is_unsupported());
 }
 
 #[test]

@@ -195,12 +195,33 @@ pub(crate) async fn start_tls(
         url: target.to_string(),
         reason: format!("{server_name:?} is not a valid TLS server name: {e}"),
     })?;
+    let post_quantum_required = crate::tls::requires_post_quantum(&config);
     let connector = tokio_rustls::TlsConnector::from(config);
     deadline(timeout, target, "TLS handshake", async {
-        let tls = connector
-            .connect(name, tcp)
-            .await
-            .map_err(|e| transport(target, TransportKind::Tls, e))?;
+        let tls = connector.connect(name, tcp).await.map_err(|e| {
+            let kind = match crate::http::rustls_error_in_chain(&e) {
+                Some(tls) if crate::tls::is_key_exchange_refusal(tls, post_quantum_required) => {
+                    TransportKind::KeyExchange
+                }
+                _ => TransportKind::Tls,
+            };
+            transport(target, kind, e)
+        })?;
+        if post_quantum_required {
+            // Belt and braces: the configuration offers post-quantum
+            // groups only, so rustls cannot have negotiated anything else.
+            let group = tls.get_ref().1.negotiated_key_exchange_group();
+            if !group.is_some_and(|g| g.name().post_quantum_secure()) {
+                return Err(transport(
+                    target,
+                    TransportKind::KeyExchange,
+                    io::Error::other(format!(
+                        "post-quantum key exchange required, negotiated {:?}",
+                        group.map(|g| g.name())
+                    )),
+                ));
+            }
+        }
         Ok(Stream::Tls(Box::new(tls)))
     })
     .await

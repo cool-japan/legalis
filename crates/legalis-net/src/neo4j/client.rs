@@ -106,9 +106,19 @@ pub struct Neo4jClientBuilder {
     clock: Option<Arc<dyn Clock>>,
     attempt_timeout: Duration,
     max_response_bytes: u64,
+    follow_redirects: bool,
 }
 
 impl Neo4jClientBuilder {
+    /// Follow HTTP redirects (off by default: a followed redirect would
+    /// hand the credentials of every request to whatever origin the server
+    /// names). With the opt-in, the redirect limit of the HTTP options
+    /// applies.
+    pub fn follow_redirects(mut self, follow: bool) -> Self {
+        self.follow_redirects = follow;
+        self
+    }
+
     /// The database name (default `neo4j`).
     pub fn database(mut self, database: &str) -> Self {
         self.database = database.to_string();
@@ -182,7 +192,12 @@ impl Neo4jClientBuilder {
             });
         }
         check_segment("database name", &self.database)?;
-        let mut builder = HttpClient::builder(self.options.max_redirects(0))
+        let options = if self.follow_redirects {
+            self.options
+        } else {
+            self.options.max_redirects(0)
+        };
+        let mut builder = HttpClient::builder(options)
             .retry_policy(self.retry)
             .attempt_timeout(self.attempt_timeout)
             .max_response_bytes(self.max_response_bytes);
@@ -263,6 +278,7 @@ impl Neo4jClient {
             clock: None,
             attempt_timeout: DEFAULT_ATTEMPT_TIMEOUT,
             max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+            follow_redirects: false,
         }
     }
 

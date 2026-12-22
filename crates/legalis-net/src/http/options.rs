@@ -127,6 +127,32 @@ impl HttpClientOptions {
         self
     }
 
+    /// Choose which TLS key-exchange groups are offered (default:
+    /// post-quantum X25519MLKEM768 first, classical groups after it). See
+    /// [`TlsOptions::key_exchange`].
+    pub fn key_exchange(mut self, policy: crate::tls::KeyExchangePolicy) -> Self {
+        self.tls = self.tls.key_exchange(policy);
+        self
+    }
+
+    /// Connect only with post-quantum key exchange (X25519MLKEM768 over
+    /// TLS 1.3); a server without it fails with
+    /// [`crate::TransportKind::KeyExchange`]. This gives post-quantum
+    /// confidentiality, not post-quantum authentication: the server is
+    /// still authenticated by classical signatures. See
+    /// [`TlsOptions::require_post_quantum`].
+    pub fn require_post_quantum(mut self) -> Self {
+        self.tls = self.tls.require_post_quantum();
+        self
+    }
+
+    /// Present `identity` to servers that request a client certificate
+    /// (mutual TLS). See [`TlsOptions::client_identity`].
+    pub fn client_identity(mut self, identity: crate::tls::ClientIdentity) -> Self {
+        self.tls = self.tls.client_identity(identity);
+        self
+    }
+
     /// Replace the trust settings, for example with a [`TlsOptions`] shared
     /// with non-HTTP clients.
     pub fn tls_options(mut self, tls: TlsOptions) -> Self {

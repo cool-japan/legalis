@@ -22,7 +22,7 @@ pub const SIGNATURE_MAGIC: [u8; 4] = *b"LGSG";
 /// | 4 | 1 | format version `0x01` |
 /// | 5 | 1 | algorithm id ([`SignatureAlgorithm::id`]) |
 /// | 6 | 32 | key id of the signer ([`PublicKeyId`]) |
-/// | 38 | n | signature material: Ed25519 64 bytes; ML-DSA-65 3309 bytes; hybrid = Ed25519 ‖ ML-DSA-65 |
+/// | 38 | n | signature material: Ed25519 64 bytes; ML-DSA-65 3309 bytes; ML-DSA-87 4627 bytes; hybrids = Ed25519 ‖ ML-DSA |
 ///
 /// Text form (`Display`, `FromStr`, serde): unpadded base64url.
 ///
@@ -121,13 +121,16 @@ impl Signature {
 
     /// The (Ed25519, ML-DSA-65) components present in this signature.
     pub(crate) fn components(&self) -> (Option<&[u8]>, Option<&[u8]>) {
-        match self.algorithm {
-            SignatureAlgorithm::Ed25519 => (Some(&self.material), None),
-            SignatureAlgorithm::MlDsa65 => (None, Some(&self.material)),
-            SignatureAlgorithm::Ed25519MlDsa65 => {
+        match (
+            self.algorithm.has_ed25519(),
+            self.algorithm.mldsa_level().is_some(),
+        ) {
+            (true, true) => {
                 let (ed, ml) = self.material.split_at(ED25519_SIG_LEN);
                 (Some(ed), Some(ml))
             }
+            (true, false) => (Some(&self.material), None),
+            (false, _) => (None, Some(&self.material)),
         }
     }
 }

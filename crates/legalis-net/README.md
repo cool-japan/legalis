@@ -14,11 +14,16 @@ configured". `legalis-net` is the one place that builds HTTP clients
 correctly:
 
 - each client gets a preconfigured `rustls::ClientConfig` built on the Pure
-  Rust crypto provider `oxitls-rustcrypto-provider`, safe default protocol
-  versions (TLS 1.2 and 1.3) and the Mozilla root certificates from
-  `webpki-roots`, with full certificate verification;
+  Rust crypto provider `oxitls-rustcrypto-provider` (with this crate's own
+  key-exchange groups, the hybrid post-quantum X25519MLKEM768 first), safe
+  default protocol versions (TLS 1.2 and 1.3) and the Mozilla root
+  certificates from `webpki-roots`, with full certificate verification;
 - defaults: user agent `legalis-net/<version>`, connect timeout 10 s, total
-  timeout 120 s (configurable or removable), at most 10 redirects;
+  timeout 120 s (configurable or removable), at most 10 redirects for a plain
+  `HttpClient` (the clients that carry credentials or signed payloads follow
+  none unless asked to; see "Redirects" below);
+- a client certificate (mutual TLS) can be presented with
+  `TlsOptions::client_identity` / `HttpClientOptions::client_identity`;
 - private CAs can be trusted in addition to (or instead of) the public roots,
   from PEM or DER;
 - the proxy environment variables (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`,
@@ -130,8 +135,9 @@ present (secret rotation); unknown keys are ignored. Receivers call
 (constant-time comparison, timestamp checked in both directions) and
 de-duplicate with `ReplayGuard`, which records only the authenticated event id
 of a verified delivery: a captured delivery cannot be replayed under a new id.
-The sender refuses an HTTP client that follows redirects, so a subscriber's
-`3xx` is a failed delivery and the signed body never reaches another origin.
+The sender does not follow redirects, whatever its HTTP client was built with,
+so a subscriber's `3xx` is a failed delivery and the signed body never reaches
+another origin; `WebhookSender::follow_redirects(true)` opts in.
 
 ## AWS Signature Version 4 (`sigv4`)
 
@@ -146,7 +152,9 @@ and the S3 presigned-URL example, and implements `RequestSigner`.
 `JsonRpcClient` makes calls, notifications and batches over `HttpClient`.
 Replies are matched by id (batch replies may arrive in any order); a remote
 error object is `NetError::Rpc { code, message, data }`, a malformed reply is
-`NetError::Protocol`.
+`NetError::Protocol`. Redirects are not followed (a `3xx` is
+`NetError::Status`) even if the `HttpClient` passed in would follow them;
+`JsonRpcClient::follow_redirects(true)` opts in.
 
 ## SMTP submission (`smtp`)
 
@@ -182,7 +190,10 @@ TCP (RFC 6587 octet counting) or TLS (RFC 5425) connection. Before each
 message it checks with a non-blocking read system call whether the collector
 closed the connection, and reconnects; a failed write is retried once on a
 new connection. Messages over the size limit (2048 bytes for UDP, 8192 for
-streams, configurable) are refused, never truncated.
+streams, configurable) are refused, never truncated. The TLS transport takes
+a `TlsOptions`, so it presents a client certificate
+(`TlsOptions::client_identity`) and offers post-quantum key exchange like
+every other client.
 
 ## Memcached (`memcached`)
 
@@ -257,7 +268,7 @@ consumes it, compares `state` in constant time, checks the RFC 9207 `iss`
 parameter when present, and exchanges the code with `client_secret_basic`
 (id and secret form-encoded before Base64), `client_secret_post` or as a
 public client. Token requests are never retried and no back-channel call
-follows redirects.
+follows redirects (unless `OidcClientBuilder::follow_redirects(true)`).
 
 The ID token is verified with `legalis_crypto::jwt`: signature by a JWKS key
 with an algorithm from the configured list (default EdDSA, ES256, PS256,
@@ -292,8 +303,10 @@ and auto-commit queries are sent exactly once.
 
 `KubeConfig::in_cluster()` reads the service-account token, CA bundle and
 namespace (paths and environment injectable with `in_cluster_with`), or
-`KubeConfig::explicit(server, token, ca_pem)`; the CA bundle is the only
-trust anchor. A token read from a file is re-read after a minute and after
+`KubeConfig::explicit(server, token, ca_pem)`, or
+`KubeConfig::explicit_client_certificate(server, identity, ca_pem)` for
+client-certificate authentication (`with_client_identity` adds a
+certificate to any configuration); the CA bundle is the only trust anchor. A token read from a file is re-read after a minute and after
 any `401`, so rotated tokens are picked up. `KubeClient` reads and patches
 the scale subresource of Deployments and StatefulSets (JSON merge patch) and
 reads pod metrics from `metrics.k8s.io/v1beta1`, converting quantities
@@ -316,7 +329,8 @@ conditional and range headers included) or a bearer token from the OAuth 2.0
 service-account flow (GCS, RS256 assertion dated by the injected clock, token
 cached and replaced once on `401`). So every answer has a size limit (object
 bytes: `max_object_bytes`; metadata, listings and acknowledgements: 8 MiB),
-retries pause on the injected clock, redirects are never followed, and nothing
+retries pause on the injected clock, redirects are not followed (unless
+`BlobClientBuilder::follow_redirects(true)`), and nothing
 is guessed: an answer without the object's size, or a listing truncated
 without a continuation token, is `BlobError::InvalidResponse`.
 
@@ -334,7 +348,8 @@ signatures and tokens.
 
 `EthereumClient` wraps `jsonrpc` with typed calls (`eth_chainId`,
 `eth_blockNumber`, nonces, gas estimation, priority fee, fee history,
-`eth_call`, receipts and transactions) and waits for receipts and
+`eth_call`, receipts and transactions; no redirects are followed unless
+`EthereumClient::follow_redirects(true)`) and waits for receipts and
 confirmations on the injected clock. `rlp` is a strict RLP encoder and
 decoder (canonical forms only). `Eip1559Transaction` builds and signs type-2
 transactions with `legalis_crypto::secp256k1`; `SignedTransaction::decode`
@@ -414,7 +429,13 @@ scripts.
   raw EIP-1559 transactions (chain id, nonce, fees, intrinsic gas), mines
   blocks on request, and misbehaves on request.
 - `TestPki`: a CA and a server certificate for `localhost` / `127.0.0.1`
-  generated at run time (ECDSA P-256, `oxitls-rcgen`).
+  generated at run time (ECDSA P-256, `oxitls-rcgen`), client certificates
+  from the same CA (`client_certificate`, `expired_client_certificate`),
+  and server configurations that require client certificates
+  (`require_client_certificates`, verified with webpki) or use a given
+  key-exchange policy (`with_key_exchange`). The mock servers record the
+  negotiated key-exchange group and the client certificate of each request;
+  `k8s::MockKubeApi::accept_client_certificates` authorises by certificate.
 - `ManualClock` and `ScriptedRandom` for `HttpClient`.
 
 Servers bind `127.0.0.1:0`, run on background threads (usable from `#[test]`
@@ -422,11 +443,54 @@ and `#[tokio::test]`), stop when dropped, and every wait takes a deadline.
 
 ## Post-quantum key exchange
 
-The Pure Rust provider `oxitls-rustcrypto-provider` 0.3.0 offers the key
-exchange groups X25519, P-256 and P-384 only; it has no hybrid ML-KEM group
-(X25519MLKEM768). TLS connections therefore use classical key exchange until
-the provider adds the hybrid group, at which point `TlsOptions` will offer
-it first by default.
+Every TLS client of this crate offers the hybrid group X25519MLKEM768
+(`draft-ietf-tls-ecdhe-mlkem`, code point `0x11EC`) first, then X25519, P-256
+and P-384; the test servers accept it the same way. The group is implemented
+here in Pure Rust (`ml-kem` for ML-KEM-768, `oxicrypto-kex` for X25519) and
+plugged into the provider; it is not part of `oxitls-rustcrypto-provider`.
+The wire format is that of rustls's `aws-lc-rs` provider, ML-KEM part first:
+
+| field | content | bytes |
+|---|---|---|
+| client key share | ML-KEM-768 encapsulation key, then X25519 public key | 1184 + 32 |
+| server key share | ML-KEM-768 ciphertext, then X25519 public key | 1088 + 32 |
+| shared secret | ML-KEM-768 shared key, then X25519 shared secret | 32 + 32 |
+
+A share of any other length, an encapsulation key failing the FIPS 203
+modulus check, or an X25519 value giving the all-zero secret ends the
+handshake with rustls's `InvalidKeyShare` error, never a panic; secrets are
+zeroised. The client sends its X25519 key share as the X25519 half of the
+hybrid one, so a classical server costs no extra round trip.
+
+`KeyExchangePolicy` selects the groups (`TlsOptions::key_exchange`,
+`HttpClientOptions::key_exchange`): `PreferPostQuantum` (default),
+`RequirePostQuantum` (X25519MLKEM768 only, TLS 1.3 only; shortcut
+`require_post_quantum()`), `ClassicalOnly`.
+
+What the hybrid group protects is the confidentiality of the session keys:
+traffic recorded today stays secret against a future quantum computer as
+long as X25519 or ML-KEM-768 holds. Peer authentication remains classical:
+the server certificate chain and the CertificateVerify signature (and client
+certificates) are ECDSA, RSA or Ed25519, because no post-quantum certificate
+scheme is deployed in the WebPKI. `RequirePostQuantum` therefore does not
+make a connection post-quantum authenticated; an adversary who can forge
+classical signatures during the handshake can still impersonate the peer. A handshake refused because the
+peer has no post-quantum group is reported as `NetError::Transport` with
+`TransportKind::KeyExchange`. Tests check known-answer values (ML-KEM-768
+values produced by OpenSSL, X25519 from RFC 7748), handshakes in process
+(negotiated group, fallback, refusal, malformed shares) and, in ignored tests
+run with `cargo nextest run --run-ignored only --test openssl_interop`,
+handshakes with the `openssl` binary in both directions.
+
+## Redirects
+
+`HttpClient` follows at most 10 redirects by default. The clients that carry
+credentials or signed payloads follow none unless the caller opts in, even
+when handed an `HttpClient` that would follow them
+(`HttpClient::without_redirects`): `JsonRpcClient`, `EthereumClient`,
+`TsaClient`, `WebhookSender`, `OidcClient` (back channel), `Neo4jClient`,
+`KubeClient` and `BlobClient`, each with a `follow_redirects(bool)` opt-in.
+A redirect answer is then an error carrying the `3xx` status.
 
 ## Features
 

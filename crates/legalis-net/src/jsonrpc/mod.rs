@@ -1,7 +1,11 @@
 //! JSON-RPC 2.0 client over [`HttpClient`]: single calls, notifications and
 //! batches, with id matching and typed remote errors.
 //!
-//! Calls are `POST`ed as `application/json`. A server's error object
+//! Calls are `POST`ed as `application/json`. Redirects are not followed
+//! (whatever the [`HttpClient`] was built with): a followed redirect would
+//! hand the request, its API-key headers and any signed transaction to
+//! another origin. A `3xx` answer is [`NetError::Status`];
+//! [`JsonRpcClient::follow_redirects`] opts in. A server's error object
 //! becomes [`NetError::Rpc`] (code, message, `data` as JSON text); a reply
 //! that is not a valid JSON-RPC 2.0 response for the request (wrong
 //! version, missing or mismatched id, both or neither of `result` and
@@ -67,7 +71,11 @@ pub const VERSION: &str = "2.0";
 /// A JSON-RPC 2.0 client for one endpoint.
 #[derive(Debug, Clone)]
 pub struct JsonRpcClient {
-    http: HttpClient,
+    /// The caller's client, used with [`Self::follow_redirects`].
+    following: HttpClient,
+    /// The same client with redirects off (the default).
+    strict: HttpClient,
+    follow_redirects: bool,
     url: String,
     next_id: Arc<AtomicU64>,
     idempotent: bool,
@@ -86,20 +94,45 @@ impl CallId {
 }
 
 impl JsonRpcClient {
-    /// A client posting to `url` through `http`.
+    /// A client posting to `url` through `http`. Redirects are not followed
+    /// even if `http` would follow them (see [`HttpClient::without_redirects`]
+    /// and [`Self::follow_redirects`]).
     ///
     /// # Errors
     ///
-    /// [`NetError::InvalidUrl`].
+    /// [`NetError::InvalidUrl`]; the errors of
+    /// [`HttpClient::without_redirects`].
     pub fn new(http: HttpClient, url: &str) -> Result<Self, NetError> {
         Request::post(url)?;
         Ok(Self {
-            http,
+            strict: http.without_redirects()?,
+            following: http,
+            follow_redirects: false,
             url: url.to_string(),
             next_id: Arc::new(AtomicU64::new(1)),
             idempotent: false,
             headers: Headers::new(),
         })
+    }
+
+    /// Follow redirects as the [`HttpClient`] given to [`Self::new`] is
+    /// configured to (off by default).
+    pub fn follow_redirects(mut self, follow: bool) -> Self {
+        self.follow_redirects = follow;
+        self
+    }
+
+    /// Whether redirects are followed.
+    pub fn follows_redirects(&self) -> bool {
+        self.follow_redirects && self.following.max_redirects() != 0
+    }
+
+    fn http(&self) -> &HttpClient {
+        if self.follow_redirects {
+            &self.following
+        } else {
+            &self.strict
+        }
     }
 
     /// Declare the endpoint's methods safe to repeat, so failed calls are
@@ -193,7 +226,7 @@ impl JsonRpcClient {
             .header("accept", "application/json")?
             .json(body)?
             .idempotent(self.idempotent);
-        self.http.send_any_status(request).await
+        self.http().send_any_status(request).await
     }
 }
 

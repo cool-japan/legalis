@@ -118,16 +118,28 @@ pub struct EthereumClient {
 }
 
 impl EthereumClient {
-    /// A client for the node at `url`.
+    /// A client for the node at `url`. Redirects are not followed even if
+    /// `http` would follow them (see [`Self::follow_redirects`]).
     ///
     /// # Errors
     ///
-    /// [`NetError::InvalidUrl`].
+    /// [`NetError::InvalidUrl`]; the errors of
+    /// [`HttpClient::without_redirects`].
     pub fn new(http: HttpClient, url: &str) -> Result<Self, NetError> {
         let clock = http.clock().clone();
         let write = JsonRpcClient::new(http, url)?;
         let read = write.clone().idempotent(true);
         Ok(Self { read, write, clock })
+    }
+
+    /// Follow redirects as the [`HttpClient`] given to [`Self::new`] is
+    /// configured to. Off by default: a followed redirect would hand signed
+    /// raw transactions and API-key headers to another origin; a `3xx`
+    /// answer is then [`NetError::Status`].
+    pub fn follow_redirects(mut self, follow: bool) -> Self {
+        self.read = self.read.follow_redirects(follow);
+        self.write = self.write.follow_redirects(follow);
+        self
     }
 
     /// Send `name: value` with every request (an API key header, for

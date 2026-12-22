@@ -8,7 +8,7 @@ use super::algorithm::{ED25519_PUBLIC_LEN, ED25519_SEED_LEN, SignatureAlgorithm}
 use super::key_id::PublicKeyId;
 use super::primitives::{
     MLDSA_CONTEXT, ed25519_check_public, ed25519_public_from_seed, ed25519_sign, ed25519_verify,
-    mldsa65_check_public, mldsa65_public_from_seed, mldsa65_sign, mldsa65_verify,
+    mldsa_check_public, mldsa_public_from_seed, mldsa_sign, mldsa_verify,
 };
 use super::signature::Signature;
 use super::tbs::to_be_signed;
@@ -33,7 +33,7 @@ pub const SIGN_FORMAT_VERSION: u8 = 1;
 /// | 0 | 4 | magic `"LGVK"` |
 /// | 4 | 1 | format version `0x01` |
 /// | 5 | 1 | algorithm id ([`SignatureAlgorithm::id`]) |
-/// | 6 | n | key material: Ed25519 32 bytes (RFC 8032 encoding); ML-DSA-65 1952 bytes (FIPS 204 `pkEncode`); hybrid = Ed25519 ‖ ML-DSA-65 |
+/// | 6 | n | key material: Ed25519 32 bytes (RFC 8032 encoding); ML-DSA-65 1952 or ML-DSA-87 2592 bytes (FIPS 204 `pkEncode`); hybrids = Ed25519 ‖ ML-DSA |
 ///
 /// Text form (`Display`, `FromStr`, serde): unpadded base64url of the bytes.
 /// Parsing validates lengths and that the Ed25519 component is a curve point
@@ -78,8 +78,8 @@ impl PublicKey {
             ed25519_check_public(&ed)?;
             offset = ED25519_PUBLIC_LEN;
         }
-        if algorithm.has_mldsa() {
-            mldsa65_check_public(&material[offset..])?;
+        if let Some(level) = algorithm.mldsa_level() {
+            mldsa_check_public(level, &material[offset..])?;
         }
         let mut encoded = Vec::with_capacity(6 + material.len());
         encoded.extend_from_slice(&PUBLIC_KEY_MAGIC);
@@ -165,7 +165,10 @@ impl PublicKey {
         } else {
             0
         };
-        self.algorithm.has_mldsa().then(|| &self.material[offset..])
+        self.algorithm
+            .mldsa_level()
+            .is_some()
+            .then(|| &self.material[offset..])
     }
 
     /// Verifies `signature` over `message` under the domain-separation
@@ -197,7 +200,10 @@ impl PublicKey {
             _ => false,
         };
         let ml_ok = match (self.mldsa_component(), ml_sig) {
-            (Some(pk), Some(sig)) => mldsa65_verify(pk, &tbs, MLDSA_CONTEXT, sig).is_ok(),
+            (Some(pk), Some(sig)) => match self.algorithm.mldsa_level() {
+                Some(level) => mldsa_verify(level, pk, &tbs, MLDSA_CONTEXT, sig).is_ok(),
+                None => false,
+            },
             (None, None) => true,
             _ => false,
         };
@@ -301,10 +307,10 @@ impl SigningKey {
             ed25519_seed = Some(seed);
             offset = ED25519_SEED_LEN;
         }
-        if algorithm.has_mldsa() {
+        if let Some(level) = algorithm.mldsa_level() {
             let mut seed = Zeroizing::new([0u8; 32]);
             seed.copy_from_slice(&seeds[offset..offset + 32]);
-            material.extend_from_slice(&mldsa65_public_from_seed(&seed)?);
+            material.extend_from_slice(&mldsa_public_from_seed(level, &seed)?);
             mldsa_seed = Some(seed);
         }
         let public = PublicKey::from_material(algorithm, material)?;
@@ -412,9 +418,9 @@ impl SigningKey {
         if let Some(seed) = &self.ed25519_seed {
             material.extend_from_slice(&ed25519_sign(seed, &tbs)?);
         }
-        if let Some(seed) = &self.mldsa_seed {
+        if let (Some(seed), Some(level)) = (&self.mldsa_seed, self.algorithm.mldsa_level()) {
             let mut op_rng = crate::rng_bridge::operation_rng(rng)?;
-            material.extend_from_slice(&mldsa65_sign(seed, &tbs, MLDSA_CONTEXT, &mut op_rng)?);
+            material.extend_from_slice(&mldsa_sign(level, seed, &tbs, MLDSA_CONTEXT, &mut op_rng)?);
         }
         Signature::new(self.algorithm, id, material)
     }

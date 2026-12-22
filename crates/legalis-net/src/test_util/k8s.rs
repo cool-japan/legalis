@@ -26,6 +26,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use super::http_server::{MockHttpServer, MockResponse, RecordedRequest};
+use super::pki::TestPki;
 use crate::error::NetError;
 use crate::http::HttpClientOptions;
 use crate::k8s::WorkloadKind;
@@ -52,6 +53,7 @@ struct PodEntry {
 #[derive(Debug, Default)]
 struct KubeState {
     token: Option<String>,
+    client_certificates: bool,
     workloads: BTreeMap<(WorkloadKind, String, String), u32>,
     pods: BTreeMap<(String, String), PodEntry>,
     fault: Option<KubeFault>,
@@ -86,7 +88,20 @@ impl MockKubeApi {
     ///
     /// [`NetError::Io`] if the server cannot bind.
     pub fn start() -> Result<Self, NetError> {
-        let server = MockHttpServer::start_tls()?;
+        Self::start_with_pki(TestPki::generate()?)
+    }
+
+    /// Start the server with `pki`: for example
+    /// `TestPki::generate()?.require_client_certificates()` for an API
+    /// server that requires mutual TLS (see
+    /// [`Self::accept_client_certificates`]).
+    ///
+    /// # Errors
+    ///
+    /// [`NetError::Io`] if the server cannot bind, and the errors of
+    /// [`TestPki::server_config`].
+    pub fn start_with_pki(pki: TestPki) -> Result<Self, NetError> {
+        let server = MockHttpServer::start_tls_with(pki, &[b"http/1.1"])?;
         let state = Arc::new(Mutex::new(KubeState::default()));
         for method in ["GET", "PATCH", "PUT", "POST", "DELETE"] {
             let shared = Arc::clone(&state);
@@ -123,6 +138,19 @@ impl MockKubeApi {
     /// Client options trusting only the mock's CA (proxies off).
     pub fn client_options(&self) -> HttpClientOptions {
         self.server.client_options()
+    }
+
+    /// The run-time PKI: issue client certificates with
+    /// [`TestPki::client_certificate`].
+    pub fn pki(&self) -> Option<&TestPki> {
+        self.server.pki()
+    }
+
+    /// Authenticate requests by their verified client certificate (no
+    /// bearer token needed) from now on. Only meaningful when the PKI
+    /// requires client certificates.
+    pub fn accept_client_certificates(&self) {
+        lock(&self.state).client_certificates = true;
     }
 
     /// Accept `token` (and no other) from now on.
@@ -218,7 +246,8 @@ fn handle(state: &Mutex<KubeState>, request: &RecordedRequest) -> MockResponse {
     let presented = request
         .header("authorization")
         .and_then(|h| h.strip_prefix("Bearer "));
-    if presented.is_none() || presented != state.token.as_deref() {
+    let by_certificate = state.client_certificates && request.client_certificate().is_some();
+    if !by_certificate && (presented.is_none() || presented != state.token.as_deref()) {
         return status(401, "Unauthorized", "Unauthorized");
     }
     let segments: Vec<&str> = request.path().trim_matches('/').split('/').collect();

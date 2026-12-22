@@ -29,6 +29,7 @@ pub struct TsaClientBuilder {
     cert_req: bool,
     random: Arc<dyn RandomSource>,
     headers: Vec<(String, String)>,
+    follow_redirects: bool,
 }
 
 impl fmt::Debug for TsaClientBuilder {
@@ -51,11 +52,21 @@ impl TsaClientBuilder {
         self
     }
 
-    /// The HTTP client (default: [`HttpClient`] with default options except
-    /// that redirects are not followed: Mozilla roots, retries for
-    /// idempotent requests).
+    /// The HTTP client (default: [`HttpClient`] with default options:
+    /// Mozilla roots, retries for idempotent requests). Redirects are not
+    /// followed even if `client` would follow them (a redirect would send
+    /// the request and its authentication headers to another origin);
+    /// [`Self::follow_redirects`] opts in.
     pub fn http_client(mut self, client: HttpClient) -> Self {
         self.http = Some(client);
+        self
+    }
+
+    /// Follow redirects as the HTTP client is configured to (off by
+    /// default; the default client follows up to
+    /// [`crate::DEFAULT_MAX_REDIRECTS`] with the opt-in).
+    pub fn follow_redirects(mut self, follow: bool) -> Self {
+        self.follow_redirects = follow;
         self
     }
 
@@ -121,10 +132,13 @@ impl TsaClientBuilder {
             )?)
             .with_policy(policy)?;
         }
-        let http = match self.http {
-            Some(http) => http,
-            // A time-stamp request goes to the configured authority only.
-            None => HttpClient::new(&HttpClientOptions::new().max_redirects(0))?,
+        // A time-stamp request goes to the configured authority only,
+        // unless the caller opted in to redirects.
+        let http = match (self.http, self.follow_redirects) {
+            (Some(http), true) => http,
+            (Some(http), false) => http.without_redirects()?,
+            (None, true) => HttpClient::new(&HttpClientOptions::new())?,
+            (None, false) => HttpClient::new(&HttpClientOptions::new().max_redirects(0))?,
         };
         Ok(TsaClient {
             inner: Arc::new(Inner {
@@ -210,6 +224,7 @@ impl TsaClient {
             cert_req: true,
             random: Arc::new(OsRandom),
             headers: Vec::new(),
+            follow_redirects: false,
         }
     }
 

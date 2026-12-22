@@ -4,6 +4,7 @@ use k256::ecdsa::signature::hazmat::PrehashVerifier;
 use k256::ecdsa::{RecoveryId, Signature, SigningKey, VerifyingKey};
 use zeroize::Zeroizing;
 
+use super::eip712::TypedData;
 use super::ethereum::{EthereumAddress, eip191_personal_digest};
 use crate::error::{CryptoError, Result};
 use crate::rand::{SecureRandom, SystemRandom};
@@ -23,7 +24,10 @@ pub const SECP256K1_UNCOMPRESSED_LEN: usize = 65;
 /// Byte forms: [`RecoverableSignature::to_bytes`] is `r ‖ s ‖ recid`
 /// (recid 0 to 3); [`RecoverableSignature::to_ethereum_bytes`] is
 /// `r ‖ s ‖ v` with `v = 27 + recid` (the `eth_sign` / `personal_sign`
-/// form).
+/// form). Legacy (pre-typed) transactions signed under EIP-155 carry
+/// `v = recid + 35 + 2·chain_id` instead: see
+/// [`RecoverableSignature::eip155_v`] and
+/// [`RecoverableSignature::from_eip155`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct RecoverableSignature {
     rs: [u8; 64],
@@ -84,6 +88,100 @@ impl RecoverableSignature {
             }
         };
         Self::from_bytes(&copy)
+    }
+
+    /// The EIP-155 `v` of a legacy transaction signed for `chain_id`:
+    /// `recid + 35 + 2·chain_id` (EIP-155, "Specification").
+    ///
+    /// # Errors
+    ///
+    /// [`CryptoError::Malformed`] for chain id 0;
+    /// [`CryptoError::LimitExceeded`] when `v` does not fit in a `u64`;
+    /// [`CryptoError::Unsupported`] for recovery ids 2 and 3 (an `R.x`
+    /// above the group order, probability about 2⁻¹²⁷), which EIP-155 `v`
+    /// cannot express.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use legalis_crypto::secp256k1::{RecoverableSignature, Secp256k1SigningKey};
+    ///
+    /// let key = Secp256k1SigningKey::from_bytes(&[0x46; 32])?;
+    /// let sig = key.sign_prehash(&[7; 32])?;
+    /// let v = sig.eip155_v(1)?; // 37 or 38 on Ethereum mainnet
+    /// assert!(v == 37 || v == 38);
+    /// assert_eq!(RecoverableSignature::eip155_chain_id(v), Some(1));
+    /// assert_eq!(RecoverableSignature::from_eip155(&sig.r(), &sig.s(), v, 1)?, sig);
+    /// # Ok::<(), legalis_crypto::CryptoError>(())
+    /// ```
+    pub fn eip155_v(&self, chain_id: u64) -> Result<u64> {
+        if chain_id == 0 {
+            return Err(CryptoError::malformed(
+                "EIP-155 chain id",
+                "chain id 0 is not an EIP-155 chain",
+            ));
+        }
+        if self.recovery_id > 1 {
+            return Err(CryptoError::unsupported(
+                "EIP-155 v for a recovery id above 1",
+            ));
+        }
+        chain_id
+            .checked_mul(2)
+            .and_then(|c| c.checked_add(35))
+            .and_then(|c| c.checked_add(u64::from(self.recovery_id)))
+            .ok_or_else(|| CryptoError::limit("EIP-155 v does not fit in 64 bits"))
+    }
+
+    /// The chain id an EIP-155 `v` encodes, or `None` for a `v` below 35
+    /// (legacy 27 / 28 and invalid values).
+    #[must_use]
+    pub fn eip155_chain_id(v: u64) -> Option<u64> {
+        v.checked_sub(35).map(|x| x / 2).filter(|&c| c > 0)
+    }
+
+    /// Parses the `(v, r, s)` of a legacy transaction signed under EIP-155
+    /// for `chain_id`.
+    ///
+    /// # Errors
+    ///
+    /// [`CryptoError::Malformed`] when `v` is not `35 + 2·chain_id` or
+    /// `36 + 2·chain_id` (including the pre-EIP-155 values 27 and 28 and a
+    /// `v` for another chain), for a zero or out-of-range scalar, and for
+    /// high S.
+    pub fn from_eip155(r: &[u8; 32], s: &[u8; 32], v: u64, chain_id: u64) -> Result<Self> {
+        let base = chain_id
+            .checked_mul(2)
+            .and_then(|c| c.checked_add(35))
+            .filter(|_| chain_id > 0)
+            .ok_or_else(|| CryptoError::malformed("EIP-155 signature", "invalid chain id"))?;
+        let recovery_id = match v.checked_sub(base) {
+            Some(0) => 0u8,
+            Some(1) => 1u8,
+            _ => {
+                return Err(CryptoError::malformed(
+                    "EIP-155 signature",
+                    "v does not encode this chain id",
+                ));
+            }
+        };
+        let mut bytes = [0u8; 65];
+        bytes[..32].copy_from_slice(r);
+        bytes[32..64].copy_from_slice(s);
+        bytes[64] = recovery_id;
+        Self::from_bytes(&bytes)
+    }
+
+    /// Recovers the Ethereum address that signed EIP-712 typed data.
+    ///
+    /// # Errors
+    ///
+    /// As [`TypedData::signing_digest`] and
+    /// [`RecoverableSignature::recover_prehash`].
+    pub fn recover_typed_data_signer(&self, data: &TypedData) -> Result<EthereumAddress> {
+        Ok(self
+            .recover_prehash(&data.signing_digest()?)?
+            .ethereum_address())
     }
 
     /// `r ‖ s ‖ recid`.
@@ -357,6 +455,17 @@ impl Secp256k1SigningKey {
     /// As [`Secp256k1SigningKey::sign_prehash`].
     pub fn sign_eip191(&self, message: &[u8]) -> Result<RecoverableSignature> {
         self.sign_prehash(&eip191_personal_digest(message))
+    }
+
+    /// Signs EIP-712 typed data (`eth_signTypedData`): the signature over
+    /// [`TypedData::signing_digest`].
+    ///
+    /// # Errors
+    ///
+    /// As [`TypedData::signing_digest`] and
+    /// [`Secp256k1SigningKey::sign_prehash`].
+    pub fn sign_typed_data(&self, data: &TypedData) -> Result<RecoverableSignature> {
+        self.sign_prehash(&data.signing_digest()?)
     }
 }
 

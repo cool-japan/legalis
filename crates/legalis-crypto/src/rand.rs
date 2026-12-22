@@ -106,7 +106,9 @@ mod sealed {
 /// A source of cryptographically secure random bytes.
 ///
 /// Sealed: implemented only by [`SystemRandom`] and, with the `test-util`
-/// feature, by `DeterministicRng`.
+/// feature, by `DeterministicRng` (plus a crate-private generator keyed by
+/// a secret seed, used where an operation must be recomputable from that
+/// seed, such as the pairwise encapsulations of [`crate::secagg`]).
 pub trait SecureRandom: sealed::Sealed + Send {
     /// Fills `dest` with random bytes.
     ///
@@ -125,6 +127,34 @@ impl sealed::Sealed for SystemRandom {}
 impl SecureRandom for SystemRandom {
     fn fill_bytes(&mut self, dest: &mut [u8]) -> Result<()> {
         fill_random(dest)
+    }
+}
+
+/// Crate-private ChaCha20 stream keyed by a secret, uniformly random
+/// 32-byte seed. It makes an operation reproducible by whoever knows the
+/// seed (for [`crate::secagg`]: the holder of the seed, or the server after
+/// it reconstructed the seed of a client that dropped out). Never key it
+/// with anything but a fresh secret seed or a KDF output of one.
+pub(crate) struct SeededRandom {
+    inner: rand_chacha::ChaCha20Rng,
+}
+
+impl SeededRandom {
+    /// The stream of `seed`.
+    pub(crate) fn new(seed: &[u8; 32]) -> Self {
+        use rand_chacha::rand_core::SeedableRng as _;
+        Self {
+            inner: rand_chacha::ChaCha20Rng::from_seed(*seed),
+        }
+    }
+}
+
+impl sealed::Sealed for SeededRandom {}
+
+impl SecureRandom for SeededRandom {
+    fn fill_bytes(&mut self, dest: &mut [u8]) -> Result<()> {
+        rand_chacha::rand_core::Rng::fill_bytes(&mut self.inner, dest);
+        Ok(())
     }
 }
 

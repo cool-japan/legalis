@@ -77,6 +77,7 @@ pub struct BlobClientBuilder {
     attempt_timeout: Option<Duration>,
     max_object_bytes: u64,
     download_chunk_bytes: u64,
+    follow_redirects: bool,
 }
 
 #[cfg_attr(
@@ -84,10 +85,20 @@ pub struct BlobClientBuilder {
     allow(unused_variables, unreachable_code)
 )]
 impl BlobClientBuilder {
-    /// HTTP options of the requests to the store (redirects are never
-    /// followed, whatever these options say).
+    /// HTTP options of the requests to the store (redirects are not
+    /// followed, whatever these options say, unless
+    /// [`Self::follow_redirects`] opts in).
     pub fn http_options(mut self, options: HttpClientOptions) -> Self {
         self.options = options;
+        self
+    }
+
+    /// Follow HTTP redirects (off by default: a followed redirect would
+    /// hand the signed requests and credentials to whatever origin the server
+    /// names). With the opt-in, the redirect limit of the HTTP options
+    /// applies.
+    pub fn follow_redirects(mut self, follow: bool) -> Self {
+        self.follow_redirects = follow;
         self
     }
 
@@ -143,7 +154,12 @@ impl BlobClientBuilder {
             #[cfg(feature = "blob-gcs")]
             BackendConfig::Gcs(ref settings) => Some(settings.timeout),
         };
-        let mut builder = HttpClient::builder(self.options.max_redirects(0))
+        let options = if self.follow_redirects {
+            self.options
+        } else {
+            self.options.max_redirects(0)
+        };
+        let mut builder = HttpClient::builder(options)
             .retry_policy(self.retry)
             .max_response_bytes(self.max_object_bytes);
         if let Some(clock) = self.clock {
@@ -245,6 +261,7 @@ impl BlobClient {
             attempt_timeout: None,
             max_object_bytes: DEFAULT_MAX_OBJECT_BYTES,
             download_chunk_bytes: DEFAULT_DOWNLOAD_CHUNK_BYTES,
+            follow_redirects: false,
         }
     }
 

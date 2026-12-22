@@ -1,4 +1,5 @@
-//! Legalis-Crypto: the single audited home of cryptography for Legalis-RS.
+//! Legalis-Crypto: the single home of cryptography for Legalis-RS (reviewed
+//! in one place; not independently audited).
 //!
 //! Every Legalis crate that hashes, authenticates, encrypts or proves
 //! anything does it through this crate. It is built on the Pure Rust
@@ -27,14 +28,22 @@
 //!
 //! | Module | Purpose |
 //! |---|---|
-//! | [`sign`] | Ed25519, ML-DSA-65 and the default Ed25519+ML-DSA-65 hybrid; versioned keys and signatures; mandatory context; [`sign::TrustStore`] with validity and revocation |
-//! | [`kem`] | X25519, ML-KEM-768 and the default X25519+ML-KEM-768 hybrid; anonymous and sender-authenticated sealed boxes |
-//! | [`keystore`] | [`keystore::KeyBackend`] (no private key ever leaves it); passphrase-wrapped directory store; in-memory store |
+//! | [`sign`] | Ed25519, ML-DSA-65 / ML-DSA-87 and the Ed25519 hybrids (default Ed25519+ML-DSA-65); versioned keys and signatures; mandatory context; [`sign::TrustStore`] with validity and revocation; [`sign::quorum`] k-of-n certificates; FROST threshold Ed25519 behind the `frost-ed25519` feature |
+//! | [`kem`] | X25519, ML-KEM-768 / ML-KEM-1024 and the X25519 hybrids (default X25519+ML-KEM-768); anonymous and sender-authenticated sealed boxes |
+//! | [`keystore`] | [`keystore::KeyBackend`] (no private key ever leaves it); passphrase-wrapped directory store with a passphrase check record and authenticated metadata; in-memory store |
 //! | [`jwt`] | JWS / JWT: HS256 and EdDSA signing; HS256, EdDSA, ES256, RS256, PS256 verification; JWK / JWKS |
-//! | [`secp256k1`] | ECDSA with RFC 6979 and low-S, recovery, Ethereum addresses (EIP-55), EIP-191 |
+//! | [`secp256k1`] | ECDSA with RFC 6979 and low-S, recovery, Ethereum addresses (EIP-55), EIP-191, EIP-155 `v`, EIP-712 typed data |
 //!
-//! Advanced layers (filled in by later work; empty today): [`sharing`],
-//! [`paillier`], [`zk`].
+//! Advanced layers:
+//!
+//! | Module | Purpose |
+//! |---|---|
+//! | [`zk`] | zero-knowledge proofs for statute predicates over committed attributes: Pedersen commitments, sigma protocols, Bulletproofs range proofs, issuer-signed credentials and presentations |
+//! | [`commit`] | salted hash commitments; selective disclosure of fields of an issuer-signed record (post-quantum safe, linkable) |
+//! | [`sharing`] | Shamir sharing over GF(2⁸) (plain and authenticated) and over a prime field; additive sharing, Beaver triples and an n-party MPC harness (semi-honest, trusted dealer) |
+//! | [`paillier`] | Paillier additively homomorphic encryption for private aggregation (not post-quantum, not constant time) |
+//! | [`dp`] | differential privacy: exact discrete Laplace / Gaussian samplers without floating point, Laplace, Gaussian, randomised response and permute-and-flip mechanisms on integers and fixed point, a privacy accountant (pure, approximate with basic or advanced composition, zCDP) and noisy count / sum / mean / histogram / clipped vector sums |
+//! | [`secagg`] | secure aggregation by pairwise masking (Bonawitz et al., active-server variant with signatures and a consistency check): client and server round state machines, dropouts up to the threshold, an in-process harness |
 //!
 //! # Conventions
 //!
@@ -51,7 +60,13 @@
 //!   ciphertexts are self-describing envelopes ([`aead::Envelope`]).
 //! * **Post-quantum transition.** New asymmetric schemes default to a hybrid
 //!   of a classical and a NIST post-quantum algorithm (the [`sign`] and
-//!   [`kem`] modules).
+//!   [`kem`] modules). The proofs of [`zk`] hide their secrets
+//!   unconditionally, but their soundness rests on discrete logarithms:
+//!   see the security model there. [`paillier`] and the opt-in FROST
+//!   signatures are classical only and documented as such; [`commit`],
+//!   [`sharing`] and [`sign::quorum`] are post-quantum safe. [`secagg`]
+//!   uses the hybrid KEM and signatures by default; [`dp`] uses no
+//!   public-key cryptography.
 //!
 //! # Example
 //!
@@ -83,6 +98,8 @@ pub mod aead;
 pub mod canonical;
 pub mod chain;
 mod codec;
+pub mod commit;
+pub mod dp;
 pub mod encoding;
 pub mod error;
 pub mod hash;
@@ -96,6 +113,7 @@ pub mod merkle;
 pub mod paillier;
 pub mod rand;
 mod rng_bridge;
+pub mod secagg;
 pub mod secp256k1;
 pub mod secret;
 pub mod sharing;
