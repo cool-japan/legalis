@@ -1,68 +1,132 @@
-//! A RESP2 (Redis serialization protocol) mock server with real state, so
-//! code that uses a Redis client can be tested without a Redis server.
+//! A RESP2 / RESP3 (Redis serialization protocol) mock server with real
+//! state, so code that uses a Redis client can be tested without a Redis
+//! server.
 //!
-//! Supported: `PING`, `ECHO`, `AUTH` (password, or `default` user and
-//! password), `SELECT` (16 databases by default), `GET`, `SET` with `EX` /
-//! `PX` / `NX` / `XX` / `KEEPTTL` / `GET`, `SETEX`, `PSETEX`, `DEL`,
-//! `EXISTS`, `EXPIRE`, `PEXPIRE`, `PERSIST`, `TTL`, `PTTL`, `INCR`,
-//! `INCRBY`, `DECR`, `DECRBY`, `HSET`, `HMSET`, `HGET`, `HDEL`, `HGETALL`,
-//! `PUBLISH` (recorded and counted; there are no subscribers), `DBSIZE`,
-//! `FLUSHDB`, `FLUSHALL`, `CLIENT SETINFO`, `QUIT`; inline commands and
-//! pipelining. Unknown commands get Redis's `-ERR unknown command` reply
-//! and the connection stays open; a malformed frame gets
-//! `-ERR Protocol error` and the connection is closed. Expiry follows a
-//! clock the test moves with [`MockRedisServer::advance`].
+//! Supported: `PING`, `ECHO`, `AUTH` (password of the `default` user, or
+//! an ACL user and password), `HELLO` (protocol 2 or 3, with `AUTH` and
+//! `SETNAME`), `SELECT` (16 databases by default), `GET`, `SET` with `EX` /
+//! `PX` / `NX` / `XX` / `KEEPTTL` / `GET`, `SETEX`, `PSETEX`, `MGET`,
+//! `MSET`, `STRLEN`, `TYPE`, `DEL`, `EXISTS`, `EXPIRE`, `PEXPIRE`,
+//! `PERSIST`, `TTL`, `PTTL`, `INCR`, `INCRBY`, `DECR`, `DECRBY`, `HSET`,
+//! `HMSET`, `HGET`, `HMGET`, `HDEL`, `HGETALL`, `HLEN`, `HEXISTS`,
+//! `HINCRBY`, `KEYS`, `SCAN` (with `MATCH`, `COUNT`, `TYPE`), `PUBLISH`,
+//! `SUBSCRIBE`, `PSUBSCRIBE`, `UNSUBSCRIBE`, `PUNSUBSCRIBE` (messages are
+//! delivered to subscribers on other connections, as push frames in
+//! RESP3), `DBSIZE`, `FLUSHDB`, `FLUSHALL`, `CLIENT SETINFO` / `SETNAME` /
+//! `ID`, `QUIT`; inline commands and pipelining; implicit TLS. Unknown
+//! commands get Redis's `-ERR unknown command` reply and the connection
+//! stays open; a malformed frame gets `-ERR Protocol error` and the
+//! connection is closed. Expiry follows a clock the test moves with
+//! [`MockRedisServer::advance`]. Faults can be injected: a lost reply
+//! ([`MockRedisServer::drop_reply_to`]), a slow reply
+//! ([`MockRedisServer::stall_reply_to`]), and every connection reset at
+//! once ([`MockRedisServer::kill_connections`]).
+//!
+//! When ACL users are configured and no `default` password is set, the
+//! `default` user is disabled: every connection must authenticate.
 //!
 //! Like the memcached mock it reads counted, binary-safe bulk strings, so
 //! it is built on the shared socket plumbing rather than on
 //! [`super::MockLineServer`].
 
+mod glob;
+mod reply;
+mod session;
 mod store;
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
-use std::io::Write;
-use std::net::{SocketAddr, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use super::io::{Conn, ServerThread, accept_loop, bind_local, wait_until};
-use crate::error::NetError;
-use store::{Keyspace, Reply};
+use zeroize::Zeroizing;
 
-/// Longest inline command or frame header line accepted.
-const MAX_LINE: usize = 64 * 1024;
-/// Largest bulk string accepted (Redis's default `proto-max-bulk-len` is
-/// 512 MiB; the mock keeps it smaller).
-const MAX_BULK: usize = 64 * 1024 * 1024;
-/// Most arguments in one command.
-const MAX_ARGS: usize = 1024 * 1024;
+use super::TestPki;
+use super::io::{ServerThread, accept_loop, bind_local, wait_until};
+use crate::error::NetError;
+use store::Keyspace;
+
+/// A connection is closed after this long without traffic.
+const IDLE_LIMIT: Duration = Duration::from_secs(60);
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Builder for [`MockRedisServer`].
+/// What an injected fault does to the matching command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FaultAction {
+    /// Execute the command, then reset the connection without replying.
+    DropReply,
+    /// Wait this long before executing and replying.
+    Stall(Duration),
+}
+
 #[derive(Debug, Clone)]
+struct Fault {
+    command: String,
+    action: FaultAction,
+    remaining: usize,
+}
+
+/// A subscribed connection, for `PUBLISH` fan-out.
+struct Subscription {
+    sender: Sender<Vec<u8>>,
+    protocol: u8,
+    channels: BTreeSet<Vec<u8>>,
+    patterns: BTreeSet<Vec<u8>>,
+}
+
+/// Builder for [`MockRedisServer`].
+#[derive(Clone)]
 pub struct MockRedisServerBuilder {
-    password: Option<String>,
+    password: Option<Zeroizing<String>>,
+    users: HashMap<String, Zeroizing<String>>,
     databases: usize,
+    tls: Option<TestPki>,
+    resp2_only: bool,
+}
+
+impl fmt::Debug for MockRedisServerBuilder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MockRedisServerBuilder")
+            .field("password", &self.password.is_some())
+            .field("users", &self.users.keys().collect::<Vec<_>>())
+            .field("databases", &self.databases)
+            .field("tls", &self.tls.is_some())
+            .field("resp2_only", &self.resp2_only)
+            .finish()
+    }
 }
 
 impl Default for MockRedisServerBuilder {
     fn default() -> Self {
         Self {
             password: None,
+            users: HashMap::new(),
             databases: 16,
+            tls: None,
+            resp2_only: false,
         }
     }
 }
 
 impl MockRedisServerBuilder {
-    /// Require `AUTH` with this password (like `requirepass`).
+    /// Require `AUTH` with this password for the `default` user (like
+    /// `requirepass`).
     pub fn password(mut self, password: impl Into<String>) -> Self {
-        self.password = Some(password.into());
+        self.password = Some(Zeroizing::new(password.into()));
+        self
+    }
+
+    /// Add an ACL user (`AUTH user password`, `HELLO 3 AUTH user
+    /// password`). Disables the password-less `default` user.
+    pub fn user(mut self, name: impl Into<String>, password: impl Into<String>) -> Self {
+        self.users
+            .insert(name.into(), Zeroizing::new(password.into()));
         self
     }
 
@@ -72,18 +136,44 @@ impl MockRedisServerBuilder {
         self
     }
 
+    /// Accept only TLS connections, with the server certificate of `pki`.
+    pub fn tls(mut self, pki: &TestPki) -> Self {
+        self.tls = Some(pki.clone());
+        self
+    }
+
+    /// Answer `HELLO` like a server older than Redis 6 (unknown command).
+    pub fn resp2_only(mut self) -> Self {
+        self.resp2_only = true;
+        self
+    }
+
     /// Start the server on `127.0.0.1`.
     ///
     /// # Errors
     ///
-    /// [`NetError::Io`] if the socket or thread cannot be created.
+    /// [`NetError::Io`] if the socket or thread cannot be created; the
+    /// errors of [`TestPki::server_config`].
     pub fn start(self) -> Result<MockRedisServer, NetError> {
+        let tls = match &self.tls {
+            Some(pki) => Some(pki.server_config(&[])?),
+            None => None,
+        };
         let (listener, addr) = bind_local()?;
         let shared = Arc::new(Shared {
             keyspace: Mutex::new(Keyspace::new(self.databases)),
             commands: Mutex::new(Vec::new()),
             connections: AtomicUsize::new(0),
             password: self.password,
+            users: self.users,
+            tls,
+            resp2_only: self.resp2_only,
+            subscribers: Mutex::new(HashMap::new()),
+            client_names: Mutex::new(HashMap::new()),
+            next_id: AtomicU64::new(1),
+            kill_epoch: AtomicU64::new(0),
+            faults: Mutex::new(Vec::new()),
+            failures: Mutex::new(Vec::new()),
         });
         let shutdown = Arc::new(AtomicBool::new(false));
         let thread = {
@@ -93,7 +183,7 @@ impl MockRedisServerBuilder {
                 let conn_flag = Arc::clone(&flag);
                 accept_loop(&listener, &flag, move |tcp| {
                     shared.connections.fetch_add(1, Ordering::SeqCst);
-                    serve(tcp, &shared, &conn_flag);
+                    session::serve(tcp, &shared, &conn_flag);
                 });
             })?
         };
@@ -109,10 +199,19 @@ struct Shared {
     keyspace: Mutex<Keyspace>,
     commands: Mutex<Vec<Vec<String>>>,
     connections: AtomicUsize,
-    password: Option<String>,
+    password: Option<Zeroizing<String>>,
+    users: HashMap<String, Zeroizing<String>>,
+    tls: Option<Arc<rustls::ServerConfig>>,
+    resp2_only: bool,
+    subscribers: Mutex<HashMap<u64, Subscription>>,
+    client_names: Mutex<HashMap<u64, String>>,
+    next_id: AtomicU64,
+    kill_epoch: AtomicU64,
+    faults: Mutex<Vec<Fault>>,
+    failures: Mutex<Vec<String>>,
 }
 
-/// A running RESP2 mock server; stops when dropped.
+/// A running RESP2 / RESP3 mock server; stops when dropped.
 ///
 /// ```
 /// use std::io::{Read, Write};
@@ -140,6 +239,7 @@ impl fmt::Debug for MockRedisServer {
         f.debug_struct("MockRedisServer")
             .field("addr", &self.addr)
             .field("password", &self.shared.password.is_some())
+            .field("tls", &self.shared.tls.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -169,10 +269,15 @@ impl MockRedisServer {
         self.addr.port()
     }
 
-    /// `redis://127.0.0.1:<port>/` (database 0, no password; append a
-    /// database number to select another).
+    /// `redis://127.0.0.1:<port>/` (`rediss://` with TLS; database 0, no
+    /// password; append a database number to select another).
     pub fn url(&self) -> String {
-        format!("redis://{}/", self.addr)
+        let scheme = if self.shared.tls.is_some() {
+            "rediss"
+        } else {
+            "redis"
+        };
+        format!("{scheme}://{}/", self.addr)
     }
 
     /// `redis://:<password>@127.0.0.1:<port>/`.
@@ -186,9 +291,18 @@ impl MockRedisServer {
     }
 
     /// Every command received, as lossily decoded arguments (`AUTH`
-    /// arguments are replaced by `"<redacted>"`).
+    /// arguments and the user and password of `HELLO ... AUTH` are
+    /// replaced by `"REDACTED"`).
     pub fn commands(&self) -> Vec<Vec<String>> {
         lock(&self.shared.commands).clone()
+    }
+
+    /// How many commands named `name` (case-insensitive) were received.
+    pub fn command_count(&self, name: &str) -> usize {
+        lock(&self.shared.commands)
+            .iter()
+            .filter(|c| c.first().is_some_and(|n| n.eq_ignore_ascii_case(name)))
+            .count()
     }
 
     /// Every `PUBLISH`, as (channel, message), in order.
@@ -214,9 +328,61 @@ impl MockRedisServer {
         counts
     }
 
+    /// Publish `message` to `channel` from the server side (as another
+    /// client would); the number of deliveries.
+    pub fn publish(&self, channel: &str, message: &[u8]) -> usize {
+        usize::try_from(self.shared.publish(channel.as_bytes(), message)).unwrap_or(0)
+    }
+
+    /// Connections currently subscribed to at least one channel or
+    /// pattern.
+    pub fn subscriber_count(&self) -> usize {
+        lock(&self.shared.subscribers).len()
+    }
+
     /// Connections accepted so far.
     pub fn connections(&self) -> usize {
         self.shared.connections.load(Ordering::SeqCst)
+    }
+
+    /// Names set with `CLIENT SETNAME` or `HELLO ... SETNAME` by the open
+    /// connections.
+    pub fn client_names(&self) -> Vec<String> {
+        lock(&self.shared.client_names).values().cloned().collect()
+    }
+
+    /// Server-side failures (TLS handshakes that did not complete).
+    pub fn failures(&self) -> Vec<String> {
+        lock(&self.shared.failures).clone()
+    }
+
+    /// The next `times` commands named `command` are executed, then the
+    /// connection is reset without a reply (a reply lost in transit).
+    pub fn drop_reply_to(&self, command: &str, times: usize) {
+        self.add_fault(command, FaultAction::DropReply, times);
+    }
+
+    /// The next `times` commands named `command` are answered only after
+    /// `delay`.
+    pub fn stall_reply_to(&self, command: &str, delay: Duration, times: usize) {
+        self.add_fault(command, FaultAction::Stall(delay), times);
+    }
+
+    fn add_fault(&self, command: &str, action: FaultAction, times: usize) {
+        if times == 0 {
+            return;
+        }
+        lock(&self.shared.faults).push(Fault {
+            command: command.to_ascii_uppercase(),
+            action,
+            remaining: times,
+        });
+    }
+
+    /// Reset every open connection (TCP RST) the next time its thread
+    /// looks, within a few milliseconds.
+    pub fn kill_connections(&self) {
+        self.shared.kill_epoch.fetch_add(1, Ordering::SeqCst);
     }
 
     /// Wait until at least `count` commands have been received.
@@ -234,211 +400,15 @@ impl MockRedisServer {
             (c.len() >= count).then(|| c.clone())
         })
     }
-}
 
-/// Why a request could not be read.
-enum ReadError {
-    /// The client broke the protocol; answer and close.
-    Protocol(String),
-    /// The connection failed; just close.
-    Io,
-}
-
-fn parse_len(line: &[u8]) -> Option<i64> {
-    std::str::from_utf8(line).ok()?.parse().ok()
-}
-
-/// Read one command: a RESP array of bulk strings, or an inline command.
-/// `Ok(None)` at end of stream.
-fn read_command(conn: &mut Conn, shutdown: &AtomicBool) -> Result<Option<Vec<Vec<u8>>>, ReadError> {
-    loop {
-        let line = match conn.read_line(shutdown, MAX_LINE) {
-            Ok(Some(line)) => line,
-            Ok(None) => return Ok(None),
-            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
-                return Err(ReadError::Protocol("too big inline request".into()));
-            }
-            Err(_) => return Err(ReadError::Io),
-        };
-        let Some(count) = line.strip_prefix(b"*") else {
-            let args: Vec<Vec<u8>> = line
-                .split(|b| b.is_ascii_whitespace())
-                .filter(|a| !a.is_empty())
-                .map(<[u8]>::to_vec)
-                .collect();
-            if args.is_empty() {
-                continue;
-            }
-            return Ok(Some(args));
-        };
-        let count = parse_len(count)
-            .filter(|n| *n <= i64::try_from(MAX_ARGS).unwrap_or(i64::MAX))
-            .ok_or_else(|| ReadError::Protocol("invalid multibulk length".into()))?;
-        if count <= 0 {
-            continue;
-        }
-        let mut args = Vec::with_capacity(usize::try_from(count).unwrap_or(0).min(64));
-        for _ in 0..count {
-            let header = match conn.read_line(shutdown, MAX_LINE) {
-                Ok(Some(line)) => line,
-                _ => return Err(ReadError::Io),
-            };
-            let Some(len) = header.strip_prefix(b"$") else {
-                let got = header.first().map_or(' ', |b| char::from(*b));
-                return Err(ReadError::Protocol(format!("expected '$', got '{got}'")));
-            };
-            let len = parse_len(len)
-                .and_then(|n| usize::try_from(n).ok())
-                .filter(|n| *n <= MAX_BULK)
-                .ok_or_else(|| ReadError::Protocol("invalid bulk length".into()))?;
-            let mut data = conn
-                .read_exact_patient(len + 2, shutdown)
-                .map_err(|_| ReadError::Io)?;
-            if !data.ends_with(b"\r\n") {
-                return Err(ReadError::Protocol(
-                    "bulk string not terminated by CRLF".into(),
-                ));
-            }
-            data.truncate(len);
-            args.push(data);
-        }
-        return Ok(Some(args));
+    /// Wait until at least `count` connections are subscribed.
+    ///
+    /// # Errors
+    ///
+    /// [`NetError::Timeout`] (scope `Wait`) after `timeout`.
+    pub fn wait_for_subscribers(&self, count: usize, timeout: Duration) -> Result<(), NetError> {
+        wait_until("mock Redis subscribers", timeout, || {
+            (lock(&self.shared.subscribers).len() >= count).then_some(())
+        })
     }
-}
-
-struct Session<'a> {
-    shared: &'a Shared,
-    db: usize,
-    authenticated: bool,
-}
-
-enum Next {
-    Continue,
-    Close,
-}
-
-impl Session<'_> {
-    fn record(&self, args: &[Vec<u8>]) {
-        let is_auth = args
-            .first()
-            .is_some_and(|a| a.eq_ignore_ascii_case(b"AUTH"));
-        let shown: Vec<String> = args
-            .iter()
-            .enumerate()
-            .map(|(i, a)| {
-                if is_auth && i > 0 {
-                    crate::redact::REDACTED.to_string()
-                } else {
-                    String::from_utf8_lossy(a).into_owned()
-                }
-            })
-            .collect();
-        lock(&self.shared.commands).push(shown);
-    }
-
-    fn handle(&mut self, args: &[Vec<u8>]) -> (Reply, Next) {
-        self.record(args);
-        let command = args
-            .first()
-            .map(|a| String::from_utf8_lossy(a).to_ascii_uppercase())
-            .unwrap_or_default();
-        let rest = args.get(1..).unwrap_or_default();
-        match command.as_str() {
-            "QUIT" => return (Reply::ok(), Next::Close),
-            "AUTH" => return (self.auth(rest), Next::Continue),
-            "HELLO" => {
-                return (
-                    Reply::error("NOPROTO this mock speaks RESP2 only"),
-                    Next::Continue,
-                );
-            }
-            _ => {}
-        }
-        if !self.authenticated {
-            return (
-                Reply::error("NOAUTH Authentication required."),
-                Next::Continue,
-            );
-        }
-        let reply = match command.as_str() {
-            "SELECT" => match rest {
-                [index] => {
-                    let databases = lock(&self.shared.keyspace).databases();
-                    match parse_len(index).and_then(|n| usize::try_from(n).ok()) {
-                        Some(n) if n < databases => {
-                            self.db = n;
-                            Reply::ok()
-                        }
-                        Some(_) => Reply::error("ERR DB index is out of range"),
-                        None => Reply::error("ERR value is not an integer or out of range"),
-                    }
-                }
-                _ => Reply::wrong_arity("select"),
-            },
-            "CLIENT" => match rest.first().map(|s| s.to_ascii_uppercase()) {
-                Some(sub) if sub == b"SETINFO" && rest.len() == 3 => Reply::ok(),
-                Some(sub) => Reply::error(format!(
-                    "ERR unknown subcommand '{}'. Try CLIENT HELP.",
-                    String::from_utf8_lossy(&sub).to_ascii_lowercase()
-                )),
-                None => Reply::wrong_arity("client"),
-            },
-            _ => lock(&self.shared.keyspace).execute(self.db, args),
-        };
-        (reply, Next::Continue)
-    }
-
-    fn auth(&mut self, rest: &[Vec<u8>]) -> Reply {
-        let (user, password) = match rest {
-            [password] => (None, password),
-            [user, password] => (Some(user), password),
-            _ => return Reply::wrong_arity("auth"),
-        };
-        let Some(expected) = &self.shared.password else {
-            return Reply::error(
-                "ERR AUTH <password> called without any password configured for the default \
-                 user. Are you sure your configuration is correct?",
-            );
-        };
-        let user_ok = user.is_none_or(|u| u.as_slice() == b"default");
-        if user_ok && password.as_slice() == expected.as_bytes() {
-            self.authenticated = true;
-            Reply::ok()
-        } else {
-            Reply::error("WRONGPASS invalid username-password pair or user is disabled.")
-        }
-    }
-}
-
-fn serve(tcp: TcpStream, shared: &Shared, shutdown: &AtomicBool) {
-    let Ok(mut conn) = Conn::new(tcp) else {
-        return;
-    };
-    let mut session = Session {
-        shared,
-        db: 0,
-        authenticated: shared.password.is_none(),
-    };
-    loop {
-        let args = match read_command(&mut conn, shutdown) {
-            Ok(Some(args)) => args,
-            Ok(None) | Err(ReadError::Io) => break,
-            Err(ReadError::Protocol(reason)) => {
-                let mut out = Vec::new();
-                Reply::error(format!("ERR Protocol error: {reason}")).encode(&mut out);
-                let _ = conn.write_all(&out).and_then(|()| conn.flush());
-                break;
-            }
-        };
-        let (reply, next) = session.handle(&args);
-        let mut out = Vec::new();
-        reply.encode(&mut out);
-        if conn.write_all(&out).and_then(|()| conn.flush()).is_err() {
-            break;
-        }
-        if matches!(next, Next::Close) {
-            break;
-        }
-    }
-    conn.finish();
 }

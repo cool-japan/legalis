@@ -2,14 +2,10 @@
 
 use std::fmt;
 
-use oxicrypto_core::Hash as _;
-use sha1::Digest as _;
-
-use crate::asn1::{Asn1Error, Reader, Tag, Writer};
+use crate::asn1::{Reader, Tag, Writer};
 use crate::error::NetError;
 
 use super::error::TsaError;
-use super::oids;
 
 /// A hash algorithm for message imprints.
 ///
@@ -62,11 +58,7 @@ impl HashAlgorithm {
     }
 
     pub(crate) fn oid_bytes(self) -> &'static [u8] {
-        match self {
-            Self::Sha256 => oids::SHA256,
-            Self::Sha384 => oids::SHA384,
-            Self::Sha512 => oids::SHA512,
-        }
+        DigestAlgorithm::from(self).oid()
     }
 }
 
@@ -80,100 +72,9 @@ impl fmt::Display for HashAlgorithm {
     }
 }
 
-/// Every digest the verifier computes, including SHA-1 for ESS
-/// signing-certificate (v1) hashes, which RFC 2634 fixes to SHA-1.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DigestAlgorithm {
-    Sha1,
-    Sha256,
-    Sha384,
-    Sha512,
-}
-
-impl From<HashAlgorithm> for DigestAlgorithm {
-    fn from(value: HashAlgorithm) -> Self {
-        match value {
-            HashAlgorithm::Sha256 => Self::Sha256,
-            HashAlgorithm::Sha384 => Self::Sha384,
-            HashAlgorithm::Sha512 => Self::Sha512,
-        }
-    }
-}
-
-fn crypto(what: &str, err: oxicrypto_core::CryptoError) -> NetError {
-    NetError::Crypto {
-        reason: format!("{what}: {err}"),
-    }
-}
-
-impl DigestAlgorithm {
-    pub(crate) fn from_oid(oid: &[u8]) -> Option<Self> {
-        match oid {
-            o if o == oids::SHA1 => Some(Self::Sha1),
-            o if o == oids::SHA256 => Some(Self::Sha256),
-            o if o == oids::SHA384 => Some(Self::Sha384),
-            o if o == oids::SHA512 => Some(Self::Sha512),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn digest(self, data: &[u8]) -> Result<Vec<u8>, NetError> {
-        match self {
-            Self::Sha1 => Ok(sha1::Sha1::digest(data).to_vec()),
-            Self::Sha256 => {
-                let mut out = vec![0_u8; 32];
-                oxicrypto_hash::Sha256
-                    .hash(data, &mut out)
-                    .map_err(|e| crypto("SHA-256", e))?;
-                Ok(out)
-            }
-            Self::Sha384 => {
-                let mut out = vec![0_u8; 48];
-                oxicrypto_hash::Sha384
-                    .hash(data, &mut out)
-                    .map_err(|e| crypto("SHA-384", e))?;
-                Ok(out)
-            }
-            Self::Sha512 => {
-                let mut out = vec![0_u8; 64];
-                oxicrypto_hash::Sha512
-                    .hash(data, &mut out)
-                    .map_err(|e| crypto("SHA-512", e))?;
-                Ok(out)
-            }
-        }
-    }
-
-    pub(crate) fn hash_algorithm(self) -> Option<HashAlgorithm> {
-        match self {
-            Self::Sha1 => None,
-            Self::Sha256 => Some(HashAlgorithm::Sha256),
-            Self::Sha384 => Some(HashAlgorithm::Sha384),
-            Self::Sha512 => Some(HashAlgorithm::Sha512),
-        }
-    }
-}
-
-/// Write an `AlgorithmIdentifier` for a digest (parameters NULL, as most
-/// implementations send them).
-pub(crate) fn write_digest_algorithm(w: &mut Writer, oid: &[u8]) {
-    w.sequence(|w| {
-        w.oid(oid);
-        w.null();
-    });
-}
-
-/// Read a digest `AlgorithmIdentifier`; absent and NULL parameters are
-/// equivalent (RFC 5754 section 2).
-pub(crate) fn read_digest_algorithm<'a>(r: &mut Reader<'a>) -> Result<&'a [u8], Asn1Error> {
-    let mut alg = r.sequence("AlgorithmIdentifier")?;
-    let oid = alg.oid("digest algorithm")?;
-    if !alg.is_empty() {
-        alg.null("digest algorithm parameters")?;
-    }
-    alg.finish("AlgorithmIdentifier")?;
-    Ok(oid)
-}
+pub(crate) use crate::x509::digest::{
+    DigestAlgorithm, read_digest_algorithm, write_digest_algorithm,
+};
 
 /// The hash of some data together with the algorithm (RFC 3161
 /// `MessageImprint`).

@@ -1,0 +1,3 @@
+<p>Hello <b>bold</b> and &lt;cdata &amp; stuff&gt; plus <i>italic<br></br></i> end.
+  <x>  spaced  </x>
+</p>

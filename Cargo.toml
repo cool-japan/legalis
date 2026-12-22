@@ -134,7 +134,13 @@ sha2 = "0.11"
 lru = "0.19"
 base64 = "0.23"
 oxiarc-deflate = "0.4.2"
+# legalis-net `kafka`: Snappy, LZ4 and Zstandard record-batch codecs.
+oxiarc-snappy = "0.4.2"
+oxiarc-lz4 = "0.4.2"
+oxiarc-zstd = "0.4.2"
 quick-xml = { package = "oxixml-quickxml-compat", version = "0.1.3", features = ["serialize"] }
+# legalis-net `saml`: the XML pull parser under its own strict tree builder.
+oxixml-xml = { version = "0.1.3", default-features = false }
 
 # Pure-Rust SQLite-compatible storage (OxiSQL — COOLJAPAN, replaces rusqlite/libsqlite3-sys)
 oxisql-core = "0.4.1"
@@ -300,6 +306,11 @@ tokio-rustls = { version = "0.26.6", default-features = false, features = ["logg
 rustls-webpki = { version = "0.103.17", default-features = false, features = ["std"] }
 sha1 = { version = "0.11.0", default-features = false }
 rcgen = { version = "0.14.12", default-features = false, features = ["pem"] }
+# legalis-net::x509: RSASSA-PSS verification with any salt length and the
+# opt-in legacy SHA-1 RSA policy (oxicrypto-sig fixes the PSS salt to the
+# hash length and has no SHA-1). Pure Rust; already in the tree through
+# oxicrypto-sig.
+rsa = { version = "0.10.0", default-features = false, features = ["std", "encoding", "pkcs1v15"] }
 # legalis-net object storage (features blob-s3 / blob-azure / blob-gcs) is
 # implemented on the crate's own HTTP client. oxistore-blob-azure is a
 # dev-dependency only: a test cross-checks the Shared Key signature against it.
@@ -378,6 +389,23 @@ rand_chacha = { version = "0.10.1", default-features = false }
 # ML-KEM-768 encapsulation key from a stored 64-byte seed (oxicrypto-pq only
 # exposes that derivation behind its hazmat-test-vectors feature).
 ml-kem = { version = "0.3.8", default-features = false, features = ["alloc", "zeroize"] }
+# legalis-net kms-aws: ML-DSA verification of a signature over an externally
+# computed mu (FIPS 204 section 6.2, AWS KMS `EXTERNAL_MU`); already in the
+# tree through oxicrypto-pq.
+ml-dsa = { version = "0.1.3", default-features = false, features = ["zeroize"] }
+# legalis-crypto interoperability layer (Pure Rust, all already in the tree
+# through oxicrypto-sig / oxicrypto-pq / rsa): ECDSA P-256 / P-384 with
+# prehash signing and injected randomness, SubjectPublicKeyInfo / PKCS#8
+# parsing, SLH-DSA (FIPS 205) with a context string and seeded key
+# generation, and the legacy digests MD5 / RIPEMD-160 (hash::legacy; SHA-1
+# uses the `sha1` entry above). No `asm` features.
+p256 = { version = "0.14.0", default-features = false, features = ["ecdsa", "pkcs8", "alloc", "arithmetic"] }
+p384 = { version = "0.14.0", default-features = false, features = ["ecdsa", "pkcs8", "alloc", "arithmetic"] }
+spki = { version = "0.8.1", default-features = false, features = ["alloc"] }
+pkcs8 = { version = "0.11.0", default-features = false, features = ["alloc"] }
+slh-dsa = { version = "0.2.0", default-features = false, features = ["alloc", "zeroize"] }
+md-5 = { version = "0.11.0", default-features = false }
+ripemd = { version = "0.2.0", default-features = false }
 
 # --- Reserved for upcoming 0.1.7 work (not yet used by any member) ---
 
@@ -415,3 +443,15 @@ legalis-my = { version = "0.1.7", path = "jurisdictions/my" }
 legalis-ru = { version = "0.1.7", path = "jurisdictions/ru" }
 legalis-sa = { version = "0.1.7", path = "jurisdictions/sa" }
 legalis-mx = { version = "0.1.7", path = "jurisdictions/mx" }
+
+# Arithmetic in dependencies (big integers, elliptic curves, lattices, hashes)
+# is one to two orders of magnitude slower without optimisation: RSA and
+# Paillier key generation, Argon2id and range proofs would dominate every test
+# run. Same setting as the oxicrypto workspace. Workspace members keep the
+# default (unoptimised, full debug information) except legalis-crypto, whose
+# zero-knowledge and Paillier code is arithmetic of the same kind.
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.dev.package.legalis-crypto]
+opt-level = 3

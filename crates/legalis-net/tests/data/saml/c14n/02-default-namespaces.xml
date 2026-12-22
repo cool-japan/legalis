@@ -1,0 +1,5 @@
+<root xmlns="urn:d" attr="v">
+  <child xmlns="" plain="1"><inner/></child>
+  <child2 xmlns="urn:d2"><x xmlns="urn:d2"/><y xmlns="urn:d"/></child2>
+  <p:z xmlns:p="urn:p"><w/></p:z>
+</root>

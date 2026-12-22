@@ -21,7 +21,7 @@ pub(crate) struct Tlv<'a> {
     /// The whole element: identifier, length and contents.
     pub(crate) raw: &'a [u8],
     /// Absolute offset of the contents within the outermost input.
-    content_offset: usize,
+    pub(crate) content_offset: usize,
 }
 
 /// Longest length field accepted, in octets after the initial one.
@@ -333,6 +333,11 @@ fn check_integer(content: &[u8], rules: Rules) -> Result<(), &'static str> {
         [0xff, next, ..] if rules == Rules::Der && next & 0x80 != 0 => Err("non-minimal INTEGER"),
         _ => Ok(()),
     }
+}
+
+/// Validate the contents of a DER INTEGER (non-empty, minimal).
+pub(crate) fn check_integer_der(content: &[u8]) -> Result<(), &'static str> {
+    check_integer(content, Rules::Der)
 }
 
 /// Two's-complement big-endian bytes to `i64`, if they fit.

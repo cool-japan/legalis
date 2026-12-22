@@ -1,31 +1,15 @@
 //! Verification of the CMS signature over the signed attributes, with the
-//! signer certificate's public key (`oxicrypto-sig`).
+//! signer certificate's public key, through the shared
+//! [`crate::x509`] signature implementation: RSA PKCS #1 v1.5 and
+//! RSASSA-PSS (SHA-256 / 384 / 512), ECDSA P-256 / P-384 / P-521, Ed25519,
+//! and ML-DSA-44 / 65 / 87 (RFC 9882).
 
-use oxicrypto_core::Verifier as _;
-
-use crate::asn1::{Oid, Reader, Rules};
+use crate::asn1::{Reader, Writer};
+use crate::x509::{self, X509Error};
 
 use super::cert::Certificate;
 use super::error::TsaError;
 use super::hash::DigestAlgorithm;
-use super::oids;
-
-fn unsupported(what: &'static str, oid: &[u8]) -> TsaError {
-    TsaError::UnsupportedAlgorithm {
-        what,
-        oid: Oid::from_content(oid).to_string(),
-    }
-}
-
-/// The named curve of an EC public key.
-fn curve<'a>(cert: &Certificate<'a>) -> Result<&'a [u8], TsaError> {
-    let params = cert
-        .key_parameters
-        .ok_or_else(|| TsaError::malformed("EC public key without a named curve"))?;
-    Reader::new(params, Rules::Der)
-        .oid("namedCurve")
-        .map_err(|_| TsaError::malformed("EC public key parameters are not a named curve"))
-}
 
 /// Verify `signature` over `message` (the DER signed attributes) with the
 /// key of `signer`.
@@ -42,98 +26,36 @@ pub(crate) fn verify(
     message: &[u8],
     signature: &[u8],
 ) -> Result<(), TsaError> {
-    let invalid = |_| TsaError::SignatureInvalid;
-    let key = signer.key_algorithm;
-    // RSA PKCS #1 v1.5.
-    let rsa_hash = match signature_algorithm {
-        a if a == oids::SHA256_WITH_RSA => Some(DigestAlgorithm::Sha256),
-        a if a == oids::SHA384_WITH_RSA => Some(DigestAlgorithm::Sha384),
-        a if a == oids::SHA512_WITH_RSA => Some(DigestAlgorithm::Sha512),
-        a if a == oids::RSA_ENCRYPTION => Some(digest),
-        _ => None,
+    let mut w = Writer::new();
+    w.sequence(|w| {
+        w.oid(signature_algorithm);
+        if let Some(p) = parameters {
+            w.raw(p);
+        }
+    });
+    let algorithm_der = w.into_bytes();
+    let map = |e: X509Error| match e {
+        X509Error::SignatureInvalid | X509Error::KeyMismatch { .. } => TsaError::SignatureInvalid,
+        X509Error::UnsupportedAlgorithm { what, oid } => {
+            TsaError::UnsupportedAlgorithm { what, oid }
+        }
+        X509Error::AlgorithmRefused { reason } => TsaError::UnsupportedAlgorithm {
+            what: "signature",
+            oid: reason,
+        },
+        other => TsaError::malformed(other.to_string()),
     };
-    if let Some(hash) = rsa_hash {
-        if key != oids::RSA_ENCRYPTION {
-            return Err(TsaError::SignatureInvalid);
-        }
-        // Parameters, when present, must be NULL.
-        if let Some(p) = parameters
-            && p != [0x05, 0x00]
-        {
-            return Err(TsaError::malformed("RSA signature parameters are not NULL"));
-        }
-        return match hash {
-            DigestAlgorithm::Sha256 => {
-                oxicrypto_sig::RsaPkcs1v15Sha256Verifier::from_spki_der(signer.spki)
-                    .map_err(|_| TsaError::malformed("unusable RSA public key"))?
-                    .verify(message, signature)
-                    .map_err(invalid)
-            }
-            DigestAlgorithm::Sha384 => {
-                oxicrypto_sig::RsaPkcs1v15Sha384Verifier::from_spki_der(signer.spki)
-                    .map_err(|_| TsaError::malformed("unusable RSA public key"))?
-                    .verify(message, signature)
-                    .map_err(invalid)
-            }
-            DigestAlgorithm::Sha512 => {
-                oxicrypto_sig::RsaPkcs1v15Sha512Verifier::from_spki_der(signer.spki)
-                    .map_err(|_| TsaError::malformed("unusable RSA public key"))?
-                    .verify(message, signature)
-                    .map_err(invalid)
-            }
-            DigestAlgorithm::Sha1 => Err(unsupported("signature", oids::SHA1)),
-        };
-    }
-    // ECDSA.
-    let ecdsa_hash = match signature_algorithm {
-        a if a == oids::ECDSA_SHA256 => Some(DigestAlgorithm::Sha256),
-        a if a == oids::ECDSA_SHA384 => Some(DigestAlgorithm::Sha384),
-        a if a == oids::ECDSA_SHA512 => Some(DigestAlgorithm::Sha512),
-        a if a == oids::EC_PUBLIC_KEY => Some(digest),
-        _ => None,
-    };
-    if let Some(hash) = ecdsa_hash {
-        if key != oids::EC_PUBLIC_KEY {
-            return Err(TsaError::SignatureInvalid);
-        }
-        if hash == DigestAlgorithm::Sha1 {
-            return Err(unsupported("signature", oids::SHA1));
-        }
-        let prehash = hash
-            .digest(message)
-            .map_err(|_| TsaError::SignatureInvalid)?;
-        let point = signer.public_key;
-        let bad_key = |_| TsaError::malformed("unusable EC public key");
-        return match curve(signer)? {
-            c if c == oids::CURVE_P256 => oxicrypto_sig::EcdsaP256Verifier::from_sec1_bytes(point)
-                .map_err(bad_key)?
-                .verify_prehash(&prehash, signature)
-                .map_err(invalid),
-            c if c == oids::CURVE_P384 => oxicrypto_sig::EcdsaP384Verifier::from_sec1_bytes(point)
-                .map_err(bad_key)?
-                .verify_prehash(&prehash, signature)
-                .map_err(invalid),
-            c if c == oids::CURVE_P521 => oxicrypto_sig::EcdsaP521Verifier::from_sec1_bytes(point)
-                .map_err(bad_key)?
-                .verify_prehash(&prehash, signature)
-                .map_err(invalid),
-            other => Err(unsupported("elliptic curve", other)),
-        };
-    }
-    // Ed25519 (RFC 8419): the signature covers the signed attributes
-    // directly.
-    if signature_algorithm == oids::ED25519 {
-        if key != oids::ED25519 {
-            return Err(TsaError::SignatureInvalid);
-        }
-        if parameters.is_some() {
-            return Err(TsaError::malformed("Ed25519 with parameters"));
-        }
-        return oxicrypto_sig::Ed25519Verifier
-            .verify(signer.public_key, message, signature)
-            .map_err(invalid);
-    }
-    Err(unsupported("signature", signature_algorithm))
+    let algorithm = x509::cms::signer_signature_algorithm(&algorithm_der, digest).map_err(map)?;
+    signer
+        .parsed
+        .public_key()
+        .verify(
+            algorithm,
+            message,
+            signature,
+            &x509::AlgorithmPolicy::default(),
+        )
+        .map_err(map)
 }
 
 /// Read a signature `AlgorithmIdentifier`: OID and raw parameters.

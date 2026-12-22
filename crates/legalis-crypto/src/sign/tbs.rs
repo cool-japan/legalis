@@ -8,6 +8,17 @@ use crate::hash::{frame, validate_domain};
 /// Domain tag that starts every signed transcript.
 pub(crate) const SIGN_TAG: &[u8] = b"legalis-crypto/sign/v1";
 
+/// `true` when `bytes` begin with `F(SIGN_TAG)`, the prefix shared by every
+/// transcript [`to_be_signed`] produces. Raw (unframed) Ed25519 signing
+/// refuses such input: framed Ed25519 is pure Ed25519 over the transcript,
+/// so signing it raw would forge a framed signature.
+pub(crate) fn starts_like_transcript(bytes: &[u8]) -> bool {
+    let len = (SIGN_TAG.len() as u64).to_be_bytes();
+    bytes
+        .strip_prefix(&len[..])
+        .is_some_and(|rest| rest.starts_with(SIGN_TAG))
+}
+
 /// The exact bytes every component algorithm signs:
 ///
 /// `F("legalis-crypto/sign/v1") || F(algorithm name) || F(key id) ||
@@ -56,5 +67,10 @@ mod tests {
         assert_eq!(tbs, expected);
         assert!(to_be_signed(SignatureAlgorithm::Ed25519, &id, "", b"m").is_err());
         assert!(to_be_signed(SignatureAlgorithm::Ed25519, &id, "a\nb", b"m").is_err());
+        assert!(starts_like_transcript(&tbs));
+        assert!(starts_like_transcript(&tbs[..30]));
+        assert!(!starts_like_transcript(&tbs[..29]));
+        assert!(!starts_like_transcript(&tbs[1..]));
+        assert!(!starts_like_transcript(b""));
     }
 }

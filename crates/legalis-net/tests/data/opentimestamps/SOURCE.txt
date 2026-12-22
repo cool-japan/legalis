@@ -1,0 +1,15 @@
+Provenance of the OpenTimestamps test fixtures in this directory.
+
+*.ots, the timestamped documents next to them, invalid/ and sha1/:
+  copied unchanged from the examples/ directory of
+  https://github.com/opentimestamps/opentimestamps-client
+  at commit f3a9e92e4dcb89ed93396d71ec808b3290a438c4 (2026-10-27).
+  That project is distributed under the GNU LGPL, version 3 or later; the
+  files are used here only as test inputs.
+
+mainnet_headers.txt:
+  "<height> <block hash> <80-byte header hex>" for the Bitcoin blocks the
+  example proofs attest to. Fetched from two independent block explorers
+  (blockstream.info/api and mempool.space/api); both returned the same
+  block hash and byte-identical headers, and each header's double SHA-256
+  equals the published block hash.

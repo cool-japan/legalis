@@ -1,14 +1,11 @@
 //! JWS verification keys and the token signer.
 
-use oxicrypto_sig::{
-    EcdsaP256Verifier, RsaPkcs1v15Sha256Verifier, RsaPssSha256Verifier, SignatureFormat,
-};
 use serde_json::{Map, Value};
 use zeroize::Zeroizing;
 
 use super::algorithm::JwsAlgorithm;
 use super::jwk::{Jwk, JwkMaterial};
-use super::rsa::RsaPublic;
+use crate::classical::{ClassicalKeyType, ClassicalPublicKey, ClassicalSignature};
 use crate::encoding::base64url_encode;
 use crate::error::{CryptoError, Result};
 use crate::mac::{hmac_sha256, verify_hmac_sha256};
@@ -25,8 +22,8 @@ pub const MIN_HMAC_KEY_LEN: usize = 32;
 enum Material {
     Hmac(SecretBytes),
     Ed25519([u8; 32]),
-    P256(Vec<u8>),
-    Rsa(RsaPublic),
+    /// ES256 / ES384 / RS* / PS*: verified by [`crate::classical`].
+    Classical(ClassicalPublicKey),
 }
 
 /// One key the verifier accepts, bound to exactly one algorithm.
@@ -104,39 +101,55 @@ impl VerificationKey {
     ///
     /// [`CryptoError::Malformed`] when the point is not on P-256.
     pub fn es256(sec1: &[u8]) -> Result<Self> {
-        if !matches!(sec1.len(), 33 | 65) {
-            return Err(CryptoError::malformed("ES256 key", "not a SEC1 point"));
-        }
-        EcdsaP256Verifier::from_sec1_bytes(sec1)
-            .map_err(|e| CryptoError::from_backend("ES256 key", e))?;
-        Ok(Self {
-            alg: JwsAlgorithm::Es256,
-            kid: None,
-            material: Material::P256(sec1.to_vec()),
-        })
+        Self::classical(
+            JwsAlgorithm::Es256,
+            ClassicalPublicKey::from_sec1(ClassicalKeyType::EcP256, sec1)?,
+        )
     }
 
-    /// An RS256 or PS256 key from its big-endian modulus and exponent.
+    /// An ES384 key from a SEC1 point (97-byte uncompressed or 49-byte
+    /// compressed).
     ///
     /// # Errors
     ///
-    /// [`CryptoError::UnsupportedAlgorithm`] when `alg` is not an RSA
-    /// algorithm; [`CryptoError::Malformed`] for a modulus under 2048 bits
-    /// or an invalid exponent; [`CryptoError::LimitExceeded`] above 8192
-    /// bits.
+    /// [`CryptoError::Malformed`] when the point is not on P-384.
+    pub fn es384(sec1: &[u8]) -> Result<Self> {
+        Self::classical(
+            JwsAlgorithm::Es384,
+            ClassicalPublicKey::from_sec1(ClassicalKeyType::EcP384, sec1)?,
+        )
+    }
+
+    /// An RS256/384/512 or PS256/384/512 key from its big-endian modulus and
+    /// exponent.
+    ///
+    /// # Errors
+    ///
+    /// [`CryptoError::Malformed`] when `alg` is not an RSA algorithm, for a
+    /// modulus under 2048 bits or an invalid exponent;
+    /// [`CryptoError::LimitExceeded`] above 8192 bits.
     pub fn rsa(alg: JwsAlgorithm, n: &[u8], e: &[u8]) -> Result<Self> {
-        if !matches!(alg, JwsAlgorithm::Rs256 | JwsAlgorithm::Ps256) {
+        if !alg.classical().is_some_and(|c| c.is_rsa()) {
             return Err(mismatch(alg, "RSA"));
         }
-        let rsa = RsaPublic::new(n, e)?;
-        // Make sure the backend accepts it now rather than at first use.
-        RsaPkcs1v15Sha256Verifier::from_pkcs1_der(&rsa.pkcs1_der)
-            .map_err(|e| CryptoError::from_backend("RSA key", e))?;
-        Ok(Self {
-            alg,
-            kid: None,
-            material: Material::Rsa(rsa),
-        })
+        Self::classical(alg, ClassicalPublicKey::from_rsa_components(n, e)?)
+    }
+
+    /// A key for one of the classical JWS algorithms (`ES*`, `RS*`, `PS*`)
+    /// from a [`ClassicalPublicKey`] (for example parsed from SPKI PEM).
+    ///
+    /// # Errors
+    ///
+    /// [`CryptoError::Malformed`] when the key type does not fit `alg`.
+    pub fn classical(alg: JwsAlgorithm, key: ClassicalPublicKey) -> Result<Self> {
+        match alg.classical() {
+            Some(c) if key.supports(c) => Ok(Self {
+                alg,
+                kid: None,
+                material: Material::Classical(key),
+            }),
+            _ => Err(mismatch(alg, key.key_type().name())),
+        }
     }
 
     /// A key from a JWK, for exactly one algorithm.
@@ -168,7 +181,8 @@ impl VerificationKey {
             (JwkMaterial::Oct(k), JwsAlgorithm::Hs256) => Self::hs256(k.expose())?,
             (JwkMaterial::Ed25519(x), JwsAlgorithm::EdDsa) => Self::ed25519(x)?,
             (JwkMaterial::P256(p), JwsAlgorithm::Es256) => Self::es256(p)?,
-            (JwkMaterial::Rsa { n, e }, JwsAlgorithm::Rs256 | JwsAlgorithm::Ps256) => {
+            (JwkMaterial::P384(p), JwsAlgorithm::Es384) => Self::es384(p)?,
+            (JwkMaterial::Rsa { n, e }, _) if alg.classical().is_some_and(|c| c.is_rsa()) => {
                 Self::rsa(alg, n, e)?
             }
             _ => return Err(mismatch(alg, jwk.kty())),
@@ -202,7 +216,7 @@ impl VerificationKey {
     #[must_use]
     pub fn rsa_bits(&self) -> Option<usize> {
         match &self.material {
-            Material::Rsa(r) => Some(r.bits),
+            Material::Classical(k) => k.rsa_bits(),
             _ => None,
         }
     }
@@ -217,30 +231,12 @@ impl VerificationKey {
             Material::Ed25519(pk) => {
                 ed25519_verify(pk, signing_input, signature).map_err(|_| fail())
             }
-            Material::P256(point) => {
-                // JWS uses the fixed 64-byte r‖s form (RFC 7518 §3.4);
+            Material::Classical(key) => {
+                // JWS uses the fixed r‖s form for ECDSA (RFC 7518 §3.4):
                 // DER, other lengths, zero or out-of-range scalars fail.
-                if signature.len() != 64 {
-                    return Err(fail());
-                }
-                EcdsaP256Verifier::from_sec1_bytes(point)
-                    .map_err(|e| CryptoError::from_backend("ES256 key", e))?
-                    .verify_fmt(signing_input, signature, SignatureFormat::Raw)
-                    .map_err(|_| fail())
-            }
-            Material::Rsa(rsa) => {
-                if signature.len() != rsa.bits.div_ceil(8) {
-                    return Err(fail());
-                }
-                let result = match self.alg {
-                    JwsAlgorithm::Ps256 => RsaPssSha256Verifier::from_pkcs1_der(&rsa.pkcs1_der)
-                        .map_err(|e| CryptoError::from_backend("RSA key", e))?
-                        .verify(signing_input, signature),
-                    _ => RsaPkcs1v15Sha256Verifier::from_pkcs1_der(&rsa.pkcs1_der)
-                        .map_err(|e| CryptoError::from_backend("RSA key", e))?
-                        .verify(signing_input, signature),
-                };
-                result.map_err(|_| fail())
+                let alg = self.alg.classical().ok_or_else(fail)?;
+                let sig = ClassicalSignature::from_bytes(alg, signature).map_err(|_| fail())?;
+                key.verify(alg, signing_input, &sig).map_err(|_| fail())
             }
         }
     }

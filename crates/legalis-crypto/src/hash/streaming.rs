@@ -73,6 +73,18 @@ impl Hasher {
         }
     }
 
+    /// Absorbs everything `reader` yields until end of input and returns
+    /// the number of bytes read. Memory use is one 64 KiB buffer whatever
+    /// the input size, so a disk image is never loaded whole.
+    ///
+    /// # Errors
+    ///
+    /// [`CryptoError::Io`] when the reader fails (an interrupted read is
+    /// retried).
+    pub fn update_reader(&mut self, reader: &mut dyn std::io::Read) -> Result<u64> {
+        super::legacy::pump(reader, &mut |chunk| self.update(chunk))
+    }
+
     /// Finishes and returns the algorithm-tagged digest.
     ///
     /// # Errors
@@ -118,4 +130,31 @@ impl std::io::Write for Hasher {
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
+}
+
+/// Digest of everything `reader` yields, for any [`HashAlgorithm`], read in
+/// 64 KiB pieces (the input is never held in memory).
+///
+/// # Example
+///
+/// ```
+/// use legalis_crypto::hash::{self, digest_reader};
+/// use legalis_crypto::HashAlgorithm;
+///
+/// let mut image = std::io::Cursor::new(vec![7u8; 100_000]);
+/// let d = digest_reader(HashAlgorithm::Sha256, &mut image)?;
+/// assert_eq!(d.as_bytes(), hash::sha256(&[7u8; 100_000]).as_bytes());
+/// # Ok::<(), legalis_crypto::CryptoError>(())
+/// ```
+///
+/// # Errors
+///
+/// [`CryptoError::Io`] when the reader fails.
+pub fn digest_reader(
+    algorithm: HashAlgorithm,
+    reader: &mut dyn std::io::Read,
+) -> Result<PrefixedDigest> {
+    let mut h = Hasher::new(algorithm);
+    h.update_reader(reader)?;
+    h.finalize()
 }

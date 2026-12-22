@@ -77,6 +77,38 @@ fn rfc8032_ed25519_vectors() {
 }
 
 #[test]
+fn ed25519_rejects_non_canonical_encodings() {
+    // y >= p must fail to decode (RFC 8032 section 5.1.3). ff..ff is
+    // y = 2^255 - 1 = p + 18 with the sign bit set; it decompresses to the
+    // same point as 12 00..00 80 (y = 18, sign bit set), the canonical form.
+    let all_ff = [0xffu8; 32];
+    let mut canonical = [0u8; 32];
+    canonical[0] = 0x12;
+    canonical[31] = 0x80;
+    // x = 0 with the sign bit set (y = 1): non-canonical identity.
+    let mut neg_zero = [0u8; 32];
+    neg_zero[0] = 1;
+    neg_zero[31] = 0x80;
+    // y = p (encodes y = 0 non-canonically): 0xed, ff.., 0x7f.
+    let mut y_is_p = [0xffu8; 32];
+    y_is_p[0] = 0xed;
+    y_is_p[31] = 0x7f;
+    for bytes in [all_ff, neg_zero, y_is_p] {
+        assert!(ed25519_check_public(&bytes).is_err(), "{bytes:02x?}");
+        assert!(PublicKey::from_ed25519(bytes).is_err(), "{bytes:02x?}");
+    }
+    // The canonical twin of ff..ff is a valid encoding of a point (of
+    // large order), so the check refuses the encoding, not the point.
+    let decoded = curve25519_dalek::edwards::CompressedEdwardsY(all_ff).decompress();
+    if let Some(point) = decoded {
+        assert_eq!(point.compress().to_bytes(), canonical);
+        if !point.is_small_order() {
+            ed25519_check_public(&canonical).unwrap();
+        }
+    }
+}
+
+#[test]
 fn ed25519_rejects_small_order_and_non_points() {
     // The identity point (y = 1) has order 1.
     let mut identity = [0u8; 32];
@@ -237,15 +269,21 @@ fn hedged_mldsa_signatures_differ_but_verify() {
 
 // ------------------------------------------------------------- public API
 
-fn keys() -> Vec<SigningKey> {
-    SignatureAlgorithm::ALL
-        .into_iter()
-        .enumerate()
-        .map(|(i, alg)| {
-            let mut rng = DeterministicRng::from_seed([i as u8 + 10; 32]);
-            SigningKey::generate_with(alg, &mut rng).unwrap()
-        })
-        .collect()
+/// One key of every algorithm (generated once: SLH-DSA key generation is
+/// slow).
+fn keys() -> &'static [SigningKey] {
+    static KEYS: std::sync::OnceLock<Vec<SigningKey>> = std::sync::OnceLock::new();
+    KEYS.get_or_init(|| {
+        SignatureAlgorithm::ALL
+            .iter()
+            .copied()
+            .enumerate()
+            .map(|(i, alg)| {
+                let mut rng = DeterministicRng::from_seed([i as u8 + 10; 32]);
+                SigningKey::generate_with(alg, &mut rng).unwrap()
+            })
+            .collect()
+    })
 }
 
 #[test]
@@ -448,7 +486,7 @@ fn malformed_encodings_are_typed_errors() {
     v2[4] = 2;
     assert!(Signature::from_bytes(&v2).unwrap_err().is_unsupported());
     let mut alg = sig.clone();
-    alg[5] = 9;
+    alg[5] = 0x7f;
     assert!(Signature::from_bytes(&alg).unwrap_err().is_unsupported());
     let mut magic = sig;
     magic[0] = b'X';
@@ -476,11 +514,8 @@ fn debug_output_is_redacted() {
 #[test]
 fn traits_are_object_safe() {
     let ks = keys();
-    let signers: Vec<Box<dyn Signer>> = ks
-        .into_iter()
-        .map(|k| Box::new(k) as Box<dyn Signer>)
-        .collect();
-    for s in &signers {
+    let signers: Vec<&dyn Signer> = ks.iter().map(|k| k as &dyn Signer).collect();
+    for s in signers {
         let sig = s.sign(CTX, b"m").unwrap();
         let pk = s.public_key().unwrap();
         let v: &dyn Verifier = &pk;

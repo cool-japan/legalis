@@ -247,15 +247,53 @@ appear in errors, `Debug` output or log lines.
 the imprint, nonce and policy, the CMS `SignedData` signature over the signed
 attributes (content-type, message-digest, ESS signing-certificate v1 or v2),
 the signer's critical `id-kp-timeStamping` extended key usage, the certificate
-chain with validity at `genTime` (`rustls-webpki`), and, for fresh tokens,
-`genTime` within a tolerance of the clock (default 5 minutes). Signatures are
-verified with `oxicrypto-sig`: RSA PKCS #1 v1.5, ECDSA P-256 / P-384 / P-521
-and Ed25519. A stored token (`TimeStampToken::as_der`) can be re-verified
-against a digest at any later time with `TimeStampToken::verify`. Revocation
-(CRL, OCSP) is not checked. The TSA chooses the signature scheme; a token
-signed with an algorithm the verifier does not know (including post-quantum
-schemes, which have no settled CMS time-stamp profile yet) is reported as
-`TsaError::UnsupportedAlgorithm`.
+chain with validity at `genTime` (the shared `x509` path validator), and, for
+fresh tokens, `genTime` within a tolerance of the clock (default 5 minutes).
+Signatures are verified by the `x509` module: RSA PKCS #1 v1.5 and RSASSA-PSS,
+ECDSA P-256 / P-384 / P-521, Ed25519, and ML-DSA-44 / 65 / 87 (RFC 9882). A
+stored token (`TimeStampToken::as_der`) can be re-verified against a digest at
+any later time with `TimeStampToken::verify`. Revocation (CRL, OCSP) is not
+checked by the TSA verifier; validate the signer with `x509::PathValidator`
+and a `RevocationPolicy` for that. A token signed with an algorithm the
+verifier does not know is reported as `TsaError::UnsupportedAlgorithm`.
+
+## X.509, CRLs and CMS (`x509`)
+
+`x509::Certificate` parses DER and PEM strictly and with bounds (typed
+extensions, unknown critical extensions recorded, SHA-256 fingerprint).
+`x509::PathValidator` is an RFC 5280 section 6 implementation of its own (not
+`rustls-webpki`, which keeps serving TLS): caller trust anchors and
+intermediates plus those carried in a message, validation at a caller-chosen
+time, an explicit `Purpose` (document signing, time stamping, ... or any), key
+usage, basic and path-length constraints, name constraints (refusing forms it
+cannot process), certificate policies, an `AlgorithmPolicy` (RSA below 2048
+bits refused; SHA-1 only under `AlgorithmPolicy::legacy_allow_sha1`; MD5
+never), and bounded path length and search work (path building follows only
+edges whose signature verifies, checks each edge once, and charges every
+anchor check, signature verification and step to the policy's work budget,
+`ValidationPolicy::max_candidates`, default 64; a message full of
+certificates that share one name ends in `PathCheck::WorkLimit` within
+milliseconds). A failure names the
+`PathCheck` and the certificate; a success names the path and the revocation
+status of every certificate. Revocation is never implied: a
+`ValidationPolicy` needs a `RevocationPolicy` (`None`, `IfAvailable`,
+`Required`), and statuses come from CRLs supplied by the caller or fetched
+from distribution points through `HttpClient` (bounded, no redirects, every
+fetch recorded). A listing in any authentic CRL revokes, even an expired
+one; CRLs carried inside a CMS message prove revocations but establish
+"good" only while still current at the clock time, so an old CRL embedded
+with a back-dated signature cannot hide a later key compromise.
+OCSP is not implemented and reports a typed `Unsupported`.
+`x509::cms` verifies CMS `SignedData` (attached or detached content, signed
+attributes, ESS signing-certificate v1 / v2 - required with
+`CmsVerifier::require_signing_certificate` when the caller relies on the
+certificate's purpose or identity - several signers, selection by
+issuer and serial or key id, signer paths validated at the signing time or a
+caller time) and creates it through a `RawSigner` (a key store or cloud KMS)
+or the in-memory `SoftwareSigner`: Ed25519, ECDSA, RSA (PSS by default) and
+ML-DSA-44 / 65 / 87. Checked against NIST PKITS (230 of 244 cases agree; the
+14 others are documented design choices in `tests/x509_pkits.rs`), the RFC
+9881 / 9882 ML-DSA examples, and OpenSSL in both directions.
 
 ## OpenID Connect relying party (`oidc`)
 
@@ -362,6 +400,370 @@ confirmations. RLP and signed transactions are tested against the published
 `ethereum/tests` RLP vectors and the ethereumjs EIP-1559 vectors.
 secp256k1 is fixed by Ethereum; no new asymmetric scheme is introduced here.
 
+## Redis (`redis`, feature `redis`)
+
+`RedisClient` speaks RESP2 and RESP3 (`HELLO 3`; by default it falls back
+to RESP2 on servers without `HELLO`, and a client that requires RESP3 gets a
+typed error instead), with `AUTH` by password or ACL user and password (sent
+only over TLS unless allowed), `SELECT`, and TLS through `TlsOptions`, over
+one shared connection. Replies are a typed `Value` (simple and bulk
+strings, integers, doubles, big numbers, booleans, null, arrays, maps, sets,
+pushes, verbatim strings) parsed strictly with caps on bulk length, element
+count and nesting depth. `call` runs any command; typed helpers cover `GET`,
+`SET` with `EX` / `PX` / `KEEPTTL` / `NX` / `XX`, `DEL`, `EXISTS`, `EXPIRE`,
+`TTL`, `INCR` / `INCRBY`, `MGET`, `MSET`, `SCAN` (one page or all, with
+`MATCH` / `COUNT` / `TYPE`), `HSET` / `HGET` / `HGETALL` / `HDEL` /
+`HEXISTS` / `HINCRBY` and `PUBLISH`; `pipeline` sends many commands in one
+round trip and returns one result per command. Every command has a
+deadline that covers the whole call (waiting for the shared connection,
+connecting, the handshake, every retry). A failed command is retried under the crate's `RetryPolicy` only
+when nothing was written, when the command is idempotent, or when the
+server answered with a transient error (`LOADING`, `BUSY`, `TRYAGAIN`, ...);
+otherwise the caller gets `RedisError::OutcomeUnknown` and decides.
+`RedisClient::subscriber` opens a dedicated connection for `SUBSCRIBE` /
+`PSUBSCRIBE` whose messages arrive as a stream; it subscribes again after a
+reconnect and reports the gap as an event.
+
+## NATS (`nats`, feature `nats`)
+
+`NatsClient` implements the core NATS protocol: TLS (upgrade after `INFO`, or
+TLS first), authentication by token, user and password, NKey (Ed25519
+signature of the server nonce) or user JWT with NKey seed, `PUB` / `HPUB`
+with headers, subscriptions as bounded streams, queue groups, request /
+reply over one multiplexed inbox with deadlines and "no responders"
+detection, `max_payload` enforced before sending, and reconnection with
+resubscription (gaps are reported to each subscription). `jetstream::JetStream`
+adds stream and consumer management over the `$JS.API` JSON API, publish
+with `PubAck` (message id for de-duplication; a lost `PubAck` is retried
+with the same id, and when every attempt fails the error carries the id
+to publish again with), and pull consumers whose messages are acknowledged with
+`ack`, `ack_confirmed`, `nak` (optionally delayed), `in_progress` or `term`
+(at-least-once). Push and ordered consumers, the key/value and object
+stores, mirrors and sources are not provided; `JetStream::push_consumer`
+returns a typed `Unsupported` error.
+
+## MQTT (`mqtt`, feature `mqtt`)
+
+`MqttClient` speaks MQTT 3.1.1 and 5.0: `CONNECT` with clean start, session
+expiry, keep-alive, a will (with MQTT 5 properties and delay) and user name /
+password (only over TLS unless allowed); `PUBLISH` at QoS 0, 1 and 2 with
+the full acknowledgement flows, retained messages and MQTT 5 message
+properties; `SUBSCRIBE` / `UNSUBSCRIBE` with validated topic filters
+(wildcards, shared subscriptions, no-local, retain handling);
+`PINGREQ` keep-alive; `DISCONNECT` with reason codes. Packet sizes are
+capped both ways (MQTT 5 announces the client's limit; the broker's limit,
+maximum QoS, retain availability, receive maximum and server keep-alive are
+honoured). After a lost connection the client reconnects under the crate's
+`RetryPolicy`, resumes the session and re-sends unacknowledged publishes
+with the DUP flag (or `PUBREL` for QoS 2 messages already received by the
+broker). When the broker lost the session it subscribes again, re-sends
+QoS 1 messages, and fails QoS 2 messages that may already have been
+delivered with `MqttError::SessionLost`. A timed-out publish stays in the
+session and is still sent. Consecutive connection losses while a publish
+is being re-sent, without any acknowledgement (an MQTT 3.1.1 broker
+closing on an oversized packet), back off and then fail that publish with
+`MqttError::SendFailed`; MQTT 3.1.1 publishes above 1 MiB are refused
+before sending unless `max_outbound_packet_size` says otherwise.
+`connect_with_subscriptions` creates subscriptions before the first packet
+is read, so a resumed session's queued messages are not missed (messages
+matching no subscription are counted as unrouted). Enhanced authentication, topic
+aliases, MQTT over WebSocket and on-disk session persistence are not
+provided.
+
+## Kafka (`kafka`, feature `kafka`)
+
+`KafkaClient` implements the Kafka protocol in this crate, on its TLS
+configuration (the `rskafka` crate was not used: its TLS transport enables
+rustls' `ring` provider and its compression codecs are C-backed or
+otherwise banned here, and it has no consumer-group protocol). It speaks
+the flexible versions of each API (Kafka 2.8 and later: `Produce` v9 and
+`ListOffsets` v6 first appeared in 2.8) after checking
+`ApiVersions`; metadata is cached and refreshed after
+`NOT_LEADER_OR_FOLLOWER`, unknown-topic and similar errors. The producer
+writes message-format-v2 record batches (varints, CRC-32C, headers,
+timestamps; gzip, Snappy, LZ4 or Zstandard through the OxiArc crates) with
+`acks=all` and idempotence by default, picks partitions like the Java
+client (murmur2 of the key), and retries only when a retry cannot
+duplicate a record (an idempotent producer, or an error that guarantees
+nothing was appended); otherwise it returns `KafkaError::OutcomeUnknown`.
+A send cancelled by its caller leaves the partition's sequence number in
+doubt, and the next send obtains a new producer id before writing.
+`fetch` decodes every codec with output limits, honours the isolation
+level (aborted transactions and control batches are removed) and checks
+every CRC; `list_offset` covers earliest, latest and timestamps.
+`KafkaConsumer` reads assigned partitions with positions and commits under
+a group id; `GroupConsumer` is a consumer-group member (JoinGroup /
+SyncGroup / Heartbeat / LeaveGroup, the `range` assignor, background
+heartbeats, rejoining on rebalance, commits within its generation). SASL
+PLAIN and SCRAM-SHA-256 / 512 are sent only over TLS unless allowed.
+Frames are size-limited both ways and correlation ids are checked.
+Transactions, the KIP-848 group protocol, other assignors, static
+membership, fetch sessions, message formats v0 / v1, GSSAPI and
+OAUTHBEARER, and `acks=0` are not provided.
+
+## Kinesis (`kinesis`, feature `kinesis`)
+
+`KinesisClient` sends `PutRecord` and `PutRecords` (split into requests of
+at most 500 records and 5 MiB) over the Kinesis JSON protocol, signed with
+the crate's SigV4 signer and sent by `HttpClient` without following
+redirects. Each record's outcome is reported; records refused with
+`ProvisionedThroughputExceededException` or `InternalFailure` are sent
+again under the retry policy. A request whose outcome is unknown (lost
+answer, 5xx) is not retried unless `retry_ambiguous(true)` accepts
+duplicates. Limits (partition keys, record and request sizes, explicit
+hash keys) are checked before sending. When a later request of
+`put_records` fails as a whole, the records already written keep their
+outcome, the failed request's records carry its error and the remaining
+ones `KinesisError::NotSent`. Reading from streams and stream
+management are not provided.
+
+The Kafka client is tested against its mock broker and, in ignored tests,
+against Apache Kafka 4.3.1 (`apache/kafka`): records produced here are
+read by `kafka-console-consumer.sh` and validated by `kafka-dump-log.sh`
+for every codec, console-producer batches of every codec are fetched
+here, keyed records land on the Java client's partitions, consumer groups
+and committed offsets are checked with `kafka-consumer-groups.sh`, and
+SASL PLAIN / SCRAM-SHA-256 / SCRAM-SHA-512 authenticate against a
+`SASL_PLAINTEXT` listener. The Kinesis client is tested against its mock
+(which verifies signatures) and against LocalStack 3, which does not verify
+signatures.
+
+The three messaging clients are tested against their in-process mocks and,
+in ignored tests, against Redis 8.12, nats-server 2.15 (with JetStream) and
+Eclipse Mosquitto 2.1 (both protocol versions; each with TLS); see the header of
+each `tests/*_interop.rs` file for the environment variables.
+
+## Remote key stores (`kms`, features `kms-aws`, `kms-azure`)
+
+`kms::aws::AwsKmsKeyStore` and `kms::azure::KeyVaultKeyStore` implement
+legalis-crypto's `KeyBackend` with keys that never leave AWS KMS or Azure
+Key Vault; `AwsKmsClient` and `KeyVaultClient` expose the services'
+operations directly.
+
+- AWS KMS (SigV4 with explicit static or session credentials; missing
+  credentials are `NotConfigured`): describe, public key, sign and verify
+  with ML-DSA-44/65/87 (the key store signs legalis-crypto's framed
+  transcript as an `EXTERNAL_MU` computed here; raw messages up to 4 KiB
+  go as `RAW`), ECDSA
+  P-256/P-384 and RSA PKCS#1 v1.5 / PSS (classical, named as such),
+  encrypt / decrypt, `GenerateDataKey` envelope encryption through the
+  crate's AEAD (the wrapped data key is stored next to the ciphertext),
+  create, tag, rotate and retire keys.
+- Azure Key Vault: `kms::entra::EntraClientCredentials` fetches and caches
+  Entra ID client-credentials tokens (single flight, refresh before
+  expiry, invalidation on 401) for any Azure client through the
+  `AccessTokenSource` trait; get / list keys and versions, sign / verify
+  (ES256/ES384, RS256-512, PS256-512), RSA-OAEP-256 wrap / unwrap /
+  encrypt / decrypt, create, rotate, update and delete. Data keys are
+  generated locally and wrapped by the vault.
+
+Every signature a service returns is verified locally against the key's
+public half before it is returned, and an answer naming another key than
+the one asked for is refused. This protects against a faulty service; the
+key stores also pin the public key recorded at registration, which the
+clients alone (fetching the public key from the same service) cannot do
+against an impersonated one. Responses are bounded and parsed
+strictly; service errors are typed (`KmsError`); throttling is retried
+under the retry policy, access denied is not, and a non-idempotent call
+whose answer is lost is reported as `OutcomeUnknown`. Plaintext key
+material is held in zeroising buffers and never logged, cached or shown
+in `Debug`. Key Vault has no post-quantum keys; its key store therefore
+offers only classical algorithms and says so.
+
+Tested against the mocks (`MockAwsKms`, `MockKeyVault`, which use real
+keys) and, in ignored tests, against `nsmithuk/local-kms` (ECDSA, RSA
+PKCS#1 v1.5, encryption, data keys, tags and rotation; it has no ML-DSA,
+and its RSA-PSS signatures use the maximum salt length instead of AWS's
+digest-length salt, so they are refused by the local check) and
+`nagyesta/lowkey-vault` (signatures, wrapping, rotation and the key store).
+ML-DSA signatures produced through `EXTERNAL_MU` are verified with the
+`openssl` command line tool.
+
+## Consul (`consul`, feature `consul`)
+
+`consul::ConsulClient` reads health-filtered service instances (passing
+only, tags) and the catalog with blocking queries (`index`, `wait`,
+consistency modes), and `watch_health` yields each change of a service's
+instances (index resets and errors handled with back-off). It registers
+and deregisters agent services with HTTP / TCP / TTL checks, updates TTL
+checks, and reads and writes KV entries with check-and-set (`cas`) for
+puts and deletes. The ACL token is sent as `X-Consul-Token` and redacted
+from logs; TLS and client certificates come from `TlsOptions`; plain HTTP
+must be allowed explicitly. Check-and-set writes are never retried.
+Tested against `MockConsul` and, in an ignored test, against a Consul 2.1
+dev agent with ACLs enabled (default policy deny).
+
+## SAML 2.0 service provider (`saml`, feature `saml`)
+
+`saml::ServiceProvider` is the service-provider side of SAML 2.0 Web Browser
+SSO. It sends `AuthnRequest`s over HTTP-Redirect (DEFLATE, base64, URL
+encoding, optional detached signature) or HTTP-POST (optionally with an
+enveloped signature), with a `RelayState` of at most 80 bytes. It processes
+responses posted back to the assertion consumer service into a
+`VerifiedAssertion` (subject, attributes, conditions, session), and
+generates its own metadata. `saml::IdentityProvider` reads identity-provider
+metadata, unsigned, signed or fetched over HTTPS, or is configured by hand.
+`saml::SamlStateStore` keeps pending requests (`InResponseTo`, `RelayState`,
+consumed once) and accepted assertion IDs (replay). `InMemorySamlStore` is
+the bounded in-process implementation.
+
+Security model:
+
+- **Only signed bytes reach the caller.** For each signature, `SignedInfo`
+  is canonicalized and verified with a configured certificate. The
+  reference is read from those canonical `SignedInfo` octets, parsed again.
+  The referenced element (the one that contains the signature, found by a
+  unique `ID`) is canonicalized and its digest compared. The canonical
+  octets are parsed again, and every delivered value comes from that
+  second parse, never from the received tree.
+- Structure is strict:
+  - exactly one assertion, directly inside the `Response`;
+  - signatures only on the response and on that assertion;
+  - one `#ID` reference;
+  - transforms exactly enveloped-signature plus exclusive C14N;
+  - no `Object` elements;
+  - no duplicate IDs.
+- Keys come only from the configured identity provider: a `KeyInfo`
+  certificate only selects among them. X.509 path validation of the signing
+  certificate is optional (`validate_certificates`).
+- Algorithms:
+  - RSA PKCS #1 v1.5, RSASSA-PSS and ECDSA P-256 / P-384 signatures with
+    SHA-256 / 384 / 512;
+  - SHA-1 only under `XmlSignaturePolicy::legacy_allow_sha1()`;
+  - XML Signature has no standardized post-quantum method, so these
+    signatures are classical.
+- Checks on each response:
+  - status, issuer, `Destination`, and the age of the signed assertion
+    (and of the response);
+  - the response's `ID` is delivered only when the response is signed;
+  - `InResponseTo` and `RelayState` against the store;
+  - a bearer subject confirmation (recipient, `NotOnOrAfter`,
+    `InResponseTo`);
+  - conditions with an explicit clock skew, and the audience;
+  - `SessionNotOnOrAfter`;
+  - assertion-ID replay.
+- Unsolicited responses are refused unless `allow_unsolicited(true)`.
+- Binding the login to the browser that started it is the caller's job:
+  keep `AuthnRequest::id()` in the user's own session (an `HttpOnly`,
+  `SameSite` cookie or a server-side session) and process the response with
+  `ServiceProvider::process_post_response_for(store, response, relay_state,
+  &session_request_id)`, which refuses a response that answers another
+  request (constant-time comparison) before consuming anything. The plain
+  `process_post_response` does not bind: an attacker could otherwise post
+  his own response into a victim's browser (login CSRF).
+- Before any signature is checked, `SignedInfo` must hold exactly
+  `CanonicalizationMethod`, `SignatureMethod` and one `Reference` within 64
+  nodes and 8 KiB, and canonicalization is linear in its input, so an
+  unauthenticated message costs about as much as parsing it.
+- The XML parser refuses every DOCTYPE, so entity bombs and external
+  entities never load. It bounds size, depth, node, attribute and
+  namespace counts.
+- Encrypted assertions use RSA-OAEP key transport (SHA-256, MGF1-SHA-256)
+  with AES-128/256-GCM content.
+- Typed `Unsupported` errors:
+  - AES-CBC content, refused because it would give a padding decryption
+    oracle on unsigned responses;
+  - `rsa-oaep-mgf1p` (SHA-1);
+  - `EncryptedID` and `EncryptedAttribute`.
+- Not provided: single logout and the Artifact / SOAP bindings.
+
+The exclusive canonicalization is checked byte for byte against
+`xmllint --exc-c14n` on a corpus under `tests/data/saml/c14n`. In ignored
+tests, xmlsec1 1.3 signs and legalis verifies (with an independent openssl
+digest of legalis's canonical form compared to xmlsec1's), and legalis signs
+and xmlsec1 verifies, across RSA PKCS #1 v1.5 and PSS with SHA-256 / 384 /
+512 and ECDSA P-256 / P-384. Encrypted assertions are decrypted by xmlsec1,
+and assertions xmlsec1 encrypted are decrypted by legalis. Responses signed
+once by xmlsec1 are verified in every
+run (`tests/data/saml/xmlsec`). `tests/saml_attacks.rs` runs the attack
+corpus against both the signed-response and the signed-assertion policy:
+XSW1-8, comment truncation, duplicate IDs, reference tricks, forbidden
+transforms, DOCTYPE / entity bomb / XXE, modification after signing,
+foreign `KeyInfo` keys, SHA-1, and extra or misplaced assertions.
+
+## OpenTimestamps (`opentimestamps`, feature `opentimestamps`)
+
+`opentimestamps::DetachedTimestamp` parses and serializes `.ots` proofs
+(header magic and version, the SHA-256 / legacy SHA-1 / RIPEMD-160 file
+hash, the operation tree with `append`, `prepend`, `sha256`, `ripemd160`,
+`sha1`, `keccak256`, `reverse`, `hexlify` and forks, and pending, Bitcoin,
+Litecoin, Ethereum and unknown attestations). Parsing is strict and bounded
+(minimal varints, depth, node, attestation and message-size limits);
+serialization is canonical, so the published example proofs re-serialize
+byte-identically.
+
+`opentimestamps::CalendarClient` submits a digest (blinded with a random
+nonce; batches combined in a Merkle tree) to several calendars through
+`HttpClient`, requires a minimum number of answers and merges them into one
+proof. `upgrade` completes pending attestations, contacting only calendars
+on an allow list (the public calendars by default). An answer that would
+take the proof past its limits is reported as that calendar's failure and
+not merged, so a stamped or upgraded proof can always be stored; a batch is
+all or nothing. Calendar requests carry the neutral User-Agent
+`opentimestamps` (`CALENDAR_USER_AGENT`), not the crate's own.
+
+`opentimestamps::Verifier::verify_document(&proof, document)` (or
+`verify_digest`) first checks that the proof is for the record (a proof
+for another document is `OtsError::DigestMismatch`), then replays the
+operations and compares the result with the Merkle root of the Bitcoin
+block at the attested height. `verify` alone does not look at the
+document; use it only after checking the document yourself. Headers
+come from `HeaderSource`s (an Esplora HTTP API and / or Bitcoin Core
+JSON-RPC through `JsonRpcClient`); each header must hash to the block hash
+its source named, meet its proof-of-work target and a work floor
+(checkpoints on mainnet), and every source must return the same header.
+The result is pending, confirmed (height, block time, the sources that
+vouched for the header) or invalid; too few confirmations is reported
+separately. One verification asks each source once per distinct height
+(and once for its tip) and looks up at most `MAX_VERIFIED_HEIGHTS` (16)
+heights; a proof naming more is refused before any request.
+
+Tests check the OpenTimestamps project's example proofs (parsed,
+re-serialized byte-identically, verified against the real headers of their
+blocks), and, in ignored tests, the reference Python client in both
+directions (it verifies proofs made here, including merged and batched
+ones, and proofs it made are read and verified here), live calendars
+(`LEGALIS_TEST_OTS_CALENDARS`, sending only the digest of a random nonce)
+and a live Esplora API (`LEGALIS_TEST_ESPLORA_URL`).
+
+## IPFS (`ipfs`, feature `ipfs`)
+
+`ipfs::KuboClient` talks to the Kubo RPC API: `add` (streamed multipart
+upload with chosen CID version, hash, raw leaves and chunk size), `cat`,
+`block get / put / stat`, `dag get / put`, `pin add / rm / ls`, `id` and
+`version`. `ipfs::GatewayClient` reads raw blocks and CARs from a
+trustless gateway. Bearer, basic or custom-header credentials (`IpfsAuth`)
+are zeroized and never printed.
+
+Every byte returned for a CID is verified against it: blocks directly,
+files by walking their DAG (`FileReader`: strict dag-pb and UnixFS
+decoding, sizes checked at every node, bounded depth, size and block
+count, and one deadline, `ReadLimits::total_timeout`, for the whole read).
+A block that the DAG links more than once is fetched once and served again
+from a cache of verified blocks bounded by `ReadLimits::block_cache`, so a
+small DAG that repeats a block many times costs one request per distinct
+block. `add` recomputes the root CID locally with a Kubo-compatible
+importer (fixed-size chunker, balanced layout of 174 links) and rejects a
+different answer; `block put` and `dag put` check the node's CID against
+the data. An answer that cannot be checked (for example a hash function
+this crate does not provide, such as `blake2b-256`) is a typed
+`Unverifiable` error unless the caller chose `Verification::TrustNode`.
+Directories, HAMT shards and symbolic links are reported as `NotAFile`;
+the trickle layout and content-defined chunkers are not offered for `add`
+(files made with them are still read and verified).
+
+The importer's CIDs, CAR archives, dag-pb nodes and dag-json transcoding
+are checked against output of Kubo 0.43.2 (`tests/data/ipfs`). In ignored
+tests (`LEGALIS_TEST_KUBO_RPC_ADDR`, `LEGALIS_TEST_KUBO_GATEWAY_ADDR`,
+`LEGALIS_TEST_KUBO_CONTAINER`) an offline Kubo node in a container reads
+files added here with its CLI, and files added with the CLI (including
+trickle, Rabin, Buzhash and inlined ones) are read and verified here,
+through `dag/export`, `block/get` and its gateway. These tests skip (and
+pass) when their prerequisites are missing; set
+`LEGALIS_TEST_REQUIRE_INTEROP=1` to make a missing prerequisite a failure,
+so that a green run is evidence that the interoperability checks ran. The
+same applies to the reference-client tests of `opentimestamps`.
+
 ## Mock servers (`test-util` feature)
 
 ```toml
@@ -386,10 +788,45 @@ legalis-net = { workspace = true, features = ["test-util"] }
   counting); can close each connection after N frames or stall.
 - `memcached::MockMemcachedServer`: real state (flags, CAS, expiry on a
   movable clock), ASCII authentication, TLS, injectable stalls and replies.
-- `resp::MockRedisServer`: RESP2 with real state: `PING`, `AUTH`, `SELECT`,
-  `GET`, `SET` with `EX` / `PX` / `NX` / `XX`, `DEL`, `EXISTS`, `EXPIRE`,
-  `TTL`, `INCR`, `HSET` / `HGET` / `HGETALL`, `PUBLISH` (counted), pipelining
-  and inline commands. Tested with the workspace's `redis` crate.
+- `resp::MockRedisServer`: RESP2 and RESP3 (`HELLO`) with real state:
+  `PING`, `AUTH` (password or ACL users), `SELECT`, `GET`, `SET` with `EX` /
+  `PX` / `KEEPTTL` / `NX` / `XX`, `DEL`, `EXISTS`, `EXPIRE`, `TTL`, `INCR` /
+  `INCRBY`, `MGET`, `MSET`, `SCAN`, hashes, `PUBLISH`, `SUBSCRIBE` /
+  `PSUBSCRIBE`, pipelining and inline commands, TLS, and injectable lost or
+  slow replies and resets. Tested with the workspace's `redis` crate.
+- `nats::MockNatsServer` (with `nats`): real subject routing, queue groups,
+  token / password / NKey / JWT authentication (signatures verified), TLS
+  upgrade or TLS first, `max_payload`, and a JetStream emulation (streams,
+  pull consumers, acknowledgements, redelivery, de-duplication); faults:
+  killed connections, lost `PubAck`s, ignored pings.
+- `mqtt::MockMqttBroker` (with `mqtt`): MQTT 3.1.1 and 5.0 with persistent
+  sessions (queued messages, re-sends with DUP), QoS 0 / 1 / 2 both ways,
+  retained messages, wills, shared subscriptions, subscription options,
+  limits (packet size, QoS, retain, receive maximum, server keep-alive),
+  user name and password, TLS; faults: acknowledgements dropped with the
+  connection or held, sessions forgotten, connections reset, pings ignored.
+  Records each `CONNECT` and every received `PUBLISH` with its DUP flag and
+  packet identifier.
+- `kafka::MockKafkaBroker` (with `kafka`): a single-node broker speaking
+  the binary protocol: metadata, topic creation, produce (CRC checks,
+  offsets, idempotent-producer sequence checks that answer retries of the
+  last five batches with their original offsets), fetch (held for
+  `max_wait`, aborted-transaction lists), list offsets, the classic
+  consumer-group protocol (member-id handshake, rebalances, session
+  expiry), committed offsets, SASL PLAIN / SCRAM-SHA-256 / 512 (server
+  side of RFC 5802) and TLS; faults: injected error codes per API, produce
+  answers lost after the append (timed out or connection dropped),
+  disconnects, APIs left out of `ApiVersions`.
+- `kinesis::MockKinesis` (with `kinesis`): `PutRecord` / `PutRecords` on
+  `MockHttpServer`, verifying SigV4 signatures, targets and record limits;
+  faults: per-record error codes, whole-request errors, records stored but
+  the answer lost.
+- `saml::MockIdentityProvider` (with `saml`): a SAML 2.0 identity provider
+  with RSA (PKCS #1 v1.5, PSS) or ECDSA keys from the test PKI. It reads
+  redirect and POST requests (checking request signatures), issues
+  responses with the assertion, the response, both or neither signed,
+  encrypts assertions, and produces each attack of
+  `test_util::saml::Attack` on request.
 - `ldap::MockLdapServer`: an LDAPv3 directory with real entries and password
   checks, scopes, size limits and attribute selection, STARTTLS and LDAPS, and
   scripted faults: any result code (invalid credentials, size limit, ...),
@@ -401,6 +838,11 @@ legalis-net = { workspace = true, features = ["test-util"] }
   imprint or policy, bad signature, wrong signed attributes, expired,
   untrusted or wrongly-purposed certificate, skewed `genTime`, missing
   certificates, rejection status, wrong media type.
+- `x509::TestCa`: a run-time X.509 PKI: roots, intermediates and end entities
+  with chosen key types (Ed25519, ECDSA P-256 / P-384, RSA, ML-DSA-44 / 65 /
+  87), purposes, validity periods, name constraints, policies and CRL
+  distribution points; CRLs with chosen entries and times; `serve_crls` puts
+  CRLs behind a mock HTTP server.
 
 The stateful mocks read counted, binary-safe data (memcached data blocks,
 RESP bulk strings, octet-counted syslog frames) and are built on the same
@@ -436,6 +878,18 @@ scripts.
   key-exchange policy (`with_key_exchange`). The mock servers record the
   negotiated key-exchange group and the client certificate of each request;
   `k8s::MockKubeApi::accept_client_certificates` authorises by certificate.
+- `kms::MockAwsKms`, `kms::MockKeyVault` (features `kms-aws`, `kms-azure`):
+  AWS KMS (SigV4 checked) and Azure Key Vault with an Entra ID token
+  endpoint, with real keys, injectable failures and tampered signatures.
+- `consul::MockConsul` (feature `consul`): health, catalog, agent, KV with
+  check-and-set, blocking queries and ACL tokens.
+- `opentimestamps::{MockCalendar, MockEsplora, MockBitcoind}` (feature
+  `opentimestamps`): a calendar that mines its submissions into regtest
+  blocks with real proof of work, and Esplora / Bitcoin Core header sources
+  that can be told to lie.
+- `ipfs::MockIpfsNode` (feature `ipfs`): Kubo RPC API and trustless gateway
+  with faults (corrupt blocks, wrong CIDs, error replies, malformed CARs,
+  CARs without duplicates).
 - `ManualClock` and `ScriptedRandom` for `HttpClient`.
 
 Servers bind `127.0.0.1:0`, run on background threads (usable from `#[test]`
@@ -501,6 +955,21 @@ A redirect answer is then an error carrying the `3xx` status.
 - `blob-s3`, `blob-azure`, `blob-gcs`: the object-storage backends of
   `blob::BlobClient` (implemented on `HttpClient`; no extra dependency). Off by
   default.
+- `redis`, `nats`, `mqtt`: the messaging clients above, implemented in this
+  crate on its TLS configuration (no extra dependency). Off by default.
+- `kafka`: the Kafka client above (adds `oxiarc-deflate`, `oxiarc-snappy`,
+  `oxiarc-lz4`, `oxiarc-zstd` and `oxicrypto-kdf`, all Pure Rust). Off by
+  default.
+- `kinesis`: the Kinesis producer above (no extra dependency). Off by
+  default.
+- `saml`: the SAML 2.0 service provider above (adds `oxixml-xml`,
+  `oxiarc-deflate` and `oxicrypto-aead`, all Pure Rust). Off by default.
+- `kms-aws`, `kms-azure`: the remote key stores above (`kms-aws` adds the
+  Pure Rust `ml-dsa` crate). Off by default.
+- `consul`: the Consul client above (no extra dependency). Off by default.
+- `opentimestamps`: the OpenTimestamps client above (no extra dependency).
+  Off by default.
+- `ipfs`: the IPFS clients above (adds `tokio-stream`). Off by default.
 
 ## Dependencies
 
@@ -515,5 +984,12 @@ on `rustls-platform-verifier`, which brings `security-framework-sys` and
 `core-foundation-sys` (Apple targets) and `jni-sys` (Android); these link
 system libraries but compile no C, and `legalis-net` does not use the platform
 verifier.
+
+Cryptography comes from legalis-crypto where it offers the operation.
+Where a protocol needs a raw primitive that legalis-crypto does not offer,
+this crate calls the same Pure Rust `oxicrypto-*` crates directly: the raw
+Ed25519 signature of a NATS NKey, and PBKDF2 / HMAC for Kafka SCRAM (kept
+in zeroised buffers), besides the hashes and HMACs of SigV4, webhooks and
+X.509 verification.
 
 License: Apache-2.0. Part of [Legalis-RS](https://github.com/cool-japan/legalis).

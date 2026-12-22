@@ -32,14 +32,58 @@
 //! - [`memcached::MockMemcachedServer`]: a memcached text-protocol server
 //!   with real state, expiry on a movable clock, ASCII authentication, TLS
 //!   and injectable stalls and replies.
-//! - [`resp::MockRedisServer`]: a RESP2 server with real state (strings,
-//!   hashes, counters, expiry, databases, `AUTH`, `PUBLISH` counting,
-//!   pipelining) for code that uses a Redis client.
+//! - [`resp::MockRedisServer`]: a RESP2 / RESP3 server with real state
+//!   (strings, hashes, counters, expiry, databases, `SCAN`), `AUTH` with a
+//!   password or ACL users, `HELLO`, pub/sub with patterns, pipelining,
+//!   and injectable lost or slow replies and resets.
+//! - `nats::MockNatsServer` (with the `nats` feature): a NATS server with
+//!   real routing, queue groups, token / password / NKey / JWT
+//!   authentication, TLS, and a JetStream emulation (streams, pull
+//!   consumers, acknowledgements, redelivery).
+//! - `mqtt::MockMqttBroker` (with the `mqtt` feature): an MQTT 3.1.1 /
+//!   5.0 broker with persistent sessions, QoS 0 / 1 / 2 in both
+//!   directions, retained messages, wills, shared subscriptions, limits,
+//!   TLS and injectable lost acknowledgements, forgotten sessions and
+//!   resets.
+//! - `kafka::MockKafkaBroker` (with the `kafka` feature): a single-node
+//!   Kafka broker (metadata, produce with CRC and idempotence checks,
+//!   fetch, list offsets, the classic consumer-group protocol, committed
+//!   offsets, SASL PLAIN / SCRAM, TLS) with injectable error codes, lost
+//!   produce answers and dropped connections.
+//! - `kinesis::MockKinesis` (with the `kinesis` feature): Kinesis
+//!   `PutRecord` / `PutRecords` with SigV4 verification and injectable
+//!   per-record and whole-request failures.
+//! - `kms::MockAwsKms` (with the `kms-aws` feature): AWS KMS with SigV4
+//!   verification and real keys (ECDSA, RSA, ML-DSA with `RAW` and
+//!   `EXTERNAL_MU`, AES data keys), injectable failures and tampered
+//!   signatures.
+//! - `kms::MockKeyVault` (with the `kms-azure` feature): an Azure Key Vault
+//!   keys API and Entra ID token endpoint over TLS with real keys, enforced
+//!   key operations, token expiry and revocation, paging and injectable
+//!   failures.
+//! - `consul::MockConsul` (with the `consul` feature): a Consul agent
+//!   (health, catalog, agent registration with TTL checks, KV with
+//!   check-and-set, blocking queries, ACL tokens, optional mutual TLS).
+//! - `saml::MockIdentityProvider` (with the `saml` feature): a SAML 2.0
+//!   identity provider issuing RSA / ECDSA signed (and optionally
+//!   encrypted) responses, and each XML Signature wrapping and parser
+//!   attack on request.
+//! - `opentimestamps::{MockCalendar, MockEsplora, MockBitcoind}` (with the
+//!   `opentimestamps` feature): a calendar server that commits submissions
+//!   into regtest blocks with real proof of work, an Esplora API and a
+//!   Bitcoin Core JSON-RPC node serving given (or lying) headers, and the
+//!   OpenTimestamps project's example proofs.
+//! - `ipfs::MockIpfsNode` (with the `ipfs` feature): a Kubo RPC API and
+//!   trustless gateway over an in-memory block store, with faults (corrupt
+//!   blocks, wrong CIDs, error replies, malformed CARs).
 //! - [`ldap::MockLdapServer`]: an LDAPv3 directory with password checks,
 //!   STARTTLS / LDAPS and scripted failures (result codes, referrals,
 //!   protocol errors, disconnects, stalls, STARTTLS injection).
 //! - [`tsa::MockTsa`]: an RFC 3161 time-stamp authority that issues real
 //!   signed tokens from a run-time CA and misbehaves on request.
+//! - [`x509::TestCa`]: a run-time X.509 PKI (roots, intermediates, end
+//!   entities with chosen key types including ML-DSA, purposes, validity
+//!   periods, name constraints, policies) with CRLs and a CRL server.
 //!
 //! - [`oidc::MockIdentityProvider`]: an OpenID Connect provider over TLS
 //!   that issues real EdDSA or ES256 ID tokens, rotates keys and misbehaves
@@ -72,6 +116,7 @@
 //! ```
 
 mod clock;
+mod duplex;
 mod http_server;
 mod io;
 mod line_server;
@@ -88,10 +133,29 @@ pub mod smtp;
 
 pub mod syslog;
 
+#[cfg(feature = "consul")]
+pub mod consul;
+#[cfg(feature = "ipfs")]
+pub mod ipfs;
+#[cfg(feature = "kafka")]
+pub mod kafka;
+#[cfg(feature = "kinesis")]
+pub mod kinesis;
+#[cfg(any(feature = "kms-aws", feature = "kms-azure"))]
+pub mod kms;
 pub mod ldap;
 pub mod memcached;
+#[cfg(feature = "mqtt")]
+pub mod mqtt;
+#[cfg(feature = "nats")]
+pub mod nats;
+#[cfg(feature = "opentimestamps")]
+pub mod opentimestamps;
 pub mod resp;
+#[cfg(feature = "saml")]
+pub mod saml;
 pub mod tsa;
+pub mod x509;
 
 pub mod oidc;
 

@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 6d9c6bd1af5fd207156ff1bf1a68e2a90f5358bab8fceaa8ea3f54607b39f618 # shrinks to value = Array([Array([Bulk([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]), Simple("A"), Integer(1000000000000000000), Simple("aAaa AAaAa "), Double(-1.9333975978960093e299)]), Array([Simple("0Aaaa"), Bulk([])])]), at = Index(17117249005334088437), byte = 0

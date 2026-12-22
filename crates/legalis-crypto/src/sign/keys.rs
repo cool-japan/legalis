@@ -4,13 +4,16 @@ use std::fmt;
 
 use zeroize::Zeroizing;
 
-use super::algorithm::{ED25519_PUBLIC_LEN, ED25519_SEED_LEN, SignatureAlgorithm};
+use super::algorithm::{Component, ED25519_PUBLIC_LEN, ED25519_SEED_LEN, SignatureAlgorithm};
 use super::key_id::PublicKeyId;
 use super::primitives::{
     MLDSA_CONTEXT, ed25519_check_public, ed25519_public_from_seed, ed25519_sign, ed25519_verify,
     mldsa_check_public, mldsa_public_from_seed, mldsa_sign, mldsa_verify,
 };
 use super::signature::Signature;
+use super::slhdsa::{
+    slhdsa_check_public, slhdsa_check_secret, slhdsa_keygen, slhdsa_sign, slhdsa_verify,
+};
 use super::tbs::to_be_signed;
 use crate::codec::{Reader, base64url_text_impls};
 use crate::error::{CryptoError, Result};
@@ -33,7 +36,7 @@ pub const SIGN_FORMAT_VERSION: u8 = 1;
 /// | 0 | 4 | magic `"LGVK"` |
 /// | 4 | 1 | format version `0x01` |
 /// | 5 | 1 | algorithm id ([`SignatureAlgorithm::id`]) |
-/// | 6 | n | key material: Ed25519 32 bytes (RFC 8032 encoding); ML-DSA-65 1952 or ML-DSA-87 2592 bytes (FIPS 204 `pkEncode`); hybrids = Ed25519 ‖ ML-DSA |
+/// | 6 | n | key material: Ed25519 32 bytes (RFC 8032 encoding); ML-DSA-65 1952 or ML-DSA-87 2592 bytes (FIPS 204 `pkEncode`); SLH-DSA `PK.seed ‖ PK.root` (2n bytes, FIPS 205); hybrids = Ed25519 ‖ ML-DSA |
 ///
 /// Text form (`Display`, `FromStr`, serde): unpadded base64url of the bytes.
 /// Parsing validates lengths and that the Ed25519 component is a curve point
@@ -71,15 +74,18 @@ impl PublicKey {
                 ),
             ));
         }
-        let mut offset = 0;
-        if algorithm.has_ed25519() {
-            let mut ed = [0u8; ED25519_PUBLIC_LEN];
-            ed.copy_from_slice(&material[..ED25519_PUBLIC_LEN]);
-            ed25519_check_public(&ed)?;
-            offset = ED25519_PUBLIC_LEN;
-        }
-        if let Some(level) = algorithm.mldsa_level() {
-            mldsa_check_public(level, &material[offset..])?;
+        for (component, part) in split(algorithm.components(), &material, Component::public_len)? {
+            match component {
+                Component::Ed25519 => {
+                    let ed: [u8; ED25519_PUBLIC_LEN] =
+                        part.try_into().map_err(|_| CryptoError::Internal {
+                            context: "Ed25519 public key split",
+                        })?;
+                    ed25519_check_public(&ed)?;
+                }
+                Component::MlDsa(level) => mldsa_check_public(level, part)?,
+                Component::SlhDsa(set) => slhdsa_check_public(set, part)?,
+            }
         }
         let mut encoded = Vec::with_capacity(6 + material.len());
         encoded.extend_from_slice(&PUBLIC_KEY_MAGIC);
@@ -151,30 +157,19 @@ impl PublicKey {
         &self.material
     }
 
-    /// The Ed25519 component, if the algorithm has one.
+    /// The Ed25519 component, if the algorithm has one (always first).
+    #[cfg(test)]
     pub(crate) fn ed25519_component(&self) -> Option<&[u8]> {
         self.algorithm
             .has_ed25519()
             .then(|| &self.material[..ED25519_PUBLIC_LEN])
     }
 
-    /// The ML-DSA-65 component, if the algorithm has one.
-    pub(crate) fn mldsa_component(&self) -> Option<&[u8]> {
-        let offset = if self.algorithm.has_ed25519() {
-            ED25519_PUBLIC_LEN
-        } else {
-            0
-        };
-        self.algorithm
-            .mldsa_level()
-            .is_some()
-            .then(|| &self.material[offset..])
-    }
-
     /// Verifies `signature` over `message` under the domain-separation
     /// `context` it was made with.
     ///
-    /// For the hybrid algorithm both component signatures must verify.
+    /// Every component of the algorithm is verified (both halves of a
+    /// hybrid); an algorithm without components cannot verify anything.
     ///
     /// # Errors
     ///
@@ -191,23 +186,26 @@ impl PublicKey {
             return Err(CryptoError::verification("signature names a different key"));
         }
         let tbs = to_be_signed(self.algorithm, &self.id, context, message)?;
-        let (ed_sig, ml_sig) = signature.components();
+        let components = self.algorithm.components();
+        let keys = split(components, &self.material, Component::public_len)?;
+        let sigs = split(components, signature.material(), Component::signature_len)?;
         // Evaluate every component before deciding, so the time taken does
-        // not reveal which component failed.
-        let ed_ok = match (self.ed25519_component(), ed_sig) {
-            (Some(pk), Some(sig)) => ed25519_verify(pk, &tbs, sig).is_ok(),
-            (None, None) => true,
-            _ => false,
-        };
-        let ml_ok = match (self.mldsa_component(), ml_sig) {
-            (Some(pk), Some(sig)) => match self.algorithm.mldsa_level() {
-                Some(level) => mldsa_verify(level, pk, &tbs, MLDSA_CONTEXT, sig).is_ok(),
-                None => false,
-            },
-            (None, None) => true,
-            _ => false,
-        };
-        if ed_ok && ml_ok {
+        // not reveal which component failed. Zero checked components is a
+        // failure, never a vacuous success.
+        let mut checked = 0usize;
+        let mut all_ok = true;
+        for ((component, pk), (_, sig)) in keys.into_iter().zip(sigs) {
+            let ok = match component {
+                Component::Ed25519 => ed25519_verify(pk, &tbs, sig).is_ok(),
+                Component::MlDsa(level) => {
+                    mldsa_verify(level, pk, &tbs, MLDSA_CONTEXT, sig).is_ok()
+                }
+                Component::SlhDsa(set) => slhdsa_verify(set, pk, &tbs, MLDSA_CONTEXT, sig).is_ok(),
+            };
+            all_ok &= ok;
+            checked += 1;
+        }
+        if all_ok && checked == components.len() && checked > 0 {
             Ok(())
         } else {
             Err(CryptoError::verification("signature"))
@@ -226,8 +224,10 @@ base64url_text_impls!(PublicKey, "a base64url-encoded signature public key");
 /// A private signing key, tagged with its algorithm.
 ///
 /// The secret is the algorithm's seed: 32 bytes for Ed25519 (RFC 8032
-/// §5.1.5), 32 bytes `ξ` for ML-DSA-65 (FIPS 204 Algorithm 6), both for the
-/// hybrid. It is zeroised on drop and redacted in `Debug`.
+/// §5.1.5), 32 bytes `ξ` for ML-DSA (FIPS 204 Algorithm 6), both for a
+/// hybrid; for SLH-DSA the FIPS 205 private key `SK.seed ‖ SK.prf ‖ PK.seed
+/// ‖ PK.root` (4n bytes, `PK.root` recomputed and checked on parse). It is
+/// zeroised on drop and redacted in `Debug`.
 ///
 /// # Secret key byte layout (version 1)
 ///
@@ -236,7 +236,7 @@ base64url_text_impls!(PublicKey, "a base64url-encoded signature public key");
 /// | 0 | 4 | magic `"LGSK"` |
 /// | 4 | 1 | format version `0x01` |
 /// | 5 | 1 | algorithm id |
-/// | 6 | 32 or 64 | seed(s): Ed25519 seed, then ML-DSA-65 seed |
+/// | 6 | [`SignatureAlgorithm::secret_len`] | the components' secrets in order: Ed25519 seed, ML-DSA seed, SLH-DSA private key |
 ///
 /// Prefer a [`crate::keystore`] backend over handling this encoding: the
 /// software key store wraps it under a passphrase-derived key.
@@ -256,8 +256,8 @@ base64url_text_impls!(PublicKey, "a base64url-encoded signature public key");
 /// ```
 pub struct SigningKey {
     algorithm: SignatureAlgorithm,
-    ed25519_seed: Option<Zeroizing<[u8; 32]>>,
-    mldsa_seed: Option<Zeroizing<[u8; 32]>>,
+    /// The components' secrets, concatenated in component order.
+    secret: Zeroizing<Vec<u8>>,
     public: PublicKey,
 }
 
@@ -280,9 +280,25 @@ impl SigningKey {
         algorithm: SignatureAlgorithm,
         rng: &mut dyn SecureRandom,
     ) -> Result<Self> {
-        let mut seeds = Zeroizing::new(vec![0u8; algorithm.secret_len()]);
-        rng.fill_bytes(&mut seeds)?;
-        Self::from_seeds(algorithm, &seeds)
+        let mut secret = Zeroizing::new(Vec::with_capacity(algorithm.secret_len()));
+        for &component in algorithm.components() {
+            match component {
+                Component::Ed25519 | Component::MlDsa(_) => {
+                    let mut seed = Zeroizing::new(vec![0u8; component.secret_len()]);
+                    rng.fill_bytes(&mut seed)?;
+                    secret.extend_from_slice(&seed);
+                }
+                Component::SlhDsa(set) => {
+                    // FIPS 205 Algorithm 21: three n-byte seeds.
+                    let n = set.n();
+                    let mut seeds = Zeroizing::new(vec![0u8; 3 * n]);
+                    rng.fill_bytes(&mut seeds)?;
+                    let sk = slhdsa_keygen(set, &seeds[..n], &seeds[n..2 * n], &seeds[2 * n..])?;
+                    secret.extend_from_slice(&sk);
+                }
+            }
+        }
+        Self::from_seeds(algorithm, &secret)
     }
 
     fn from_seeds(algorithm: SignatureAlgorithm, seeds: &[u8]) -> Result<Self> {
@@ -296,28 +312,24 @@ impl SigningKey {
                 ),
             ));
         }
-        let mut offset = 0;
         let mut material = Vec::with_capacity(algorithm.public_key_len());
-        let mut ed25519_seed = None;
-        let mut mldsa_seed = None;
-        if algorithm.has_ed25519() {
-            let mut seed = Zeroizing::new([0u8; 32]);
-            seed.copy_from_slice(&seeds[..ED25519_SEED_LEN]);
-            material.extend_from_slice(&ed25519_public_from_seed(&seed));
-            ed25519_seed = Some(seed);
-            offset = ED25519_SEED_LEN;
-        }
-        if let Some(level) = algorithm.mldsa_level() {
-            let mut seed = Zeroizing::new([0u8; 32]);
-            seed.copy_from_slice(&seeds[offset..offset + 32]);
-            material.extend_from_slice(&mldsa_public_from_seed(level, &seed)?);
-            mldsa_seed = Some(seed);
+        for (component, part) in split(algorithm.components(), seeds, Component::secret_len)? {
+            match component {
+                Component::Ed25519 => {
+                    material.extend_from_slice(&ed25519_public_from_seed(seed32(part)?));
+                }
+                Component::MlDsa(level) => {
+                    material.extend_from_slice(&mldsa_public_from_seed(level, seed32(part)?)?);
+                }
+                Component::SlhDsa(set) => {
+                    material.extend_from_slice(&slhdsa_check_secret(set, part)?);
+                }
+            }
         }
         let public = PublicKey::from_material(algorithm, material)?;
         Ok(Self {
             algorithm,
-            ed25519_seed,
-            mldsa_seed,
+            secret: Zeroizing::new(seeds.to_vec()),
             public,
         })
     }
@@ -355,12 +367,7 @@ impl SigningKey {
         out.extend_from_slice(&SECRET_KEY_MAGIC);
         out.push(SIGN_FORMAT_VERSION);
         out.push(self.algorithm.id());
-        if let Some(seed) = &self.ed25519_seed {
-            out.extend_from_slice(seed.as_slice());
-        }
-        if let Some(seed) = &self.mldsa_seed {
-            out.extend_from_slice(seed.as_slice());
-        }
+        out.extend_from_slice(&self.secret);
         SecretBytes::from_vec(out)
     }
 
@@ -384,12 +391,17 @@ impl SigningKey {
 
     /// The Ed25519 seed, for raw (unframed) signing by [`crate::jwt`].
     pub(crate) fn ed25519_seed(&self) -> Option<&[u8; 32]> {
-        self.ed25519_seed.as_deref()
+        if self.algorithm.has_ed25519() {
+            self.secret.get(..ED25519_SEED_LEN)?.try_into().ok()
+        } else {
+            None
+        }
     }
 
     /// Signs `message` for the purpose named by `context` (a domain tag such
     /// as `legalis/audit/record/v1`, 1 to 255 printable ASCII bytes). ML-DSA
-    /// signing is hedged with fresh randomness from the system CSPRNG.
+    /// and SLH-DSA signing is hedged with fresh randomness from the system
+    /// CSPRNG.
     ///
     /// # Errors
     ///
@@ -400,7 +412,7 @@ impl SigningKey {
         self.sign_with(&mut SystemRandom, context, message)
     }
 
-    /// As [`SigningKey::sign`], drawing the ML-DSA hedging randomness from
+    /// As [`SigningKey::sign`], drawing the ML-DSA / SLH-DSA hedging randomness from
     /// `rng` (pass a seeded generator for reproducible test signatures).
     ///
     /// # Errors
@@ -415,14 +427,99 @@ impl SigningKey {
         let id = self.key_id();
         let tbs = to_be_signed(self.algorithm, &id, context, message)?;
         let mut material = Vec::with_capacity(self.algorithm.signature_len());
-        if let Some(seed) = &self.ed25519_seed {
-            material.extend_from_slice(&ed25519_sign(seed, &tbs)?);
-        }
-        if let (Some(seed), Some(level)) = (&self.mldsa_seed, self.algorithm.mldsa_level()) {
-            let mut op_rng = crate::rng_bridge::operation_rng(rng)?;
-            material.extend_from_slice(&mldsa_sign(level, seed, &tbs, MLDSA_CONTEXT, &mut op_rng)?);
+        let parts = split(
+            self.algorithm.components(),
+            &self.secret,
+            Component::secret_len,
+        )?;
+        for (component, part) in parts {
+            match component {
+                Component::Ed25519 => {
+                    material.extend_from_slice(&ed25519_sign(seed32(part)?, &tbs)?);
+                }
+                Component::MlDsa(level) => {
+                    let mut op_rng = crate::rng_bridge::operation_rng(rng)?;
+                    material.extend_from_slice(&mldsa_sign(
+                        level,
+                        seed32(part)?,
+                        &tbs,
+                        MLDSA_CONTEXT,
+                        &mut op_rng,
+                    )?);
+                }
+                Component::SlhDsa(set) => {
+                    let mut opt_rand = Zeroizing::new(vec![0u8; set.n()]);
+                    rng.fill_bytes(&mut opt_rand)?;
+                    material.extend_from_slice(&slhdsa_sign(
+                        set,
+                        part,
+                        &tbs,
+                        MLDSA_CONTEXT,
+                        Some(&opt_rand),
+                    )?);
+                }
+            }
         }
         Signature::new(self.algorithm, id, material)
+    }
+}
+
+impl SigningKey {
+    /// Signs exactly `message`, without this crate's transcript framing and
+    /// with an empty FIPS 204 / FIPS 205 context: pure Ed25519 (RFC 8032),
+    /// `ML-DSA.Sign(sk, M, ctx = "")` or `slh_sign(M, ctx = "", sk)`, hedged
+    /// with randomness from `rng`. Only for interoperability (a peer that
+    /// verifies plain FIPS / RFC signatures); hybrids have no unframed form.
+    ///
+    /// An Ed25519 message that begins with `F("legalis-crypto/sign/v1")`
+    /// (the first 30 bytes of every framed transcript) is refused with
+    /// [`CryptoError::KeyUnusable`], so the raw path can never produce a
+    /// signature that verifies as a framed one.
+    pub(crate) fn sign_unframed(
+        &self,
+        rng: &mut dyn SecureRandom,
+        message: &[u8],
+    ) -> Result<Vec<u8>> {
+        let parts = split(
+            self.algorithm.components(),
+            &self.secret,
+            Component::secret_len,
+        )?;
+        let [(component, part)] = parts.as_slice() else {
+            return Err(CryptoError::unsupported(format!(
+                "unframed signing with the hybrid {}",
+                self.algorithm
+            )));
+        };
+        match *component {
+            Component::Ed25519 => {
+                // Framed Ed25519 is pure Ed25519 over a public transcript
+                // that always starts with F(SIGN_TAG); signing such bytes
+                // here would mint a valid framed signature for a context and
+                // message of the caller's choosing.
+                if super::tbs::starts_like_transcript(message) {
+                    return Err(CryptoError::KeyUnusable {
+                        key_id: self.key_id().to_string(),
+                        reason: "a raw Ed25519 message may not begin with this crate's \
+                                 signing transcript prefix"
+                            .into(),
+                    });
+                }
+                Ok(ed25519_sign(seed32(part)?, message)?.to_vec())
+            }
+            // ML-DSA and SLH-DSA need no guard: framed signing passes the
+            // FIPS context "legalis-crypto/sign/v1", raw signing the empty
+            // context, so neither can stand in for the other.
+            Component::MlDsa(level) => {
+                let mut op_rng = crate::rng_bridge::operation_rng(rng)?;
+                mldsa_sign(level, seed32(part)?, message, b"", &mut op_rng)
+            }
+            Component::SlhDsa(set) => {
+                let mut opt_rand = Zeroizing::new(vec![0u8; set.n()]);
+                rng.fill_bytes(&mut opt_rand)?;
+                slhdsa_sign(set, part, message, b"", Some(&opt_rand))
+            }
+        }
     }
 }
 
@@ -435,4 +532,41 @@ impl fmt::Debug for SigningKey {
             self.key_id()
         )
     }
+}
+
+/// Splits `bytes` into the components' parts, by the given length function.
+/// Fails unless the lengths add up exactly and there is at least one
+/// component.
+fn split<'a>(
+    components: &'static [Component],
+    bytes: &'a [u8],
+    len: fn(Component) -> usize,
+) -> Result<Vec<(Component, &'a [u8])>> {
+    if components.is_empty() {
+        return Err(CryptoError::Internal {
+            context: "signature algorithm without components",
+        });
+    }
+    let mut out = Vec::with_capacity(components.len());
+    let mut rest = bytes;
+    for &component in components {
+        let n = len(component);
+        if rest.len() < n {
+            return Err(CryptoError::malformed("signature material", "too short"));
+        }
+        let (part, tail) = rest.split_at(n);
+        out.push((component, part));
+        rest = tail;
+    }
+    if !rest.is_empty() {
+        return Err(CryptoError::malformed("signature material", "too long"));
+    }
+    Ok(out)
+}
+
+/// A 32-byte seed from a component part of that length.
+fn seed32(part: &[u8]) -> Result<&[u8; 32]> {
+    part.try_into().map_err(|_| CryptoError::Internal {
+        context: "32-byte seed split",
+    })
 }

@@ -40,12 +40,21 @@ base64.workspace = true
 # call; tokio's readiness can be stale). Also zero-linger resets in the
 # test-util mocks.
 socket2.workspace = true
-# RFC 3161 time-stamp tokens: signature verification of the CMS SignedData
-# (RSA, ECDSA, Ed25519), chain validation of the TSA certificate, and SHA-1
-# for ESS signing-certificate (v1) hashes.
+# X.509 / CMS signatures (RSA PKCS #1, ECDSA, Ed25519) for the `x509` module
+# (which RFC 3161 time stamps use), and SHA-1 for ESS signing-certificate (v1)
+# hashes. rustls-webpki checks TLS client-certificate identities only; X.509
+# path validation for other purposes is the `x509` module's own.
 oxicrypto-sig.workspace = true
 rustls-webpki.workspace = true
-sha1.workspace = true
+sha1 = { workspace = true, features = ["oid"] }
+# X.509 / CMS (`x509` module): RSASSA-PSS with any salt length and the
+# opt-in legacy SHA-1 RSA policy (`rsa`), ML-DSA-44 / 65 / 87 certificates
+# and CMS signatures (`oxicrypto-pq`, RFC 9881 / RFC 9882), and the
+# per-operation ChaCha20 generator its hedged signing takes, seeded from
+# the operating system (`rand_chacha`).
+rsa.workspace = true
+oxicrypto-pq.workspace = true
+rand_chacha.workspace = true
 # OpenID Connect ID-token verification (JWS / JWKS) and Ethereum transaction
 # signing (secp256k1, Keccak-256).
 legalis-crypto.workspace = true
@@ -61,11 +70,29 @@ oxitls-rcgen = { workspace = true, optional = true }
 # test-util only: certificates with custom purposes and validity for the
 # mock time-stamp authority.
 rcgen = { workspace = true, optional = true }
+# saml only: the XML pull parser under the module's strict tree builder,
+# raw DEFLATE for the HTTP-Redirect binding, and AES-GCM for encrypted
+# assertions.
+oxixml-xml = { workspace = true, optional = true }
+oxiarc-deflate = { workspace = true, optional = true }
+oxicrypto-aead = { workspace = true, optional = true }
+# kafka only: record-batch codecs (gzip comes from oxiarc-deflate above) and
+# PBKDF2 for SCRAM.
+oxiarc-snappy = { workspace = true, optional = true }
+oxiarc-lz4 = { workspace = true, optional = true }
+oxiarc-zstd = { workspace = true, optional = true }
+oxicrypto-kdf = { workspace = true, optional = true }
+# kms-aws only: ML-DSA verification over an externally computed mu (the
+# AWS KMS `EXTERNAL_MU` message type); the test-util mock signs mu with it.
+ml-dsa = { workspace = true, optional = true }
+# ipfs only: the channel-backed body stream of streamed `add` / `block put`
+# uploads.
+tokio-stream = { workspace = true, optional = true }
 
 [dev-dependencies]
 tokio.workspace = true
 tracing-subscriber.workspace = true
-# Proves the RESP2 mock against a real Redis client.
+# Proves the RESP2 / RESP3 mock against an independent Redis client.
 redis.workspace = true
 # Property tests of the BER / DER decoders.
 proptest.workspace = true
@@ -81,8 +108,8 @@ default = []
 # only protocol the workspace reqwest build is guaranteed to speak.
 http2 = ["reqwest/http2"]
 # In-process mock servers (HTTP/HTTPS, scripted TCP line protocols with
-# STARTTLS, UDP, and stateful SMTP, syslog, memcached, RESP2, LDAP, OpenID
-# Connect, Neo4j, Kubernetes, S3 and Ethereum servers, and an RFC 3161
+# STARTTLS, UDP, and stateful SMTP, syslog, memcached, RESP2 / RESP3, NATS,
+# MQTT, LDAP, OpenID Connect, Neo4j, Kubernetes, S3 and Ethereum servers, and an RFC 3161
 # time-stamp authority) and a run-time test PKI, for the integration tests of
 # every crate that talks to the network. Enable it as a dev-dependency
 # feature only.
@@ -94,3 +121,38 @@ test-util = ["dep:oxitls-rcgen", "dep:rcgen"]
 blob-s3 = []
 blob-azure = []
 blob-gcs = []
+# Messaging clients, each off by default and implemented in this crate on
+# its TLS configuration: Redis (RESP2 / RESP3, pub/sub), NATS (core protocol
+# and JetStream) and MQTT 3.1.1 / 5.0. None adds a dependency.
+redis = []
+nats = []
+mqtt = []
+# Apache Kafka client (implemented in this crate): record batches with
+# gzip / Snappy / LZ4 / Zstandard through the OxiArc codecs, SASL PLAIN and
+# SCRAM-SHA-256 / 512 (PBKDF2 from oxicrypto-kdf), consumer groups.
+kafka = ["dep:oxiarc-deflate", "dep:oxiarc-snappy", "dep:oxiarc-lz4", "dep:oxiarc-zstd", "dep:oxicrypto-kdf"]
+# Amazon Kinesis Data Streams producer (PutRecord / PutRecords) on this
+# crate's HTTP client and SigV4 signer. Adds no dependency.
+kinesis = []
+# SAML 2.0 Web Browser SSO, service-provider side: strict XML parsing,
+# exclusive canonicalization, XML Signature verification, metadata,
+# AuthnRequest (HTTP-Redirect / HTTP-POST) and Response processing.
+saml = ["dep:oxixml-xml", "dep:oxiarc-deflate", "dep:oxicrypto-aead"]
+# legalis-crypto key stores whose keys never leave a cloud key-management
+# service: AWS KMS (SigV4 on this crate's HTTP client; adds ml-dsa for
+# ML-DSA signatures over an externally computed mu) and Azure Key Vault
+# (with an Entra ID client-credentials token source). Off by default.
+kms-aws = ["dep:ml-dsa"]
+kms-azure = []
+# OpenTimestamps: the .ots proof format, calendar submission and upgrade,
+# and verification against Bitcoin block headers from Esplora and / or
+# Bitcoin Core JSON-RPC. Adds no dependency.
+opentimestamps = []
+# IPFS: a Kubo RPC client and a trustless-gateway client that verify every
+# returned byte against the requested CID (dag-pb, UnixFS and CAR decoding,
+# a local UnixFS importer). Adds tokio-stream for streamed uploads.
+ipfs = ["dep:tokio-stream"]
+# HashiCorp Consul HTTP API client: health-filtered discovery with blocking
+# queries and watches, catalog, agent registration, key / value with
+# check-and-set, ACL tokens. Adds no dependency.
+consul = []

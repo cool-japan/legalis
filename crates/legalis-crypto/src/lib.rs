@@ -1,5 +1,5 @@
 //! Legalis-Crypto: the single home of cryptography for Legalis-RS (reviewed
-//! in one place; not independently audited).
+//! in one place; no independent security review).
 //!
 //! Every Legalis crate that hashes, authenticates, encrypts or proves
 //! anything does it through this crate. It is built on the Pure Rust
@@ -13,8 +13,9 @@
 //! | Module | Purpose |
 //! |---|---|
 //! | [`error`] | [`CryptoError`], the one error type |
-//! | [`encoding`] | strict hex and base64url (no padding) |
-//! | [`hash`] | SHA-256, SHA-512, SHA3-256, Keccak-256, BLAKE3; [`Digest`]; streaming; [`hash::Transcript`] for domain separation |
+//! | [`encoding`] | strict hex, base64 / base64url, PEM, base32, base58btc / Base58Check, bech32 / bech32m |
+//! | [`multiformats`] | varint, multibase, multicodec, multihash, CIDv0 / CIDv1, `did:key` |
+//! | [`hash`] | SHA-256, SHA-512, SHA3-256, Keccak-256, BLAKE3; [`Digest`]; streaming and reader digests; [`hash::Transcript`] for domain separation; [`hash::legacy`] SHA-1 / MD5 / RIPEMD-160 for legacy digests only |
 //! | [`canonical`] | RFC 8785 JSON Canonicalization Scheme and `canonical_digest` |
 //! | [`mac`] | HMAC-SHA256 / HMAC-SHA512 with constant-time verification |
 //! | [`kdf`] | HKDF-SHA256 and Argon2id (password hashes, key-wrapping keys) |
@@ -28,10 +29,11 @@
 //!
 //! | Module | Purpose |
 //! |---|---|
-//! | [`sign`] | Ed25519, ML-DSA-65 / ML-DSA-87 and the Ed25519 hybrids (default Ed25519+ML-DSA-65); versioned keys and signatures; mandatory context; [`sign::TrustStore`] with validity and revocation; [`sign::quorum`] k-of-n certificates; FROST threshold Ed25519 behind the `frost-ed25519` feature |
+//! | [`sign`] | Ed25519, ML-DSA-65 / ML-DSA-87, SLH-DSA (FIPS 205, twelve sets) and the Ed25519 hybrids (default Ed25519+ML-DSA-65); versioned keys and signatures; mandatory context; [`sign::TrustStore`] with validity and revocation; [`sign::quorum`] k-of-n certificates; FROST threshold Ed25519 behind the `frost-ed25519` feature |
 //! | [`kem`] | X25519, ML-KEM-768 / ML-KEM-1024 and the X25519 hybrids (default X25519+ML-KEM-768); anonymous and sender-authenticated sealed boxes |
-//! | [`keystore`] | [`keystore::KeyBackend`] (no private key ever leaves it); passphrase-wrapped directory store with a passphrase check record and authenticated metadata; in-memory store |
-//! | [`jwt`] | JWS / JWT: HS256 and EdDSA signing; HS256, EdDSA, ES256, RS256, PS256 verification; JWK / JWKS |
+//! | [`keystore`] | [`keystore::KeyBackend`] (no private key ever leaves it): rotation, classical keys, raw signatures, RSA-OAEP unwrap, data keys and envelope encryption; passphrase-wrapped directory store with a passphrase check record and authenticated metadata; in-memory store |
+//! | [`classical`] | **classical only**, for interoperability: ECDSA P-256 / P-384, RSA PKCS#1 v1.5 / PSS, RSA-OAEP-SHA256; SPKI / PKCS#8 / JWK keys |
+//! | [`jwt`] | JWS / JWT: HS256 and EdDSA signing; HS256, EdDSA, ES256 / ES384, RS256 / RS384 / RS512, PS256 / PS384 / PS512 verification; JWK / JWKS |
 //! | [`secp256k1`] | ECDSA with RFC 6979 and low-S, recovery, Ethereum addresses (EIP-55), EIP-191, EIP-155 `v`, EIP-712 typed data |
 //!
 //! Advanced layers:
@@ -63,7 +65,8 @@
 //!   [`kem`] modules). The proofs of [`zk`] hide their secrets
 //!   unconditionally, but their soundness rests on discrete logarithms:
 //!   see the security model there. [`paillier`] and the opt-in FROST
-//!   signatures are classical only and documented as such; [`commit`],
+//!   signatures, [`classical`], [`jwt`] and [`secp256k1`] are classical
+//!   only and documented as such; [`commit`],
 //!   [`sharing`] and [`sign::quorum`] are post-quantum safe. [`secagg`]
 //!   uses the hybrid KEM and signatures by default; [`dp`] uses no
 //!   public-key cryptography.
@@ -97,6 +100,7 @@
 pub mod aead;
 pub mod canonical;
 pub mod chain;
+pub mod classical;
 mod codec;
 pub mod commit;
 pub mod dp;
@@ -110,6 +114,7 @@ pub mod kem;
 pub mod keystore;
 pub mod mac;
 pub mod merkle;
+pub mod multiformats;
 pub mod paillier;
 pub mod rand;
 mod rng_bridge;

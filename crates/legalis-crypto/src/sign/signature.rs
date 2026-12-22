@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use super::algorithm::{ED25519_SIG_LEN, SignatureAlgorithm};
+use super::algorithm::SignatureAlgorithm;
 use super::key_id::PublicKeyId;
 use super::keys::SIGN_FORMAT_VERSION;
 use crate::codec::{Reader, base64url_text_impls};
@@ -22,7 +22,7 @@ pub const SIGNATURE_MAGIC: [u8; 4] = *b"LGSG";
 /// | 4 | 1 | format version `0x01` |
 /// | 5 | 1 | algorithm id ([`SignatureAlgorithm::id`]) |
 /// | 6 | 32 | key id of the signer ([`PublicKeyId`]) |
-/// | 38 | n | signature material: Ed25519 64 bytes; ML-DSA-65 3309 bytes; ML-DSA-87 4627 bytes; hybrids = Ed25519 ‖ ML-DSA |
+/// | 38 | n | signature material: Ed25519 64 bytes; ML-DSA-65 3309 bytes; ML-DSA-87 4627 bytes; SLH-DSA 7856 to 49856 bytes (FIPS 205 Table 2); hybrids = Ed25519 ‖ ML-DSA |
 ///
 /// Text form (`Display`, `FromStr`, serde): unpadded base64url.
 ///
@@ -117,21 +117,6 @@ impl Signature {
     #[must_use]
     pub fn material(&self) -> &[u8] {
         &self.material
-    }
-
-    /// The (Ed25519, ML-DSA-65) components present in this signature.
-    pub(crate) fn components(&self) -> (Option<&[u8]>, Option<&[u8]>) {
-        match (
-            self.algorithm.has_ed25519(),
-            self.algorithm.mldsa_level().is_some(),
-        ) {
-            (true, true) => {
-                let (ed, ml) = self.material.split_at(ED25519_SIG_LEN);
-                (Some(ed), Some(ml))
-            }
-            (true, false) => (Some(&self.material), None),
-            (false, _) => (None, Some(&self.material)),
-        }
     }
 }
 

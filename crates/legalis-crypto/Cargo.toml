@@ -46,6 +46,20 @@ k256.workspace = true
 num-bigint.workspace = true
 rand_chacha.workspace = true
 ml-kem.workspace = true
+# Interoperability layer (`classical`, `hash::legacy`, SLH-DSA). The
+# RustCrypto crates are used directly rather than through oxicrypto-sig's
+# wrappers, because those draw randomness from the OS without injection,
+# skip RSA blinding on decryption and offer no prehash signing.
+rsa = { workspace = true, features = ["hazmat"] }
+sha2.workspace = true
+sha1.workspace = true
+md-5.workspace = true
+ripemd.workspace = true
+p256.workspace = true
+p384.workspace = true
+spki.workspace = true
+pkcs8.workspace = true
+slh-dsa.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

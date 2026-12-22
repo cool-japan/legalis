@@ -6,7 +6,6 @@ use std::time::Duration;
 use oxicrypto_sig::{EcdsaP256Signer, RsaPssSha256Signer, SignatureFormat};
 use serde_json::{Value, json};
 
-use super::rsa::{der_len, der_uint};
 use super::*;
 use crate::CryptoError;
 use crate::encoding::{base64url_decode, base64url_encode};
@@ -56,6 +55,38 @@ fn verifier_for(key: VerificationKey, now: u64) -> JwtVerifier {
 
 fn b64(v: &Value, field: &str) -> Vec<u8> {
     base64url_decode(v[field].as_str().unwrap()).unwrap()
+}
+
+fn der_len(out: &mut Vec<u8>, len: usize) {
+    if len < 0x80 {
+        out.push(len as u8);
+    } else {
+        let bytes = len.to_be_bytes();
+        let skip = bytes.iter().take_while(|&&b| b == 0).count();
+        out.push(0x80 | (bytes.len() - skip) as u8);
+        out.extend_from_slice(&bytes[skip..]);
+    }
+}
+
+fn der_uint(out: &mut Vec<u8>, magnitude: &[u8]) {
+    let pad = magnitude.first().is_some_and(|&b| b & 0x80 != 0);
+    out.push(0x02);
+    der_len(out, magnitude.len() + usize::from(pad));
+    if pad {
+        out.push(0);
+    }
+    out.extend_from_slice(magnitude);
+}
+
+/// `RSAPublicKey ::= SEQUENCE { n, e }` (PKCS #1) DER.
+fn rsa_public_der(n: &[u8], e: &[u8]) -> Vec<u8> {
+    let mut body = Vec::new();
+    der_uint(&mut body, n);
+    der_uint(&mut body, e);
+    let mut der = vec![0x30];
+    der_len(&mut der, body.len());
+    der.extend_from_slice(&body);
+    der
 }
 
 /// `RSAPrivateKey` (PKCS #1) DER from the RFC 7515 A.2 private JWK.
@@ -270,9 +301,7 @@ fn algorithm_confusion_is_impossible() {
     let payload = r#"{"iss":"joe","exp":1300819380}"#;
     for secret in [
         b64(&v.jwk, "n"),
-        super::rsa::RsaPublic::new(&b64(&v.jwk, "n"), &b64(&v.jwk, "e"))
-            .unwrap()
-            .pkcs1_der,
+        rsa_public_der(&b64(&v.jwk, "n"), &b64(&v.jwk, "e")),
         v.jwk.to_string().into_bytes(),
     ] {
         let forged = hs256_token(&secret, r#"{"alg":"HS256"}"#, payload);
@@ -819,7 +848,11 @@ fn jwks_selection_by_type_alg_and_use() {
 
 #[test]
 fn algorithm_names_and_clocks() {
-    for a in JwsAlgorithm::ALL {
+    // A slice, like SignatureAlgorithm::ALL: adding an algorithm to the
+    // non-exhaustive enum must not change the constant's type.
+    let all: &'static [JwsAlgorithm] = JwsAlgorithm::ALL;
+    assert_eq!(all.len(), 10);
+    for &a in all {
         assert_eq!(a.name().parse::<JwsAlgorithm>().unwrap(), a);
         assert_eq!(a.to_string(), a.name());
     }
@@ -847,4 +880,69 @@ fn eddsa_tokens_from_signing_keys() {
         .sign(&json!({"exp": 100}))
         .unwrap();
     assert!(v.verify(&forged).unwrap_err().is_verification_failure());
+}
+
+#[test]
+fn classical_jws_algorithms_verify_through_the_classical_module() {
+    use crate::classical::{ClassicalKeySpec, ClassicalPrivateKey};
+    let ec384 = ClassicalPrivateKey::generate_with(
+        ClassicalKeySpec::EcP384,
+        &mut crate::rand::DeterministicRng::from_seed([38; 32]),
+    )
+    .unwrap();
+    let rsa =
+        ClassicalPrivateKey::from_pkcs8_pem(include_str!("../../tests/data/test_rsa_2048.pk8.pem"))
+            .unwrap();
+    let payload = r#"{"iss":"joe","exp":1300819380}"#;
+    for alg in [
+        JwsAlgorithm::Es384,
+        JwsAlgorithm::Rs384,
+        JwsAlgorithm::Rs512,
+        JwsAlgorithm::Ps384,
+        JwsAlgorithm::Ps512,
+        JwsAlgorithm::Rs256,
+        JwsAlgorithm::Ps256,
+    ] {
+        let key = if alg == JwsAlgorithm::Es384 {
+            &ec384
+        } else {
+            &rsa
+        };
+        let classical = alg.classical().unwrap();
+        let input = format!(
+            "{}.{}",
+            base64url_encode(format!(r#"{{"alg":"{}"}}"#, alg.name()).as_bytes()),
+            base64url_encode(payload.as_bytes())
+        );
+        let sig = key.sign(classical, input.as_bytes()).unwrap();
+        let token = format!("{input}.{}", base64url_encode(sig.as_bytes()));
+        // Through a JWK with the matching alg.
+        let jwk = Jwk::classical(key.public_key(), Some("k".into()), Some(classical)).unwrap();
+        let jwk = Jwk::from_json(&jwk.to_json_value().to_string()).unwrap();
+        let verifier = verifier_for(VerificationKey::from_jwk(&jwk, alg).unwrap(), RFC_NOW);
+        verifier.verify(&token).unwrap();
+        // A flipped bit fails.
+        let mut bad = sig.as_bytes().to_vec();
+        bad[3] ^= 1;
+        let forged = format!("{input}.{}", base64url_encode(&bad));
+        assert!(
+            verifier
+                .verify(&forged)
+                .unwrap_err()
+                .is_verification_failure()
+        );
+    }
+    // A P-384 key cannot be configured for ES256, nor an RSA key for ES384.
+    assert!(VerificationKey::classical(JwsAlgorithm::Es256, ec384.public_key().clone()).is_err());
+    assert!(VerificationKey::classical(JwsAlgorithm::Es384, rsa.public_key().clone()).is_err());
+    assert!(VerificationKey::classical(JwsAlgorithm::Hs256, rsa.public_key().clone()).is_err());
+    assert_eq!(
+        VerificationKey::classical(JwsAlgorithm::Ps512, rsa.public_key().clone())
+            .unwrap()
+            .rsa_bits(),
+        Some(2048)
+    );
+    for name in ["ES384", "RS384", "RS512", "PS384", "PS512"] {
+        assert_eq!(name.parse::<JwsAlgorithm>().unwrap().name(), name);
+    }
 }

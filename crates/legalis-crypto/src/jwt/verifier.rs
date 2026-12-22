@@ -304,7 +304,15 @@ fn is_type_mismatch(kty: &str, alg: JwsAlgorithm) -> bool {
         (kty, alg),
         ("oct", JwsAlgorithm::Hs256)
             | ("OKP", JwsAlgorithm::EdDsa)
-            | ("EC", JwsAlgorithm::Es256)
-            | ("RSA", JwsAlgorithm::Rs256 | JwsAlgorithm::Ps256)
+            | ("EC", JwsAlgorithm::Es256 | JwsAlgorithm::Es384)
+            | (
+                "RSA",
+                JwsAlgorithm::Rs256
+                    | JwsAlgorithm::Rs384
+                    | JwsAlgorithm::Rs512
+                    | JwsAlgorithm::Ps256
+                    | JwsAlgorithm::Ps384
+                    | JwsAlgorithm::Ps512
+            )
     )
 }

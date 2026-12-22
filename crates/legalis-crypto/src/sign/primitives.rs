@@ -30,11 +30,21 @@ pub(crate) fn ed25519_public_from_seed(seed: &[u8; 32]) -> [u8; 32] {
         .to_bytes()
 }
 
-/// Checks that 32 bytes decode to a curve point that is not of small order.
+/// Checks that 32 bytes are the canonical encoding of a curve point that is
+/// not of small order. Non-canonical encodings (`y >= p`, or `x = 0` with
+/// the sign bit set), which RFC 8032 section 5.1.3 says must fail to
+/// decode, are refused: the decoded point must re-encode to the same bytes,
+/// so one key never has two encodings (and two key ids or DIDs).
 pub(crate) fn ed25519_check_public(public: &[u8; 32]) -> Result<()> {
     let point = CompressedEdwardsY(*public)
         .decompress()
         .ok_or_else(|| CryptoError::malformed("Ed25519 public key", "not a curve point"))?;
+    if point.compress().to_bytes() != *public {
+        return Err(CryptoError::malformed(
+            "Ed25519 public key",
+            "non-canonical point encoding",
+        ));
+    }
     if point.is_small_order() {
         return Err(CryptoError::malformed(
             "Ed25519 public key",

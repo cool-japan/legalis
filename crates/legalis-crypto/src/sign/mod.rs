@@ -56,10 +56,15 @@ mod keys;
 pub(crate) mod primitives;
 pub mod quorum;
 mod signature;
-mod tbs;
+pub(crate) mod slhdsa;
+#[cfg(test)]
+mod slhdsa_kat;
+pub(crate) mod tbs;
 mod traits;
 mod trust;
 
+#[cfg(test)]
+pub(crate) use algorithm::MlDsaLevel;
 pub use algorithm::SignatureAlgorithm;
 pub use key_id::PublicKeyId;
 pub use keys::{PUBLIC_KEY_MAGIC, PublicKey, SECRET_KEY_MAGIC, SIGN_FORMAT_VERSION, SigningKey};

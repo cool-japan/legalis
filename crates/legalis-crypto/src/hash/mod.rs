@@ -8,6 +8,12 @@
 //!   (`"sha256:<hex>"`), the form in which digests are stored.
 //! * [`Transcript`]: the domain-separated hasher every purpose-specific
 //!   hash in the workspace goes through.
+//! * [`digest_reader`], [`Hasher::update_reader`] and
+//!   [`PrefixedDigest::verify_reader`]: digests of files and disk images
+//!   read in 64 KiB pieces, never loaded whole.
+//! * [`legacy`]: SHA-1, MD5 and RIPEMD-160 for checking recorded digests
+//!   and for formats that mandate them (git object ids, Bitcoin HASH160).
+//!   Separate types; never accepted where a secure digest is expected.
 //!
 //! SHA-2, SHA-3 and BLAKE3 come from `oxicrypto-hash`; Keccak-256 comes from
 //! RustCrypto `sha3`, because OxiCrypto has no Keccak-256.
@@ -32,6 +38,7 @@
 
 mod algorithm;
 mod digest;
+pub mod legacy;
 mod prefixed;
 mod streaming;
 mod transcript;
@@ -39,7 +46,7 @@ mod transcript;
 pub use algorithm::{HashAlgorithm, blake3, keccak256, sha3_256, sha256, sha512};
 pub use digest::Digest;
 pub use prefixed::{PrefixedDigest, digest};
-pub use streaming::Hasher;
+pub use streaming::{Hasher, digest_reader};
 pub use transcript::{MAX_DOMAIN_LEN, Transcript};
 
 pub(crate) use transcript::{frame, validate_domain};

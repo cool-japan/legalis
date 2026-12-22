@@ -10,9 +10,12 @@ use super::backend::{
     KeyBackend, KeyInfo, KeySpec, PublicKeyMaterial, StoredSecret, not_found, retired,
 };
 use super::check::{self, CheckRecord};
+use super::data_key::GeneratedDataKey;
 use super::fsutil::{ensure_dir, lock_dir, write_atomic};
+use super::raw::{RawSignInput, RawSignatureScheme};
 use super::wrapped::{WrappedKey, unix_now, wrap};
 use crate::aead::{AeadAlgorithm, SymmetricKey};
+use crate::classical::ClassicalPrivateKey;
 use crate::error::{CryptoError, Result};
 use crate::kdf::{Argon2idParams, PasswordKeySpec};
 use crate::kem::{KemCiphertext, KemSharedSecret, RecipientSecretKey};
@@ -328,8 +331,26 @@ impl SoftwareKeyStore {
     }
 
     fn store(&self, secret: &StoredSecret) -> Result<KeyInfo> {
-        let id = secret.public().key_id();
         let _lock = lock_dir(&self.dir, self.options.lock_timeout)?;
+        self.store_locked(secret, None)
+    }
+
+    /// Unwraps a key that must not be retired (the flag is trusted only
+    /// after the AEAD authenticated it).
+    fn unwrap_active(&self, id: &PublicKeyId) -> Result<StoredSecret> {
+        let (wrapped, secret) = self.unwrap_key(id)?;
+        if wrapped.is_retired() {
+            return Err(retired(id));
+        }
+        Ok(secret)
+    }
+
+    fn store_locked(
+        &self,
+        secret: &StoredSecret,
+        predecessor: Option<PublicKeyId>,
+    ) -> Result<KeyInfo> {
+        let id = secret.public().key_id();
         // The record may have been removed since this store was opened; no
         // key is ever written to a directory without one.
         self.ensure_check_record_locked()?;
@@ -339,7 +360,7 @@ impl SoftwareKeyStore {
         }
         let spec = self.session_spec()?;
         let kek = self.kek_for(&spec)?;
-        let bytes = wrap(secret, unix_now(), false, &spec, &kek)?;
+        let bytes = wrap(secret, unix_now(), false, predecessor, &spec, &kek)?;
         write_atomic(&self.dir, &Self::file_name(&id), &bytes)?;
         self.key_info(&id)
     }
@@ -411,7 +432,77 @@ impl KeyBackend for SoftwareKeyStore {
             return Ok(());
         }
         let kek = self.kek_for(wrapped.spec())?;
-        let bytes = wrap(&secret, wrapped.created_at(), true, wrapped.spec(), &kek)?;
+        let bytes = wrap(
+            &secret,
+            wrapped.created_at(),
+            true,
+            wrapped.predecessor(),
+            wrapped.spec(),
+            &kek,
+        )?;
         write_atomic(&self.dir, &Self::file_name(id), &bytes)
+    }
+
+    fn import_classical_key(&self, key: ClassicalPrivateKey) -> Result<KeyInfo> {
+        self.store(&StoredSecret::Classical(key))
+    }
+
+    fn sign_raw(
+        &self,
+        id: &PublicKeyId,
+        scheme: RawSignatureScheme,
+        input: RawSignInput<'_>,
+    ) -> Result<Vec<u8>> {
+        self.unwrap_active(id)?.sign_raw(id, scheme, input)
+    }
+
+    fn rsa_oaep_unwrap(&self, id: &PublicKeyId, ciphertext: &[u8]) -> Result<SecretBytes> {
+        self.unwrap_key(id)?.1.rsa_oaep_unwrap(id, ciphertext)
+    }
+
+    fn seal(&self, id: &PublicKeyId, plaintext: &[u8], associated_data: &[u8]) -> Result<Vec<u8>> {
+        self.unwrap_active(id)?.seal(id, plaintext, associated_data)
+    }
+
+    fn open(&self, id: &PublicKeyId, sealed: &[u8], associated_data: &[u8]) -> Result<SecretBytes> {
+        self.unwrap_key(id)?.1.open(id, sealed, associated_data)
+    }
+
+    fn generate_data_key(&self, id: &PublicKeyId, context: &[u8]) -> Result<GeneratedDataKey> {
+        self.unwrap_active(id)?.generate_data_key(id, context)
+    }
+
+    fn decrypt_data_key(
+        &self,
+        id: &PublicKeyId,
+        wrapped: &[u8],
+        context: &[u8],
+    ) -> Result<SymmetricKey> {
+        self.unwrap_key(id)?
+            .1
+            .decrypt_data_key(id, wrapped, context)
+    }
+
+    fn rotate(&self, id: &PublicKeyId) -> Result<KeyInfo> {
+        let _lock = lock_dir(&self.dir, self.options.lock_timeout)?;
+        let (wrapped, secret) = self.unwrap_key(id)?;
+        if wrapped.is_retired() {
+            return Err(retired(id));
+        }
+        let fresh = StoredSecret::generate(secret.public().spec()?)?;
+        // Write the successor first: a crash between the two writes leaves
+        // two active keys (the old one still usable), never none.
+        let info = self.store_locked(&fresh, Some(*id))?;
+        let kek = self.kek_for(wrapped.spec())?;
+        let bytes = wrap(
+            &secret,
+            wrapped.created_at(),
+            true,
+            wrapped.predecessor(),
+            wrapped.spec(),
+            &kek,
+        )?;
+        write_atomic(&self.dir, &Self::file_name(id), &bytes)?;
+        Ok(info)
     }
 }

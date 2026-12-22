@@ -1,5 +1,6 @@
-//! A bounded BER / DER codec shared by the LDAP client ([`crate::ldap`]) and
-//! the RFC 3161 time-stamp client ([`crate::tsa`]).
+//! A bounded BER / DER codec shared by the LDAP client ([`crate::ldap`]),
+//! the X.509 / CMS module ([`crate::x509`]) and the RFC 3161 time-stamp
+//! client ([`crate::tsa`]).
 //!
 //! The reader never panics on arbitrary input: lengths are checked against
 //! the remaining input before anything is sliced, indefinite lengths are
@@ -14,20 +15,22 @@ mod reader;
 mod time;
 mod writer;
 
-pub(crate) use oid::Oid;
 #[cfg(test)]
 pub(crate) use oid::oid_from_arcs;
-pub(crate) use reader::{Reader, Rules, integer_to_i64, parse_header, unsigned_magnitude};
+pub(crate) use oid::{Oid, is_valid_oid};
+pub(crate) use reader::{
+    Reader, Rules, Tlv, check_integer_der, integer_to_i64, parse_header, unsigned_magnitude,
+};
 #[cfg(any(test, feature = "test-util"))]
 pub(crate) use time::format_generalized_time;
-pub(crate) use time::parse_generalized_time;
+pub(crate) use time::{UTC_TIME, format_x509_time, parse_generalized_time, parse_x509_time};
 pub(crate) use writer::Writer;
 
 /// Deepest nesting of constructed values the reader accepts.
 pub(crate) const MAX_DEPTH: usize = 64;
 
 /// Tag class.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Class {
     Universal,
     Application,
@@ -37,7 +40,7 @@ pub(crate) enum Class {
 
 /// An identifier octet (or octets): class, primitive / constructed and
 /// number.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct Tag {
     pub(crate) class: Class,
     pub(crate) constructed: bool,
@@ -73,6 +76,11 @@ impl Tag {
     pub(crate) const OID: Tag = Tag::universal(6);
     pub(crate) const ENUMERATED: Tag = Tag::universal(10);
     pub(crate) const UTF8_STRING: Tag = Tag::universal(12);
+    pub(crate) const PRINTABLE_STRING: Tag = Tag::universal(19);
+    pub(crate) const TELETEX_STRING: Tag = Tag::universal(20);
+    pub(crate) const IA5_STRING: Tag = Tag::universal(22);
+    pub(crate) const UNIVERSAL_STRING: Tag = Tag::universal(28);
+    pub(crate) const BMP_STRING: Tag = Tag::universal(30);
     pub(crate) const GENERALIZED_TIME: Tag = Tag::universal(24);
     pub(crate) const SEQUENCE: Tag = Tag::new(Class::Universal, true, 16);
     pub(crate) const SET: Tag = Tag::new(Class::Universal, true, 17);

@@ -19,6 +19,8 @@ pub(crate) enum JwkMaterial {
     Ed25519([u8; 32]),
     /// `kty: "EC"`, `crv: "P-256"`: uncompressed SEC1 point `04 ‖ x ‖ y`.
     P256(Vec<u8>),
+    /// `kty: "EC"`, `crv: "P-384"`: uncompressed SEC1 point `04 ‖ x ‖ y`.
+    P384(Vec<u8>),
     /// `kty: "RSA"`: big-endian modulus and exponent.
     Rsa { n: Vec<u8>, e: Vec<u8> },
     /// `kty: "oct"`: a symmetric secret.
@@ -78,6 +80,24 @@ fn fixed32(m: &Map<String, Value>, name: &str) -> Result<[u8; 32]> {
         .map_err(|_| CryptoError::malformed("JWK", format!("member {name:?} must be 32 bytes")))
 }
 
+/// An uncompressed SEC1 point from the `x` and `y` members, each exactly
+/// `width` bytes (RFC 7518 §6.2.1.2: the full coordinate length).
+fn ec_point(m: &Map<String, Value>, width: usize) -> Result<Vec<u8>> {
+    let mut point = Vec::with_capacity(1 + 2 * width);
+    point.push(0x04);
+    for name in ["x", "y"] {
+        let v = required_b64(m, name)?;
+        if v.len() != width {
+            return Err(CryptoError::malformed(
+                "JWK",
+                format!("member {name:?} must be {width} bytes"),
+            ));
+        }
+        point.extend_from_slice(&v);
+    }
+    Ok(point)
+}
+
 impl Jwk {
     /// Parses one JWK from JSON text.
     ///
@@ -110,13 +130,8 @@ impl Jwk {
         let crv = str_member(m, "crv")?;
         let material = match (kty, crv) {
             ("OKP", Some("Ed25519")) => JwkMaterial::Ed25519(fixed32(m, "x")?),
-            ("EC", Some("P-256")) => {
-                let mut point = Vec::with_capacity(65);
-                point.push(0x04);
-                point.extend_from_slice(&fixed32(m, "x")?);
-                point.extend_from_slice(&fixed32(m, "y")?);
-                JwkMaterial::P256(point)
-            }
+            ("EC", Some("P-256")) => JwkMaterial::P256(ec_point(m, 32)?),
+            ("EC", Some("P-384")) => JwkMaterial::P384(ec_point(m, 48)?),
             ("RSA", _) => JwkMaterial::Rsa {
                 n: required_b64(m, "n")?,
                 e: required_b64(m, "e")?,
@@ -162,6 +177,63 @@ impl Jwk {
         }
     }
 
+    /// The public JWK of a classical key (`kty` `EC` or `RSA`), with an
+    /// optional `kid` and `alg`, `use: "sig"`.
+    ///
+    /// # Errors
+    ///
+    /// Never for keys this crate accepts; the `Result` guards the
+    /// conversion.
+    pub fn classical(
+        key: &crate::classical::ClassicalPublicKey,
+        kid: Option<String>,
+        alg: Option<crate::classical::ClassicalAlgorithm>,
+    ) -> Result<Self> {
+        use crate::classical::ClassicalKeyType;
+        let internal = || CryptoError::Internal {
+            context: "classical JWK conversion",
+        };
+        let material = match key.key_type() {
+            ClassicalKeyType::EcP256 => {
+                JwkMaterial::P256(key.ec_point(false).ok_or_else(internal)?)
+            }
+            ClassicalKeyType::EcP384 => {
+                JwkMaterial::P384(key.ec_point(false).ok_or_else(internal)?)
+            }
+            ClassicalKeyType::Rsa => {
+                let (n, e) = key.rsa_components().ok_or_else(internal)?;
+                JwkMaterial::Rsa { n, e }
+            }
+        };
+        Ok(Self {
+            material,
+            kid,
+            alg: alg.map(|a| a.jws_name().to_owned()),
+            key_use: Some("sig".to_owned()),
+            key_ops: None,
+        })
+    }
+
+    /// The classical public key of an `EC` (P-256, P-384) or `RSA` JWK.
+    ///
+    /// # Errors
+    ///
+    /// [`CryptoError::Unsupported`] for another key type; the errors of
+    /// [`crate::classical::ClassicalPublicKey::from_sec1`] /
+    /// [`crate::classical::ClassicalPublicKey::from_rsa_components`].
+    pub fn to_classical(&self) -> Result<crate::classical::ClassicalPublicKey> {
+        use crate::classical::{ClassicalKeyType, ClassicalPublicKey};
+        match &self.material {
+            JwkMaterial::P256(p) => ClassicalPublicKey::from_sec1(ClassicalKeyType::EcP256, p),
+            JwkMaterial::P384(p) => ClassicalPublicKey::from_sec1(ClassicalKeyType::EcP384, p),
+            JwkMaterial::Rsa { n, e } => ClassicalPublicKey::from_rsa_components(n, e),
+            _ => Err(CryptoError::unsupported(format!(
+                "JWK kty {} as a classical key",
+                self.kty()
+            ))),
+        }
+    }
+
     /// The JSON form (public members only; an `oct` key's secret is
     /// written as `k`).
     #[must_use]
@@ -173,11 +245,17 @@ impl Jwk {
                 m.insert("crv".into(), "Ed25519".into());
                 m.insert("x".into(), base64url_encode(x).into());
             }
-            JwkMaterial::P256(p) => {
+            JwkMaterial::P256(p) | JwkMaterial::P384(p) => {
+                let crv = if matches!(self.material, JwkMaterial::P256(_)) {
+                    "P-256"
+                } else {
+                    "P-384"
+                };
+                let width = p.len().saturating_sub(1) / 2;
                 m.insert("kty".into(), "EC".into());
-                m.insert("crv".into(), "P-256".into());
-                m.insert("x".into(), base64url_encode(&p[1..33]).into());
-                m.insert("y".into(), base64url_encode(&p[33..]).into());
+                m.insert("crv".into(), crv.into());
+                m.insert("x".into(), base64url_encode(&p[1..1 + width]).into());
+                m.insert("y".into(), base64url_encode(&p[1 + width..]).into());
             }
             JwkMaterial::Rsa { n, e } => {
                 m.insert("kty".into(), "RSA".into());
@@ -206,7 +284,7 @@ impl Jwk {
     pub fn kty(&self) -> &'static str {
         match self.material {
             JwkMaterial::Ed25519(_) => "OKP",
-            JwkMaterial::P256(_) => "EC",
+            JwkMaterial::P256(_) | JwkMaterial::P384(_) => "EC",
             JwkMaterial::Rsa { .. } => "RSA",
             JwkMaterial::Oct(_) => "oct",
         }

@@ -4,14 +4,15 @@
 
 use std::fmt;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
 
+use rustls::pki_types::CertificateDer;
 use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, UnixTime};
 
 use crate::asn1::{Asn1Error, Class, Reader, Rules, Tag, unsigned_magnitude};
 use crate::error::NetError;
 use crate::http::{Clock, SystemClock};
+use crate::x509;
 
 use super::cert::Certificate;
 use super::error::TsaError;
@@ -92,13 +93,26 @@ impl TimeStampVerifierBuilder {
         if self.anchors.is_empty() {
             return Err(NetError::not_configured("time-stamp trust anchors"));
         }
+        let mut anchors = Vec::with_capacity(self.anchors.len());
         for der in &self.anchors {
-            let cert = CertificateDer::from(der.as_slice());
-            webpki::anchor_from_trusted_cert(&cert).map_err(|e| TsaError::CertificateChain {
-                reason: format!("unusable trust anchor: {e:?}"),
-            })?;
+            anchors.push(x509::Certificate::parse(der).map_err(|e| {
+                TsaError::CertificateChain {
+                    reason: format!("unusable trust anchor: {e}"),
+                }
+            })?);
         }
+        // Configured certificates that do not parse cannot be part of a
+        // path; they are still candidates for the signer search.
+        let intermediates = self
+            .intermediates
+            .iter()
+            .filter_map(|d| x509::Certificate::parse(d).ok());
+        let validator = x509::PathValidator::builder()
+            .trust_anchors(anchors)
+            .intermediates(intermediates)
+            .build()?;
         Ok(TimeStampVerifier {
+            validator,
             anchors: self.anchors,
             intermediates: self.intermediates,
             tolerance: self.tolerance,
@@ -120,11 +134,12 @@ impl TimeStampVerifierBuilder {
 ///    entry identifies the signer certificate by hash (and issuer and
 ///    serial, when given);
 /// 3. the signature over the signed attributes verifies with the signer
-///    certificate's key (RSA PKCS #1 v1.5, ECDSA P-256 / P-384 / P-521,
-///    Ed25519);
+///    certificate's key (RSA PKCS #1 v1.5 and RSASSA-PSS, ECDSA P-256 /
+///    P-384 / P-521, Ed25519, ML-DSA-44 / 65 / 87);
 /// 4. the signer certificate has a critical extended key usage containing
 ///    only `id-kp-timeStamping`, and chains to a trust anchor with every
-///    certificate valid at `genTime`;
+///    certificate valid at `genTime` (RFC 5280 path validation by
+///    [`crate::x509::PathValidator`]);
 /// 5. for fresh tokens, `genTime` is within the tolerance of the clock.
 ///
 /// Revocation (CRL, OCSP) is not checked.
@@ -142,6 +157,7 @@ impl TimeStampVerifierBuilder {
 /// ```
 #[derive(Clone)]
 pub struct TimeStampVerifier {
+    validator: x509::PathValidator,
     anchors: Vec<Vec<u8>>,
     intermediates: Vec<Vec<u8>>,
     tolerance: Option<Duration>,
@@ -332,13 +348,6 @@ fn check_signing_certificate(
     Ok(())
 }
 
-fn system_to_unix(time: SystemTime) -> Result<UnixTime, TsaError> {
-    let since = time
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| TsaError::malformed("genTime before 1970"))?;
-    Ok(UnixTime::since_unix_epoch(since))
-}
-
 impl TimeStampVerifier {
     /// Start configuring a verifier.
     pub fn builder() -> TimeStampVerifierBuilder {
@@ -380,55 +389,38 @@ impl TimeStampVerifier {
         token: &TimeStampToken,
         signer: &Certificate<'_>,
     ) -> Result<(), TsaError> {
-        let anchor_ders: Vec<CertificateDer<'_>> = self
-            .anchors
-            .iter()
-            .map(|d| CertificateDer::from(d.as_slice()))
-            .collect();
-        let anchors = anchor_ders
-            .iter()
-            .map(webpki::anchor_from_trusted_cert)
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| TsaError::CertificateChain {
-                reason: format!("unusable trust anchor: {e:?}"),
-            })?;
-        let intermediates: Vec<CertificateDer<'_>> = token
+        let carried: Vec<x509::Certificate> = token
             .signed()
             .certificates
             .iter()
-            .chain(self.intermediates.iter())
             .filter(|d| d.as_slice() != signer.der)
-            .map(|d| CertificateDer::from(d.as_slice()))
+            .filter_map(|d| x509::Certificate::parse(d).ok())
             .collect();
-        let end_entity_der = CertificateDer::from(signer.der);
-        let end_entity = webpki::EndEntityCert::try_from(&end_entity_der).map_err(|e| {
-            TsaError::CertificateChain {
-                reason: format!("unusable signer certificate: {e:?}"),
-            }
-        })?;
-        let at = system_to_unix(token.info().gen_time)?;
-        let algorithms = crate::crypto_provider()
-            .signature_verification_algorithms
-            .all;
-        end_entity
-            .verify_for_usage(
-                algorithms,
-                &anchors,
-                &intermediates,
-                at,
-                webpki::KeyUsage::required(oids::KP_TIME_STAMPING),
-                None,
-                None,
-            )
-            .map(|_| ())
-            .map_err(|e| match e {
-                webpki::Error::RequiredEkuNotFoundContext(_) => TsaError::CertificatePurpose {
-                    reason: "id-kp-timeStamping is not among the key purposes".to_string(),
+        let policy = x509::ValidationPolicy::builder(x509::Purpose::time_stamping())
+            .revocation(x509::RevocationPolicy::None)
+            .build()
+            .map_err(|e| TsaError::CertificateChain {
+                reason: e.to_string(),
+            })?;
+        match self.validator.validate_sync(
+            &signer.parsed,
+            &carried,
+            &[],
+            token.info().gen_time,
+            &policy,
+        ) {
+            Ok(_) => Ok(()),
+            Err(e) => Err(match e.path_error() {
+                Some(path) if path.check() == x509::PathCheck::ExtendedKeyUsage => {
+                    TsaError::CertificatePurpose {
+                        reason: path.detail().to_string(),
+                    }
+                }
+                _ => TsaError::CertificateChain {
+                    reason: e.to_string(),
                 },
-                other => TsaError::CertificateChain {
-                    reason: format!("{other}"),
-                },
-            })
+            }),
+        }
     }
 
     /// The full verification; `nonce` / `policy` are the request's, and

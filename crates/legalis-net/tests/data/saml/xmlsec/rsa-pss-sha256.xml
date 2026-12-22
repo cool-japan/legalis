@@ -1,0 +1,29 @@
+<?xml version="1.0"?>
+<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="_r000136c841670300c455" Version="2.0" IssueInstant="2026-12-22T00:00:00Z" Destination="https://sp.example/acs"><saml:Issuer>https://idp.example/</saml:Issuer><samlp:Status><samlp:StatusCode Value="urn:oasis:names:tc:SAML:2.0:status:Success"/></samlp:Status><saml:Assertion xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" ID="_frozen_rsa_pss_sha256" Version="2.0" IssueInstant="2026-12-22T00:00:00Z"><saml:Issuer>https://idp.example/</saml:Issuer><ds:Signature xmlns:ds="http://www.w3.org/2000/09/xmldsig#"><ds:SignedInfo><ds:CanonicalizationMethod Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/><ds:SignatureMethod Algorithm="http://www.w3.org/2007/05/xmldsig-more#sha256-rsa-MGF1"/><ds:Reference URI="#_frozen_rsa_pss_sha256"><ds:Transforms><ds:Transform Algorithm="http://www.w3.org/2000/09/xmldsig#enveloped-signature"/><ds:Transform Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"><ec:InclusiveNamespaces xmlns:ec="http://www.w3.org/2001/10/xml-exc-c14n#" PrefixList="xs"/></ds:Transform></ds:Transforms><ds:DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"/><ds:DigestValue>MVTbn6QgPdtg6N++NYl29FRajg7gKTUUanUamZ9tvY0=</ds:DigestValue></ds:Reference></ds:SignedInfo><ds:SignatureValue>pzRTis5rc2pfXO8rB+ZJ4s5lecUDAPuGhgghok8GWYEEjkGLDOrsGAHWL5yg+X44
+DUIu0hjAbgOBYBKah/6lhewE32T3Kcql2saje9cAsQcCoTi17m450Ci87R/E8Pnn
+rZxNl9/nvd7dkBgKLzLExpuz+13iE8wfr6gPwLUQNT8EfpNZ5q7ADXHiGxjbCMcY
+Hkp+PE0ObBLTkwU4sHHzQBg2rcobuC4327CL1dfsFdUor7zcpNsACSgFh/lp+R9e
+Dl2nMkvILbqDTAKkCnig6ojtO4BO0bbHw7yu0kZoPcqjehoRLDaB2yVCSl+SnFQZ
+GPg36cHzf/J1wQtxB/wqBw==</ds:SignatureValue><ds:KeyInfo><ds:X509Data>
+<ds:X509Certificate>MIIDpTCCAlmgAwIBAgIJEQAAAAAAAAACMEEGCSqGSIb3DQEBCjA0oA8wDQYJYIZI
+AWUDBAIBBQChHDAaBgkqhkiG9w0BAQgwDQYJYIZIAWUDBAIBBQCiAwIBIDBCMRQw
+EgYDVQQKDAtsZWdhbGlzLW5ldDEqMCgGA1UEAwwhbGVnYWxpcy1uZXQgdGVzdCBy
+b290IDIgKFJzYTIwNDgpMB4XDTI2MTIyMTA0MTUxNFoXDTI3MTIyMjA0MTUxNFow
+GDEWMBQGA1UEAwwNTW9jayBTQU1MIElkUDCCASIwDQYJKoZIhvcNAQEBBQADggEP
+ADCCAQoCggEBAOg4CoEm1hlvOctJZ6uuLIuc2z/42Z9fgftf6FQYchUtYZ/SSAOq
++WZOVTnFNrL98ljciO3pvVuiAyBwutbxaFbTW65NnhLmBkT8xsKOXpWe6iomVnBM
+Thn6vNd7Aprnqi1OXRKwxu8tax8VaMoJ5GjpHqycf74m9Q4Cr73ieUQQzzdtSRRm
+kh3OIXIGyI0n+rq9hdWUc0g7/iE7A0gdzlpoOLXh3rrsWciEWarjup0iKrQMOYOM
+xM58p3z3pGnGltgKWqge83gtlyfH33UbuI1YD8nAqbEq29Gt2CEig5b1g3BKskRQ
+Q3qmvvCBgitY2yvOX2/+fZ88jIxqRGNP6pMCAwEAAaNgMF4wDAYDVR0TAQH/BAIw
+ADAOBgNVHQ8BAf8EBAMCB4AwHQYDVR0OBBYEFFCGvUs2v6E8S8g3yo1FSMmdPp1O
+MB8GA1UdIwQYMBaAFFTeNEMzGqK/8NIs82DzcfD70R58MEEGCSqGSIb3DQEBCjA0
+oA8wDQYJYIZIAWUDBAIBBQChHDAaBgkqhkiG9w0BAQgwDQYJYIZIAWUDBAIBBQCi
+AwIBIAOCAQEAEDQv6+rR6ggVYjhAvcF6mgODiaeDJNayGW+Yc2yMW5/FeKuq0lJB
+bkD1tkI1cyN5OHficoDpPuBIZ2JDDHE16QaAxyLMG4CU5ax1DrsH699cWcs9d6vt
+7tyLQYzTR+UCA1v8pjspHruJtQQSaVd/k6FXzmq9QQ7egjOnWJEoUHLxI7QrmFvd
+EAwElkRHtC49RVR9Y7K3V2wMsmurCHdGPqk3Qobn2xSrzeMVARaXViKjADKfdGc5
+3ybjiH0/JGaW3z/zQbwEq5hIFJU8TKQn/mpKRrEqn+slE/1aPlZAgBGx2yvb7WEI
+6MV842cpJ70udIx1m/Vvn934jNPxWp74+A==
+</ds:X509Certificate>
+</ds:X509Data></ds:KeyInfo></ds:Signature><!-- a comment the signature does not cover --><saml:Subject><saml:NameID Format="urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress">rsa-pss-sha256@example.org</saml:NameID><saml:SubjectConfirmation Method="urn:oasis:names:tc:SAML:2.0:cm:bearer"><saml:SubjectConfirmationData Recipient="https://sp.example/acs" NotOnOrAfter="2026-12-22T00:05:00Z"/></saml:SubjectConfirmation></saml:Subject><saml:Conditions NotBefore="2026-12-21T23:59:30Z" NotOnOrAfter="2026-12-22T00:05:00Z"><saml:AudienceRestriction><saml:Audience>https://sp.example/</saml:Audience></saml:AudienceRestriction></saml:Conditions><saml:AuthnStatement AuthnInstant="2026-12-22T00:00:00Z" SessionIndex="_frozen_rsa_pss_sha256-session"><saml:AuthnContext><saml:AuthnContextClassRef>urn:oasis:names:tc:SAML:2.0:ac:classes:PasswordProtectedTransport</saml:AuthnContextClassRef></saml:AuthnContext></saml:AuthnStatement><saml:AttributeStatement><saml:Attribute Name="mail" NameFormat="urn:oasis:names:tc:SAML:2.0:attrname-format:basic"><saml:AttributeValue xsi:type="xs:string">user@example.org</saml:AttributeValue></saml:Attribute><saml:Attribute Name="groups" NameFormat="urn:oasis:names:tc:SAML:2.0:attrname-format:basic"><saml:AttributeValue xsi:type="xs:string">staff</saml:AttributeValue><saml:AttributeValue xsi:type="xs:string">judges</saml:AttributeValue></saml:Attribute></saml:AttributeStatement></saml:Assertion></samlp:Response>

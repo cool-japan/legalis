@@ -5,19 +5,26 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::backend::{KeyBackend, KeyInfo, KeySpec, KeyStatus, StoredSecret, not_found, retired};
+use super::data_key::GeneratedDataKey;
+use super::raw::{RawSignInput, RawSignatureScheme};
+use crate::aead::SymmetricKey;
+use crate::classical::ClassicalPrivateKey;
 use crate::error::{CryptoError, Result};
 use crate::kem::{KemCiphertext, KemSharedSecret, RecipientSecretKey};
+use crate::secret::SecretBytes;
 use crate::sign::{PublicKeyId, Signature, SigningKey};
 
 struct Entry {
     secret: StoredSecret,
     created_at: SystemTime,
     status: KeyStatus,
+    predecessor: Option<PublicKeyId>,
 }
 
 impl Entry {
     fn info(&self) -> KeyInfo {
         KeyInfo::new(self.secret.public(), self.created_at, self.status)
+            .with_predecessor(self.predecessor)
     }
 }
 
@@ -56,7 +63,40 @@ impl MemoryKeyStore {
         })
     }
 
+    /// Runs `f` with the secret of a key that must not be retired.
+    fn with_active<T>(
+        &self,
+        id: &PublicKeyId,
+        f: impl FnOnce(&StoredSecret) -> Result<T>,
+    ) -> Result<T> {
+        let keys = self.lock()?;
+        let entry = keys.get(id).ok_or_else(|| not_found(id))?;
+        if entry.status == KeyStatus::Retired {
+            return Err(retired(id));
+        }
+        f(&entry.secret)
+    }
+
+    /// Runs `f` with the secret of any key, retired included.
+    fn with_any<T>(
+        &self,
+        id: &PublicKeyId,
+        f: impl FnOnce(&StoredSecret) -> Result<T>,
+    ) -> Result<T> {
+        let keys = self.lock()?;
+        let entry = keys.get(id).ok_or_else(|| not_found(id))?;
+        f(&entry.secret)
+    }
+
     fn insert(&self, secret: StoredSecret) -> Result<KeyInfo> {
+        self.insert_with(secret, None)
+    }
+
+    fn insert_with(
+        &self,
+        secret: StoredSecret,
+        predecessor: Option<PublicKeyId>,
+    ) -> Result<KeyInfo> {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| UNIX_EPOCH + Duration::from_secs(d.as_secs()))
@@ -65,6 +105,7 @@ impl MemoryKeyStore {
             secret,
             created_at: now,
             status: KeyStatus::Active,
+            predecessor,
         };
         let info = entry.info();
         self.lock()?.entry(info.key_id()).or_insert(entry);
@@ -127,5 +168,70 @@ impl KeyBackend for MemoryKeyStore {
         let entry = keys.get_mut(id).ok_or_else(|| not_found(id))?;
         entry.status = KeyStatus::Retired;
         Ok(())
+    }
+
+    fn import_classical_key(&self, key: ClassicalPrivateKey) -> Result<KeyInfo> {
+        self.insert(StoredSecret::Classical(key))
+    }
+
+    fn sign_raw(
+        &self,
+        id: &PublicKeyId,
+        scheme: RawSignatureScheme,
+        input: RawSignInput<'_>,
+    ) -> Result<Vec<u8>> {
+        self.with_active(id, |s| s.sign_raw(id, scheme, input))
+    }
+
+    fn rsa_oaep_unwrap(&self, id: &PublicKeyId, ciphertext: &[u8]) -> Result<SecretBytes> {
+        self.with_any(id, |s| s.rsa_oaep_unwrap(id, ciphertext))
+    }
+
+    fn seal(&self, id: &PublicKeyId, plaintext: &[u8], associated_data: &[u8]) -> Result<Vec<u8>> {
+        self.with_active(id, |s| s.seal(id, plaintext, associated_data))
+    }
+
+    fn open(&self, id: &PublicKeyId, sealed: &[u8], associated_data: &[u8]) -> Result<SecretBytes> {
+        self.with_any(id, |s| s.open(id, sealed, associated_data))
+    }
+
+    fn generate_data_key(&self, id: &PublicKeyId, context: &[u8]) -> Result<GeneratedDataKey> {
+        self.with_active(id, |s| s.generate_data_key(id, context))
+    }
+
+    fn decrypt_data_key(
+        &self,
+        id: &PublicKeyId,
+        wrapped: &[u8],
+        context: &[u8],
+    ) -> Result<SymmetricKey> {
+        self.with_any(id, |s| s.decrypt_data_key(id, wrapped, context))
+    }
+
+    fn rotate(&self, id: &PublicKeyId) -> Result<KeyInfo> {
+        let spec = self.with_active(id, |s| s.public().spec())?;
+        let fresh = StoredSecret::generate(spec)?;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| UNIX_EPOCH + Duration::from_secs(d.as_secs()))
+            .unwrap_or(UNIX_EPOCH);
+        let entry = Entry {
+            secret: fresh,
+            created_at: now,
+            status: KeyStatus::Active,
+            predecessor: Some(*id),
+        };
+        let info = entry.info();
+        // Retire the old key and insert its successor under one guard, so
+        // no reader sees the old key retired without its successor.
+        let mut keys = self.lock()?;
+        let old = keys.get_mut(id).ok_or_else(|| not_found(id))?;
+        if old.status == KeyStatus::Retired {
+            // Rotated concurrently.
+            return Err(retired(id));
+        }
+        old.status = KeyStatus::Retired;
+        keys.entry(info.key_id()).or_insert(entry);
+        Ok(info)
     }
 }

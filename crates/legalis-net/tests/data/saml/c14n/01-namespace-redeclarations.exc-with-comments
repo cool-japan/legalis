@@ -1,0 +1,5 @@
+<a:root xmlns:a="urn:a">
+  <a:child><b:x xmlns:b="urn:b2" b:attr="1"></b:x></a:child>
+  <a:child xmlns:a="urn:other"><a:leaf></a:leaf><b:leaf xmlns:b="urn:b"></b:leaf></a:child>
+  <c:k xmlns:c="urn:c"><c:k></c:k></c:k>
+</a:root>

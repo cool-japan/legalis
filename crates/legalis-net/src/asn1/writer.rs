@@ -66,7 +66,6 @@ impl Writer {
         self.buf.extend_from_slice(content);
     }
 
-    #[cfg(any(test, feature = "test-util"))]
     /// Append already-encoded elements verbatim.
     pub(crate) fn raw(&mut self, encoded: &[u8]) {
         self.buf.extend_from_slice(encoded);
@@ -83,7 +82,6 @@ impl Writer {
         self.constructed(Tag::SEQUENCE, body);
     }
 
-    #[cfg(any(test, feature = "test-util"))]
     /// A `SET OF` whose elements are sorted by their encodings (DER).
     pub(crate) fn set_of_sorted(&mut self, tag: Tag, mut elements: Vec<Vec<u8>>) {
         elements.sort();
@@ -127,6 +125,14 @@ impl Writer {
 
     pub(crate) fn octets(&mut self, tag: Tag, value: &[u8]) {
         self.tlv(tag, value);
+    }
+
+    /// A BIT STRING with no unused bits.
+    pub(crate) fn bit_string(&mut self, bits: &[u8]) {
+        let mut content = Vec::with_capacity(bits.len() + 1);
+        content.push(0);
+        content.extend_from_slice(bits);
+        self.tlv(Tag::BIT_STRING, &content);
     }
 
     pub(crate) fn null(&mut self) {

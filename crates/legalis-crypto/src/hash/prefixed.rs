@@ -96,6 +96,22 @@ impl PrefixedDigest {
             Err(CryptoError::verification("digest"))
         }
     }
+
+    /// Recomputes the digest of everything `reader` yields (a file or disk
+    /// image, read in 64 KiB pieces) and compares in constant time.
+    ///
+    /// # Errors
+    ///
+    /// [`CryptoError::Io`] when reading fails;
+    /// [`CryptoError::VerificationFailed`] on mismatch.
+    pub fn verify_reader(&self, reader: &mut dyn std::io::Read) -> Result<()> {
+        let computed = super::digest_reader(self.algorithm, reader)?;
+        if &computed == self {
+            Ok(())
+        } else {
+            Err(CryptoError::verification("digest"))
+        }
+    }
 }
 
 /// Hashes `data` with `algorithm`, returning an algorithm-tagged digest.

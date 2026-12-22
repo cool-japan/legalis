@@ -34,6 +34,10 @@
 //! - [`tsa`]: an RFC 3161 time-stamp client and verifier (CMS signature,
 //!   signed attributes, signer certificate purpose and chain at `genTime`),
 //!   with re-verification of stored tokens;
+//! - [`x509`]: X.509 certificates, RFC 5280 certification path validation
+//!   for caller-chosen purposes and validation times, CRLs and revocation
+//!   policies, detached signatures and CMS `SignedData` verification and
+//!   creation (RSA, ECDSA, Ed25519 and ML-DSA);
 //! - [`oidc`]: an OpenID Connect relying party (discovery with exact issuer
 //!   match, authorization code with PKCE, three client authentication
 //!   methods, ID-token verification with JWKS caching and rotation,
@@ -46,9 +50,45 @@
 //!   Google Cloud Storage (features `blob-s3`, `blob-azure`, `blob-gcs`);
 //! - [`ethereum`]: typed Ethereum JSON-RPC calls, RLP, EIP-1559 transaction
 //!   signing and a data-anchoring helper;
+//! - `redis` (feature `redis`): a Redis client (RESP2 / RESP3, AUTH,
+//!   SELECT, TLS, pipelining, typed commands, pub/sub, reconnection that
+//!   never re-sends a non-idempotent command);
+//! - `nats` (feature `nats`): a NATS client (TLS, token / password / NKey /
+//!   JWT authentication, subscriptions, queue groups, request / reply,
+//!   resubscription on reconnect) with JetStream publish and pull
+//!   consumers;
+//! - `mqtt` (feature `mqtt`): an MQTT 3.1.1 / 5.0 client (QoS 0 / 1 / 2,
+//!   retained messages, wills, TLS, session resumption with DUP re-sends);
+//! - `kafka` (feature `kafka`): an Apache Kafka client implemented in this
+//!   crate (record batches with CRC-32C and gzip / Snappy / LZ4 / Zstandard
+//!   compression, idempotent `acks=all` producer, fetch, consumer groups,
+//!   committed offsets, SASL PLAIN / SCRAM over TLS);
+//! - `kinesis` (feature `kinesis`): an Amazon Kinesis Data Streams producer
+//!   (`PutRecord` / `PutRecords` signed with SigV4, per-record failures
+//!   retried and reported);
+//! - `kms` (features `kms-aws`, `kms-azure`): legalis-crypto key stores
+//!   whose keys stay in AWS KMS (SigV4; ML-DSA, ECDSA, RSA, envelope
+//!   encryption with `GenerateDataKey`) or Azure Key Vault (Entra ID
+//!   client-credentials tokens; ECDSA, RSA, RSA-OAEP key wrapping), every
+//!   returned signature verified locally;
+//! - `consul` (feature `consul`): Consul discovery (health-filtered
+//!   instances, blocking queries and watches, catalog, agent registration
+//!   with checks, KV with check-and-set, ACL tokens, mutual TLS);
+//! - `saml` (feature `saml`): a SAML 2.0 Web Browser SSO service provider
+//!   (strict XML parser, exclusive canonicalization, XML Signature
+//!   verification with keys from identity-provider metadata only,
+//!   HTTP-Redirect / HTTP-POST requests, response checks, replay store,
+//!   RSA-OAEP / AES-GCM encrypted assertions);
+//! - `opentimestamps` (feature `opentimestamps`): the OpenTimestamps proof
+//!   format, calendar submission and upgrade, and verification against
+//!   Bitcoin block headers from Esplora and / or Bitcoin Core with
+//!   proof-of-work checks;
+//! - `ipfs` (feature `ipfs`): Kubo RPC and trustless-gateway clients that
+//!   verify every byte against its CID (dag-pb / UnixFS walking, CAR,
+//!   a Kubo-compatible importer);
 //! - `test_util` (feature `test-util`): in-process HTTP(S), line-protocol
-//!   and UDP mock servers, stateful SMTP, syslog, memcached, RESP2 (Redis),
-//!   LDAP, OpenID Connect, Neo4j, Kubernetes, S3 and Ethereum mocks, a mock
+//!   and UDP mock servers, stateful SMTP, syslog, memcached, RESP2 / RESP3
+//!   (Redis), NATS (with JetStream), MQTT, LDAP, OpenID Connect, SAML, Neo4j, Kubernetes, S3 and Ethereum mocks, a mock
 //!   time-stamp authority, a run-time test PKI, a manual clock.
 //!
 //! Every operation does the real thing or returns a typed [`NetError`]; an
@@ -106,6 +146,23 @@
 //!   clock). Enable it for dev-dependencies only.
 //! - `blob-s3`, `blob-azure`, `blob-gcs`: the object-storage backends of
 //!   [`blob::BlobClient`]. Off by default.
+//! - `redis`, `nats`, `mqtt`: the messaging clients of the same names,
+//!   implemented in this crate without extra dependencies. Off by default.
+//! - `kafka`: the `kafka` module (adds the Pure Rust oxiarc-deflate /
+//!   -snappy / -lz4 / -zstd codecs and oxicrypto-kdf for SCRAM). Off by
+//!   default.
+//! - `kinesis`: the `kinesis` module (no extra dependency). Off by default.
+//! - `kms-aws`: the `kms::aws` module (adds the `ml-dsa` crate to verify
+//!   ML-DSA signatures over an externally computed μ). Off by default.
+//! - `kms-azure`: the `kms::azure` and `kms::entra` modules (no extra
+//!   dependency). Off by default.
+//! - `consul`: the `consul` module (no extra dependency). Off by default.
+//! - `saml`: the `saml` module (adds the oxixml-xml parser, oxiarc-deflate
+//!   and oxicrypto-aead). Off by default.
+//! - `opentimestamps`: the `opentimestamps` module (no extra dependency).
+//!   Off by default.
+//! - `ipfs`: the `ipfs` module (adds `tokio-stream` for streamed uploads).
+//!   Off by default.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -134,6 +191,28 @@ pub mod oidc;
 pub mod smtp;
 pub mod syslog;
 pub mod tsa;
+pub mod x509;
+
+#[cfg(feature = "consul")]
+pub mod consul;
+#[cfg(feature = "ipfs")]
+pub mod ipfs;
+#[cfg(feature = "kafka")]
+pub mod kafka;
+#[cfg(feature = "kinesis")]
+pub mod kinesis;
+#[cfg(any(feature = "kms-aws", feature = "kms-azure"))]
+pub mod kms;
+#[cfg(feature = "mqtt")]
+pub mod mqtt;
+#[cfg(feature = "nats")]
+pub mod nats;
+#[cfg(feature = "opentimestamps")]
+pub mod opentimestamps;
+#[cfg(feature = "redis")]
+pub mod redis;
+#[cfg(feature = "saml")]
+pub mod saml;
 
 #[cfg(feature = "test-util")]
 pub mod test_util;

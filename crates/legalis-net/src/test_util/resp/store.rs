@@ -1,74 +1,10 @@
 //! The keyspace of the mock Redis server and the data commands.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
 
-/// A RESP2 reply.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum Reply {
-    Simple(String),
-    Error(String),
-    Int(i64),
-    Bulk(Option<Vec<u8>>),
-    Array(Vec<Reply>),
-}
-
-impl Reply {
-    pub(super) fn ok() -> Self {
-        Self::Simple("OK".into())
-    }
-
-    pub(super) fn error(text: impl Into<String>) -> Self {
-        Self::Error(text.into())
-    }
-
-    pub(super) fn wrong_arity(command: &str) -> Self {
-        Self::Error(format!(
-            "ERR wrong number of arguments for '{}' command",
-            command.to_ascii_lowercase()
-        ))
-    }
-
-    fn wrong_type() -> Self {
-        Self::error("WRONGTYPE Operation against a key holding the wrong kind of value")
-    }
-
-    fn not_integer() -> Self {
-        Self::error("ERR value is not an integer or out of range")
-    }
-
-    fn syntax() -> Self {
-        Self::error("ERR syntax error")
-    }
-
-    pub(super) fn encode(&self, out: &mut Vec<u8>) {
-        match self {
-            Self::Simple(text) => {
-                out.push(b'+');
-                out.extend_from_slice(text.as_bytes());
-                out.extend_from_slice(b"\r\n");
-            }
-            Self::Error(text) => {
-                out.push(b'-');
-                out.extend_from_slice(text.as_bytes());
-                out.extend_from_slice(b"\r\n");
-            }
-            Self::Int(n) => out.extend_from_slice(format!(":{n}\r\n").as_bytes()),
-            Self::Bulk(None) => out.extend_from_slice(b"$-1\r\n"),
-            Self::Bulk(Some(data)) => {
-                out.extend_from_slice(format!("${}\r\n", data.len()).as_bytes());
-                out.extend_from_slice(data);
-                out.extend_from_slice(b"\r\n");
-            }
-            Self::Array(items) => {
-                out.extend_from_slice(format!("*{}\r\n", items.len()).as_bytes());
-                for item in items {
-                    item.encode(out);
-                }
-            }
-        }
-    }
-}
+use super::glob::glob_match;
+use super::reply::Reply;
 
 #[derive(Debug, Clone)]
 enum Value {
@@ -89,6 +25,9 @@ pub(super) struct Keyspace {
     base: Instant,
     offset: Duration,
     pub(super) published: Vec<(String, Vec<u8>)>,
+    /// Open `SCAN` iterations: cursor -> the last key returned.
+    scans: BTreeMap<u64, Vec<u8>>,
+    next_scan: u64,
 }
 
 fn int_arg(arg: &[u8]) -> Option<i64> {
@@ -106,6 +45,8 @@ impl Keyspace {
             base: Instant::now(),
             offset: Duration::ZERO,
             published: Vec::new(),
+            scans: BTreeMap::new(),
+            next_scan: 1,
         }
     }
 
@@ -318,15 +259,15 @@ impl Keyspace {
             },
             "HGETALL" => match rest {
                 [key] => match self.live(db, key) {
-                    None => Reply::Array(Vec::new()),
+                    None => Reply::Map(Vec::new()),
                     Some(Entry {
                         value: Value::Hash(fields),
                         ..
-                    }) => Reply::Array(
+                    }) => Reply::Map(
                         fields
                             .iter()
-                            .flat_map(|(f, v)| {
-                                [Reply::Bulk(Some(f.clone())), Reply::Bulk(Some(v.clone()))]
+                            .map(|(f, v)| {
+                                (Reply::Bulk(Some(f.clone())), Reply::Bulk(Some(v.clone())))
                             })
                             .collect(),
                     ),
@@ -334,15 +275,108 @@ impl Keyspace {
                 },
                 _ => Reply::wrong_arity(&command),
             },
-            "PUBLISH" => match rest {
-                [channel, message] => {
-                    self.published.push((
-                        String::from_utf8_lossy(channel).into_owned(),
-                        message.clone(),
-                    ));
-                    // The mock has no subscribers.
-                    Reply::Int(0)
+            "MGET" if !rest.is_empty() => Reply::Array(
+                rest.iter()
+                    .map(|key| match self.live(db, key) {
+                        Some(Entry {
+                            value: Value::Str(data),
+                            ..
+                        }) => Reply::Bulk(Some(data.clone())),
+                        _ => Reply::Bulk(None),
+                    })
+                    .collect(),
+            ),
+            "MSET" if !rest.is_empty() && rest.len().is_multiple_of(2) => {
+                for pair in rest.chunks(2) {
+                    if let [key, value] = pair {
+                        self.insert(
+                            db,
+                            key,
+                            Entry {
+                                value: Value::Str(value.clone()),
+                                expires: None,
+                            },
+                        );
+                    }
                 }
+                Reply::ok()
+            }
+            "STRLEN" => match rest {
+                [key] => match self.live(db, key) {
+                    None => Reply::Int(0),
+                    Some(Entry {
+                        value: Value::Str(data),
+                        ..
+                    }) => Reply::Int(i64::try_from(data.len()).unwrap_or(i64::MAX)),
+                    Some(_) => Reply::wrong_type(),
+                },
+                _ => Reply::wrong_arity(&command),
+            },
+            "TYPE" => match rest {
+                [key] => Reply::Simple(
+                    match self.live(db, key).map(|e| &e.value) {
+                        None => "none",
+                        Some(Value::Str(_)) => "string",
+                        Some(Value::Hash(_)) => "hash",
+                    }
+                    .into(),
+                ),
+                _ => Reply::wrong_arity(&command),
+            },
+            "KEYS" => match rest {
+                [pattern] => {
+                    let mut keys = self.live_keys(db);
+                    keys.retain(|k| glob_match(pattern, k));
+                    Reply::Array(keys.into_iter().map(|k| Reply::Bulk(Some(k))).collect())
+                }
+                _ => Reply::wrong_arity(&command),
+            },
+            "SCAN" => self.scan(db, rest),
+            "HMGET" if rest.len() >= 2 => match self.live(db, &rest[0]) {
+                None => Reply::Array(rest[1..].iter().map(|_| Reply::Bulk(None)).collect()),
+                Some(Entry {
+                    value: Value::Hash(fields),
+                    ..
+                }) => Reply::Array(
+                    rest[1..]
+                        .iter()
+                        .map(|field| {
+                            Reply::Bulk(
+                                fields
+                                    .iter()
+                                    .find(|(f, _)| f == field)
+                                    .map(|(_, v)| v.clone()),
+                            )
+                        })
+                        .collect(),
+                ),
+                Some(_) => Reply::wrong_type(),
+            },
+            "HLEN" | "HEXISTS" => {
+                let (key, field) = match (command.as_str(), rest) {
+                    ("HLEN", [key]) => (key, None),
+                    ("HEXISTS", [key, field]) => (key, Some(field)),
+                    _ => return Reply::wrong_arity(&command),
+                };
+                match self.live(db, key) {
+                    None => Reply::Int(0),
+                    Some(Entry {
+                        value: Value::Hash(fields),
+                        ..
+                    }) => match field {
+                        None => Reply::Int(i64::try_from(fields.len()).unwrap_or(i64::MAX)),
+                        Some(field) => {
+                            Reply::Int(i64::from(fields.iter().any(|(f, _)| f == field)))
+                        }
+                    },
+                    Some(_) => Reply::wrong_type(),
+                }
+            }
+            "HINCRBY" => match rest {
+                [key, field, delta] => match int_arg(delta) {
+                    None => Reply::not_integer(),
+                    Some(delta) => self.hincr(db, key, field, delta),
+                },
                 _ => Reply::wrong_arity(&command),
             },
             "DBSIZE" => {
@@ -364,7 +398,9 @@ impl Keyspace {
                 self.dbs.iter_mut().for_each(HashMap::clear);
                 Reply::ok()
             }
-            "DEL" | "EXISTS" | "HSET" | "HMSET" | "HDEL" => Reply::wrong_arity(&command),
+            "DEL" | "EXISTS" | "HSET" | "HMSET" | "HDEL" | "MGET" | "MSET" | "HMGET" => {
+                Reply::wrong_arity(&command)
+            }
             _ => {
                 let shown: Vec<String> = rest
                     .iter()
@@ -377,6 +413,123 @@ impl Keyspace {
                     shown.join(" ")
                 ))
             }
+        }
+    }
+
+    /// The names of the live keys of `db`, sorted.
+    fn live_keys(&mut self, db: usize) -> Vec<Vec<u8>> {
+        let now = self.now();
+        let mut keys: Vec<Vec<u8>> = self.dbs.get(db).map_or_else(Vec::new, |map| {
+            map.iter()
+                .filter(|(_, e)| e.expires.is_none_or(|at| at > now))
+                .map(|(k, _)| k.clone())
+                .collect()
+        });
+        keys.sort();
+        keys
+    }
+
+    /// `SCAN cursor [MATCH pattern] [COUNT n] [TYPE type]`. Keys are
+    /// visited in sorted order; the cursor remembers the last key
+    /// returned, so every key present for the whole iteration is returned
+    /// exactly once (Redis promises at least once).
+    fn scan(&mut self, db: usize, rest: &[Vec<u8>]) -> Reply {
+        let Some((cursor, options)) = rest.split_first() else {
+            return Reply::wrong_arity("scan");
+        };
+        let Some(cursor) = std::str::from_utf8(cursor)
+            .ok()
+            .and_then(|c| c.parse::<u64>().ok())
+        else {
+            return Reply::error("ERR invalid cursor");
+        };
+        let mut pattern: Option<&[u8]> = None;
+        let mut count = 10_usize;
+        let mut kind: Option<String> = None;
+        let mut i = 0;
+        while i < options.len() {
+            let value = options.get(i + 1);
+            match (upper(&options[i]).as_str(), value) {
+                ("MATCH", Some(p)) => pattern = Some(p),
+                ("COUNT", Some(n)) => match int_arg(n) {
+                    Some(n) if n >= 1 => count = usize::try_from(n).unwrap_or(usize::MAX),
+                    _ => return Reply::syntax(),
+                },
+                ("TYPE", Some(t)) => kind = Some(String::from_utf8_lossy(t).to_ascii_lowercase()),
+                _ => return Reply::syntax(),
+            }
+            i += 2;
+        }
+        let after = if cursor == 0 {
+            None
+        } else {
+            match self.scans.remove(&cursor) {
+                Some(last) => Some(last),
+                None => return Reply::error("ERR invalid cursor"),
+            }
+        };
+        let keys = self.live_keys(db);
+        let start = after.map_or(0, |last| keys.partition_point(|k| *k <= last));
+        let examined: Vec<Vec<u8>> = keys.iter().skip(start).take(count).cloned().collect();
+        let next = if start + examined.len() >= keys.len() {
+            0
+        } else {
+            let id = self.next_scan;
+            self.next_scan += 1;
+            if let Some(last) = examined.last() {
+                self.scans.insert(id, last.clone());
+            }
+            id
+        };
+        let mut found = Vec::new();
+        for key in examined {
+            if pattern.is_some_and(|p| !glob_match(p, &key)) {
+                continue;
+            }
+            if let Some(kind) = &kind {
+                let actual = match self.live(db, &key).map(|e| &e.value) {
+                    Some(Value::Str(_)) => "string",
+                    Some(Value::Hash(_)) => "hash",
+                    None => continue,
+                };
+                if actual != kind {
+                    continue;
+                }
+            }
+            found.push(Reply::Bulk(Some(key)));
+        }
+        Reply::Array(vec![
+            Reply::Bulk(Some(next.to_string().into_bytes())),
+            Reply::Array(found),
+        ])
+    }
+
+    fn hincr(&mut self, db: usize, key: &[u8], field: &[u8], delta: i64) -> Reply {
+        let current = match self.live(db, key) {
+            None => None,
+            Some(Entry {
+                value: Value::Hash(fields),
+                ..
+            }) => fields
+                .iter()
+                .find(|(f, _)| f == field)
+                .map(|(_, v)| v.clone()),
+            Some(_) => return Reply::wrong_type(),
+        };
+        let current = match current {
+            None => 0,
+            Some(v) => match int_arg(&v) {
+                Some(n) => n,
+                None => return Reply::error("ERR hash value is not an integer"),
+            },
+        };
+        let Some(next) = current.checked_add(delta) else {
+            return Reply::error("ERR increment or decrement would overflow");
+        };
+        let pair = [field.to_vec(), next.to_string().into_bytes()];
+        match self.hset(db, key, &pair, false) {
+            Reply::Int(_) => Reply::Int(next),
+            other => other,
         }
     }
 
@@ -565,6 +718,50 @@ mod tests {
     }
 
     #[test]
+    fn scan_returns_every_key_once_despite_changes() {
+        let mut ks = Keyspace::new(1);
+        for i in 0..25 {
+            run(&mut ks, &["SET", &format!("k:{i:02}"), "v"]);
+        }
+        run(&mut ks, &["HSET", "h:1", "f", "v"]);
+        let mut cursor = "0".to_string();
+        let mut seen = Vec::new();
+        loop {
+            let Reply::Array(parts) =
+                run(&mut ks, &["SCAN", &cursor, "MATCH", "k:*", "COUNT", "7"])
+            else {
+                panic!("not an array");
+            };
+            let [Reply::Bulk(Some(next)), Reply::Array(keys)] = parts.as_slice() else {
+                panic!("bad shape");
+            };
+            for key in keys {
+                if let Reply::Bulk(Some(k)) = key {
+                    seen.push(String::from_utf8_lossy(k).into_owned());
+                }
+            }
+            // A key deleted mid-iteration does not shift the others.
+            run(&mut ks, &["DEL", "k:00"]);
+            cursor = String::from_utf8_lossy(next).into_owned();
+            if cursor == "0" {
+                break;
+            }
+        }
+        assert_eq!(seen.len(), 25);
+        assert_eq!(
+            run(&mut ks, &["SCAN", "0", "TYPE", "hash", "COUNT", "100"]),
+            Reply::Array(vec![
+                Reply::bulk("0"),
+                Reply::Array(vec![Reply::bulk("h:1")])
+            ])
+        );
+        assert_eq!(
+            run(&mut ks, &["SCAN", "999"]),
+            Reply::error("ERR invalid cursor")
+        );
+    }
+
+    #[test]
     fn counters_and_hashes() {
         let mut ks = Keyspace::new(1);
         assert_eq!(run(&mut ks, &["INCRBY", "n", "5"]), Reply::Int(5));
@@ -591,22 +788,5 @@ mod tests {
         );
         assert_eq!(run(&mut ks, &["INCR", "h2"]), Reply::Int(1));
         assert_eq!(run(&mut ks, &["HGET", "h2", "x"]), Reply::wrong_type());
-    }
-
-    #[test]
-    fn encoding() {
-        let mut out = Vec::new();
-        Reply::Array(vec![
-            Reply::Int(-2),
-            Reply::Bulk(None),
-            Reply::Bulk(Some(b"a\r\nb".to_vec())),
-            Reply::Simple("OK".into()),
-            Reply::error("ERR x"),
-        ])
-        .encode(&mut out);
-        assert_eq!(
-            out,
-            b"*5\r\n:-2\r\n$-1\r\n$4\r\na\r\nb\r\n+OK\r\n-ERR x\r\n"
-        );
     }
 }

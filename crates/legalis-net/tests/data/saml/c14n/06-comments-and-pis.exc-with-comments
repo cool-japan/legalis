@@ -1,0 +1,5 @@
+<!-- prolog comment -->
+<?pi-before data here?>
+<root><!--inside--><?pi inside?><?empty?>text<!-- x --></root>
+<!-- epilog -->
+<?pi-after?>

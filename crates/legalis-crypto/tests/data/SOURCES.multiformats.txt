@@ -1,0 +1,5 @@
+multicodec_table.csv: https://github.com/multiformats/multicodec table.csv at 7765808ce7d3c6a3d1eb11e549a579a506dafe0a
+multibase_*.csv: https://github.com/multiformats/multibase tests/*.csv at d7406cdea189b82a0b3937f5737b440f5fa92f92
+multihash_test_cases.csv: https://github.com/multiformats/multihash tests/values/test_cases.csv at b43ec1026a610fa87878e53b3daecf3a14b3ef6f
+bech32_bip.txt: https://github.com/bitcoin/bips bip-0173.mediawiki and bip-0350.mediawiki at 0920e60638546bbb982dd5f2b7ad21a9f4617ea6 (bech32_extract.py)
+did:key strings: https://github.com/w3c-ccg/did-method-key index.html "Test Vectors" appendix at 37f6427ad17f6821219aeb733c655b5f057f54a4

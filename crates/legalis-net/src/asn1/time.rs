@@ -1,11 +1,12 @@
-//! `GeneralizedTime` in the form DER and RFC 3161 require:
-//! `YYYYMMDDHHMMSS[.fraction]Z`.
+//! `GeneralizedTime` in the form DER and RFC 3161 require
+//! (`YYYYMMDDHHMMSS[.fraction]Z`), and the X.509 `Time` of RFC 5280
+//! section 4.1.2.5: `UTCTime` (`YYMMDDHHMMSSZ`, years 1950 to 2049) or
+//! `GeneralizedTime` without a fraction.
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-#[cfg(any(test, feature = "test-util"))]
+use super::Tag;
 use crate::civil_time::CivilTime;
-#[cfg(any(test, feature = "test-util"))]
 use crate::error::NetError;
 
 /// Days from 1970-01-01 to the given proleptic Gregorian date.
@@ -40,18 +41,69 @@ fn digits(text: &[u8]) -> Option<u32> {
     })
 }
 
+/// The `UTCTime` tag.
+pub(crate) const UTC_TIME: Tag = Tag::universal(23);
+
 /// Parse a DER `GeneralizedTime` (`YYYYMMDDHHMMSS[.f{1,9}]Z`).
 pub(crate) fn parse_generalized_time(text: &[u8]) -> Option<SystemTime> {
     if text.len() < 15 || text.last() != Some(&b'Z') {
         return None;
     }
-    let year = i64::from(digits(&text[0..4])?);
-    let month = digits(&text[4..6])?;
-    let day = digits(&text[6..8])?;
-    let hour = digits(&text[8..10])?;
-    let minute = digits(&text[10..12])?;
-    let second = digits(&text[12..14])?;
-    let rest = &text[14..text.len() - 1];
+    let year = i64::from(digits(text.get(0..4)?)?);
+    calendar(year, text.get(4..)?)
+}
+
+/// Parse a DER `UTCTime` as RFC 5280 profiles it: exactly `YYMMDDHHMMSSZ`,
+/// `YY` below 50 meaning 20YY and from 50 meaning 19YY.
+pub(crate) fn parse_utc_time(text: &[u8]) -> Option<SystemTime> {
+    if text.len() != 13 || text.last() != Some(&b'Z') {
+        return None;
+    }
+    let yy = i64::from(digits(text.get(0..2)?)?);
+    let year = if yy < 50 { 2000 + yy } else { 1900 + yy };
+    calendar(year, text.get(2..)?)
+}
+
+/// Parse an X.509 `Time` (RFC 5280 section 4.1.2.5): a `UTCTime`, or a
+/// `GeneralizedTime` without fractional seconds.
+pub(crate) fn parse_x509_time(tag: Tag, text: &[u8]) -> Option<SystemTime> {
+    if tag == UTC_TIME {
+        parse_utc_time(text)
+    } else if tag == Tag::GENERALIZED_TIME && text.len() == 15 {
+        parse_generalized_time(text)
+    } else {
+        None
+    }
+}
+
+/// Encode `time` as RFC 5280 requires: `UTCTime` for the years 1950 to
+/// 2049, `GeneralizedTime` otherwise, whole seconds (the fraction is
+/// dropped).
+pub(crate) fn format_x509_time(time: SystemTime) -> Result<(Tag, String), NetError> {
+    let civil = CivilTime::from_system_time(time)?;
+    let rest = format!(
+        "{:02}{:02}{:02}{:02}{:02}Z",
+        civil.month, civil.day, civil.hour, civil.minute, civil.second
+    );
+    if (1950..2050).contains(&civil.year) {
+        Ok((UTC_TIME, format!("{:02}{rest}", civil.year % 100)))
+    } else if (0..10_000).contains(&civil.year) {
+        Ok((Tag::GENERALIZED_TIME, format!("{:04}{rest}", civil.year)))
+    } else {
+        Err(NetError::invalid_request(
+            "a time outside the years 0 to 9999",
+        ))
+    }
+}
+
+/// `MMDDHHMMSS[.f]Z` after the year.
+fn calendar(year: i64, text: &[u8]) -> Option<SystemTime> {
+    let month = digits(text.get(0..2)?)?;
+    let day = digits(text.get(2..4)?)?;
+    let hour = digits(text.get(4..6)?)?;
+    let minute = digits(text.get(6..8)?)?;
+    let second = digits(text.get(8..10)?)?;
+    let rest = text.get(10..text.len().checked_sub(1)?)?;
     let nanos = match rest {
         [] => 0,
         [b'.', fraction @ ..] => {
@@ -138,6 +190,35 @@ mod tests {
             assert_eq!(parse_generalized_time(bad), None, "{bad:?}");
         }
         assert!(parse_generalized_time(b"20240229000000Z").is_some());
+
+        // UTCTime: the RFC 5280 century window.
+        assert_eq!(
+            parse_utc_time(b"261222120000Z"),
+            UNIX_EPOCH.checked_add(Duration::from_secs(1_797_940_800))
+        );
+        assert_eq!(
+            parse_utc_time(b"500101000000Z"),
+            UNIX_EPOCH.checked_sub(Duration::from_secs(631_152_000))
+        );
+        for bad in [
+            &b"2612221200Z"[..],
+            b"261222120000",
+            b"2612221200000Z",
+            b"261222120000+0100",
+            b"261322120000Z",
+        ] {
+            assert_eq!(parse_utc_time(bad), None, "{bad:?}");
+        }
+        assert!(parse_x509_time(Tag::GENERALIZED_TIME, b"20261222120000.5Z").is_none());
+        assert!(parse_x509_time(UTC_TIME, b"261222120000Z").is_some());
+        let (tag, text) = format_x509_time(UNIX_EPOCH + Duration::from_secs(1_797_940_800))?;
+        assert_eq!((tag, text.as_str()), (UTC_TIME, "261222120000Z"));
+        let far = UNIX_EPOCH + Duration::from_secs(2_556_144_000);
+        let (tag, text) = format_x509_time(far)?;
+        assert_eq!(
+            (tag, text.as_str()),
+            (Tag::GENERALIZED_TIME, "20510101000000Z")
+        );
         assert!(parse_generalized_time(b"21000229000000Z").is_none());
 
         let time = UNIX_EPOCH + Duration::new(1_797_940_800, 120_000_000);

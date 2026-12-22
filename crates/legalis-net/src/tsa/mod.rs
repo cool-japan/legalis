@@ -8,18 +8,20 @@
 //!   imprint, the nonce, the CMS `SignedData` signature over the signed
 //!   attributes (content-type, message-digest, ESS signing-certificate v1 /
 //!   v2), the signer's critical `id-kp-timeStamping` purpose, and the
-//!   certificate chain with validity at `genTime` (path validation by
-//!   `rustls-webpki`, signatures by `oxicrypto-sig`: RSA PKCS #1 v1.5,
-//!   ECDSA P-256 / P-384 / P-521, Ed25519).
+//!   certificate chain with validity at `genTime` (RFC 5280 path
+//!   validation and signatures by the shared [`crate::x509`] module: RSA
+//!   PKCS #1 v1.5 and RSASSA-PSS, ECDSA P-256 / P-384 / P-521, Ed25519,
+//!   ML-DSA-44 / 65 / 87).
 //! - [`TimeStampRequest`] / [`TimeStampResponse`] are the wire messages.
 //!
 //! Every failure is a typed [`TsaError`] inside [`crate::NetError::Tsa`].
 //! Revocation of the TSA certificate (CRL / OCSP) is not checked.
 //!
 //! Post-quantum note: the TSA chooses the signature scheme; this module
-//! only verifies. No standardized ML-DSA profile for CMS time-stamp tokens
-//! is accepted here yet, so a token signed that way is reported as
-//! [`TsaError::UnsupportedAlgorithm`] rather than silently accepted.
+//! only verifies. Tokens signed with ML-DSA-44 / 65 / 87 following RFC 9882
+//! (pure mode, empty context, `id-ml-dsa-*` with absent parameters) are
+//! verified like any other; an algorithm outside the list above is
+//! reported as [`TsaError::UnsupportedAlgorithm`].
 //!
 //! The mock TSA for tests is `legalis_net::test_util::tsa::MockTsa`
 //! (feature `test-util`); it issues real signed tokens and can misbehave

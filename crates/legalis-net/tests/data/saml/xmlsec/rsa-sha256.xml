@@ -1,0 +1,27 @@
+<?xml version="1.0"?>
+<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="_r00019c8246f0992a26c3" Version="2.0" IssueInstant="2026-12-22T00:00:00Z" Destination="https://sp.example/acs"><saml:Issuer>https://idp.example/</saml:Issuer><samlp:Status><samlp:StatusCode Value="urn:oasis:names:tc:SAML:2.0:status:Success"/></samlp:Status><saml:Assertion xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" ID="_frozen_rsa_sha256" Version="2.0" IssueInstant="2026-12-22T00:00:00Z"><saml:Issuer>https://idp.example/</saml:Issuer><ds:Signature xmlns:ds="http://www.w3.org/2000/09/xmldsig#"><ds:SignedInfo><ds:CanonicalizationMethod Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/><ds:SignatureMethod Algorithm="http://www.w3.org/2001/04/xmldsig-more#rsa-sha256"/><ds:Reference URI="#_frozen_rsa_sha256"><ds:Transforms><ds:Transform Algorithm="http://www.w3.org/2000/09/xmldsig#enveloped-signature"/><ds:Transform Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/></ds:Transforms><ds:DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"/><ds:DigestValue>HPTJWccei0FCi20ee288Y4PZI6czluMP+5Fdol4WICY=</ds:DigestValue></ds:Reference></ds:SignedInfo><ds:SignatureValue>UFVhtXrSG30faIbJMoungg/Tiub436UKull45CmbpUHqwJVzOuCx1PGiG4UhUCQP
+czEaPrQp27P8o0BWVKW7tdsbll61JwaMFB9VWRLjyRPldwg5pQgooi+4Vio8yKlV
+fMgA5vmyulfe6kjvbjEjVBTmJjRzDCQrXx4pr2VA81M9jDSAFtx0z1ZGuMD9H1FJ
+sBazKP+atbDd360mhI4ACAevCTWPrCzy45rfAHgr/hygtVgNqsUZpgYRNlY645bd
+jHzgrOeuqtJAkKmTXhjQdFVGQXYGwshDQcO6SL8pNRINQMjJtZxozqTd/jpCATsg
+bZFhgximir2boXGNm12UyA==</ds:SignatureValue><ds:KeyInfo><ds:X509Data>
+<ds:X509Certificate>MIIDQjCCAiqgAwIBAgIJEQAAAAAAAAACMA0GCSqGSIb3DQEBCwUAMEcxFDASBgNV
+BAoMC2xlZ2FsaXMtbmV0MS8wLQYDVQQDDCZsZWdhbGlzLW5ldCB0ZXN0IHJvb3Qg
+MSAoUnNhMjA0OFBrY3MxKTAeFw0yNjEyMjEwNDE1MTFaFw0yNzEyMjIwNDE1MTFa
+MBgxFjAUBgNVBAMMDU1vY2sgU0FNTCBJZFAwggEiMA0GCSqGSIb3DQEBAQUAA4IB
+DwAwggEKAoIBAQC6iCdhdhkQcLrnPRfrdjW46VfS+AuRVHjdzCsY8NaVbjc76jjt
+WPzWfvxKbk9mK665+Q5bnT8cwP/gRvmeCtT9Zhs8p9WBcLI1d1WiIiyGurn6MeFJ
+bpuj/5Bccf1BCDpI+4fkTwOPG49I2WgRELPVgY/ho6w+JOdsjLyr9KXQC26rn57y
+dIUz7MwEQ6SbMS0wJxXQsuy271GdemzRg84d70USLy/eerTJGxT77rrr3TSSZLV4
+ZZ824jzDqBFAF9AOAzR1M2UvuY9lE3jS67JUzwVbykS8Cq4Dj5plcto/3GefS3/C
+tCefatJNvV2iRFw89Y57cExuARi59AC8Vq0xAgMBAAGjYDBeMAwGA1UdEwEB/wQC
+MAAwDgYDVR0PAQH/BAQDAgeAMB0GA1UdDgQWBBSQnbHrXEnW6I9QKHVMMmOZ8m88
+VDAfBgNVHSMEGDAWgBRc6pJjZJp9f2zpqodPqsrI2OWrcTANBgkqhkiG9w0BAQsF
+AAOCAQEAB44RgSmgvUNvovus56ufDf0KBNnmibqxFJ53nYd3QTsiWSZR6klWJkRs
+zW1Oe6Xu/IjgjIHdw2xsbNKPMC7JewkIXgWmC9+hDFD4wrJpQnMtOng6jTb5ksDh
+q4sNvM+zHU3+sobvZrd990AKKwrQWVnFTppvMVaHEOPfjs+70x+hBPDsuVytTah/
+hMWLa7BwOajPuDcLIJG9480joIAA0lckQljs9rHl1vgkRuV4vPdUBxkJFOllkIJN
+8Scm8Ahywx6Qn4yg0mfwT5GKjHIyNx/jzRsQ0Vey5xn094+RbV61Se4HlbeKgrzr
+OqhpRj8Kl28PGjnQadv45QSPrMbZcw==
+</ds:X509Certificate>
+</ds:X509Data></ds:KeyInfo></ds:Signature><!-- a comment the signature does not cover --><saml:Subject><saml:NameID Format="urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress">rsa-sha256@example.org</saml:NameID><saml:SubjectConfirmation Method="urn:oasis:names:tc:SAML:2.0:cm:bearer"><saml:SubjectConfirmationData Recipient="https://sp.example/acs" NotOnOrAfter="2026-12-22T00:05:00Z"/></saml:SubjectConfirmation></saml:Subject><saml:Conditions NotBefore="2026-12-21T23:59:30Z" NotOnOrAfter="2026-12-22T00:05:00Z"><saml:AudienceRestriction><saml:Audience>https://sp.example/</saml:Audience></saml:AudienceRestriction></saml:Conditions><saml:AuthnStatement AuthnInstant="2026-12-22T00:00:00Z" SessionIndex="_frozen_rsa_sha256-session"><saml:AuthnContext><saml:AuthnContextClassRef>urn:oasis:names:tc:SAML:2.0:ac:classes:PasswordProtectedTransport</saml:AuthnContextClassRef></saml:AuthnContext></saml:AuthnStatement><saml:AttributeStatement><saml:Attribute Name="mail" NameFormat="urn:oasis:names:tc:SAML:2.0:attrname-format:basic"><saml:AttributeValue xsi:type="xs:string">user@example.org</saml:AttributeValue></saml:Attribute><saml:Attribute Name="groups" NameFormat="urn:oasis:names:tc:SAML:2.0:attrname-format:basic"><saml:AttributeValue xsi:type="xs:string">staff</saml:AttributeValue><saml:AttributeValue xsi:type="xs:string">judges</saml:AttributeValue></saml:Attribute></saml:AttributeStatement></saml:Assertion></samlp:Response>

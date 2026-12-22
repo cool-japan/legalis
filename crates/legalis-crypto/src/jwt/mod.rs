@@ -57,7 +57,6 @@ mod algorithm;
 mod clock;
 mod jwk;
 mod keys;
-mod rsa;
 mod validation;
 mod verifier;
 

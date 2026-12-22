@@ -229,6 +229,12 @@ pub enum NetError {
     #[error(transparent)]
     Tsa(Box<crate::tsa::TsaError>),
 
+    /// A certificate, CRL or CMS message was malformed, refused by the
+    /// algorithm policy, or failed path validation or signature
+    /// verification. See [`crate::x509::X509Error`].
+    #[error(transparent)]
+    X509(Box<crate::x509::X509Error>),
+
     /// An Ethereum transaction or reply was invalid, or the node
     /// contradicted what was sent. See [`crate::ethereum::EthereumError`].
     #[error(transparent)]
@@ -249,6 +255,68 @@ pub enum NetError {
     /// An object-storage operation failed. See [`crate::blob::BlobError`].
     #[error(transparent)]
     Blob(Box<crate::blob::BlobError>),
+
+    /// A Redis server answered with an error, refused the handshake, or a
+    /// command's outcome is unknown. See [`crate::redis::RedisError`].
+    #[cfg(feature = "redis")]
+    #[error(transparent)]
+    Redis(Box<crate::redis::RedisError>),
+
+    /// A NATS server refused the connection or an operation, or a
+    /// JetStream request failed. See [`crate::nats::NatsError`].
+    #[cfg(feature = "nats")]
+    #[error(transparent)]
+    Nats(Box<crate::nats::NatsError>),
+
+    /// An MQTT broker refused the connection or an operation. See
+    /// [`crate::mqtt::MqttError`].
+    #[cfg(feature = "mqtt")]
+    #[error(transparent)]
+    Mqtt(Box<crate::mqtt::MqttError>),
+
+    /// A Kafka broker refused a request, or a request or record batch was
+    /// refused before anything was sent. See [`crate::kafka::KafkaError`].
+    #[cfg(feature = "kafka")]
+    #[error(transparent)]
+    Kafka(Box<crate::kafka::KafkaError>),
+
+    /// Amazon Kinesis refused a request or some of its records. See
+    /// [`crate::kinesis::KinesisError`].
+    #[cfg(feature = "kinesis")]
+    #[error(transparent)]
+    Kinesis(Box<crate::kinesis::KinesisError>),
+
+    /// A SAML message, XML signature or metadata document was refused. See
+    /// [`crate::saml::SamlError`].
+    #[cfg(feature = "saml")]
+    #[error(transparent)]
+    Saml(Box<crate::saml::SamlError>),
+
+    /// A cloud key-management service (AWS KMS, Azure Key Vault, Entra ID
+    /// token endpoint) refused a request, or its answer failed a local
+    /// check. See [`crate::kms::KmsError`].
+    #[cfg(any(feature = "kms-aws", feature = "kms-azure"))]
+    #[error(transparent)]
+    Kms(Box<crate::kms::KmsError>),
+
+    /// A Consul agent refused a request or answered malformed data. See
+    /// [`crate::consul::ConsulError`].
+    #[cfg(feature = "consul")]
+    #[error(transparent)]
+    Consul(Box<crate::consul::ConsulError>),
+
+    /// An OpenTimestamps proof was malformed, a calendar refused a request,
+    /// or a block-header source misbehaved. See
+    /// [`crate::opentimestamps::OtsError`].
+    #[cfg(feature = "opentimestamps")]
+    #[error(transparent)]
+    OpenTimestamps(Box<crate::opentimestamps::OtsError>),
+
+    /// An IPFS node or gateway refused a request, or returned data that
+    /// does not match the requested CID. See [`crate::ipfs::IpfsError`].
+    #[cfg(feature = "ipfs")]
+    #[error(transparent)]
+    Ipfs(Box<crate::ipfs::IpfsError>),
 
     /// A local I/O operation failed (binding a test server, reading a
     /// socket, ...).
@@ -305,6 +373,14 @@ impl NetError {
         }
     }
 
+    /// The X.509 / CMS error inside [`NetError::X509`].
+    pub fn as_x509(&self) -> Option<&crate::x509::X509Error> {
+        match self {
+            Self::X509(error) => Some(error),
+            _ => None,
+        }
+    }
+
     /// The Ethereum error inside [`NetError::Ethereum`].
     pub fn as_ethereum(&self) -> Option<&crate::ethereum::EthereumError> {
         match self {
@@ -341,6 +417,109 @@ impl NetError {
     pub fn as_blob(&self) -> Option<&crate::blob::BlobError> {
         match self {
             Self::Blob(error) => Some(error),
+            _ => None,
+        }
+    }
+
+    /// The Redis error inside [`NetError::Redis`].
+    #[cfg(feature = "redis")]
+    pub fn as_redis(&self) -> Option<&crate::redis::RedisError> {
+        match self {
+            Self::Redis(error) => Some(error),
+            Self::RetryExhausted { last, .. } => last.as_redis(),
+            _ => None,
+        }
+    }
+
+    /// The NATS error inside [`NetError::Nats`].
+    #[cfg(feature = "nats")]
+    pub fn as_nats(&self) -> Option<&crate::nats::NatsError> {
+        match self {
+            Self::Nats(error) => Some(error),
+            Self::RetryExhausted { last, .. } => last.as_nats(),
+            _ => None,
+        }
+    }
+
+    /// The MQTT error inside [`NetError::Mqtt`].
+    #[cfg(feature = "mqtt")]
+    pub fn as_mqtt(&self) -> Option<&crate::mqtt::MqttError> {
+        match self {
+            Self::Mqtt(error) => Some(error),
+            Self::RetryExhausted { last, .. } => last.as_mqtt(),
+            _ => None,
+        }
+    }
+
+    /// The Kafka error inside [`NetError::Kafka`].
+    #[cfg(feature = "kafka")]
+    pub fn as_kafka(&self) -> Option<&crate::kafka::KafkaError> {
+        match self {
+            Self::Kafka(error) => Some(error),
+            Self::RetryExhausted { last, .. } => last.as_kafka(),
+            _ => None,
+        }
+    }
+
+    /// The Kinesis error inside [`NetError::Kinesis`].
+    #[cfg(feature = "kinesis")]
+    pub fn as_kinesis(&self) -> Option<&crate::kinesis::KinesisError> {
+        match self {
+            Self::Kinesis(error) => Some(error),
+            Self::RetryExhausted { last, .. } => last.as_kinesis(),
+            _ => None,
+        }
+    }
+
+    /// The SAML error inside [`NetError::Saml`].
+    #[cfg(feature = "saml")]
+    pub fn as_saml(&self) -> Option<&crate::saml::SamlError> {
+        match self {
+            Self::Saml(error) => Some(error),
+            _ => None,
+        }
+    }
+
+    /// The key-management error inside [`NetError::Kms`], looking through
+    /// [`NetError::RetryExhausted`].
+    #[cfg(any(feature = "kms-aws", feature = "kms-azure"))]
+    pub fn as_kms(&self) -> Option<&crate::kms::KmsError> {
+        match self {
+            Self::Kms(error) => Some(error),
+            Self::RetryExhausted { last, .. } => last.as_kms(),
+            _ => None,
+        }
+    }
+
+    /// The Consul error inside [`NetError::Consul`], looking through
+    /// [`NetError::RetryExhausted`].
+    #[cfg(feature = "consul")]
+    pub fn as_consul(&self) -> Option<&crate::consul::ConsulError> {
+        match self {
+            Self::Consul(error) => Some(error),
+            Self::RetryExhausted { last, .. } => last.as_consul(),
+            _ => None,
+        }
+    }
+
+    /// The OpenTimestamps error inside [`NetError::OpenTimestamps`],
+    /// looking through [`NetError::RetryExhausted`].
+    #[cfg(feature = "opentimestamps")]
+    pub fn as_opentimestamps(&self) -> Option<&crate::opentimestamps::OtsError> {
+        match self {
+            Self::OpenTimestamps(error) => Some(error),
+            Self::RetryExhausted { last, .. } => last.as_opentimestamps(),
+            _ => None,
+        }
+    }
+
+    /// The IPFS error inside [`NetError::Ipfs`], looking through
+    /// [`NetError::RetryExhausted`].
+    #[cfg(feature = "ipfs")]
+    pub fn as_ipfs(&self) -> Option<&crate::ipfs::IpfsError> {
+        match self {
+            Self::Ipfs(error) => Some(error),
+            Self::RetryExhausted { last, .. } => last.as_ipfs(),
             _ => None,
         }
     }

@@ -1,0 +1,3 @@
+<p>Hello <b>bold</b> and <![CDATA[<cdata & stuff>]]> plus <i>italic<br/></i> end.
+  <x>  spaced  </x>
+</p>
