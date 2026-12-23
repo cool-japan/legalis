@@ -126,6 +126,11 @@ uuid = { version = "1.29", features = ["v4", "serde"] }
 chrono = { version = "0.4", features = ["serde"] }
 indexmap = { version = "2.15", features = ["serde"] }
 regex = "1.13"
+# Unicode text handling for legalis-core::text (NFKC, grapheme clusters,
+# full case folding); all Pure Rust table crates.
+unicode-normalization = "0.1.26"
+unicode-segmentation = "1.14.0"
+caseless = "0.2.2"
 rayon = "1.12"
 rand = "0.10.5"
 hex = "0.4"
@@ -181,6 +186,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # default-features = false drops oxiz-core's default `scripting` feature (rhai).
 oxiz-solver = { version = "0.3.4", default-features = false, features = ["std", "nlsat"] }
 oxiz-core = { version = "0.3.4", default-features = false, features = ["std"] }
+# Lean 4 elaborator and kernel (OxiLean — COOLJAPAN, Pure Rust); legalis-core
+# type-checks its Lean export with it in tests.
+oxilean-elab = "0.1.7"
 num-bigint = "0.4"
 
 # Additional dependencies
@@ -409,10 +417,18 @@ slh-dsa = { version = "0.2.0", default-features = false, features = ["alloc", "z
 md-5 = { version = "0.11.0", default-features = false }
 ripemd = { version = "0.2.0", default-features = false }
 
+# legalis-core smart_contract: WebAssembly binary emission (Pure Rust).
+# wasmparser, wasmi and syn are dev-only: validating the emitted modules,
+# executing them in a Pure Rust interpreter, and parsing generated Rust and
+# Solidity expressions in the tests.
+wasm-encoder = { version = "0.264.0", default-features = false, features = ["std"] }
+wasmparser = { version = "0.264.0", default-features = false, features = ["std", "validate", "features"] }
+wasmi = { version = "2.0.6", default-features = false, features = ["std", "validate"] }
+syn = { version = "3.0.10", default-features = false, features = ["full", "parsing", "clone-impls"] }
+
 # --- Reserved for upcoming 0.1.7 work (not yet used by any member) ---
 
 # Lean kernel checking (OxiLean — COOLJAPAN, Pure Rust)
-oxilean-elab = "0.1.7"
 oxilean-kernel = "0.1.7"
 oxilean-export = "0.1.7"
 oxilean-verify = "0.1.7"

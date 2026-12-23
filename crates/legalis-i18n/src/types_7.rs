@@ -129,34 +129,8 @@ impl TranslationMemory {
     }
     /// Calculates Levenshtein distance between two strings.
     fn levenshtein_distance(&self, text1: &str, text2: &str) -> usize {
-        let len1 = text1.chars().count();
-        let len2 = text2.chars().count();
-        if len1 == 0 {
-            return len2;
-        }
-        if len2 == 0 {
-            return len1;
-        }
-        let mut matrix = vec![vec![0; len2 + 1]; len1 + 1];
-        #[allow(clippy::needless_range_loop)]
-        for i in 0..=len1 {
-            matrix[i][0] = i;
-        }
-        for (j, cell) in matrix[0].iter_mut().enumerate().take(len2 + 1) {
-            *cell = j;
-        }
-        let chars1: Vec<char> = text1.chars().collect();
-        let chars2: Vec<char> = text2.chars().collect();
-        for (i, c1) in chars1.iter().enumerate() {
-            for (j, c2) in chars2.iter().enumerate() {
-                let cost = if c1 == c2 { 0 } else { 1 };
-                matrix[i + 1][j + 1] = std::cmp::min(
-                    std::cmp::min(matrix[i][j + 1] + 1, matrix[i + 1][j] + 1),
-                    matrix[i][j] + cost,
-                );
-            }
-        }
-        matrix[len1][len2]
+        // Levenshtein over Unicode scalar values, shared with legalis-core.
+        legalis_core::text::distance::char_levenshtein(text1, text2)
     }
     /// Calculates normalized similarity score using Levenshtein distance (0.0 to 1.0).
     fn levenshtein_similarity(&self, text1: &str, text2: &str) -> f32 {

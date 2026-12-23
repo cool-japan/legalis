@@ -3,10 +3,22 @@
 //! This module provides digital twin functionality for modeling legal entities
 //! and their evolution over time, enabling real-time synchronization and scenario simulation.
 
+pub mod effects;
+
 use crate::Effect;
+pub use effects::{EffectApplyError, apply_effect_to_state, revert_effect_on_state};
 use std::collections::HashMap;
 
 /// Digital twin representing a legal entity
+///
+/// # State history
+///
+/// Every state has a validity interval: it is in force from the time it was
+/// set until the next state replaces it, and the current state is in force
+/// from `current_since` on. [`LegalDigitalTwin::get_state_at`] answers with
+/// the state in force at a time, which is the current state for any time at
+/// or after the last change. Times before the twin's first recorded state
+/// have no state.
 ///
 /// # Example
 ///
@@ -24,7 +36,9 @@ use std::collections::HashMap;
 /// assert_eq!(twin.get_current_state().get_attribute("age"), Some(&"30".to_string()));
 /// ```
 #[derive(Debug, Clone)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[cfg_attr(feature = "serde", derive(serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(from = "TwinRepr"))]
 pub struct LegalDigitalTwin {
     /// Unique identifier for the digital twin
     pub id: String,
@@ -32,33 +46,149 @@ pub struct LegalDigitalTwin {
     pub entity_type: String,
     /// Current state of the entity
     current_state: EntityState,
-    /// Historical states (timestamp -> state)
+    /// Past states as (valid_from, state), oldest first; the state at index
+    /// `i` was in force until the `valid_from` of index `i + 1`, the last
+    /// one until `current_since`.
     state_history: Vec<(u64, EntityState)>,
+    /// When the current state came into force.
+    current_since: u64,
+    /// 2: `state_history` holds (valid_from, state). 1 (0.1.6, read only):
+    /// it held (time of replacement, replaced state).
+    history_version: u32,
     /// Applied effects history
     effect_history: Vec<AppliedEffect>,
     /// Metadata
     metadata: HashMap<String, String>,
 }
 
+/// Serialized form of a twin; reads both history versions.
+#[cfg(feature = "serde")]
+#[derive(serde::Deserialize)]
+struct TwinRepr {
+    id: String,
+    entity_type: String,
+    current_state: EntityState,
+    state_history: Vec<(u64, EntityState)>,
+    #[serde(default)]
+    current_since: Option<u64>,
+    #[serde(default = "legacy_history_version")]
+    history_version: u32,
+    effect_history: Vec<AppliedEffect>,
+    metadata: HashMap<String, String>,
+}
+
+#[cfg(feature = "serde")]
+fn legacy_history_version() -> u32 {
+    1
+}
+
+#[cfg(feature = "serde")]
+impl From<TwinRepr> for LegalDigitalTwin {
+    fn from(repr: TwinRepr) -> Self {
+        let TwinRepr {
+            id,
+            entity_type,
+            current_state,
+            mut state_history,
+            current_since,
+            history_version,
+            effect_history,
+            metadata,
+        } = repr;
+        let current_since = if history_version >= HISTORY_VERSION {
+            current_since.unwrap_or(current_state.timestamp)
+        } else {
+            // 0.1.6 stored (time of replacement, replaced state): each state
+            // was in force from the previous replacement until its own.
+            let mut previous: Option<u64> = None;
+            let mut converted = Vec::with_capacity(state_history.len());
+            for (replaced_at, state) in state_history.drain(..) {
+                let valid_from = previous.unwrap_or_else(|| state.timestamp.min(replaced_at));
+                converted.push((valid_from, state));
+                previous = Some(replaced_at);
+            }
+            state_history = converted;
+            previous.unwrap_or(current_state.timestamp)
+        };
+        Self {
+            id,
+            entity_type,
+            current_state,
+            state_history,
+            current_since,
+            history_version: HISTORY_VERSION,
+            effect_history,
+            metadata,
+        }
+    }
+}
+
+const HISTORY_VERSION: u32 = 2;
+
+/// Why a twin could not be updated.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum TwinError {
+    /// An effect could not be applied.
+    #[error("effect not applied: {0}")]
+    Effect(#[from] EffectApplyError),
+    /// The update is dated before the current state came into force.
+    #[error("update at {given} is before the current state, in force since {current_since}")]
+    TimeRegression {
+        /// When the current state came into force.
+        current_since: u64,
+        /// The time given.
+        given: u64,
+    },
+}
+
 impl LegalDigitalTwin {
-    /// Create a new digital twin
+    /// Create a new digital twin (its empty state is in force from now)
     pub fn new(id: impl Into<String>, entity_type: impl Into<String>) -> Self {
+        Self::new_at(id, entity_type, current_timestamp())
+    }
+
+    /// Creates a twin whose empty state is in force from `timestamp`
+    /// (seconds since the Unix epoch).
+    pub fn new_at(id: impl Into<String>, entity_type: impl Into<String>, timestamp: u64) -> Self {
+        let mut current_state = EntityState::new();
+        current_state.timestamp = timestamp;
         Self {
             id: id.into(),
             entity_type: entity_type.into(),
-            current_state: EntityState::new(),
+            current_state,
             state_history: Vec::new(),
+            current_since: timestamp,
+            history_version: HISTORY_VERSION,
             effect_history: Vec::new(),
             metadata: HashMap::new(),
         }
     }
 
-    /// Update the current state
+    /// Update the current state; it is in force from now (or from the time
+    /// the previous state came into force, if the wall clock is behind it).
     pub fn update_state(&mut self, state: EntityState) {
-        let timestamp = current_timestamp();
-        self.state_history
-            .push((timestamp, self.current_state.clone()));
-        self.current_state = state;
+        let timestamp = current_timestamp().max(self.current_since);
+        // `timestamp >= current_since`, so this cannot fail.
+        let _ = self.update_state_at(state, timestamp);
+    }
+
+    /// Replaces the current state by `state`, in force from `timestamp`.
+    ///
+    /// # Errors
+    ///
+    /// [`TwinError::TimeRegression`] when `timestamp` is before the time the
+    /// current state came into force; nothing changes.
+    pub fn update_state_at(&mut self, state: EntityState, timestamp: u64) -> Result<(), TwinError> {
+        if timestamp < self.current_since {
+            return Err(TwinError::TimeRegression {
+                current_since: self.current_since,
+                given: timestamp,
+            });
+        }
+        let previous = std::mem::replace(&mut self.current_state, state);
+        self.state_history.push((self.current_since, previous));
+        self.current_since = timestamp;
+        Ok(())
     }
 
     /// Get the current state
@@ -66,23 +196,86 @@ impl LegalDigitalTwin {
         &self.current_state
     }
 
-    /// Get state at a specific timestamp
+    /// When the current state came into force.
+    pub fn current_since(&self) -> u64 {
+        self.current_since
+    }
+
+    /// The state in force at `timestamp`: the current state from
+    /// [`Self::current_since`] on, otherwise the state whose validity
+    /// interval contains the time. `None` before the oldest state kept
+    /// (history can be pruned).
     pub fn get_state_at(&self, timestamp: u64) -> Option<&EntityState> {
-        self.state_history
-            .iter()
-            .rev()
-            .find(|(ts, _)| *ts <= timestamp)
+        if timestamp >= self.current_since {
+            return Some(&self.current_state);
+        }
+        // Entries are sorted by valid_from; the last one at or before the
+        // time is in force (it ends at the next entry or at current_since).
+        let index = self
+            .state_history
+            .partition_point(|(valid_from, _)| *valid_from <= timestamp);
+        index
+            .checked_sub(1)
+            .and_then(|i| self.state_history.get(i))
             .map(|(_, state)| state)
     }
 
-    /// Apply an effect to the digital twin
-    pub fn apply_effect(&mut self, statute_id: String, effect: Effect) {
-        let applied = AppliedEffect {
-            timestamp: current_timestamp(),
+    /// Applies an effect to the current state (see [`effects`] for what each
+    /// effect type does) and records it. The effect is in force from now.
+    ///
+    /// # Errors
+    ///
+    /// [`TwinError::Effect`] when the effect cannot be applied; the twin is
+    /// unchanged.
+    pub fn try_apply_effect(
+        &mut self,
+        statute_id: String,
+        effect: Effect,
+    ) -> Result<(), TwinError> {
+        let timestamp = current_timestamp().max(self.current_since);
+        self.try_apply_effect_at(statute_id, effect, timestamp)
+    }
+
+    /// [`Self::try_apply_effect`] at an explicit time.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::try_apply_effect`], and [`TwinError::TimeRegression`].
+    pub fn try_apply_effect_at(
+        &mut self,
+        statute_id: String,
+        effect: Effect,
+        timestamp: u64,
+    ) -> Result<(), TwinError> {
+        if timestamp < self.current_since {
+            return Err(TwinError::TimeRegression {
+                current_since: self.current_since,
+                given: timestamp,
+            });
+        }
+        let mut next = self.current_state.clone();
+        apply_effect_to_state(&mut next, &effect)?;
+        next.timestamp = timestamp;
+        self.update_state_at(next, timestamp)?;
+        self.effect_history.push(AppliedEffect {
+            timestamp,
             statute_id,
             effect,
-        };
-        self.effect_history.push(applied);
+        });
+        Ok(())
+    }
+
+    /// Applies an effect to the digital twin.
+    ///
+    /// An effect that cannot be applied is dropped without a trace, because
+    /// this signature has no way to report it. Use
+    /// [`Self::try_apply_effect`].
+    #[deprecated(
+        since = "0.1.7",
+        note = "errors are discarded; use `try_apply_effect`, which reports why an effect was not applied"
+    )]
+    pub fn apply_effect(&mut self, statute_id: String, effect: Effect) {
+        let _ = self.try_apply_effect(statute_id, effect);
     }
 
     /// Get all applied effects
@@ -135,12 +328,18 @@ pub struct EntityState {
 }
 
 impl EntityState {
-    /// Create a new entity state
+    /// Create a new entity state, timestamped by the system clock (see
+    /// [`EntityState::new_at`]).
     pub fn new() -> Self {
+        Self::new_at(current_timestamp())
+    }
+
+    /// Create a new entity state recorded at `timestamp` (Unix seconds).
+    pub fn new_at(timestamp: u64) -> Self {
         Self {
             attributes: HashMap::new(),
             relationships: HashMap::new(),
-            timestamp: current_timestamp(),
+            timestamp,
         }
     }
 
@@ -152,6 +351,27 @@ impl EntityState {
     /// Get an attribute
     pub fn get_attribute(&self, key: &str) -> Option<&String> {
         self.attributes.get(key)
+    }
+
+    /// Removes an attribute, returning its value.
+    pub fn remove_attribute(&mut self, key: &str) -> Option<String> {
+        self.attributes.remove(key)
+    }
+
+    /// Removes one relationship to `target_id`; true when it existed. A type
+    /// without targets left is removed.
+    pub fn remove_relationship(&mut self, relationship_type: &str, target_id: &str) -> bool {
+        let Some(targets) = self.relationships.get_mut(relationship_type) else {
+            return false;
+        };
+        let Some(position) = targets.iter().position(|t| t == target_id) else {
+            return false;
+        };
+        targets.remove(position);
+        if targets.is_empty() {
+            self.relationships.remove(relationship_type);
+        }
+        true
     }
 
     /// Add a relationship
@@ -376,8 +596,17 @@ impl TwinSynchronizer {
             .unwrap_or(false)
     }
 
-    /// Synchronize state from source to all linked targets
+    /// Synchronize state from source to all linked targets, at the system
+    /// clock's time (see [`TwinSynchronizer::sync_at`]).
     pub fn sync(&mut self, source_id: &str) -> Result<usize, RegistryError> {
+        self.sync_at(source_id, current_timestamp())
+    }
+
+    /// Synchronize state from source to all linked targets at `timestamp`
+    /// (Unix seconds): each target's new state is in force from
+    /// `timestamp`, or from the time its current state came into force if
+    /// that is later.
+    pub fn sync_at(&mut self, source_id: &str, timestamp: u64) -> Result<usize, RegistryError> {
         let source_state = self
             .twins
             .get(source_id)
@@ -391,13 +620,15 @@ impl TwinSynchronizer {
 
         for target_id in &targets {
             if let Some(target) = self.twins.get_mut(target_id) {
-                target.update_state(source_state.clone());
+                let at = timestamp.max(target.current_since());
+                // `at >= current_since`, so this cannot fail.
+                let _ = target.update_state_at(source_state.clone(), at);
 
                 let event = SyncEvent {
                     source_id: source_id.to_string(),
                     target_id: target_id.clone(),
                     synced_fields: source_state.all_attributes().keys().cloned().collect(),
-                    timestamp: current_timestamp(),
+                    timestamp: at,
                 };
                 self.sync_history.push(event);
 
@@ -432,10 +663,7 @@ impl Default for TwinSynchronizer {
 
 /// Helper function to get current timestamp
 fn current_timestamp() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
+    crate::clock::unix_seconds_u64(&crate::clock::SystemClock)
 }
 
 /// Registry errors
@@ -452,7 +680,10 @@ pub enum RegistryError {
 }
 
 #[cfg(test)]
-mod tests {
+mod tests;
+
+#[cfg(test)]
+mod inline_tests {
     use super::*;
 
     #[test]
@@ -483,7 +714,8 @@ mod tests {
         let mut twin = LegalDigitalTwin::new("entity-001", "Individual");
 
         let effect = Effect::new(crate::EffectType::Grant, "Tax benefit");
-        twin.apply_effect("statute-001".to_string(), effect);
+        twin.try_apply_effect("statute-001".to_string(), effect)
+            .unwrap();
 
         assert_eq!(twin.get_effect_history().len(), 1);
         assert_eq!(twin.get_effect_history()[0].statute_id, "statute-001");

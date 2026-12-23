@@ -7,6 +7,19 @@
 //! - Probabilistic entailment with confidence intervals
 //! - Risk quantification for legal decisions
 //!
+//! # Inference
+//!
+//! [`BayesianNetwork::try_query`] computes `P(node | evidence)` **exactly**
+//! by variable elimination over the ancestors of the query; networks too
+//! large for that are handled by [`BayesianNetwork::likelihood_weighting`].
+//! [`MonteCarloSimulator`] draws samples from the network (ancestral
+//! sampling in topological order, likelihood weighting for evidence) with a
+//! seedable generator. Conditional probability tables are given in full
+//! ([`BayesianNetwork::set_cpt`]) or as a noisy-OR gate
+//! ([`BayesianNetwork::add_noisy_or`]); nothing is guessed for a row that
+//! was not given: a query that needs it fails with
+//! [`NetworkError::MissingCptRow`].
+//!
 //! # Examples
 //!
 //! ```
@@ -16,15 +29,38 @@
 //! let mut network = BayesianNetwork::new();
 //! network.add_node("age_over_18", 0.85);
 //! network.add_node("has_license", 0.60);
-//! network.add_conditional_probability("can_drive", &["age_over_18", "has_license"], 0.95);
+//! network.set_cpt(
+//!     "can_drive",
+//!     &["age_over_18", "has_license"],
+//!     &[
+//!         (vec![true, true], 0.95),
+//!         (vec![true, false], 0.02),
+//!         (vec![false, true], 0.01),
+//!         (vec![false, false], 0.0),
+//!     ],
+//! )?;
 //!
 //! // Query the network
-//! let prob = network.query("can_drive", &[("age_over_18", true), ("has_license", true)]);
+//! let prob = network.try_query("can_drive", &[("age_over_18", true), ("has_license", true)])?;
 //! assert!(prob > 0.8);
+//! # Ok::<(), legalis_core::probabilistic::NetworkError>(())
 //! ```
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
+
+mod construction;
+#[cfg(feature = "serde")]
+mod cpt_serde;
+mod error;
+mod inference;
+mod sampling;
+
+pub use error::NetworkError;
+pub use inference::{MAX_FACTOR_VARIABLES, MAX_PARENTS};
+pub use sampling::WeightedEstimate;
+
+use crate::sim_rng::SimRng;
 
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
@@ -41,6 +77,14 @@ pub struct BayesianNode {
     pub parents: Vec<String>,
     /// Conditional probability table
     /// Maps parent states to probability of this node being true
+    ///
+    /// In human-readable formats (JSON) a non-empty table is written as a
+    /// list of `[states, probability]` pairs, because a JSON object key
+    /// must be a string (0.1.6 could not write a non-empty table to JSON),
+    /// and an empty table as `{}`, as 0.1.6 wrote it. Both forms are read,
+    /// as is a map with sequence keys where the format carries them
+    /// (YAML); compact formats keep the map encoding.
+    #[cfg_attr(feature = "serde", serde(with = "cpt_serde"))]
     pub cpt: HashMap<Vec<bool>, f64>,
 }
 
@@ -102,26 +146,15 @@ impl BayesianNode {
         self.cpt.insert(parent_states, probability);
     }
 
-    /// Get the probability of this node being true given parent states
+    /// Get the probability of this node being true given parent states.
+    ///
+    /// A node without parents gives its prior. For a node with parents
+    /// every parent needs a state and the table needs the row; otherwise
+    /// the probability is undefined and `NaN` is returned (0.1.6 treated a
+    /// parent without a state as false and fell back to the prior for a
+    /// missing row). [`BayesianNode::try_probability`] says what is missing.
     pub fn probability(&self, parent_states: &[(String, bool)]) -> f64 {
-        if self.parents.is_empty() {
-            return self.prior;
-        }
-
-        // Build parent state vector in correct order
-        let state_vec: Vec<bool> = self
-            .parents
-            .iter()
-            .map(|parent_id| {
-                parent_states
-                    .iter()
-                    .find(|(id, _)| id == parent_id)
-                    .map(|(_, state)| *state)
-                    .unwrap_or(false)
-            })
-            .collect();
-
-        self.cpt.get(&state_vec).copied().unwrap_or(self.prior)
+        self.try_probability(parent_states).unwrap_or(f64::NAN)
     }
 }
 
@@ -156,23 +189,27 @@ impl Hash for BayesianNode {
 /// network.add_node("is_citizen", 0.90);
 /// network.add_node("age_over_18", 0.75);
 ///
-/// // Add dependent node
-/// network.add_conditional_probability(
+/// // A dependent node: a noisy-OR of its two causes with a leak.
+/// network.add_noisy_or(
 ///     "can_vote",
-///     &["is_citizen", "age_over_18"],
-///     0.98
-/// );
+///     &[("is_citizen", 0.9), ("age_over_18", 0.9)],
+///     0.01,
+/// )?;
 ///
 /// // Query probability
 /// let evidence = vec![("is_citizen", true), ("age_over_18", true)];
-/// let prob = network.query("can_vote", &evidence);
-/// assert!(prob > 0.85);
+/// let prob = network.try_query("can_vote", &evidence)?;
+/// assert!((prob - (1.0 - 0.99 * 0.1 * 0.1)).abs() < 1e-12);
+/// # Ok::<(), legalis_core::probabilistic::NetworkError>(())
 /// ```
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct BayesianNetwork {
     /// Nodes in the network
     nodes: HashMap<String, BayesianNode>,
+    /// Root nodes that were created implicitly and have no prior yet
+    #[cfg_attr(feature = "serde", serde(default))]
+    unspecified_priors: HashSet<String>,
 }
 
 impl BayesianNetwork {
@@ -180,28 +217,52 @@ impl BayesianNetwork {
     pub fn new() -> Self {
         Self {
             nodes: HashMap::new(),
+            unspecified_priors: HashSet::new(),
         }
     }
 
     /// Add a node with a prior probability
     ///
-    /// # Examples
+    /// # Panics
     ///
+    /// When `prior` is not in `[0, 1]`; [`BayesianNetwork::try_add_node`]
+    /// returns an error instead.
+    ///
+    /// # Examples
     /// ```
     /// use legalis_core::probabilistic::BayesianNetwork;
-    ///
     /// let mut network = BayesianNetwork::new();
     /// network.add_node("has_standing", 0.80);
     /// ```
     pub fn add_node(&mut self, id: impl Into<String>, prior: f64) {
         let id_str = id.into();
+        self.unspecified_priors.remove(&id_str);
         self.nodes
             .insert(id_str.clone(), BayesianNode::new(id_str, prior));
     }
 
-    /// Add a conditional probability for a node given its parents
+    /// Records the one probability the caller gave: `P(node = true | all
+    /// parents true)`.
     ///
-    /// This creates the node if it doesn't exist and sets up dependencies.
+    /// Every other row of the table stays **unspecified** (0.1.6 invented
+    /// them as 0.1, 0.3 and 0.05 times this number, and used the prior for
+    /// three or more parents). A query that observes all the parents as
+    /// true can be answered; a query that needs another row fails with
+    /// [`NetworkError::MissingCptRow`]. A parent that is not in the network
+    /// is created without a prior ([`NetworkError::MissingPrior`] until
+    /// [`BayesianNetwork::add_node`] or [`BayesianNetwork::set_prior`]
+    /// gives it one). With no parents the probability is the node's prior.
+    ///
+    /// Use [`BayesianNetwork::set_cpt`] (every row) or
+    /// [`BayesianNetwork::add_noisy_or`] (a gate with explicit strengths).
+    ///
+    /// # Panics
+    ///
+    /// When `probability` is not in `[0, 1]`.
+    #[deprecated(
+        since = "0.1.7",
+        note = "specify the whole table with set_cpt or a noisy-OR gate with add_noisy_or"
+    )]
     pub fn add_conditional_probability(
         &mut self,
         node_id: impl Into<String>,
@@ -210,64 +271,74 @@ impl BayesianNetwork {
     ) {
         let node_id_str = node_id.into();
 
-        // Ensure all parents exist
         for parent_id in parent_ids {
             if !self.nodes.contains_key(*parent_id) {
-                self.add_node(*parent_id, 0.5); // Default prior
+                self.unspecified_priors.insert((*parent_id).to_string());
+                self.nodes.insert(
+                    (*parent_id).to_string(),
+                    BayesianNode {
+                        id: (*parent_id).to_string(),
+                        prior: 0.0,
+                        parents: Vec::new(),
+                        cpt: HashMap::new(),
+                    },
+                );
             }
         }
 
-        // Get or create the node
+        if parent_ids.is_empty() {
+            self.unspecified_priors.remove(&node_id_str);
+            self.nodes.insert(
+                node_id_str.clone(),
+                BayesianNode::new(node_id_str, probability),
+            );
+            return;
+        }
+
         let node = self
             .nodes
             .entry(node_id_str.clone())
-            .or_insert_with(|| BayesianNode::new(node_id_str.clone(), 0.5));
-
-        // Add parents
-        for parent_id in parent_ids {
-            node.add_parent(parent_id.to_string());
+            .or_insert_with(|| BayesianNode {
+                id: node_id_str.clone(),
+                prior: 0.0,
+                parents: Vec::new(),
+                cpt: HashMap::new(),
+            });
+        let wanted: Vec<String> = parent_ids.iter().map(|p| (*p).to_string()).collect();
+        if node.parents != wanted {
+            node.parents = wanted;
+            node.cpt.clear();
         }
-
-        // Set CPT entry for all parents being true
-        let all_true = vec![true; parent_ids.len()];
-        node.set_conditional_probability(all_true, probability);
-
-        // Set reasonable defaults for other combinations
-        if parent_ids.len() == 1 {
-            node.set_conditional_probability(vec![false], probability * 0.1);
-        } else if parent_ids.len() == 2 {
-            node.set_conditional_probability(vec![true, false], probability * 0.3);
-            node.set_conditional_probability(vec![false, true], probability * 0.3);
-            node.set_conditional_probability(vec![false, false], probability * 0.05);
-        }
+        node.set_conditional_probability(vec![true; parent_ids.len()], probability);
+        self.unspecified_priors.remove(&node_id_str);
     }
 
-    /// Query the probability of a node given evidence
+    /// The exact probability of a node given evidence, or `NaN` when it is
+    /// undefined.
+    ///
+    /// The same as [`BayesianNetwork::try_query`] (exact inference over the
+    /// whole network with marginalisation of the unobserved nodes; 0.1.6
+    /// read a single table row and ignored everything it did not observe),
+    /// except that every error gives `NaN`, including an unknown node
+    /// (0.1.6 gave 0.0). `try_query` says what is wrong.
     ///
     /// # Examples
-    ///
     /// ```
     /// use legalis_core::probabilistic::BayesianNetwork;
-    ///
     /// let mut network = BayesianNetwork::new();
     /// network.add_node("employed", 0.70);
-    /// network.add_conditional_probability("income_sufficient", &["employed"], 0.85);
-    ///
-    /// let prob = network.query("income_sufficient", &[("employed", true)]);
-    /// assert!(prob > 0.7);
+    /// network.set_cpt(
+    ///     "income_sufficient",
+    ///     &["employed"],
+    ///     &[(vec![true], 0.85), (vec![false], 0.10)],
+    /// )?;
+    /// // Marginalising over "employed": 0.7 * 0.85 + 0.3 * 0.10.
+    /// let prob = network.query("income_sufficient", &[] as &[(&str, bool)]);
+    /// assert!((prob - 0.625).abs() < 1e-12);
+    /// # Ok::<(), legalis_core::probabilistic::NetworkError>(())
     /// ```
     pub fn query(&self, node_id: &str, evidence: &[(impl AsRef<str>, bool)]) -> f64 {
-        let node = match self.nodes.get(node_id) {
-            Some(n) => n,
-            None => return 0.0,
-        };
-
-        let evidence_vec: Vec<(String, bool)> = evidence
-            .iter()
-            .map(|(k, v)| (k.as_ref().to_string(), *v))
-            .collect();
-
-        node.probability(&evidence_vec)
+        self.try_query(node_id, evidence).unwrap_or(f64::NAN)
     }
 
     /// Get all nodes in the network
@@ -365,16 +436,21 @@ impl ProbabilisticResult {
 /// let mut network = BayesianNetwork::new();
 /// network.add_node("age_verified", 0.90);
 /// network.add_node("income_verified", 0.85);
-/// network.add_conditional_probability("eligible", &["age_verified", "income_verified"], 0.95);
+/// network.add_noisy_or(
+///     "eligible",
+///     &[("age_verified", 0.9), ("income_verified", 0.8)],
+///     0.0,
+/// )?;
 ///
 /// let evaluator = ProbabilisticEvaluator::new(network);
-/// let result = evaluator.evaluate("eligible", &[
+/// let result = evaluator.try_evaluate("eligible", &[
 ///     ("age_verified", true),
 ///     ("income_verified", true)
-/// ]);
+/// ])?;
 ///
 /// assert!(result.outcome);
-/// assert!(result.confidence > 0.8);
+/// assert!((result.confidence - 0.98).abs() < 1e-12);
+/// # Ok::<(), legalis_core::probabilistic::NetworkError>(())
 /// ```
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
@@ -403,13 +479,35 @@ impl ProbabilisticEvaluator {
         Self { network, threshold }
     }
 
-    /// Evaluate a proposition given evidence
+    /// Evaluate a proposition given evidence.
+    ///
+    /// The same as [`ProbabilisticEvaluator::try_evaluate`], except that
+    /// when the probability cannot be computed the result is "undetermined":
+    /// outcome `false`, confidence 0 and an explanation that names the
+    /// error.
     pub fn evaluate(
         &self,
         proposition: &str,
         evidence: &[(impl AsRef<str>, bool)],
     ) -> ProbabilisticResult {
-        let probability = self.network.query(proposition, evidence);
+        match self.try_evaluate(proposition, evidence) {
+            Ok(result) => result,
+            Err(error) => ProbabilisticResult::new(false, 0.0, format!("Undetermined: {error}")),
+        }
+    }
+
+    /// Evaluate a proposition given evidence: the exact posterior
+    /// probability ([`BayesianNetwork::try_query`]) against the threshold.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`BayesianNetwork::try_query`].
+    pub fn try_evaluate(
+        &self,
+        proposition: &str,
+        evidence: &[(impl AsRef<str>, bool)],
+    ) -> Result<ProbabilisticResult, NetworkError> {
+        let probability = self.network.try_query(proposition, evidence)?;
         let outcome = probability >= self.threshold;
         let explanation = format!(
             "Probability: {:.2}%, Threshold: {:.2}%",
@@ -417,7 +515,7 @@ impl ProbabilisticEvaluator {
             self.threshold * 100.0
         );
 
-        ProbabilisticResult::new(outcome, probability, explanation)
+        Ok(ProbabilisticResult::new(outcome, probability, explanation))
     }
 
     /// Get the underlying network
@@ -504,8 +602,10 @@ impl SimulationResult {
 
 /// Monte Carlo simulator for legal outcome prediction
 ///
-/// Uses random sampling to estimate probability distributions
-/// for complex legal scenarios with multiple uncertain variables.
+/// Draws samples from the network (ancestral sampling in topological
+/// order; likelihood weighting for evidence, see the `sampling` module)
+/// and estimates the probability of a target. With a seed the run is
+/// reproducible; without one the generator is seeded from system entropy.
 ///
 /// # Examples
 ///
@@ -515,14 +615,19 @@ impl SimulationResult {
 /// let mut network = BayesianNetwork::new();
 /// network.add_node("age_verified", 0.85);
 /// network.add_node("income_verified", 0.80);
-/// network.add_conditional_probability("eligible", &["age_verified", "income_verified"], 0.90);
+/// network.add_noisy_or(
+///     "eligible",
+///     &[("age_verified", 0.9), ("income_verified", 0.9)],
+///     0.0,
+/// )?;
 ///
-/// let simulator = MonteCarloSimulator::new(network);
-/// let result = simulator.simulate("eligible", 1000);
+/// let simulator = MonteCarloSimulator::with_seed(network, 7);
+/// let result = simulator.try_simulate("eligible", 1000)?;
 ///
 /// println!("Mean probability: {:.2}%", result.mean * 100.0);
 /// println!("Confidence interval: ({:.2}, {:.2})", result.confidence_interval.0, result.confidence_interval.1);
 /// assert!(result.iterations == 1000);
+/// # Ok::<(), legalis_core::probabilistic::NetworkError>(())
 /// ```
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
@@ -550,7 +655,12 @@ impl MonteCarloSimulator {
         }
     }
 
-    /// Run Monte Carlo simulation for a target proposition
+    /// Run Monte Carlo simulation for a target proposition.
+    ///
+    /// The same as [`MonteCarloSimulator::try_simulate`], except that when
+    /// the simulation cannot run (unknown target, cycle, missing table row,
+    /// zero iterations) every statistic of the result is `NaN` and
+    /// `iterations` is 0.
     ///
     /// # Arguments
     ///
@@ -565,77 +675,45 @@ impl MonteCarloSimulator {
     /// let mut network = BayesianNetwork::new();
     /// network.add_node("condition_met", 0.75);
     ///
-    /// let simulator = MonteCarloSimulator::new(network);
+    /// let simulator = MonteCarloSimulator::with_seed(network, 1);
     /// let result = simulator.simulate("condition_met", 5000);
     ///
     /// assert!(result.mean > 0.7 && result.mean < 0.8);
     /// ```
     pub fn simulate(&self, target: &str, iterations: usize) -> SimulationResult {
-        let mut outcomes = Vec::with_capacity(iterations);
-        let mut rng = self.seed.unwrap_or_else(|| {
-            use std::time::{SystemTime, UNIX_EPOCH};
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .expect("SystemTime is after UNIX_EPOCH")
-                .as_secs()
-        });
-
-        for _ in 0..iterations {
-            // Generate random evidence for all nodes
-            let evidence: Vec<(String, bool)> = self
-                .network
-                .nodes()
-                .iter()
-                .map(|(id, node)| {
-                    // Simple LCG random number generator
-                    rng = (rng.wrapping_mul(1103515245).wrapping_add(12345)) & 0x7fffffff;
-                    let random_value = (rng as f64) / (0x7fffffff as f64);
-                    (id.clone(), random_value < node.prior)
-                })
-                .collect();
-
-            let prob = self.network.query(target, &evidence);
-            outcomes.push(prob);
-        }
-
-        // Calculate statistics
-        let mean = outcomes.iter().sum::<f64>() / iterations as f64;
-        let variance = outcomes.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / iterations as f64;
-        let std_dev = variance.sqrt();
-        let min = outcomes.iter().cloned().fold(f64::INFINITY, f64::min);
-        let max = outcomes.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-
-        // 95% confidence interval
-        let z_score = 1.96;
-        let margin = z_score * std_dev / (iterations as f64).sqrt();
-        let confidence_interval = ((mean - margin).max(0.0), (mean + margin).min(1.0));
-
-        // Build histogram
-        let mut distribution = Vec::new();
-        let buckets = 10;
-        let mut counts = vec![0; buckets];
-        for &outcome in &outcomes {
-            let bucket = ((outcome * buckets as f64).floor() as usize).min(buckets - 1);
-            counts[bucket] += 1;
-        }
-        for (i, count) in counts.iter().enumerate() {
-            let lower = i as f64 / buckets as f64;
-            let upper = (i + 1) as f64 / buckets as f64;
-            distribution.push((format!("{:.2}-{:.2}", lower, upper), *count));
-        }
-
-        SimulationResult::new(
-            iterations,
-            mean,
-            std_dev,
-            min,
-            max,
-            confidence_interval,
-            distribution,
-        )
+        self.simulate_with_evidence(target, &[], iterations)
     }
 
-    /// Simulate with specific evidence fixed
+    /// Estimates the probability of `target` by sampling the network
+    /// `iterations` times.
+    ///
+    /// Every node is drawn in topological order from its probability given
+    /// the drawn parents, so a sample has the probability the network gives
+    /// it. `mean` is the fraction of samples in which the target is true;
+    /// `std_dev` the standard deviation of that 0/1 outcome;
+    /// `confidence_interval` the Wilson score interval at 95 %; `min` and
+    /// `max` the smallest and largest outcome observed; `distribution` a
+    /// ten-bucket histogram of the outcomes (all mass is in the first and
+    /// the last bucket).
+    ///
+    /// # Errors
+    ///
+    /// [`NetworkError`] for an unknown node, a cycle, a root without a
+    /// prior, a missing table row, zero iterations, or a failing entropy
+    /// source when no seed was set.
+    pub fn try_simulate(
+        &self,
+        target: &str,
+        iterations: usize,
+    ) -> Result<SimulationResult, NetworkError> {
+        self.try_simulate_with_evidence(target, &[], iterations)
+    }
+
+    /// Simulate with specific evidence fixed.
+    ///
+    /// The same as [`MonteCarloSimulator::try_simulate_with_evidence`],
+    /// except that failures give an all-`NaN` result (see
+    /// [`MonteCarloSimulator::simulate`]).
     ///
     /// # Examples
     ///
@@ -644,16 +722,21 @@ impl MonteCarloSimulator {
     ///
     /// let mut network = BayesianNetwork::new();
     /// network.add_node("age_verified", 0.85);
-    /// network.add_conditional_probability("eligible", &["age_verified"], 0.90);
+    /// network.set_cpt(
+    ///     "eligible",
+    ///     &["age_verified"],
+    ///     &[(vec![true], 0.90), (vec![false], 0.05)],
+    /// )?;
     ///
-    /// let simulator = MonteCarloSimulator::new(network);
+    /// let simulator = MonteCarloSimulator::with_seed(network, 3);
     /// let result = simulator.simulate_with_evidence(
     ///     "eligible",
     ///     &[("age_verified", true)],
     ///     1000
     /// );
     ///
-    /// assert!(result.mean > 0.8);
+    /// assert!(result.mean > 0.85);
+    /// # Ok::<(), legalis_core::probabilistic::NetworkError>(())
     /// ```
     pub fn simulate_with_evidence(
         &self,
@@ -661,68 +744,80 @@ impl MonteCarloSimulator {
         fixed_evidence: &[(&str, bool)],
         iterations: usize,
     ) -> SimulationResult {
-        let mut outcomes = Vec::with_capacity(iterations);
-        let mut rng = self.seed.unwrap_or_else(|| {
-            use std::time::{SystemTime, UNIX_EPOCH};
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .expect("SystemTime is after UNIX_EPOCH")
-                .as_secs()
-        });
+        match self.try_simulate_with_evidence(target, fixed_evidence, iterations) {
+            Ok(result) => result,
+            Err(_) => SimulationResult::new(
+                0,
+                f64::NAN,
+                f64::NAN,
+                f64::NAN,
+                f64::NAN,
+                (f64::NAN, f64::NAN),
+                Vec::new(),
+            ),
+        }
+    }
 
-        let fixed_map: HashMap<&str, bool> = fixed_evidence.iter().copied().collect();
-
-        for _ in 0..iterations {
-            // Generate random evidence for non-fixed nodes
-            let mut evidence: Vec<(String, bool)> = Vec::new();
-            for (id, node) in self.network.nodes().iter() {
-                let value = if let Some(&fixed_value) = fixed_map.get(id.as_str()) {
-                    fixed_value
-                } else {
-                    rng = (rng.wrapping_mul(1103515245).wrapping_add(12345)) & 0x7fffffff;
-                    let random_value = (rng as f64) / (0x7fffffff as f64);
-                    random_value < node.prior
-                };
-                evidence.push((id.clone(), value));
+    /// Like [`MonteCarloSimulator::try_simulate`] with some nodes fixed to
+    /// observed values: the others are drawn, and each sample is weighted
+    /// by the probability of the observations given the drawn parents
+    /// (likelihood weighting). `mean` is the weighted fraction of samples in
+    /// which the target is true, the interval uses the effective sample
+    /// size, `min`, `max` and `distribution` count only samples of positive
+    /// weight.
+    ///
+    /// # Errors
+    ///
+    /// [`NetworkError`], as for [`MonteCarloSimulator::try_simulate`], and
+    /// for contradictory evidence or evidence no sample was consistent
+    /// with ([`NetworkError::ZeroWeight`]).
+    pub fn try_simulate_with_evidence(
+        &self,
+        target: &str,
+        fixed_evidence: &[(&str, bool)],
+        iterations: usize,
+    ) -> Result<SimulationResult, NetworkError> {
+        let mut roots: Vec<&str> = vec![target];
+        roots.extend(fixed_evidence.iter().map(|(id, _)| *id));
+        let plan = self.network.plan(&roots)?;
+        let observed = inference::resolve_evidence(&plan, fixed_evidence)?;
+        let target_position = plan
+            .position(target)
+            .ok_or_else(|| NetworkError::UnknownNode(target.to_string()))?;
+        let mut rng = match self.seed {
+            Some(seed) => SimRng::seed_from_u64(seed),
+            None => {
+                SimRng::from_system_entropy().map_err(|e| NetworkError::Entropy(e.to_string()))?
             }
+        };
+        let run = sampling::run_weighted(&plan, target_position, &observed, iterations, &mut rng)?;
+        let estimate = run.estimate()?;
 
-            let prob = self.network.query(target, &evidence);
-            outcomes.push(prob);
-        }
-
-        // Calculate statistics (same as above)
-        let mean = outcomes.iter().sum::<f64>() / iterations as f64;
-        let variance = outcomes.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / iterations as f64;
-        let std_dev = variance.sqrt();
-        let min = outcomes.iter().cloned().fold(f64::INFINITY, f64::min);
-        let max = outcomes.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-
-        let z_score = 1.96;
-        let margin = z_score * std_dev / (iterations as f64).sqrt();
-        let confidence_interval = ((mean - margin).max(0.0), (mean + margin).min(1.0));
-
+        let p = estimate.probability;
+        let false_count = run.positive - run.true_count;
         let buckets = 10;
-        let mut counts = vec![0; buckets];
-        for &outcome in &outcomes {
-            let bucket = ((outcome * buckets as f64).floor() as usize).min(buckets - 1);
-            counts[bucket] += 1;
-        }
-        let mut distribution = Vec::new();
-        for (i, count) in counts.iter().enumerate() {
-            let lower = i as f64 / buckets as f64;
-            let upper = (i + 1) as f64 / buckets as f64;
-            distribution.push((format!("{:.2}-{:.2}", lower, upper), *count));
-        }
+        let mut counts = vec![0usize; buckets];
+        counts[0] = false_count;
+        counts[buckets - 1] = run.true_count;
+        let distribution = counts
+            .iter()
+            .enumerate()
+            .map(|(i, count)| {
+                let lower = i as f64 / buckets as f64;
+                let upper = (i + 1) as f64 / buckets as f64;
+                (format!("{lower:.2}-{upper:.2}"), *count)
+            })
+            .collect();
 
-        SimulationResult::new(
+        Ok(SimulationResult::new(
             iterations,
-            mean,
-            std_dev,
-            min,
-            max,
-            confidence_interval,
+            p,
+            (p * (1.0 - p)).sqrt(),
+            if false_count > 0 { 0.0 } else { 1.0 },
+            if run.true_count > 0 { 1.0 } else { 0.0 },
+            estimate.interval,
             distribution,
-        )
+        ))
     }
 
     /// Get the underlying network
@@ -831,19 +926,21 @@ impl ProbabilisticEntailment {
 /// let mut network = BayesianNetwork::new();
 /// network.add_node("age_over_65", 0.30);
 /// network.add_node("income_below_threshold", 0.40);
-/// network.add_conditional_probability(
+/// network.add_noisy_or(
 ///     "eligible_for_senior_discount",
-///     &["age_over_65", "income_below_threshold"],
-///     0.95
-/// );
+///     &[("age_over_65", 0.9), ("income_below_threshold", 0.8)],
+///     0.0,
+/// )?;
 ///
-/// let engine = ProbabilisticEntailmentEngine::new(network);
+/// let mut engine = ProbabilisticEntailmentEngine::new(network);
+/// engine.set_seed(5);
 /// let entailments = engine.entail(&[
 ///     ("age_over_65", true),
 ///     ("income_below_threshold", true)
 /// ]);
 ///
 /// assert!(!entailments.is_empty());
+/// # Ok::<(), legalis_core::probabilistic::NetworkError>(())
 /// ```
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
@@ -854,6 +951,9 @@ pub struct ProbabilisticEntailmentEngine {
     threshold: f64,
     /// Number of Monte Carlo simulations for confidence intervals
     simulations: usize,
+    /// Seed of the simulations (system entropy when unset)
+    #[cfg_attr(feature = "serde", serde(default))]
+    seed: Option<u64>,
 }
 
 impl ProbabilisticEntailmentEngine {
@@ -863,7 +963,14 @@ impl ProbabilisticEntailmentEngine {
             network,
             threshold: 0.5,
             simulations: 1000,
+            seed: None,
         }
+    }
+
+    /// Seeds the Monte Carlo simulations so that the confidence intervals
+    /// are reproducible (they are drawn from system entropy otherwise).
+    pub fn set_seed(&mut self, seed: u64) {
+        self.seed = Some(seed);
     }
 
     /// Create an engine with custom threshold
@@ -876,6 +983,7 @@ impl ProbabilisticEntailmentEngine {
             network,
             threshold,
             simulations: 1000,
+            seed: None,
         }
     }
 
@@ -884,7 +992,11 @@ impl ProbabilisticEntailmentEngine {
         self.simulations = simulations;
     }
 
-    /// Compute probabilistic entailments from evidence
+    /// Compute probabilistic entailments from evidence: every node outside
+    /// the evidence whose exact posterior probability
+    /// ([`BayesianNetwork::try_query`]) reaches the threshold, in order of
+    /// id, with a Monte Carlo confidence interval. A node whose probability
+    /// cannot be computed is left out.
     ///
     /// # Examples
     ///
@@ -893,32 +1005,50 @@ impl ProbabilisticEntailmentEngine {
     ///
     /// let mut network = BayesianNetwork::new();
     /// network.add_node("has_license", 0.70);
-    /// network.add_conditional_probability("can_practice_law", &["has_license"], 0.98);
+    /// network.set_cpt(
+    ///     "can_practice_law",
+    ///     &["has_license"],
+    ///     &[(vec![true], 0.98), (vec![false], 0.0)],
+    /// )?;
     ///
     /// let engine = ProbabilisticEntailmentEngine::new(network);
     /// let entailments = engine.entail(&[("has_license", true)]);
     ///
     /// assert!(entailments.iter().any(|e| e.proposition == "can_practice_law"));
+    /// # Ok::<(), legalis_core::probabilistic::NetworkError>(())
     /// ```
     pub fn entail(&self, evidence: &[(&str, bool)]) -> Vec<ProbabilisticEntailment> {
         let mut entailments = Vec::new();
         let evidence_vec: Vec<(String, bool)> =
             evidence.iter().map(|(k, v)| (k.to_string(), *v)).collect();
 
-        // Check each node in the network
-        for (node_id, _) in self.network.nodes().iter() {
+        // Nodes in order of id: the result does not depend on hash order.
+        let mut node_ids: Vec<&String> = self.network.nodes().keys().collect();
+        node_ids.sort();
+
+        for node_id in node_ids {
             // Skip nodes that are in the evidence
             if evidence.iter().any(|(id, _)| id == node_id) {
                 continue;
             }
 
-            let probability = self.network.query(node_id, &evidence_vec);
+            // A node whose probability cannot be computed from the network
+            // (a missing table row, impossible evidence, ...) is not
+            // entailed: nothing is claimed for it.
+            let Ok(probability) = self.network.try_query(node_id, evidence) else {
+                continue;
+            };
 
             if probability >= self.threshold {
-                // Use Monte Carlo to estimate confidence interval
-                let simulator = MonteCarloSimulator::new(self.network.clone());
-                let sim_result =
-                    simulator.simulate_with_evidence(node_id, evidence, self.simulations);
+                let simulator = match self.seed {
+                    Some(seed) => MonteCarloSimulator::with_seed(self.network.clone(), seed),
+                    None => MonteCarloSimulator::new(self.network.clone()),
+                };
+                let Ok(sim_result) =
+                    simulator.try_simulate_with_evidence(node_id, evidence, self.simulations)
+                else {
+                    continue;
+                };
 
                 let explanation = format!(
                     "Probability: {:.1}%, Category: {}, CI: ({:.2}, {:.2})",
@@ -987,20 +1117,21 @@ impl ProbabilisticEntailmentEngine {
 /// let mut network = BayesianNetwork::new();
 /// network.add_node("regulatory_compliance", 0.85);
 /// network.add_node("financial_penalty_risk", 0.15);
-/// network.add_conditional_probability(
+/// network.add_noisy_or(
 ///     "overall_risk",
-///     &["regulatory_compliance", "financial_penalty_risk"],
-///     0.20
-/// );
+///     &[("regulatory_compliance", 0.05), ("financial_penalty_risk", 0.6)],
+///     0.02,
+/// )?;
 ///
 /// let quantifier = RiskQuantifier::new(network);
-/// let risk_level = quantifier.quantify_risk("overall_risk", &[
+/// let risk_level = quantifier.try_quantify_risk("overall_risk", &[
 ///     ("regulatory_compliance", false),
 ///     ("financial_penalty_risk", true)
-/// ]);
+/// ])?;
 ///
 /// println!("Risk probability: {:.2}%", risk_level.risk_probability * 100.0);
 /// assert!(risk_level.risk_probability > 0.0);
+/// # Ok::<(), legalis_core::probabilistic::NetworkError>(())
 /// ```
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
@@ -1009,6 +1140,9 @@ pub struct RiskQuantifier {
     network: BayesianNetwork,
     /// Number of simulations for risk assessment
     simulations: usize,
+    /// Seed of the simulations (system entropy when unset)
+    #[cfg_attr(feature = "serde", serde(default))]
+    seed: Option<u64>,
 }
 
 /// Result of risk quantification
@@ -1042,14 +1176,28 @@ pub enum RiskCategory {
 }
 
 impl RiskCategory {
-    /// Get risk category from probability
-    pub fn from_probability(probability: f64) -> Self {
+    /// The category of a probability; `None` for `NaN` (a probability that
+    /// could not be computed has no category).
+    #[must_use]
+    pub fn try_from_probability(probability: f64) -> Option<Self> {
         match probability {
-            p if p >= 0.75 => RiskCategory::Critical,
-            p if p >= 0.5 => RiskCategory::High,
-            p if p >= 0.25 => RiskCategory::Moderate,
-            _ => RiskCategory::Low,
+            p if p.is_nan() => None,
+            p if p >= 0.75 => Some(RiskCategory::Critical),
+            p if p >= 0.5 => Some(RiskCategory::High),
+            p if p >= 0.25 => Some(RiskCategory::Moderate),
+            _ => Some(RiskCategory::Low),
         }
+    }
+
+    /// Get risk category from probability. `NaN` gives `Low`, as in 0.1.6,
+    /// although nothing is known about such a risk;
+    /// [`RiskCategory::try_from_probability`] returns `None` for it.
+    #[deprecated(
+        since = "0.1.7",
+        note = "NaN is categorised Low; use RiskCategory::try_from_probability"
+    )]
+    pub fn from_probability(probability: f64) -> Self {
+        Self::try_from_probability(probability).unwrap_or(RiskCategory::Low)
     }
 
     /// Get human-readable description
@@ -1064,14 +1212,55 @@ impl RiskCategory {
 }
 
 impl RiskLevel {
-    /// Create a new risk level
+    /// Create a new risk level. A `NaN` probability gets the category
+    /// `Low`, as in 0.1.6; [`RiskLevel::try_new`] refuses it.
+    #[deprecated(
+        since = "0.1.7",
+        note = "a NaN probability is categorised Low; use RiskLevel::try_new"
+    )]
     pub fn new(
         risk_id: impl Into<String>,
         risk_probability: f64,
         confidence_interval: (f64, f64),
         explanation: impl Into<String>,
     ) -> Self {
-        let category = RiskCategory::from_probability(risk_probability);
+        let category =
+            RiskCategory::try_from_probability(risk_probability).unwrap_or(RiskCategory::Low);
+        Self::with_category(
+            risk_id,
+            risk_probability,
+            confidence_interval,
+            category,
+            explanation,
+        )
+    }
+
+    /// A risk level, or `None` for a `NaN` probability (which has no
+    /// category).
+    #[must_use]
+    pub fn try_new(
+        risk_id: impl Into<String>,
+        risk_probability: f64,
+        confidence_interval: (f64, f64),
+        explanation: impl Into<String>,
+    ) -> Option<Self> {
+        let category = RiskCategory::try_from_probability(risk_probability)?;
+        Some(Self::with_category(
+            risk_id,
+            risk_probability,
+            confidence_interval,
+            category,
+            explanation,
+        ))
+    }
+
+    fn with_category(
+        risk_id: impl Into<String>,
+        risk_probability: f64,
+        confidence_interval: (f64, f64),
+        category: RiskCategory,
+        explanation: impl Into<String>,
+    ) -> Self {
         Self {
             risk_id: risk_id.into(),
             risk_probability,
@@ -1098,7 +1287,14 @@ impl RiskQuantifier {
         Self {
             network,
             simulations: 5000,
+            seed: None,
         }
+    }
+
+    /// Seeds the Monte Carlo simulations so that the confidence intervals
+    /// are reproducible (they are drawn from system entropy otherwise).
+    pub fn set_seed(&mut self, seed: u64) {
+        self.seed = Some(seed);
     }
 
     /// Create a quantifier with custom simulation count
@@ -1106,10 +1302,16 @@ impl RiskQuantifier {
         Self {
             network,
             simulations,
+            seed: None,
         }
     }
 
-    /// Quantify risk for a specific risk proposition
+    /// Quantify risk for a specific risk proposition.
+    ///
+    /// The same as [`RiskQuantifier::try_quantify_risk`], except that when
+    /// the risk cannot be computed the level has probability `NaN`, the
+    /// error in its explanation, and the category `Low` (as in 0.1.6;
+    /// nothing is known about the risk).
     ///
     /// # Examples
     ///
@@ -1120,18 +1322,55 @@ impl RiskQuantifier {
     /// network.add_node("lawsuit_risk", 0.30);
     ///
     /// let quantifier = RiskQuantifier::new(network);
-    /// let risk = quantifier.quantify_risk("lawsuit_risk", &[]);
+    /// let risk = quantifier.try_quantify_risk("lawsuit_risk", &[])?;
     ///
     /// assert_eq!(risk.category, RiskCategory::Moderate);
+    /// # Ok::<(), legalis_core::probabilistic::NetworkError>(())
     /// ```
+    #[deprecated(
+        since = "0.1.7",
+        note = "an uncomputable risk is categorised Low; use RiskQuantifier::try_quantify_risk"
+    )]
     pub fn quantify_risk(&self, risk_id: &str, evidence: &[(&str, bool)]) -> RiskLevel {
-        let probability = self.network.query(risk_id, evidence);
+        match self.try_quantify_risk(risk_id, evidence) {
+            Ok(level) => level,
+            Err(error) => RiskLevel::with_category(
+                risk_id,
+                f64::NAN,
+                (f64::NAN, f64::NAN),
+                RiskCategory::Low,
+                format!("Risk not computed: {error}"),
+            ),
+        }
+    }
 
-        // Use Monte Carlo for confidence interval
-        let simulator = MonteCarloSimulator::new(self.network.clone());
-        let sim_result = simulator.simulate_with_evidence(risk_id, evidence, self.simulations);
+    /// Quantifies a risk: the exact posterior probability
+    /// ([`BayesianNetwork::try_query`]) with a Monte Carlo confidence
+    /// interval.
+    ///
+    /// # Errors
+    ///
+    /// [`NetworkError`] when the probability cannot be computed.
+    pub fn try_quantify_risk(
+        &self,
+        risk_id: &str,
+        evidence: &[(&str, bool)],
+    ) -> Result<RiskLevel, NetworkError> {
+        let probability = self.network.try_query(risk_id, evidence)?;
 
-        let category = RiskCategory::from_probability(probability);
+        let simulator = match self.seed {
+            Some(seed) => MonteCarloSimulator::with_seed(self.network.clone(), seed),
+            None => MonteCarloSimulator::new(self.network.clone()),
+        };
+        let sim_result =
+            simulator.try_simulate_with_evidence(risk_id, evidence, self.simulations)?;
+
+        let category = RiskCategory::try_from_probability(probability).ok_or_else(|| {
+            NetworkError::InvalidProbability {
+                context: format!("risk {risk_id}"),
+                value: probability,
+            }
+        })?;
         let explanation = format!(
             "{} - Probability: {:.1}%, CI: ({:.2}, {:.2})",
             category.description(),
@@ -1140,15 +1379,22 @@ impl RiskQuantifier {
             sim_result.confidence_interval.1
         );
 
-        RiskLevel::new(
+        Ok(RiskLevel::with_category(
             risk_id,
             probability,
             sim_result.confidence_interval,
+            category,
             explanation,
-        )
+        ))
     }
 
-    /// Assess multiple risks simultaneously
+    /// Assess multiple risks simultaneously (an uncomputable risk is
+    /// categorised `Low`, see [`RiskQuantifier::quantify_risk`]).
+    #[deprecated(
+        since = "0.1.7",
+        note = "an uncomputable risk is categorised Low; use RiskQuantifier::try_assess_risks"
+    )]
+    #[allow(deprecated)]
     pub fn assess_risks(&self, risk_ids: &[&str], evidence: &[(&str, bool)]) -> Vec<RiskLevel> {
         risk_ids
             .iter()
@@ -1156,7 +1402,26 @@ impl RiskQuantifier {
             .collect()
     }
 
-    /// Get high-priority risks (High or Critical)
+    /// Every risk quantified with [`RiskQuantifier::try_quantify_risk`], in
+    /// the order given.
+    pub fn try_assess_risks(
+        &self,
+        risk_ids: &[&str],
+        evidence: &[(&str, bool)],
+    ) -> Vec<Result<RiskLevel, NetworkError>> {
+        risk_ids
+            .iter()
+            .map(|risk_id| self.try_quantify_risk(risk_id, evidence))
+            .collect()
+    }
+
+    /// Get high-priority risks (High or Critical). A risk that cannot be
+    /// computed is silently left out (it is categorised `Low`).
+    #[deprecated(
+        since = "0.1.7",
+        note = "drops risks that cannot be computed; use RiskQuantifier::try_high_priority_risks"
+    )]
+    #[allow(deprecated)]
     pub fn high_priority_risks(
         &self,
         risk_ids: &[&str],
@@ -1166,6 +1431,27 @@ impl RiskQuantifier {
             .into_iter()
             .filter(|r| r.requires_immediate_action())
             .collect()
+    }
+
+    /// The risks that are High or Critical.
+    ///
+    /// # Errors
+    ///
+    /// The first [`NetworkError`] of a risk that cannot be computed: its
+    /// priority is unknown.
+    pub fn try_high_priority_risks(
+        &self,
+        risk_ids: &[&str],
+        evidence: &[(&str, bool)],
+    ) -> Result<Vec<RiskLevel>, NetworkError> {
+        let mut out = Vec::new();
+        for level in self.try_assess_risks(risk_ids, evidence) {
+            let level = level?;
+            if level.requires_immediate_action() {
+                out.push(level);
+            }
+        }
+        Ok(out)
     }
 
     /// Get the underlying network
@@ -1203,7 +1489,15 @@ mod tests {
     fn test_conditional_probability() {
         let mut network = BayesianNetwork::new();
         network.add_node("parent", 0.7);
-        network.add_conditional_probability("child", &["parent"], 0.9);
+        assert!(
+            network
+                .set_cpt(
+                    "child",
+                    &["parent"],
+                    &[(vec![true], 0.9), (vec![false], 0.2)]
+                )
+                .is_ok()
+        );
 
         let prob = network.query("child", &[("parent", true)]);
         assert!((prob - 0.9).abs() < 0.001);
@@ -1273,7 +1567,15 @@ mod tests {
     fn test_monte_carlo_with_evidence() {
         let mut network = BayesianNetwork::new();
         network.add_node("parent", 0.8);
-        network.add_conditional_probability("child", &["parent"], 0.9);
+        assert!(
+            network
+                .set_cpt(
+                    "child",
+                    &["parent"],
+                    &[(vec![true], 0.9), (vec![false], 0.2)]
+                )
+                .is_ok()
+        );
 
         let simulator = MonteCarloSimulator::with_seed(network, 42);
         let result = simulator.simulate_with_evidence("child", &[("parent", true)], 500);
@@ -1320,7 +1622,15 @@ mod tests {
     fn test_probabilistic_entailment_engine() {
         let mut network = BayesianNetwork::new();
         network.add_node("condition_a", 0.7);
-        network.add_conditional_probability("conclusion", &["condition_a"], 0.9);
+        assert!(
+            network
+                .set_cpt(
+                    "conclusion",
+                    &["condition_a"],
+                    &[(vec![true], 0.9), (vec![false], 0.1)]
+                )
+                .is_ok()
+        );
 
         let engine = ProbabilisticEntailmentEngine::new(network);
         let entailments = engine.entail(&[("condition_a", true)]);
@@ -1344,10 +1654,25 @@ mod tests {
 
     #[test]
     fn test_risk_category_from_probability() {
-        assert_eq!(RiskCategory::from_probability(0.1), RiskCategory::Low);
-        assert_eq!(RiskCategory::from_probability(0.3), RiskCategory::Moderate);
-        assert_eq!(RiskCategory::from_probability(0.6), RiskCategory::High);
-        assert_eq!(RiskCategory::from_probability(0.8), RiskCategory::Critical);
+        assert_eq!(
+            RiskCategory::try_from_probability(0.1),
+            Some(RiskCategory::Low)
+        );
+        assert_eq!(
+            RiskCategory::try_from_probability(0.3),
+            Some(RiskCategory::Moderate)
+        );
+        assert_eq!(
+            RiskCategory::try_from_probability(0.6),
+            Some(RiskCategory::High)
+        );
+        assert_eq!(
+            RiskCategory::try_from_probability(0.8),
+            Some(RiskCategory::Critical)
+        );
+        // Review finding: NaN needs no new enum variant; it has no category.
+        assert_eq!(RiskCategory::try_from_probability(f64::NAN), None);
+        assert!(RiskLevel::try_new("r", f64::NAN, (0.0, 1.0), "x").is_none());
     }
 
     #[test]
@@ -1356,7 +1681,9 @@ mod tests {
         network.add_node("compliance_risk", 0.35);
 
         let quantifier = RiskQuantifier::new(network);
-        let risk = quantifier.quantify_risk("compliance_risk", &[]);
+        let risk = quantifier
+            .try_quantify_risk("compliance_risk", &[])
+            .unwrap();
 
         assert_eq!(risk.risk_id, "compliance_risk");
         assert_eq!(risk.category, RiskCategory::Moderate);
@@ -1371,7 +1698,11 @@ mod tests {
         network.add_node("risk_b", 0.8);
 
         let quantifier = RiskQuantifier::new(network);
-        let risks = quantifier.assess_risks(&["risk_a", "risk_b"], &[]);
+        let risks: Vec<RiskLevel> = quantifier
+            .try_assess_risks(&["risk_a", "risk_b"], &[])
+            .into_iter()
+            .collect::<Result<_, _>>()
+            .unwrap();
 
         assert_eq!(risks.len(), 2);
         assert!(risks[0].is_acceptable());
@@ -1385,9 +1716,23 @@ mod tests {
         network.add_node("high_risk", 0.7);
 
         let quantifier = RiskQuantifier::new(network);
-        let high_priority = quantifier.high_priority_risks(&["low_risk", "high_risk"], &[]);
+        let high_priority = quantifier
+            .try_high_priority_risks(&["low_risk", "high_risk"], &[])
+            .unwrap();
 
         assert_eq!(high_priority.len(), 1);
         assert_eq!(high_priority[0].risk_id, "high_risk");
+        // An unknown risk is an error, not silently left out.
+        assert!(
+            quantifier
+                .try_high_priority_risks(&["ghost", "high_risk"], &[])
+                .is_err()
+        );
+        #[allow(deprecated)]
+        let old = quantifier.high_priority_risks(&["ghost", "high_risk"], &[]);
+        assert_eq!(old.len(), 1);
     }
 }
+
+#[cfg(test)]
+mod tests_inference;

@@ -12,6 +12,15 @@
 //! - **Confidence Scoring**: Uncertainty quantification for LLM decisions
 //! - **Caching**: Response caching to reduce API costs
 //!
+//! [`LlmInterpreter::query`] sends a prompt to the attached [`LlmBackend`]
+//! and caches each successful response under the SHA-256 of the backend
+//! name, the token limit and the prompt (length-framed, domain
+//! `legalis/core/llm-cache/v1`); errors are never cached. Without a
+//! backend it returns [`LlmError::BackendNotAvailable`]. With the cargo
+//! feature `llm-http`, [`crate::llm_backends::OpenAiCompatibleBackend`] is
+//! a backend for any server that speaks the OpenAI chat-completions
+//! protocol (hosted APIs, vLLM, llama.cpp's server and the like).
+//!
 //! ## Example
 //!
 //! ```
@@ -216,7 +225,8 @@ impl PromptTemplate {
     }
 }
 
-/// LLM-based interpreter for complex legal conditions.
+/// LLM-based interpreter for complex legal conditions (see the
+/// [module documentation](self) for caching and statistics).
 ///
 /// # Example
 ///
@@ -228,10 +238,9 @@ impl PromptTemplate {
 /// ```
 pub struct LlmInterpreter {
     /// Optional LLM backend
-    #[allow(dead_code)]
     backend: Option<Box<dyn LlmBackend>>,
-    /// Response cache (prompt hash -> response)
-    cache: HashMap<u64, LlmResponse>,
+    /// Response cache (SHA-256 cache key -> response)
+    cache: HashMap<legalis_crypto::hash::Digest<32>, LlmResponse>,
     /// Statistics
     stats: LlmStats,
 }
@@ -247,7 +256,6 @@ impl LlmInterpreter {
     }
 
     /// Sets the LLM backend.
-    #[allow(dead_code)]
     pub fn with_backend(mut self, backend: Box<dyn LlmBackend>) -> Self {
         self.backend = Some(backend);
         self
@@ -255,34 +263,59 @@ impl LlmInterpreter {
 
     /// Interprets a condition using the LLM.
     ///
-    /// Returns cached response if available, otherwise queries the LLM.
-    #[allow(dead_code)]
+    /// The prompt is [`PromptTemplate::condition_interpretation`] with the
+    /// condition's display form and `context` as the question; returns the
+    /// cached response if available, otherwise queries the LLM (at most
+    /// 500 completion tokens).
     pub fn interpret_condition(
         &mut self,
         condition: &Condition,
         context: &str,
     ) -> Result<LlmResponse, LlmError> {
-        let prompt = format!(
-            "Interpret this legal condition: {:?}\nContext: {}",
-            condition, context
-        );
+        let prompt = PromptTemplate::condition_interpretation(&condition.to_string(), context);
         self.query(&prompt, 500)
     }
 
     /// Queries the LLM with a custom prompt.
-    pub fn query(&mut self, prompt: &str, _max_tokens: usize) -> Result<LlmResponse, LlmError> {
-        // Check cache first
-        let prompt_hash = self.hash_prompt(prompt);
-        if let Some(cached) = self.cache.get(&prompt_hash) {
+    ///
+    /// A cached response for the same backend, prompt and `max_tokens` is
+    /// returned without a request (a cache hit). Otherwise the backend's
+    /// [`LlmBackend::generate`] is called; a successful response is cached
+    /// and counted in [`Self::stats`] (`total_queries`, tokens, and the
+    /// cost the backend estimates).
+    ///
+    /// # Errors
+    ///
+    /// [`LlmError::BackendNotAvailable`] without a backend or when the
+    /// backend reports it is not available; [`LlmError::InvalidRequest`]
+    /// for `max_tokens == 0`; otherwise whatever the backend returns.
+    pub fn query(&mut self, prompt: &str, max_tokens: usize) -> Result<LlmResponse, LlmError> {
+        let backend = self
+            .backend
+            .as_deref_mut()
+            .ok_or(LlmError::BackendNotAvailable)?;
+        let key = cache_key(backend.backend_name(), max_tokens, prompt);
+        if let Some(cached) = self.cache.get(&key) {
             self.stats.cache_hits += 1;
             return Ok(cached.clone());
         }
-
         self.stats.cache_misses += 1;
-
-        // In a real implementation, would call backend.generate()
-        // For now, return a placeholder response
-        Err(LlmError::BackendNotAvailable)
+        if max_tokens == 0 {
+            return Err(LlmError::InvalidRequest(
+                "max_tokens must be at least 1".to_string(),
+            ));
+        }
+        if !backend.is_available() {
+            return Err(LlmError::BackendNotAvailable);
+        }
+        let response = backend.generate(prompt, max_tokens)?;
+        self.stats.total_queries += 1;
+        self.stats.total_prompt_tokens += response.prompt_tokens as u64;
+        self.stats.total_completion_tokens += response.completion_tokens as u64;
+        self.stats.total_cost_usd +=
+            backend.estimate_cost(response.prompt_tokens, response.completion_tokens);
+        self.cache.insert(key, response.clone());
+        Ok(response)
     }
 
     /// Returns the number of cached responses.
@@ -299,15 +332,23 @@ impl LlmInterpreter {
     pub fn stats(&self) -> &LlmStats {
         &self.stats
     }
+}
 
-    /// Computes a hash for a prompt (for caching).
-    fn hash_prompt(&self, prompt: &str) -> u64 {
-        use std::collections::hash_map::DefaultHasher;
-        use std::hash::{Hash, Hasher};
-        let mut hasher = DefaultHasher::new();
-        prompt.hash(&mut hasher);
-        hasher.finish()
+/// SHA-256 over the length-framed domain, backend name, token limit and
+/// prompt.
+fn cache_key(backend: &str, max_tokens: usize, prompt: &str) -> legalis_crypto::hash::Digest<32> {
+    let mut buf = Vec::with_capacity(prompt.len() + backend.len() + 64);
+    let limit = max_tokens.to_string();
+    for part in [
+        "legalis/core/llm-cache/v1".as_bytes(),
+        backend.as_bytes(),
+        limit.as_bytes(),
+        prompt.as_bytes(),
+    ] {
+        buf.extend_from_slice(&(part.len() as u64).to_be_bytes());
+        buf.extend_from_slice(part);
     }
+    legalis_crypto::hash::sha256(&buf)
 }
 
 impl Default for LlmInterpreter {
@@ -439,5 +480,103 @@ mod tests {
 
         let low = LlmResponse::new("Maybe".to_string(), 0.5);
         assert!(!low.is_high_confidence());
+    }
+
+    /// A scripted backend that counts its calls.
+    struct Scripted {
+        calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        fail: bool,
+    }
+
+    impl LlmBackend for Scripted {
+        fn generate(&mut self, prompt: &str, max_tokens: usize) -> Result<LlmResponse, LlmError> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.fail {
+                return Err(LlmError::RateLimitExceeded);
+            }
+            let mut r = LlmResponse::new(format!("{max_tokens}:{}", prompt.len()), 0.0);
+            r.prompt_tokens = 10;
+            r.completion_tokens = 5;
+            Ok(r)
+        }
+        fn backend_name(&self) -> &str {
+            "scripted"
+        }
+        fn is_available(&self) -> bool {
+            true
+        }
+        fn estimate_cost(&self, prompt_tokens: usize, completion_tokens: usize) -> f64 {
+            (prompt_tokens + 2 * completion_tokens) as f64 / 1000.0
+        }
+    }
+
+    #[test]
+    fn query_calls_the_backend_once_and_then_hits_the_cache() {
+        // 0.1.6 never called the backend and returned BackendNotAvailable.
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut interp = LlmInterpreter::new().with_backend(Box::new(Scripted {
+            calls: calls.clone(),
+            fail: false,
+        }));
+        let first = interp.query("Is this binding?", 100);
+        assert_eq!(first.as_ref().map(|r| r.text.as_str()), Ok("100:16"));
+        let second = interp.query("Is this binding?", 100);
+        assert_eq!(second.map(|r| r.text), Ok("100:16".to_string()));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // Another token limit is another request.
+        assert!(interp.query("Is this binding?", 50).is_ok());
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        let stats = interp.stats();
+        assert_eq!((stats.cache_hits, stats.cache_misses), (1, 2));
+        assert_eq!(stats.total_queries, 2);
+        assert_eq!(stats.total_tokens(), 30);
+        // (10 + 2 * 5) / 1000 per request.
+        assert!((stats.total_cost_usd - 0.04).abs() < 1e-12);
+        assert_eq!(interp.cache_size(), 2);
+        let cond = crate::Condition::custom("good faith");
+        assert!(
+            interp
+                .interpret_condition(&cond, "Did the seller act in good faith?")
+                .is_ok()
+        );
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn errors_are_not_cached_and_no_backend_is_reported() {
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut interp = LlmInterpreter::new().with_backend(Box::new(Scripted {
+            calls: calls.clone(),
+            fail: true,
+        }));
+        assert!(matches!(
+            interp.query("p", 10),
+            Err(LlmError::RateLimitExceeded)
+        ));
+        assert!(matches!(
+            interp.query("p", 10),
+            Err(LlmError::RateLimitExceeded)
+        ));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(interp.cache_size(), 0);
+        assert_eq!(interp.stats().total_queries, 0);
+        assert!(matches!(
+            LlmInterpreter::new().query("p", 10),
+            Err(LlmError::BackendNotAvailable)
+        ));
+    }
+
+    #[test]
+    fn cache_keys_are_framed() {
+        // Moving bytes between fields changes the key.
+        assert_ne!(cache_key("ab", 1, "c"), cache_key("a", 1, "bc"));
+        assert_ne!(cache_key("a", 12, "3"), cache_key("a", 1, "23"));
+        // SHA-256 of the framed input, computed independently with python3:
+        // hashlib.sha256(b"".join(len(p).to_bytes(8, "big") + p for p in
+        //   [b"legalis/core/llm-cache/v1", b"m", b"5", b"hi"])).hexdigest()
+        assert_eq!(
+            cache_key("m", 5, "hi").to_hex(),
+            "acbf4b599cfbb9c0cdf046e4dd60e1d98849297ea343110c06199d027c5d5305"
+        );
     }
 }

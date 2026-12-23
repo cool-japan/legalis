@@ -685,49 +685,16 @@ impl CrossJurisdictionAnalyzer {
     }
     /// Calculates similarity score between two statutes (0.0 to 1.0).
     ///
-    /// Higher scores indicate greater equivalence.
+    /// Higher scores indicate greater equivalence. The score is computed
+    /// from the content of the statutes by [`crate::similarity::statute_similarity`]:
+    /// 0.3 for the effect (equal effect types, then the text similarity of
+    /// the descriptions), 0.5 for the preconditions (tree similarity of the
+    /// conditions, matched pairwise) and 0.2 for the overlap of the entity
+    /// types the statutes apply to. Statutes with equal effect type but
+    /// different conditions score below the default threshold of 0.7.
     #[must_use]
     pub fn calculate_similarity(&self, s1: &Statute, s2: &Statute) -> f64 {
-        let mut score = 0.0;
-        let mut weight_sum = 0.0;
-        let effect_weight = 0.4;
-        if s1.effect.effect_type == s2.effect.effect_type {
-            score += effect_weight;
-        }
-        weight_sum += effect_weight;
-        let precond_weight = 0.3;
-        let precond_similarity = if s1.preconditions.is_empty() && s2.preconditions.is_empty() {
-            1.0
-        } else {
-            let min_count = s1.preconditions.len().min(s2.preconditions.len()) as f64;
-            let max_count = s1.preconditions.len().max(s2.preconditions.len()) as f64;
-            if max_count == 0.0 {
-                0.0
-            } else {
-                min_count / max_count
-            }
-        };
-        score += precond_weight * precond_similarity;
-        weight_sum += precond_weight;
-        let entity_weight = 0.3;
-        let entity_similarity = if s1.applies_to.is_empty() && s2.applies_to.is_empty() {
-            1.0
-        } else {
-            let common = s1
-                .applies_to
-                .iter()
-                .filter(|t| s2.applies_to.contains(t))
-                .count() as f64;
-            let total = (s1.applies_to.len() + s2.applies_to.len()) as f64;
-            if total == 0.0 {
-                0.0
-            } else {
-                2.0 * common / total
-            }
-        };
-        score += entity_weight * entity_similarity;
-        weight_sum += entity_weight;
-        score / weight_sum
+        crate::similarity::statute_similarity(s1, s2)
     }
 }
 /// Legal effect produced when statute conditions are met.
@@ -1092,9 +1059,12 @@ pub enum ConflictResolution {
 /// ```
 #[derive(Debug, Clone)]
 pub struct TypedStatuteBuilder<I, T, E> {
-    pub(super) id: Option<String>,
-    pub(super) title: Option<String>,
-    pub(super) effect: Option<Effect>,
+    // The typestate parameters record which of these were set; an unset
+    // one holds an empty value that `build` (available only when all three
+    // are set) never sees.
+    pub(super) id: String,
+    pub(super) title: String,
+    pub(super) effect: Effect,
     pub(super) preconditions: Vec<Condition>,
     pub(super) discretion_logic: Option<String>,
     pub(super) temporal_validity: TemporalValidity,
@@ -1107,9 +1077,9 @@ impl TypedStatuteBuilder<NoId, NoTitle, NoEffect> {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            id: None,
-            title: None,
-            effect: None,
+            id: String::new(),
+            title: String::new(),
+            effect: Effect::new(EffectType::Custom, String::new()),
             preconditions: Vec::new(),
             discretion_logic: None,
             temporal_validity: TemporalValidity::default(),
@@ -1126,7 +1096,7 @@ impl<T, E> TypedStatuteBuilder<NoId, T, E> {
     #[must_use]
     pub fn id(self, id: impl Into<String>) -> TypedStatuteBuilder<HasId, T, E> {
         TypedStatuteBuilder {
-            id: Some(id.into()),
+            id: id.into(),
             title: self.title,
             effect: self.effect,
             preconditions: self.preconditions,
@@ -1146,7 +1116,7 @@ impl<I, E> TypedStatuteBuilder<I, NoTitle, E> {
     pub fn title(self, title: impl Into<String>) -> TypedStatuteBuilder<I, HasTitle, E> {
         TypedStatuteBuilder {
             id: self.id,
-            title: Some(title.into()),
+            title: title.into(),
             effect: self.effect,
             preconditions: self.preconditions,
             discretion_logic: self.discretion_logic,
@@ -1166,7 +1136,7 @@ impl<I, T> TypedStatuteBuilder<I, T, NoEffect> {
         TypedStatuteBuilder {
             id: self.id,
             title: self.title,
-            effect: Some(effect),
+            effect,
             preconditions: self.preconditions,
             discretion_logic: self.discretion_logic,
             temporal_validity: self.temporal_validity,
@@ -1216,9 +1186,9 @@ impl TypedStatuteBuilder<HasId, HasTitle, HasEffect> {
     #[must_use]
     pub fn build(self) -> Statute {
         Statute {
-            id: self.id.expect("ID must be set"),
-            title: self.title.expect("Title must be set"),
-            effect: self.effect.expect("Effect must be set"),
+            id: self.id,
+            title: self.title,
+            effect: self.effect,
             preconditions: self.preconditions,
             discretion_logic: self.discretion_logic,
             temporal_validity: self.temporal_validity,

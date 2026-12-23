@@ -203,10 +203,22 @@ impl LegalReasoningEngine {
                 pattern,
                 negated,
             } => {
-                let matches = context
-                    .get_attribute(attribute)
-                    .is_some_and(|v| v.contains(pattern));
-                Ok(if *negated { !matches } else { matches })
+                // Same semantics as `Condition::evaluate`: a bounded regular
+                // expression searched in the attribute value. A missing
+                // attribute is missing data, not "no match" (which a negated
+                // pattern would turn into a pass).
+                let value = context.get_attribute(attribute).ok_or_else(|| {
+                    ReasoningError::MissingContextData {
+                        description: format!("Attribute '{attribute}' for pattern check"),
+                    }
+                })?;
+                let matches =
+                    legalis_core::pattern::is_match(pattern, &value).map_err(|error| {
+                        ReasoningError::ConditionEvaluationFailed {
+                            reason: format!("invalid pattern for attribute '{attribute}': {error}"),
+                        }
+                    })?;
+                Ok(matches != *negated)
             }
             Condition::Duration {
                 operator,
@@ -723,6 +735,25 @@ mod tests {
 
         let result = engine.evaluate_condition(&condition, &context).unwrap();
         assert!(result);
+    }
+
+    #[test]
+    fn test_evaluate_pattern_is_regex_and_missing_data_is_an_error() {
+        let engine = LegalReasoningEngine::new();
+        let siren = |negated| Condition::Pattern {
+            attribute: "siren".to_string(),
+            pattern: r"^\d{9}$".to_string(),
+            negated,
+        };
+        let context = MockContext::new().with_attribute("siren", "732829320");
+        assert!(engine.evaluate_condition(&siren(false), &context).unwrap());
+        let bad = MockContext::new().with_attribute("siren", "73282932X");
+        assert!(!engine.evaluate_condition(&siren(false), &bad).unwrap());
+        // A negated pattern over a missing attribute must not pass.
+        assert!(matches!(
+            engine.evaluate_condition(&siren(true), &MockContext::new()),
+            Err(ReasoningError::MissingContextData { .. })
+        ));
     }
 
     #[test]

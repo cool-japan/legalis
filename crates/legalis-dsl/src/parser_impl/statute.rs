@@ -429,12 +429,22 @@ impl LegalDslParser {
                 let value = self.parse_attribute_value(iter)?;
                 Ok(Some(Condition::AttributeEquals { key, value }))
             }
-            Some(Token::Matches) | Some(Token::Like) => {
+            Some(Token::Matches) => {
                 iter.next();
                 let pattern = self.parse_attribute_value(iter)?;
                 Ok(Some(Condition::Pattern {
                     attribute: key,
                     pattern,
+                    negated: false,
+                }))
+            }
+            // `LIKE` is SQL-style; the core `Pattern` is a regular expression.
+            Some(Token::Like) => {
+                iter.next();
+                let pattern = self.parse_attribute_value(iter)?;
+                Ok(Some(Condition::Pattern {
+                    attribute: key,
+                    pattern: crate::formal::like_to_regex(&pattern),
                     negated: false,
                 }))
             }
@@ -461,12 +471,21 @@ impl LegalDslParser {
                             negated: true,
                         }))
                     }
-                    Some(Token::Matches) | Some(Token::Like) => {
+                    Some(Token::Matches) => {
                         iter.next();
                         let pattern = self.parse_attribute_value(iter)?;
                         Ok(Some(Condition::Pattern {
                             attribute: key,
                             pattern,
+                            negated: true,
+                        }))
+                    }
+                    Some(Token::Like) => {
+                        iter.next();
+                        let pattern = self.parse_attribute_value(iter)?;
+                        Ok(Some(Condition::Pattern {
+                            attribute: key,
+                            pattern: crate::formal::like_to_regex(&pattern),
                             negated: true,
                         }))
                     }

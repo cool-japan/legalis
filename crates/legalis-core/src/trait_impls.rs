@@ -121,23 +121,53 @@ impl EvaluationContext for AttributeBasedContext {
             .get("current_date")
             .and_then(|v| NaiveDate::parse_from_str(v, "%Y-%m-%d").ok())
     }
-    fn check_geographic(&self, _region_type: RegionType, region_id: &str) -> bool {
-        self.attributes
-            .get("region")
-            .is_some_and(|v| v == region_id)
+    /// Region membership by region type.
+    ///
+    /// Schema: the attribute `region.<type>` (`region.country`,
+    /// `region.state`, `region.city`, `region.district`,
+    /// `region.postal_code`, `region.custom`) holds a comma-separated list of
+    /// region ids; the check is true when `region_id` is one of them. A
+    /// `State` id never matches a `Country` entry. The untyped attribute
+    /// `region` of 0.1.6 (one id or a comma-separated list) is read only
+    /// when the context carries none of the six `region.<type>` attributes,
+    /// and then answers for every type. An absent list reads as `false`
+    /// here and as unknown in
+    /// [`EvaluationContext::try_check_geographic`].
+    fn check_geographic(&self, region_type: RegionType, region_id: &str) -> bool {
+        self.try_check_geographic(region_type, region_id)
+            .unwrap_or(false)
     }
+    /// Relationship by relationship type.
+    ///
+    /// Schema: the attribute `relationship.<type>` (`relationship.spouse`,
+    /// `relationship.parent_child`, `relationship.employment`,
+    /// `relationship.guardian`, `relationship.business_owner`,
+    /// `relationship.contractual`) holds a comma-separated list of target
+    /// ids. With `Some(target)` the check is true when the target is listed;
+    /// with `None` it is true when the list is not empty. The untyped
+    /// attribute `relationship` of 0.1.6 is read only when the context
+    /// carries none of the six `relationship.<type>` attributes, and then
+    /// answers for every type. An absent list reads as `false` here and as
+    /// unknown in [`EvaluationContext::try_check_relationship`].
     fn check_relationship(
         &self,
-        _relationship_type: RelationshipType,
+        relationship_type: RelationshipType,
         target_id: Option<&str>,
     ) -> bool {
-        if let Some(target) = target_id {
-            self.attributes
-                .get("relationship")
-                .is_some_and(|v| v == target)
-        } else {
-            self.attributes.contains_key("relationship")
-        }
+        self.try_check_relationship(relationship_type, target_id)
+            .unwrap_or(false)
+    }
+    fn try_check_geographic(&self, region_type: RegionType, region_id: &str) -> Option<bool> {
+        let get = |k: &str| self.attributes.get(k).cloned();
+        region_lookup(&get, region_type, region_id).ok()
+    }
+    fn try_check_relationship(
+        &self,
+        relationship_type: RelationshipType,
+        target_id: Option<&str>,
+    ) -> Option<bool> {
+        let get = |k: &str| self.attributes.get(k).cloned();
+        relationship_lookup(&get, relationship_type, target_id).ok()
     }
     fn get_residency_months(&self) -> Option<u32> {
         self.attributes
@@ -152,9 +182,166 @@ impl EvaluationContext for AttributeBasedContext {
         let key = format!("percentage_{}", context);
         self.attributes.get(&key).and_then(|v| v.parse().ok())
     }
-    fn evaluate_formula(&self, _formula: &str) -> Option<f64> {
-        None
+    fn get_current_timestamp(&self) -> Option<i64> {
+        self.attributes
+            .get("current_timestamp")
+            .and_then(|v| v.parse().ok())
     }
+    fn evaluate_formula(&self, formula: &str) -> Option<f64> {
+        self.try_evaluate_formula(formula).ok()
+    }
+    fn try_evaluate_formula(&self, formula: &str) -> Result<f64, String> {
+        // The same evaluator `Condition::evaluate_simple` uses, so both
+        // entry points agree on `Calculation` conditions.
+        let get = |k: &str| self.attributes.get(k).cloned();
+        attribute_formula(&get, formula)
+    }
+}
+
+/// Every [`RegionType`], for the typed-key probe of [`region_lookup`].
+const REGION_TYPES: [RegionType; 6] = [
+    RegionType::Country,
+    RegionType::State,
+    RegionType::City,
+    RegionType::District,
+    RegionType::PostalCode,
+    RegionType::Custom,
+];
+
+/// Every [`RelationshipType`], for the typed-key probe of
+/// [`relationship_lookup`].
+const RELATIONSHIP_TYPES: [RelationshipType; 6] = [
+    RelationshipType::ParentChild,
+    RelationshipType::Spouse,
+    RelationshipType::Employment,
+    RelationshipType::Guardian,
+    RelationshipType::BusinessOwner,
+    RelationshipType::Contractual,
+];
+
+/// The attribute key suffix of a region type: `country`, `postal_code`, ...
+pub(crate) fn region_key(region_type: RegionType) -> String {
+    // Exhaustive, so that a new variant is a compile error until
+    // `REGION_TYPES` lists it too.
+    match region_type {
+        RegionType::Country
+        | RegionType::State
+        | RegionType::City
+        | RegionType::District
+        | RegionType::PostalCode
+        | RegionType::Custom => crate::applicability::snake_case(&format!("{region_type:?}")),
+    }
+}
+
+/// The attribute key suffix of a relationship type: `spouse`,
+/// `parent_child`, ...
+pub(crate) fn relationship_key(relationship_type: RelationshipType) -> String {
+    match relationship_type {
+        RelationshipType::ParentChild
+        | RelationshipType::Spouse
+        | RelationshipType::Employment
+        | RelationshipType::Guardian
+        | RelationshipType::BusinessOwner
+        | RelationshipType::Contractual => {
+            crate::applicability::snake_case(&format!("{relationship_type:?}"))
+        }
+    }
+}
+
+/// Region membership under the `region.<type>` schema of
+/// [`AttributeBasedContext::check_geographic`], over any attribute lookup,
+/// shared by every attribute-backed context and by
+/// `Condition::evaluate_simple`.
+///
+/// # Errors
+///
+/// The key of the list that was consulted, when it is absent.
+pub(crate) fn region_lookup(
+    get: &dyn Fn(&str) -> Option<String>,
+    region_type: RegionType,
+    region_id: &str,
+) -> Result<bool, String> {
+    let typed: Vec<String> = REGION_TYPES.iter().map(|t| region_key(*t)).collect();
+    typed_list_lookup(
+        get,
+        "region",
+        &typed,
+        &region_key(region_type),
+        Some(region_id),
+    )
+}
+
+/// Relationship check under the `relationship.<type>` schema of
+/// [`AttributeBasedContext::check_relationship`], over any attribute
+/// lookup (see [`region_lookup`]).
+///
+/// # Errors
+///
+/// The key of the list that was consulted, when it is absent.
+pub(crate) fn relationship_lookup(
+    get: &dyn Fn(&str) -> Option<String>,
+    relationship_type: RelationshipType,
+    target_id: Option<&str>,
+) -> Result<bool, String> {
+    let typed: Vec<String> = RELATIONSHIP_TYPES
+        .iter()
+        .map(|t| relationship_key(*t))
+        .collect();
+    typed_list_lookup(
+        get,
+        "relationship",
+        &typed,
+        &relationship_key(relationship_type),
+        target_id,
+    )
+}
+
+/// The `<base>.<type>` list lookup: the list is `<base>.<type>` when the
+/// attributes carry any of the `<base>.<t>` keys for `t` in `all_types`,
+/// and the untyped `<base>` otherwise. A list is comma-separated; with
+/// `wanted` the answer is whether it lists `wanted`, without it whether it
+/// is not empty.
+///
+/// # Errors
+///
+/// The key of the list that was consulted, when it is absent.
+fn typed_list_lookup(
+    get: &dyn Fn(&str) -> Option<String>,
+    base: &str,
+    all_types: &[String],
+    type_key: &str,
+    wanted: Option<&str>,
+) -> Result<bool, String> {
+    let any_typed = all_types
+        .iter()
+        .any(|t| get(&format!("{base}.{t}")).is_some());
+    let key = if any_typed {
+        format!("{base}.{type_key}")
+    } else {
+        base.to_string()
+    };
+    let Some(list) = get(&key) else {
+        return Err(key);
+    };
+    let mut items = list.split(',').map(str::trim).filter(|i| !i.is_empty());
+    Ok(match wanted {
+        Some(target) => items.any(|i| i == target),
+        None => items.next().is_some(),
+    })
+}
+
+/// A formula over numeric attributes (each variable is the attribute of
+/// that name parsed as `f64`), with the evaluator's reason on failure.
+///
+/// # Errors
+///
+/// The reason the formula has no value.
+pub(crate) fn attribute_formula(
+    get: &dyn Fn(&str) -> Option<String>,
+    formula: &str,
+) -> Result<f64, String> {
+    let resolve = |name: &str| -> Option<f64> { get(name).and_then(|s| s.parse::<f64>().ok()) };
+    crate::oracle::formula_eval::eval(formula, &resolve)
 }
 
 impl Default for BasicEntity {
@@ -498,6 +685,20 @@ impl<'a, C: EvaluationContext> EvaluationContext for DefaultValueContext<'a, C> 
     fn evaluate_formula(&self, formula: &str) -> Option<f64> {
         self.inner.evaluate_formula(formula)
     }
+    fn try_check_geographic(&self, region_type: RegionType, region_id: &str) -> Option<bool> {
+        self.inner.try_check_geographic(region_type, region_id)
+    }
+    fn try_check_relationship(
+        &self,
+        relationship_type: RelationshipType,
+        target_id: Option<&str>,
+    ) -> Option<bool> {
+        self.inner
+            .try_check_relationship(relationship_type, target_id)
+    }
+    fn try_evaluate_formula(&self, formula: &str) -> Result<f64, String> {
+        self.inner.try_evaluate_formula(formula)
+    }
 }
 
 impl Default for DiagnosticContext {
@@ -753,6 +954,48 @@ impl<'a, C1: EvaluationContext, C2: EvaluationContext> EvaluationContext
         self.primary
             .evaluate_formula(formula)
             .or_else(|| self.fallback.evaluate_formula(formula))
+    }
+    /// True when either context places the entity in the region (as
+    /// `check_geographic`), false when both know it is not there, unknown
+    /// otherwise.
+    fn try_check_geographic(&self, region_type: RegionType, region_id: &str) -> Option<bool> {
+        either_true(
+            self.primary.try_check_geographic(region_type, region_id),
+            self.fallback.try_check_geographic(region_type, region_id),
+        )
+    }
+    /// True when either context has the relationship, false when both know
+    /// it does not, unknown otherwise.
+    fn try_check_relationship(
+        &self,
+        relationship_type: RelationshipType,
+        target_id: Option<&str>,
+    ) -> Option<bool> {
+        either_true(
+            self.primary
+                .try_check_relationship(relationship_type, target_id),
+            self.fallback
+                .try_check_relationship(relationship_type, target_id),
+        )
+    }
+    fn try_evaluate_formula(&self, formula: &str) -> Result<f64, String> {
+        self.primary
+            .try_evaluate_formula(formula)
+            .or_else(|primary| {
+                self.fallback
+                    .try_evaluate_formula(formula)
+                    .map_err(|fallback| format!("primary: {primary}; fallback: {fallback}"))
+            })
+    }
+}
+
+/// The three-valued disjunction of two possibly unknown answers: true
+/// when either is true, false when both are false, unknown otherwise.
+fn either_true(a: Option<bool>, b: Option<bool>) -> Option<bool> {
+    match (a, b) {
+        (Some(true), _) | (_, Some(true)) => Some(true),
+        (Some(false), Some(false)) => Some(false),
+        _ => None,
     }
 }
 

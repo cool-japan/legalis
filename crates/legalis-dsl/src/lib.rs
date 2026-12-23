@@ -602,33 +602,8 @@ impl DslError {
 /// Calculates the Levenshtein distance between two strings.
 /// Used for "did you mean?" suggestions.
 fn levenshtein_distance(a: &str, b: &str) -> usize {
-    let a_len = a.chars().count();
-    let b_len = b.chars().count();
-
-    if a_len == 0 {
-        return b_len;
-    }
-    if b_len == 0 {
-        return a_len;
-    }
-
-    let mut prev_row: Vec<usize> = (0..=b_len).collect();
-    let mut curr_row = vec![0; b_len + 1];
-
-    for (i, a_char) in a.chars().enumerate() {
-        curr_row[0] = i + 1;
-
-        for (j, b_char) in b.chars().enumerate() {
-            let cost = if a_char == b_char { 0 } else { 1 };
-            curr_row[j + 1] = (curr_row[j] + 1)
-                .min(prev_row[j + 1] + 1)
-                .min(prev_row[j] + cost);
-        }
-
-        std::mem::swap(&mut prev_row, &mut curr_row);
-    }
-
-    prev_row[b_len]
+    // Levenshtein over Unicode scalar values, shared with legalis-core.
+    legalis_core::text::distance::char_levenshtein(a, b)
 }
 
 /// Finds the closest match from a list of valid keywords.

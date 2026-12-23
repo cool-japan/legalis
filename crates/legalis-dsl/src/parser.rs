@@ -85,9 +85,12 @@ impl ToCore for ConditionNode {
                 values: values.iter().map(condition_value_to_string).collect(),
                 negated: false,
             }),
+            // `LIKE` uses SQL-style `%` wildcards; `Pattern` is a regular
+            // expression, so the pattern is translated (and its literal text
+            // escaped) rather than copied.
             ConditionNode::Like { field, pattern } => Ok(legalis_core::Condition::Pattern {
                 attribute: field.clone(),
-                pattern: pattern.clone(),
+                pattern: crate::formal::like_to_regex(pattern),
                 negated: false,
             }),
             ConditionNode::Matches {

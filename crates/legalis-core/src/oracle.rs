@@ -2,9 +2,28 @@
 //!
 //! This module provides oracle integration for bringing off-chain data onto
 //! the blockchain for legal statute evaluation.
+//!
+//! * [`OracleRegistry`] holds feeds; [`OracleContext`] answers the
+//!   questions of the evaluation engine from them (see its table of feed
+//!   names).
+//! * [`abi`] encodes the calls of Chainlink, API3 and Band Protocol price
+//!   feeds and decodes their results strictly.
+//! * `fetch` (feature `oracle`) fetches values from their sources through
+//!   legalis-net: JSON over HTTP, Chainlink / API3 / Band through an
+//!   Ethereum node, IPFS through a verifying gateway (feature `ipfs`), with
+//!   freshness checks against the source's own time. An unconfigured source
+//!   is `legalis_core::backend::BackendError::NotConfigured`.
 
 use crate::EvaluationContext;
-use chrono::Datelike;
+use crate::clock::{Clock, SystemClock};
+
+pub mod abi;
+#[cfg(test)]
+mod abi_tests;
+#[cfg(feature = "oracle")]
+pub mod fetch;
+#[cfg(all(test, feature = "oracle-tests"))]
+mod fetch_tests;
 use std::collections::HashMap;
 use std::fmt;
 
@@ -62,38 +81,65 @@ pub struct OracleFeed {
 }
 
 impl OracleFeed {
-    /// Create a new oracle feed
+    /// Create a new oracle feed, updated now by the system clock (see
+    /// [`OracleFeed::new_at`]).
     pub fn new(id: String, source: OracleSource, value: OracleValue) -> Self {
+        Self::new_at(id, source, value, current_timestamp())
+    }
+
+    /// Create a new oracle feed last updated at `now` (Unix seconds).
+    pub fn new_at(id: String, source: OracleSource, value: OracleValue, now: u64) -> Self {
         Self {
             id,
             source,
             value,
-            last_updated: current_timestamp(),
+            last_updated: now,
             update_frequency: 3600, // Default: 1 hour
             confidence: 1.0,
         }
     }
 
-    /// Update the feed value
+    /// Update the feed value, now by the system clock (see
+    /// [`OracleFeed::update_at`]).
     pub fn update(&mut self, value: OracleValue) {
+        self.update_at(value, current_timestamp());
+    }
+
+    /// Update the feed value at `now` (Unix seconds).
+    pub fn update_at(&mut self, value: OracleValue, now: u64) {
         self.value = value;
-        self.last_updated = current_timestamp();
+        self.last_updated = now;
     }
 
-    /// Check if feed is stale
+    /// Check if feed is stale by the system clock (see
+    /// [`OracleFeed::is_stale_at`]).
     pub fn is_stale(&self) -> bool {
-        let age = current_timestamp().saturating_sub(self.last_updated);
-        age > self.update_frequency * 2
+        self.is_stale_at(current_timestamp())
     }
 
-    /// Get age of data in seconds
+    /// Whether the feed is stale at `now` (Unix seconds): older than twice
+    /// its update frequency.
+    #[must_use]
+    pub fn is_stale_at(&self, now: u64) -> bool {
+        self.age_seconds_at(now) > self.update_frequency.saturating_mul(2)
+    }
+
+    /// Get age of data in seconds by the system clock (see
+    /// [`OracleFeed::age_seconds_at`]).
     pub fn age_seconds(&self) -> u64 {
-        current_timestamp().saturating_sub(self.last_updated)
+        self.age_seconds_at(current_timestamp())
+    }
+
+    /// The age of the data at `now` (Unix seconds); 0 for a feed updated
+    /// after `now`.
+    #[must_use]
+    pub fn age_seconds_at(&self, now: u64) -> u64 {
+        now.saturating_sub(self.last_updated)
     }
 }
 
 /// Oracle value types
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum OracleValue {
     /// Boolean value
@@ -188,14 +234,25 @@ impl OracleRegistry {
         id
     }
 
-    /// Update an existing feed
+    /// Update an existing feed, now by the system clock (see
+    /// [`OracleRegistry::update_feed_at`]).
     pub fn update_feed(&mut self, id: &str, value: OracleValue) -> Result<(), OracleError> {
+        self.update_feed_at(id, value, current_timestamp())
+    }
+
+    /// Update an existing feed at `now` (Unix seconds).
+    pub fn update_feed_at(
+        &mut self,
+        id: &str,
+        value: OracleValue,
+        now: u64,
+    ) -> Result<(), OracleError> {
         let feed = self
             .feeds
             .get_mut(id)
             .ok_or_else(|| OracleError::FeedNotFound(id.to_string()))?;
 
-        feed.update(value);
+        feed.update_at(value, now);
         Ok(())
     }
 
@@ -224,11 +281,17 @@ impl OracleRegistry {
         self.feeds.len()
     }
 
-    /// Get all stale feeds
+    /// Get all stale feeds by the system clock (see
+    /// [`OracleRegistry::stale_feeds_at`]).
     pub fn stale_feeds(&self) -> Vec<&str> {
+        self.stale_feeds_at(current_timestamp())
+    }
+
+    /// The feeds that are stale at `now` (Unix seconds).
+    pub fn stale_feeds_at(&self, now: u64) -> Vec<&str> {
         self.feeds
             .iter()
-            .filter(|(_, feed)| feed.is_stale())
+            .filter(|(_, feed)| feed.is_stale_at(now))
             .map(|(id, _)| id.as_str())
             .collect()
     }
@@ -248,26 +311,59 @@ impl Default for OracleRegistry {
     }
 }
 
-/// Oracle-backed evaluation context
+/// Oracle-backed evaluation context.
+///
+/// Every fact about the entity is read from a feed of the registry whose id
+/// is `<entity id>-<key>`:
+///
+/// | question | feed id | value |
+/// |---|---|---|
+/// | age | `<e>-age` | integer `0..=u32::MAX` |
+/// | income | `<e>-income` | integer `>= 0` |
+/// | attribute `k` | `<e>-k` | string (local attributes set with [`OracleContext::set_attribute`] win) |
+/// | percentage `c` | `<e>-c` | integer `0..=u32::MAX` |
+/// | formula variable `v` | `<e>-v` | integer or float |
+/// | residency | `<e>-residency_months` (integer), else `<e>-residency_start` (ISO 8601 date) |  |
+/// | region of a type | `<e>-region-<type>` (e.g. `-region-country`, `-region-postal_code`), else `<e>-region` | string, compared with the region id |
+/// | relationship of a type | `<e>-relationship-<type>` (e.g. `-relationship-parent_child`), else `<e>-relationship` | string target id, or `true` / `false` |
+/// | duration in a unit | `<e>-duration_<unit>` (`days`, `weeks`, `months`, `years`) | integer `0..=u32::MAX` |
+///
+/// A missing feed, a value of another type, or a number outside the range of
+/// the answer is "unknown" (`None`, or `false` for the yes/no questions);
+/// nothing is converted with wrap-around. The region and relationship rows
+/// fall back to the type-less feeds, which are the conventions of
+/// [`crate::AttributeBasedContext`] (`region`, `relationship`). For a
+/// relationship without a target, a string feed or `true` means the entity
+/// has such a relationship.
+///
+/// The current date and time come from the injected clock
+/// ([`OracleContext::with_clock`], the system clock by default).
 ///
 /// # Example
 ///
 /// ```
-/// use legalis_core::{Condition, ComparisonOp, EvaluationContext};
+/// use legalis_core::{Condition, ComparisonOp, EvaluationContext, RegionType};
 /// use legalis_core::oracle::{OracleContext, OracleRegistry, OracleSource, OracleValue};
 ///
 /// let mut registry = OracleRegistry::new();
 /// registry.register_feed("entity-123-age", OracleSource::GovernmentDb, OracleValue::Integer(30));
+/// registry.register_feed(
+///     "entity-123-region-country",
+///     OracleSource::GovernmentDb,
+///     OracleValue::String("JP".to_string()),
+/// );
 ///
 /// let context = OracleContext::new("entity-123", registry);
 ///
-/// let age = context.get_age().unwrap();
-/// assert_eq!(age, 30);
+/// assert_eq!(context.get_age(), Some(30));
+/// assert!(context.check_geographic(RegionType::Country, "JP"));
+/// assert!(!context.check_geographic(RegionType::Country, "FR"));
 /// ```
 pub struct OracleContext {
     entity_id: String,
     registry: OracleRegistry,
     attributes: HashMap<String, bool>,
+    clock: std::sync::Arc<dyn Clock>,
 }
 
 impl OracleContext {
@@ -277,7 +373,23 @@ impl OracleContext {
             entity_id: entity_id.into(),
             registry,
             attributes: HashMap::new(),
+            clock: std::sync::Arc::new(SystemClock),
         }
+    }
+
+    /// Uses `clock` for the current date, the current time and the
+    /// residency computed from `<e>-residency_start`.
+    #[must_use]
+    pub fn with_clock(mut self, clock: std::sync::Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    /// The registry's feeds that are stale by this context's clock (see
+    /// [`OracleContext::with_clock`]).
+    pub fn stale_feeds(&self) -> Vec<&str> {
+        self.registry
+            .stale_feeds_at(crate::clock::unix_seconds_u64(self.clock.as_ref()))
     }
 
     /// Set an attribute
@@ -299,6 +411,28 @@ impl OracleContext {
     pub fn registry_mut(&mut self) -> &mut OracleRegistry {
         &mut self.registry
     }
+
+    fn feed(&self, key: &str) -> Option<&OracleValue> {
+        self.registry
+            .get_value(&format!("{}-{}", self.entity_id, key))
+    }
+
+    fn feed_u32(&self, key: &str) -> Option<u32> {
+        self.feed(key)
+            .and_then(OracleValue::as_integer)
+            .and_then(|i| u32::try_from(i).ok())
+    }
+
+    /// A yes/no fact: a string feed is compared with `target` (any string
+    /// when `target` is `None`); a boolean feed answers only when there is
+    /// no target.
+    fn matches_feed(&self, key: &str, target: Option<&str>) -> Option<bool> {
+        match self.feed(key)? {
+            OracleValue::String(s) => Some(target.is_none_or(|t| s == t)),
+            OracleValue::Bool(b) if target.is_none() => Some(*b),
+            _ => Some(false),
+        }
+    }
 }
 
 impl EvaluationContext for OracleContext {
@@ -309,406 +443,113 @@ impl EvaluationContext for OracleContext {
         }
 
         // Try oracle feed
-        self.registry
-            .get_value(&format!("{}-{}", self.entity_id, key))
+        self.feed(key)
             .and_then(|v| v.as_string())
             .map(|s| s.to_string())
     }
 
     fn get_age(&self) -> Option<u32> {
-        self.registry
-            .get_value(&format!("{}-age", self.entity_id))
-            .and_then(|v| v.as_integer())
-            .map(|i| i as u32)
+        self.feed_u32("age")
     }
 
     fn get_income(&self) -> Option<u64> {
-        self.registry
-            .get_value(&format!("{}-income", self.entity_id))
-            .and_then(|v| v.as_integer())
-            .map(|i| i as u64)
+        self.feed("income")
+            .and_then(OracleValue::as_integer)
+            .and_then(|i| u64::try_from(i).ok())
     }
 
     fn get_percentage(&self, key: &str) -> Option<u32> {
-        self.registry
-            .get_value(&format!("{}-{}", self.entity_id, key))
-            .and_then(|v| v.as_integer())
-            .map(|i| i as u32)
+        self.feed_u32(key)
     }
 
     fn evaluate_formula(&self, formula: &str) -> Option<f64> {
-        let resolve = |name: &str| -> Option<f64> {
-            self.registry
-                .get_value(&format!("{}-{}", self.entity_id, name))
-                .and_then(|v| v.as_float())
-        };
-        formula_eval::eval(formula, &resolve).ok()
+        self.try_evaluate_formula(formula).ok()
+    }
+
+    fn try_evaluate_formula(&self, formula: &str) -> Result<f64, String> {
+        let resolve = |name: &str| -> Option<f64> { self.feed(name).and_then(|v| v.as_float()) };
+        formula_eval::eval(formula, &resolve)
     }
 
     fn get_current_timestamp(&self) -> Option<i64> {
-        Some(current_timestamp() as i64)
+        Some(self.clock.unix_seconds())
     }
 
     fn get_current_date(&self) -> Option<chrono::NaiveDate> {
-        Some(chrono::Utc::now().date_naive())
+        Some(self.clock.today())
     }
 
-    fn check_geographic(&self, _region_type: crate::RegionType, _region_id: &str) -> bool {
-        false // Not implemented for simplicity
+    fn check_geographic(&self, region_type: crate::RegionType, region_id: &str) -> bool {
+        self.try_check_geographic(region_type, region_id)
+            .unwrap_or(false)
     }
 
     fn check_relationship(
         &self,
-        _relationship_type: crate::RelationshipType,
-        _target_id: Option<&str>,
+        relationship_type: crate::RelationshipType,
+        target_id: Option<&str>,
     ) -> bool {
-        false // Not implemented for simplicity
+        self.try_check_relationship(relationship_type, target_id)
+            .unwrap_or(false)
+    }
+
+    /// The feed `region-<type>` (`region-country`, ...), else the feed
+    /// `region`; `None` when neither is fed.
+    fn try_check_geographic(
+        &self,
+        region_type: crate::RegionType,
+        region_id: &str,
+    ) -> Option<bool> {
+        let typed = format!("region-{}", crate::trait_impls::region_key(region_type));
+        self.matches_feed(&typed, Some(region_id))
+            .or_else(|| self.matches_feed("region", Some(region_id)))
+    }
+
+    /// The feed `relationship-<type>` (`relationship-spouse`, ...), else the
+    /// feed `relationship`; `None` when neither is fed.
+    fn try_check_relationship(
+        &self,
+        relationship_type: crate::RelationshipType,
+        target_id: Option<&str>,
+    ) -> Option<bool> {
+        let typed = format!(
+            "relationship-{}",
+            crate::trait_impls::relationship_key(relationship_type)
+        );
+        self.matches_feed(&typed, target_id)
+            .or_else(|| self.matches_feed("relationship", target_id))
     }
 
     fn get_residency_months(&self) -> Option<u32> {
-        // Check for directly stored residency_months attribute
-        if let Some(months) = self
-            .registry
-            .get_value(&format!("{}-residency_months", self.entity_id))
-            .and_then(|v| v.as_integer())
-        {
-            return Some(months as u32);
+        // A directly stored residency_months feed wins.
+        if self.feed("residency_months").is_some() {
+            return self.feed_u32("residency_months");
         }
-        // Compute from residency_start date if available (ISO 8601 string)
-        self.registry
-            .get_value(&format!("{}-residency_start", self.entity_id))
-            .and_then(|v| {
-                v.as_string()
-                    .and_then(|s| s.parse::<chrono::NaiveDate>().ok())
-            })
-            .map(|start| {
-                let today = chrono::Utc::now().date_naive();
-                let months = (today.year() - start.year()) * 12 + today.month() as i32
-                    - start.month() as i32;
-                months.max(0) as u32
-            })
+        // Otherwise whole calendar months from residency_start (ISO 8601) to
+        // the clock's date (Civil Code style corresponding-day counting,
+        // see `period::months::whole_months_between`).
+        let start = self
+            .feed("residency_start")
+            .and_then(|v| v.as_string())
+            .and_then(|s| s.parse::<chrono::NaiveDate>().ok())?;
+        let months = crate::period::months::whole_months_between(start, self.clock.today()).ok()?;
+        u32::try_from(months.max(0)).ok()
     }
 
-    fn get_duration(&self, _unit: crate::DurationUnit) -> Option<u32> {
-        None // Not implemented for simplicity
+    fn get_duration(&self, unit: crate::DurationUnit) -> Option<u32> {
+        let key = format!("duration_{unit:?}").to_lowercase();
+        self.feed_u32(&key)
     }
 }
 
 /// Helper function to get current timestamp
 fn current_timestamp() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
+    crate::clock::unix_seconds_u64(&crate::clock::SystemClock)
 }
 
-/// Pure-Rust recursive-descent arithmetic formula evaluator.
-///
-/// Supports literals, variables, `+` `-` `*` `/` `()` grouping, and
-/// comparison operators `<` `>` `<=` `>=` `==` `!=`.
-/// Operator precedence: comparison < add/sub < mul/div < unary < primary.
-///
-/// # Safety
-/// This is a self-contained Rust parser with no dynamic code execution.
-/// It operates purely on the input string and a variable-resolver closure.
-pub(crate) mod formula_eval {
-    #[derive(Debug, Clone, PartialEq)]
-    enum Token {
-        Number(f64),
-        Ident(String),
-        Plus,
-        Minus,
-        Star,
-        Slash,
-        Lt,
-        Gt,
-        Le,
-        Ge,
-        Eq,
-        Ne,
-        LParen,
-        RParen,
-        Eof,
-    }
-
-    struct Lexer<'a> {
-        bytes: &'a [u8],
-        pos: usize,
-    }
-
-    impl<'a> Lexer<'a> {
-        fn new(input: &'a str) -> Self {
-            Self {
-                bytes: input.as_bytes(),
-                pos: 0,
-            }
-        }
-
-        fn skip_ws(&mut self) {
-            while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_whitespace() {
-                self.pos += 1;
-            }
-        }
-
-        fn next_token(&mut self) -> Result<Token, String> {
-            self.skip_ws();
-            if self.pos >= self.bytes.len() {
-                return Ok(Token::Eof);
-            }
-            match self.bytes[self.pos] {
-                b'+' => {
-                    self.pos += 1;
-                    Ok(Token::Plus)
-                }
-                b'-' => {
-                    self.pos += 1;
-                    Ok(Token::Minus)
-                }
-                b'*' => {
-                    self.pos += 1;
-                    Ok(Token::Star)
-                }
-                b'/' => {
-                    self.pos += 1;
-                    Ok(Token::Slash)
-                }
-                b'(' => {
-                    self.pos += 1;
-                    Ok(Token::LParen)
-                }
-                b')' => {
-                    self.pos += 1;
-                    Ok(Token::RParen)
-                }
-                b'<' => {
-                    if self.pos + 1 < self.bytes.len() && self.bytes[self.pos + 1] == b'=' {
-                        self.pos += 2;
-                        Ok(Token::Le)
-                    } else {
-                        self.pos += 1;
-                        Ok(Token::Lt)
-                    }
-                }
-                b'>' => {
-                    if self.pos + 1 < self.bytes.len() && self.bytes[self.pos + 1] == b'=' {
-                        self.pos += 2;
-                        Ok(Token::Ge)
-                    } else {
-                        self.pos += 1;
-                        Ok(Token::Gt)
-                    }
-                }
-                b'=' if self.pos + 1 < self.bytes.len() && self.bytes[self.pos + 1] == b'=' => {
-                    self.pos += 2;
-                    Ok(Token::Eq)
-                }
-                b'!' if self.pos + 1 < self.bytes.len() && self.bytes[self.pos + 1] == b'=' => {
-                    self.pos += 2;
-                    Ok(Token::Ne)
-                }
-                b'0'..=b'9' | b'.' => {
-                    let start = self.pos;
-                    while self.pos < self.bytes.len()
-                        && (self.bytes[self.pos].is_ascii_digit() || self.bytes[self.pos] == b'.')
-                    {
-                        self.pos += 1;
-                    }
-                    let s = std::str::from_utf8(&self.bytes[start..self.pos])
-                        .map_err(|_| "invalid UTF-8 in number".to_string())?;
-                    s.parse::<f64>()
-                        .map(Token::Number)
-                        .map_err(|_| format!("invalid number: {}", s))
-                }
-                c if c.is_ascii_alphabetic() || c == b'_' => {
-                    let start = self.pos;
-                    while self.pos < self.bytes.len()
-                        && (self.bytes[self.pos].is_ascii_alphanumeric()
-                            || self.bytes[self.pos] == b'_')
-                    {
-                        self.pos += 1;
-                    }
-                    let s = std::str::from_utf8(&self.bytes[start..self.pos])
-                        .map_err(|_| "invalid UTF-8 in identifier".to_string())?;
-                    Ok(Token::Ident(s.to_string()))
-                }
-                c => Err(format!("unexpected character: {}", c as char)),
-            }
-        }
-    }
-
-    struct Parser<'a> {
-        lexer: Lexer<'a>,
-        current: Token,
-        resolve: &'a dyn Fn(&str) -> Option<f64>,
-    }
-
-    impl<'a> Parser<'a> {
-        fn new(input: &'a str, resolve: &'a dyn Fn(&str) -> Option<f64>) -> Result<Self, String> {
-            let mut lexer = Lexer::new(input);
-            let current = lexer.next_token()?;
-            Ok(Self {
-                lexer,
-                current,
-                resolve,
-            })
-        }
-
-        fn advance(&mut self) -> Result<(), String> {
-            self.current = self.lexer.next_token()?;
-            Ok(())
-        }
-
-        fn parse_expr(&mut self) -> Result<f64, String> {
-            self.parse_comparison()
-        }
-
-        fn parse_comparison(&mut self) -> Result<f64, String> {
-            let mut left = self.parse_additive()?;
-            loop {
-                let tok = self.current.clone();
-                match tok {
-                    Token::Lt => {
-                        self.advance()?;
-                        let r = self.parse_additive()?;
-                        left = if left < r { 1.0 } else { 0.0 };
-                    }
-                    Token::Gt => {
-                        self.advance()?;
-                        let r = self.parse_additive()?;
-                        left = if left > r { 1.0 } else { 0.0 };
-                    }
-                    Token::Le => {
-                        self.advance()?;
-                        let r = self.parse_additive()?;
-                        left = if left <= r { 1.0 } else { 0.0 };
-                    }
-                    Token::Ge => {
-                        self.advance()?;
-                        let r = self.parse_additive()?;
-                        left = if left >= r { 1.0 } else { 0.0 };
-                    }
-                    Token::Eq => {
-                        self.advance()?;
-                        let r = self.parse_additive()?;
-                        left = if (left - r).abs() < f64::EPSILON {
-                            1.0
-                        } else {
-                            0.0
-                        };
-                    }
-                    Token::Ne => {
-                        self.advance()?;
-                        let r = self.parse_additive()?;
-                        left = if (left - r).abs() >= f64::EPSILON {
-                            1.0
-                        } else {
-                            0.0
-                        };
-                    }
-                    _ => break,
-                }
-            }
-            Ok(left)
-        }
-
-        fn parse_additive(&mut self) -> Result<f64, String> {
-            let mut left = self.parse_multiplicative()?;
-            loop {
-                let tok = self.current.clone();
-                match tok {
-                    Token::Plus => {
-                        self.advance()?;
-                        left += self.parse_multiplicative()?;
-                    }
-                    Token::Minus => {
-                        self.advance()?;
-                        left -= self.parse_multiplicative()?;
-                    }
-                    _ => break,
-                }
-            }
-            Ok(left)
-        }
-
-        fn parse_multiplicative(&mut self) -> Result<f64, String> {
-            let mut left = self.parse_unary()?;
-            loop {
-                let tok = self.current.clone();
-                match tok {
-                    Token::Star => {
-                        self.advance()?;
-                        left *= self.parse_unary()?;
-                    }
-                    Token::Slash => {
-                        self.advance()?;
-                        let right = self.parse_unary()?;
-                        if right == 0.0 {
-                            return Err("division by zero".to_string());
-                        }
-                        left /= right;
-                    }
-                    _ => break,
-                }
-            }
-            Ok(left)
-        }
-
-        fn parse_unary(&mut self) -> Result<f64, String> {
-            let tok = self.current.clone();
-            if let Token::Minus = tok {
-                self.advance()?;
-                return Ok(-self.parse_unary()?);
-            }
-            self.parse_primary()
-        }
-
-        fn parse_primary(&mut self) -> Result<f64, String> {
-            let tok = self.current.clone();
-            match tok {
-                Token::Number(n) => {
-                    self.advance()?;
-                    Ok(n)
-                }
-                Token::Ident(name) => {
-                    self.advance()?;
-                    (self.resolve)(&name).ok_or_else(|| format!("unknown variable: {}", name))
-                }
-                Token::LParen => {
-                    self.advance()?;
-                    let val = self.parse_expr()?;
-                    let is_rparen = matches!(self.current, Token::RParen);
-                    if is_rparen {
-                        self.advance()?;
-                        Ok(val)
-                    } else {
-                        Err("expected closing parenthesis".to_string())
-                    }
-                }
-                Token::Eof => Err("unexpected end of formula".to_string()),
-                _ => Err("unexpected token in expression".to_string()),
-            }
-        }
-    }
-
-    /// Evaluates an arithmetic formula string with a variable resolver closure.
-    ///
-    /// Returns `Ok(f64)` on success, or `Err(reason)` on failure.
-    /// The `resolve_var` closure maps variable names to their numeric values.
-    ///
-    /// This is a safe, pure-Rust recursive-descent parser — no dynamic
-    /// code execution or external crate dependencies.
-    pub(crate) fn eval(
-        formula: &str,
-        resolve_var: &dyn Fn(&str) -> Option<f64>,
-    ) -> Result<f64, String> {
-        let mut parser = Parser::new(formula, resolve_var)?;
-        let result = parser.parse_expr()?;
-        if !matches!(parser.current, Token::Eof) {
-            return Err("unexpected tokens after expression".to_string());
-        }
-        Ok(result)
-    }
-}
+/// Pure-Rust recursive-descent arithmetic formula evaluator (bounded in
+/// length, nesting and magnitude; see the module documentation).
+pub(crate) mod formula_eval;
 
 /// Oracle request for fetching data
 #[derive(Debug, Clone)]
@@ -727,14 +568,20 @@ pub struct OracleRequest {
 }
 
 impl OracleRequest {
-    /// Create a new oracle request
+    /// Create a new oracle request, timestamped by the system clock (see
+    /// [`OracleRequest::new_at`]).
     pub fn new(id: String, source: OracleSource) -> Self {
+        Self::new_at(id, source, current_timestamp())
+    }
+
+    /// Create a new oracle request made at `timestamp` (Unix seconds).
+    pub fn new_at(id: String, source: OracleSource, timestamp: u64) -> Self {
         Self {
             id,
             source,
             params: HashMap::new(),
             callback_address: None,
-            timestamp: current_timestamp(),
+            timestamp,
         }
     }
 
@@ -766,13 +613,19 @@ pub struct OracleResponse {
 }
 
 impl OracleResponse {
-    /// Create a new oracle response
+    /// Create a new oracle response, timestamped by the system clock (see
+    /// [`OracleResponse::new_at`]).
     pub fn new(request_id: String, value: OracleValue, confidence: f64) -> Self {
+        Self::new_at(request_id, value, confidence, current_timestamp())
+    }
+
+    /// Create a new oracle response given at `timestamp` (Unix seconds).
+    pub fn new_at(request_id: String, value: OracleValue, confidence: f64, timestamp: u64) -> Self {
         Self {
             request_id,
             value,
             confidence,
-            timestamp: current_timestamp(),
+            timestamp,
         }
     }
 }
@@ -857,16 +710,40 @@ mod tests {
 
     #[test]
     fn test_stale_detection() {
-        let mut feed = OracleFeed::new(
+        // Review finding: staleness read the wall clock; it now takes the
+        // time, so a fixed clock drives it.
+        let mut feed = OracleFeed::new_at(
             "test".to_string(),
             OracleSource::HttpApi,
             OracleValue::Integer(1),
+            1_700_000_000,
         );
-
         feed.update_frequency = 60; // 1 minute
-        feed.last_updated = current_timestamp() - 200; // 3+ minutes ago
+        assert!(!feed.is_stale_at(1_700_000_120));
+        assert!(feed.is_stale_at(1_700_000_121));
+        assert_eq!(feed.age_seconds_at(1_700_000_200), 200);
+        assert_eq!(feed.age_seconds_at(1_600_000_000), 0);
+        feed.update_at(OracleValue::Integer(2), 1_700_000_200);
+        assert!(!feed.is_stale_at(1_700_000_300));
 
-        assert!(feed.is_stale());
+        let mut registry = OracleRegistry::new();
+        registry.register_feed("f", OracleSource::HttpApi, OracleValue::Integer(1));
+        registry
+            .update_feed_at("f", OracleValue::Integer(3), 1_700_000_000)
+            .unwrap();
+        assert!(registry.stale_feeds_at(1_700_000_000 + 7200).is_empty());
+        assert_eq!(registry.stale_feeds_at(1_700_000_000 + 7201), vec!["f"]);
+        let clock = crate::clock::FixedClock::from_unix_seconds(1_700_000_000 + 7201).unwrap();
+        let context = OracleContext::new("e", registry).with_clock(std::sync::Arc::new(clock));
+        assert_eq!(context.stale_feeds(), vec!["f"]);
+        assert_eq!(
+            OracleRequest::new_at("r".into(), OracleSource::HttpApi, 5).timestamp,
+            5
+        );
+        assert_eq!(
+            OracleResponse::new_at("r".into(), OracleValue::Integer(1), 1.0, 6).timestamp,
+            6
+        );
     }
 
     #[test]
@@ -928,13 +805,93 @@ mod tests {
     }
 
     #[test]
-    fn test_get_current_date_returns_something() {
+    fn test_get_current_date_comes_from_the_clock() {
         let registry = OracleRegistry::new();
-        let context = OracleContext::new("entity-1", registry);
-        let date = context.get_current_date();
-        assert!(date.is_some());
-        // Year must be reasonable (2020 or later)
-        assert!(date.unwrap().year() >= 2020);
+        let clock = crate::clock::FixedClock::from_unix_seconds(1_700_000_000).unwrap();
+        let context =
+            OracleContext::new("entity-1", registry).with_clock(std::sync::Arc::new(clock));
+        // 1_700_000_000 s after the epoch is 2023-11-14T22:13:20Z.
+        assert_eq!(
+            context.get_current_date(),
+            chrono::NaiveDate::from_ymd_opt(2023, 11, 14)
+        );
+        assert_eq!(context.get_current_timestamp(), Some(1_700_000_000));
+    }
+
+    #[test]
+    fn residency_from_start_counts_whole_months_on_the_clock() {
+        let mut registry = OracleRegistry::new();
+        registry.register_feed(
+            "e-residency_start",
+            OracleSource::GovernmentDb,
+            OracleValue::String("2024-01-31".to_string()),
+        );
+        let at = |y, m, d| {
+            let date = chrono::NaiveDate::from_ymd_opt(y, m, d).unwrap();
+            std::sync::Arc::new(crate::clock::FixedClock::new(
+                date.and_hms_opt(12, 0, 0).unwrap().and_utc(),
+            ))
+        };
+        // 31 Jan -> 29 Feb 2024 is not yet a whole month (the corresponding
+        // day of February is clamped to the 29th, so it is reached on the
+        // 29th); a month-number difference would claim 1.
+        let ctx = OracleContext::new("e", registry).with_clock(at(2024, 2, 28));
+        assert_eq!(ctx.get_residency_months(), Some(0));
+        let mut registry = OracleRegistry::new();
+        registry.register_feed(
+            "e-residency_start",
+            OracleSource::GovernmentDb,
+            OracleValue::String("2024-01-31".to_string()),
+        );
+        let ctx = OracleContext::new("e", registry).with_clock(at(2025, 1, 30));
+        assert_eq!(ctx.get_residency_months(), Some(11));
+    }
+
+    #[test]
+    fn out_of_range_numbers_are_unknown() {
+        let mut registry = OracleRegistry::new();
+        registry.register_feed(
+            "e-residency_months",
+            OracleSource::GovernmentDb,
+            OracleValue::Integer(-3),
+        );
+        registry.register_feed(
+            "e-share",
+            OracleSource::GovernmentDb,
+            OracleValue::Integer(i64::from(u32::MAX) + 1),
+        );
+        registry.register_feed(
+            "e-relationship",
+            OracleSource::GovernmentDb,
+            OracleValue::Bool(false),
+        );
+        let ctx = OracleContext::new("e", registry);
+        assert_eq!(ctx.get_residency_months(), None);
+        assert_eq!(ctx.get_percentage("share"), None);
+        assert!(!ctx.check_relationship(crate::RelationshipType::Spouse, None));
+        // A boolean feed does not name a target.
+        assert!(!ctx.check_relationship(crate::RelationshipType::Spouse, Some("x")));
+    }
+
+    #[test]
+    fn geographic_condition_evaluates_through_feeds() {
+        let mut registry = OracleRegistry::new();
+        registry.register_feed(
+            "e-region-postal_code",
+            OracleSource::GovernmentDb,
+            OracleValue::String("100-0001".to_string()),
+        );
+        let ctx = OracleContext::new("e", registry);
+        let c = crate::Condition::Geographic {
+            region_type: crate::RegionType::PostalCode,
+            region_id: "100-0001".to_string(),
+        };
+        assert_eq!(c.evaluate(&ctx), Ok(true));
+        let c = crate::Condition::Geographic {
+            region_type: crate::RegionType::PostalCode,
+            region_id: "100-0002".to_string(),
+        };
+        assert_eq!(c.evaluate(&ctx), Ok(false));
     }
 
     #[test]
@@ -984,5 +941,59 @@ mod tests {
             result.unwrap_err().contains("unknown variable"),
             "Expected 'unknown variable' error"
         );
+    }
+
+    #[test]
+    fn feeds_geographic_from_feed() {
+        let mut r = OracleRegistry::new();
+        r.register_feed(
+            "e1-region-country",
+            OracleSource::GovernmentDb,
+            OracleValue::String("JP".into()),
+        );
+        let ctx = OracleContext::new("e1", r);
+        assert!(ctx.check_geographic(crate::RegionType::Country, "JP"));
+        assert!(!ctx.check_geographic(crate::RegionType::Country, "US"));
+        assert!(!ctx.check_geographic(crate::RegionType::City, "JP"));
+    }
+
+    #[test]
+    fn feeds_relationship_and_duration_from_feed() {
+        let mut r = OracleRegistry::new();
+        r.register_feed(
+            "e1-relationship-spouse",
+            OracleSource::GovernmentDb,
+            OracleValue::String("p2".into()),
+        );
+        r.register_feed(
+            "e1-duration_months",
+            OracleSource::InternalDb,
+            OracleValue::Integer(14),
+        );
+        let ctx = OracleContext::new("e1", r);
+        assert!(ctx.check_relationship(crate::RelationshipType::Spouse, Some("p2")));
+        assert!(ctx.check_relationship(crate::RelationshipType::Spouse, None));
+        assert!(!ctx.check_relationship(crate::RelationshipType::Spouse, Some("p3")));
+        assert!(!ctx.check_relationship(crate::RelationshipType::Employment, None));
+        assert_eq!(ctx.get_duration(crate::DurationUnit::Months), Some(14));
+        assert_eq!(ctx.get_duration(crate::DurationUnit::Days), None);
+    }
+
+    #[test]
+    fn feeds_negative_age_is_not_fabricated() {
+        let mut r = OracleRegistry::new();
+        r.register_feed(
+            "e1-age",
+            OracleSource::GovernmentDb,
+            OracleValue::Integer(-1),
+        );
+        r.register_feed(
+            "e1-income",
+            OracleSource::GovernmentDb,
+            OracleValue::Integer(-5),
+        );
+        let ctx = OracleContext::new("e1", r);
+        assert_eq!(ctx.get_age(), None);
+        assert_eq!(ctx.get_income(), None);
     }
 }

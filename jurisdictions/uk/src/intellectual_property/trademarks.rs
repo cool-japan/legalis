@@ -408,51 +408,18 @@ fn calculate_sign_similarity(sign1: &str, sign2: &str) -> f64 {
         return 0.8;
     }
 
-    // Check first 3 characters (phonetic similarity approximation)
-    if s1_lower.len() >= 3 && s2_lower.len() >= 3 {
-        let prefix_match = s1_lower[..3] == s2_lower[..3];
-        if prefix_match {
-            return 0.6;
-        }
+    // Check first 3 characters (phonetic similarity approximation). Counted
+    // in characters, not bytes: byte slicing panics inside a multi-byte
+    // character (e.g. "café" vs "cafè").
+    let prefix1: Vec<char> = s1_lower.chars().take(3).collect();
+    let prefix2: Vec<char> = s2_lower.chars().take(3).collect();
+    if prefix1.len() == 3 && prefix1 == prefix2 {
+        return 0.6;
     }
 
-    // Calculate Levenshtein-based similarity
-    let max_len = s1_lower.len().max(s2_lower.len());
-    if max_len == 0 {
-        return 1.0;
-    }
-
-    let distance = levenshtein_distance(&s1_lower, &s2_lower);
-    1.0 - (distance as f64 / max_len as f64)
-}
-
-/// Simple Levenshtein distance calculation
-fn levenshtein_distance(s1: &str, s2: &str) -> usize {
-    let len1 = s1.chars().count();
-    let len2 = s2.chars().count();
-
-    let mut matrix = vec![vec![0; len2 + 1]; len1 + 1];
-
-    for (i, row) in matrix.iter_mut().enumerate().take(len1 + 1) {
-        row[0] = i;
-    }
-    for (j, val) in matrix[0].iter_mut().enumerate().take(len2 + 1) {
-        *val = j;
-    }
-
-    let s1_chars: Vec<char> = s1.chars().collect();
-    let s2_chars: Vec<char> = s2.chars().collect();
-
-    for (i, c1) in s1_chars.iter().enumerate() {
-        for (j, c2) in s2_chars.iter().enumerate() {
-            let cost = if c1 == c2 { 0 } else { 1 };
-            matrix[i + 1][j + 1] = (matrix[i][j + 1] + 1)
-                .min(matrix[i + 1][j] + 1)
-                .min(matrix[i][j] + cost);
-        }
-    }
-
-    matrix[len1][len2]
+    // Levenshtein similarity over Unicode scalar values (1.0 for two empty
+    // strings), shared with legalis-core.
+    legalis_core::text::distance::char_similarity(&s1_lower, &s2_lower)
 }
 
 /// Calculate goods/services similarity
@@ -480,6 +447,19 @@ fn calculate_goods_similarity(goods1: &[String], goods2: &[String]) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_sign_similarity_non_ascii_does_not_panic() {
+        // 0.1.6 sliced the first three *bytes*, which panics inside "é".
+        let sim = calculate_sign_similarity("éclair", "éclat");
+        assert!(
+            (sim - 0.6).abs() < 1e-12,
+            "shared 3-character prefix: {sim}"
+        );
+        // Levenshtein over characters: one substitution in five characters.
+        let sim = calculate_sign_similarity("zébra", "zèbra");
+        assert!((sim - 0.8).abs() < 1e-12, "{sim}");
+    }
 
     #[test]
     fn test_sign_similarity_identical() {

@@ -608,31 +608,10 @@ pub enum DesignStatus {
 
 // ========== HELPER FUNCTIONS ==========
 
-/// Calculate Levenshtein distance between two strings
-#[allow(clippy::needless_range_loop)]
+/// Levenshtein distance between two strings, counted in Unicode scalar
+/// values (shared with legalis-core).
 fn levenshtein_distance(s1: &str, s2: &str) -> usize {
-    let len1 = s1.len();
-    let len2 = s2.len();
-    let mut matrix = vec![vec![0; len2 + 1]; len1 + 1];
-
-    #[allow(clippy::needless_range_loop)]
-    for i in 0..=len1 {
-        matrix[i][0] = i;
-    }
-    for (j, cell) in matrix[0].iter_mut().enumerate().take(len2 + 1) {
-        *cell = j;
-    }
-
-    for (i, c1) in s1.chars().enumerate() {
-        for (j, c2) in s2.chars().enumerate() {
-            let cost = if c1 == c2 { 0 } else { 1 };
-            matrix[i + 1][j + 1] = (matrix[i][j + 1] + 1)
-                .min(matrix[i + 1][j] + 1)
-                .min(matrix[i][j] + cost);
-        }
-    }
-
-    matrix[len1][len2]
+    legalis_core::text::distance::char_levenshtein(s1, s2)
 }
 
 #[cfg(test)]
@@ -718,5 +697,10 @@ mod tests {
         assert_eq!(levenshtein_distance("APPLE", "APPLE"), 0);
         assert_eq!(levenshtein_distance("APPLE", "APPPLE"), 1);
         assert_eq!(levenshtein_distance("APPLE", "ORANGE"), 5);
+        // Non-ASCII marks are measured in characters. 0.1.6 sized its matrix
+        // by bytes and returned a cell it never filled (0 for CAFÉ/CAFE).
+        assert_eq!(levenshtein_distance("CAFÉ", "CAFE"), 1);
+        assert_eq!(levenshtein_distance("東京", "東西"), 1);
+        assert_eq!(levenshtein_distance("ÉCOLE", "ECOLE"), 1);
     }
 }

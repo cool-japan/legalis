@@ -6,11 +6,27 @@
 //! - YAML (Human-readable configuration format)
 //! - TOML (Tom's Obvious Minimal Language configuration format)
 //!
-//! # JSON-LD Support
+//! # JSON-LD and XML Support
 //!
 //! JSON-LD is a lightweight Linked Data format that makes it easy to integrate
 //! legal data with semantic web technologies. Each statute can be represented
 //! with proper @context and @type annotations.
+//!
+//! Both [`JsonLdConverter`] and [`XmlConverter`] write format version 2
+//! (marked `"legalis:formatVersion": 2` and `format-version="2"`), which
+//! carries every field of a statute: all condition variants, effect
+//! parameters, temporal validity, derivation sources, applicable entity
+//! types and exceptions; reading a version-2 document gives back the
+//! statute that was written. Documents written by 0.1.6 (no marker) are
+//! read as what they contain: that release wrote only some condition
+//! variants structurally and the others as `Custom` display text. Reading
+//! is strict: anything not understood is an error, never skipped. Numbers
+//! that are NaN or infinite, and (in XML) characters XML 1.0 cannot carry,
+//! make writing fail.
+//!
+//! [`SchemaMigration::migrate_json_ld`] and [`SchemaMigration::migrate_xml`]
+//! rewrite a document of an older format version in the current one; the
+//! legal `version` of the statute is never changed by a migration.
 //!
 //! # YAML and TOML Support
 //!
@@ -43,10 +59,20 @@
 //! assert_eq!(statute.id, parsed.id);
 //! ```
 
-#[cfg(feature = "serde")]
-use serde_json::{Value, json};
+use serde_json::Value;
 
-use crate::{Condition, Effect, EffectType, Statute, TemporalValidity};
+use crate::Statute;
+
+pub(crate) mod json_ld;
+mod migration;
+mod names;
+#[cfg(test)]
+pub(crate) mod roundtrip_tests;
+mod xml;
+
+pub use json_ld::JSON_LD_FORMAT_VERSION;
+pub use migration::{MigratedDocument, SchemaMigration};
+pub use xml::{MAX_XML_DEPTH, XML_FORMAT_VERSION};
 
 /// Errors that can occur during format conversion.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -86,17 +112,28 @@ impl std::error::Error for FormatError {}
 /// JSON-LD converter for legal data structures.
 ///
 /// Provides conversion to/from JSON-LD format with proper semantic annotations.
-#[cfg(feature = "serde")]
+///
+/// Needs no cargo feature: it is built on `serde_json`, which is always a
+/// dependency (the `serde` feature only adds the serde derives of the
+/// public types).
 pub struct JsonLdConverter;
 
-#[cfg(feature = "serde")]
 impl JsonLdConverter {
-    /// Convert a statute to JSON-LD format.
+    /// Convert a statute to JSON-LD format (format version 2).
     ///
     /// The resulting JSON-LD includes:
     /// - @context with legal vocabulary URIs
     /// - @type indicating this is a legal statute
-    /// - All statute fields with semantic annotations
+    /// - `legalis:formatVersion` (2)
+    /// - every field of the statute: all condition variants, effect
+    ///   parameters, temporal validity, derivation sources, applicable
+    ///   entity types and exceptions
+    ///
+    /// # Errors
+    ///
+    /// [`FormatError::InvalidValue`] for a number JSON cannot hold (NaN or
+    /// an infinity in a condition) or conditions nested deeper than the
+    /// reader accepts.
     ///
     /// # Examples
     ///
@@ -115,59 +152,23 @@ impl JsonLdConverter {
     /// assert!(json_ld.contains("@type"));
     /// ```
     pub fn to_json_ld(statute: &Statute) -> Result<String, FormatError> {
-        let mut obj = json!({
-            "@context": {
-                "@vocab": "http://schema.org/",
-                "legalis": "http://legalis.org/vocab#",
-                "statute": "legalis:Statute",
-                "effect": "legalis:Effect",
-                "condition": "legalis:Condition"
-            },
-            "@type": "statute",
-            "legalis:id": statute.id,
-            "legalis:title": statute.title,
-            "legalis:effect": {
-                "@type": "effect",
-                "legalis:effectType": format!("{:?}", statute.effect.effect_type),
-                "legalis:description": statute.effect.description
-            }
-        });
-
-        let map = obj
-            .as_object_mut()
-            .expect("invariant: json!({}) is always an object");
-
-        // Add optional fields
-        if !statute.preconditions.is_empty() {
-            let conditions: Vec<Value> = statute
-                .preconditions
-                .iter()
-                .map(Self::condition_to_json)
-                .collect();
-            map.insert("legalis:preconditions".to_string(), json!(conditions));
-        }
-
-        if let Some(ref discretion_logic) = statute.discretion_logic {
-            map.insert("legalis:discretion".to_string(), json!(discretion_logic));
-        }
-
-        if let Some(ref jurisdiction) = statute.jurisdiction {
-            map.insert("legalis:jurisdiction".to_string(), json!(jurisdiction));
-        }
-
-        if statute.version > 0 {
-            map.insert("legalis:version".to_string(), json!(statute.version));
-        }
-
-        map.insert(
-            "legalis:temporalValidity".to_string(),
-            Self::temporal_to_json(&statute.temporal_validity),
-        );
-
-        serde_json::to_string_pretty(&obj).map_err(|e| FormatError::JsonError(e.to_string()))
+        let value = json_ld::statute_to_value(statute)?;
+        serde_json::to_string_pretty(&value).map_err(|e| FormatError::JsonError(e.to_string()))
     }
 
-    /// Parse a statute from JSON-LD format.
+    /// Parse a statute from JSON-LD format (format versions 1 and 2).
+    ///
+    /// Version 2 documents read back to the statute that was written.
+    /// Version 1 documents (written by 0.1.6, no `legalis:formatVersion`)
+    /// read back to what they contain: `Age`, `Income`, `And`, `Or` and
+    /// `Not` conditions as such, every other condition as the `Custom`
+    /// display text 0.1.6 wrote for it.
+    ///
+    /// # Errors
+    ///
+    /// Any member, condition type or value this reader does not understand
+    /// is an error; nothing is skipped. A newer format version is
+    /// [`FormatError::UnsupportedVersion`].
     ///
     /// # Examples
     ///
@@ -179,6 +180,7 @@ impl JsonLdConverter {
     ///     "@type": "statute",
     ///     "legalis:id": "example",
     ///     "legalis:title": "Example",
+    ///     "legalis:version": 1,
     ///     "legalis:effect": {
     ///         "legalis:effectType": "Grant",
     ///         "legalis:description": "Example grant"
@@ -191,137 +193,7 @@ impl JsonLdConverter {
     pub fn from_json_ld(json_ld: &str) -> Result<Statute, FormatError> {
         let value: Value =
             serde_json::from_str(json_ld).map_err(|e| FormatError::JsonError(e.to_string()))?;
-
-        let obj = value
-            .as_object()
-            .ok_or_else(|| FormatError::InvalidValue("Expected object".to_string()))?;
-
-        // Extract required fields
-        let id = obj
-            .get("legalis:id")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| FormatError::MissingField("legalis:id".to_string()))?;
-
-        let title = obj
-            .get("legalis:title")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| FormatError::MissingField("legalis:title".to_string()))?;
-
-        let effect_obj = obj
-            .get("legalis:effect")
-            .and_then(|v| v.as_object())
-            .ok_or_else(|| FormatError::MissingField("legalis:effect".to_string()))?;
-
-        let effect_type_str = effect_obj
-            .get("legalis:effectType")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| FormatError::MissingField("legalis:effectType".to_string()))?;
-
-        let effect_description = effect_obj
-            .get("legalis:description")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| FormatError::MissingField("legalis:description".to_string()))?;
-
-        let effect_type = match effect_type_str {
-            "Grant" => EffectType::Grant,
-            "Revoke" => EffectType::Revoke,
-            "Obligation" => EffectType::Obligation,
-            "Prohibition" => EffectType::Prohibition,
-            "MonetaryTransfer" => EffectType::MonetaryTransfer,
-            "StatusChange" => EffectType::StatusChange,
-            "Custom" => EffectType::Custom,
-            _ => {
-                return Err(FormatError::InvalidValue(format!(
-                    "Unknown effect type: {}",
-                    effect_type_str
-                )));
-            }
-        };
-
-        let effect = Effect::new(effect_type, effect_description);
-        let mut statute = Statute::new(id, title, effect);
-
-        // Add optional fields
-        if let Some(jurisdiction) = obj.get("legalis:jurisdiction").and_then(|v| v.as_str()) {
-            statute = statute.with_jurisdiction(jurisdiction);
-        }
-
-        if let Some(version) = obj.get("legalis:version").and_then(|v| v.as_u64()) {
-            statute = statute.with_version(version as u32);
-        }
-
-        if let Some(discretion) = obj.get("legalis:discretion").and_then(|v| v.as_str()) {
-            statute = statute.with_discretion(discretion);
-        }
-
-        Ok(statute)
-    }
-
-    fn condition_to_json(condition: &Condition) -> Value {
-        match condition {
-            Condition::Age { operator, value } => json!({
-                "@type": "condition",
-                "legalis:conditionType": "Age",
-                "legalis:operator": format!("{:?}", operator),
-                "legalis:value": value
-            }),
-            Condition::Income { operator, value } => json!({
-                "@type": "condition",
-                "legalis:conditionType": "Income",
-                "legalis:operator": format!("{:?}", operator),
-                "legalis:value": value
-            }),
-            Condition::And(left, right) => json!({
-                "@type": "condition",
-                "legalis:conditionType": "And",
-                "legalis:left": Self::condition_to_json(left),
-                "legalis:right": Self::condition_to_json(right)
-            }),
-            Condition::Or(left, right) => json!({
-                "@type": "condition",
-                "legalis:conditionType": "Or",
-                "legalis:left": Self::condition_to_json(left),
-                "legalis:right": Self::condition_to_json(right)
-            }),
-            Condition::Not(inner) => json!({
-                "@type": "condition",
-                "legalis:conditionType": "Not",
-                "legalis:inner": Self::condition_to_json(inner)
-            }),
-            _ => json!({
-                "@type": "condition",
-                "legalis:conditionType": "Custom",
-                "legalis:description": format!("{}", condition)
-            }),
-        }
-    }
-
-    fn temporal_to_json(temporal: &TemporalValidity) -> Value {
-        let mut obj = json!({});
-        let map = obj
-            .as_object_mut()
-            .expect("invariant: json!({}) is always an object");
-
-        if let Some(ref effective) = temporal.effective_date {
-            map.insert(
-                "legalis:effectiveDate".to_string(),
-                json!(effective.to_string()),
-            );
-        }
-
-        if let Some(ref expiry) = temporal.expiry_date {
-            map.insert("legalis:expiryDate".to_string(), json!(expiry.to_string()));
-        }
-
-        if let Some(ref enacted) = temporal.enacted_at {
-            map.insert("legalis:enactedAt".to_string(), json!(enacted.to_rfc3339()));
-        }
-
-        if let Some(ref amended) = temporal.amended_at {
-            map.insert("legalis:amendedAt".to_string(), json!(amended.to_rfc3339()));
-        }
-
-        obj
+        json_ld::statute_from_value(&value)
     }
 }
 
@@ -332,7 +204,14 @@ impl JsonLdConverter {
 pub struct XmlConverter;
 
 impl XmlConverter {
-    /// Convert a statute to XML format.
+    /// Convert a statute to XML format (format version 2, every field of
+    /// the statute).
+    ///
+    /// # Errors
+    ///
+    /// [`FormatError::InvalidValue`] for text holding a character XML 1.0
+    /// cannot carry (most C0 control characters), a number that is NaN or
+    /// infinite, or conditions nested deeper than the reader accepts.
     ///
     /// # Examples
     ///
@@ -351,145 +230,22 @@ impl XmlConverter {
     /// assert!(xml.contains("</statute>"));
     /// ```
     pub fn to_xml(statute: &Statute) -> Result<String, FormatError> {
-        let mut xml = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
-        xml.push_str("<statute");
-
-        if let Some(ref jurisdiction) = statute.jurisdiction {
-            xml.push_str(&format!(
-                " jurisdiction=\"{}\"",
-                Self::escape_xml(jurisdiction)
-            ));
-        }
-
-        if statute.version > 0 {
-            xml.push_str(&format!(" version=\"{}\"", statute.version));
-        }
-
-        xml.push_str(">\n");
-
-        // ID and Title
-        xml.push_str(&format!("  <id>{}</id>\n", Self::escape_xml(&statute.id)));
-        xml.push_str(&format!(
-            "  <title>{}</title>\n",
-            Self::escape_xml(&statute.title)
-        ));
-
-        // Effect
-        xml.push_str("  <effect>\n");
-        xml.push_str(&format!(
-            "    <type>{:?}</type>\n",
-            statute.effect.effect_type
-        ));
-        xml.push_str(&format!(
-            "    <description>{}</description>\n",
-            Self::escape_xml(&statute.effect.description)
-        ));
-
-        if !statute.effect.parameters.is_empty() {
-            xml.push_str("    <parameters>\n");
-            for (key, value) in &statute.effect.parameters {
-                xml.push_str(&format!(
-                    "      <parameter name=\"{}\">{}</parameter>\n",
-                    Self::escape_xml(key),
-                    Self::escape_xml(value)
-                ));
-            }
-            xml.push_str("    </parameters>\n");
-        }
-
-        xml.push_str("  </effect>\n");
-
-        // Preconditions
-        if !statute.preconditions.is_empty() {
-            xml.push_str("  <preconditions>\n");
-            for condition in &statute.preconditions {
-                xml.push_str(&Self::condition_to_xml(condition, 4));
-            }
-            xml.push_str("  </preconditions>\n");
-        }
-
-        // Discretion
-        if let Some(ref discretion_logic) = statute.discretion_logic {
-            xml.push_str(&format!(
-                "  <discretion>{}</discretion>\n",
-                Self::escape_xml(discretion_logic)
-            ));
-        }
-
-        // Temporal Validity
-        let temporal = &statute.temporal_validity;
-        xml.push_str("  <temporalValidity>\n");
-
-        if let Some(ref effective) = temporal.effective_date {
-            xml.push_str(&format!(
-                "    <effectiveDate>{}</effectiveDate>\n",
-                effective
-            ));
-        }
-
-        if let Some(ref expiry) = temporal.expiry_date {
-            xml.push_str(&format!("    <expiryDate>{}</expiryDate>\n", expiry));
-        }
-
-        if let Some(ref enacted) = temporal.enacted_at {
-            xml.push_str(&format!(
-                "    <enactedAt>{}</enactedAt>\n",
-                enacted.to_rfc3339()
-            ));
-        }
-
-        if let Some(ref amended) = temporal.amended_at {
-            xml.push_str(&format!(
-                "    <amendedAt>{}</amendedAt>\n",
-                amended.to_rfc3339()
-            ));
-        }
-
-        xml.push_str("  </temporalValidity>\n");
-
-        xml.push_str("</statute>");
-
-        Ok(xml)
+        xml::statute_to_xml(statute)
     }
 
-    fn condition_to_xml(condition: &Condition, indent: usize) -> String {
-        let spaces = " ".repeat(indent);
-        match condition {
-            Condition::Age { operator, value } => {
-                format!(
-                    "{}<condition type=\"Age\" operator=\"{:?}\" value=\"{}\"/>\n",
-                    spaces, operator, value
-                )
-            }
-            Condition::Income { operator, value } => {
-                format!(
-                    "{}<condition type=\"Income\" operator=\"{:?}\" value=\"{}\"/>\n",
-                    spaces, operator, value
-                )
-            }
-            _ => {
-                format!(
-                    "{}<condition type=\"Custom\">{}</condition>\n",
-                    spaces,
-                    Self::escape_xml(&format!("{}", condition))
-                )
-            }
-        }
-    }
-
-    fn escape_xml(s: &str) -> String {
-        s.replace('&', "&amp;")
-            .replace('<', "&lt;")
-            .replace('>', "&gt;")
-            .replace('"', "&quot;")
-            .replace('\'', "&apos;")
-    }
-
-    /// Parse a statute from XML format using quick-xml event-based parsing.
+    /// Parse a statute from XML format (format versions 1 and 2).
     ///
-    /// Parses the XML produced by [`XmlConverter::to_xml`], extracting all
-    /// fields including id, title, jurisdiction, version, effect type,
-    /// effect description, and optional discretion text.
+    /// Version 2 documents read back to the statute that was written.
+    /// Version 1 documents (written by 0.1.6, no `format-version`
+    /// attribute) read back to what they contain: `Age` and `Income`
+    /// conditions as such, every other condition as the `Custom` display
+    /// text 0.1.6 wrote for it.
+    ///
+    /// # Errors
+    ///
+    /// Any element, attribute or value this reader does not understand is
+    /// an error; nothing is skipped. A newer format version is
+    /// [`FormatError::UnsupportedVersion`].
     ///
     /// # Examples
     ///
@@ -512,214 +268,7 @@ impl XmlConverter {
     /// assert_eq!(parsed.version, 2);
     /// ```
     pub fn from_xml(xml: &str) -> Result<Statute, FormatError> {
-        use quick_xml::Reader;
-        use quick_xml::events::Event;
-
-        let mut reader = Reader::from_str(xml);
-        // quick-xml 0.40 splits an element's character data across multiple
-        // `Text`/`GeneralRef` events (entity references are reported separately).
-        // Trimming individual text events would drop the spaces that surround an
-        // entity (e.g. `A &amp; B`), so we keep raw fragments here and trim the
-        // fully reassembled field values once parsing is complete.
-        reader.config_mut().trim_text(false);
-
-        // Accumulated state
-        let mut id: Option<String> = None;
-        let mut title: Option<String> = None;
-        let mut jurisdiction: Option<String> = None;
-        let mut version: Option<u32> = None;
-        let mut effect_type_str: Option<String> = None;
-        let mut effect_description: Option<String> = None;
-        let mut discretion: Option<String> = None;
-
-        // Tag tracking stack
-        let mut tag_stack: Vec<String> = Vec::new();
-        // Whether we are inside <effect>
-        let mut in_effect = false;
-
-        // Selects the destination field for the text content of `current_tag`.
-        // Because an element's text now arrives as several events, fragments are
-        // appended into the chosen slot instead of overwriting it.
-        fn text_target<'slot>(
-            current_tag: &str,
-            in_effect: bool,
-            id: &'slot mut Option<String>,
-            title: &'slot mut Option<String>,
-            effect_type_str: &'slot mut Option<String>,
-            effect_description: &'slot mut Option<String>,
-            discretion: &'slot mut Option<String>,
-        ) -> Option<&'slot mut Option<String>> {
-            match current_tag {
-                "id" if !in_effect => Some(id),
-                "title" => Some(title),
-                "type" if in_effect => Some(effect_type_str),
-                "description" if in_effect => Some(effect_description),
-                "discretion" => Some(discretion),
-                _ => None,
-            }
-        }
-
-        loop {
-            match reader.read_event() {
-                Ok(Event::Start(ref e)) => {
-                    let tag = String::from_utf8_lossy(e.name().as_ref()).into_owned();
-
-                    // Check for jurisdiction / version attributes on <statute>
-                    if tag == "statute" {
-                        for attr_result in e.attributes() {
-                            let attr = attr_result.map_err(|err| {
-                                FormatError::XmlError(format!("Attribute parse error: {}", err))
-                            })?;
-                            let key = String::from_utf8_lossy(attr.key.as_ref()).into_owned();
-                            let val = String::from_utf8_lossy(&attr.value).into_owned();
-                            match key.as_str() {
-                                "jurisdiction" => {
-                                    jurisdiction = Some(Self::unescape_xml(&val));
-                                }
-                                "version" => {
-                                    version = val.parse::<u32>().ok();
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-
-                    if tag == "effect" {
-                        in_effect = true;
-                    }
-                    tag_stack.push(tag);
-                }
-                Ok(Event::End(ref e)) => {
-                    let tag = String::from_utf8_lossy(e.name().as_ref()).into_owned();
-                    if tag == "effect" {
-                        in_effect = false;
-                    }
-                    if !tag_stack.is_empty() {
-                        tag_stack.pop();
-                    }
-                }
-                Ok(Event::Text(ref e)) => {
-                    let fragment = e.decode().map_err(|err| {
-                        FormatError::XmlError(format!("XML decode error: {}", err))
-                    })?;
-
-                    if let Some(current_tag) = tag_stack.last()
-                        && let Some(slot) = text_target(
-                            current_tag,
-                            in_effect,
-                            &mut id,
-                            &mut title,
-                            &mut effect_type_str,
-                            &mut effect_description,
-                            &mut discretion,
-                        )
-                    {
-                        slot.get_or_insert_with(String::new).push_str(&fragment);
-                    }
-                }
-                Ok(Event::GeneralRef(ref e)) => {
-                    // quick-xml 0.40 reports entity references (e.g. `&amp;` or
-                    // `&#10;`) as standalone events rather than inlining them in the
-                    // adjacent text. Resolve each one and append it to the field
-                    // currently being read.
-                    let replacement = match e.resolve_char_ref().map_err(|err| {
-                        FormatError::XmlError(format!("XML character reference error: {}", err))
-                    })? {
-                        Some(ch) => ch.to_string(),
-                        None => {
-                            let name = e.decode().map_err(|err| {
-                                FormatError::XmlError(format!("XML decode error: {}", err))
-                            })?;
-                            quick_xml::escape::resolve_predefined_entity(&name)
-                                .map(str::to_string)
-                                .ok_or_else(|| {
-                                    FormatError::XmlError(format!("Unknown XML entity: &{};", name))
-                                })?
-                        }
-                    };
-
-                    if let Some(current_tag) = tag_stack.last()
-                        && let Some(slot) = text_target(
-                            current_tag,
-                            in_effect,
-                            &mut id,
-                            &mut title,
-                            &mut effect_type_str,
-                            &mut effect_description,
-                            &mut discretion,
-                        )
-                    {
-                        slot.get_or_insert_with(String::new).push_str(&replacement);
-                    }
-                }
-                Ok(Event::Empty(_)) => {}
-                Ok(Event::Eof) => break,
-                Ok(_) => {}
-                Err(err) => {
-                    return Err(FormatError::XmlError(format!("XML parse error: {}", err)));
-                }
-            }
-        }
-
-        // The reader runs with `trim_text(false)`, so trim the reassembled values
-        // here to discard any surrounding layout whitespace while keeping spacing
-        // that is internal to the content.
-        let id = id
-            .ok_or_else(|| FormatError::MissingField("id".to_string()))?
-            .trim()
-            .to_string();
-        let title = title
-            .ok_or_else(|| FormatError::MissingField("title".to_string()))?
-            .trim()
-            .to_string();
-        let effect_type_str = effect_type_str
-            .ok_or_else(|| FormatError::MissingField("effect/type".to_string()))?
-            .trim()
-            .to_string();
-        let effect_description = effect_description
-            .ok_or_else(|| FormatError::MissingField("effect/description".to_string()))?
-            .trim()
-            .to_string();
-
-        let effect_type = match effect_type_str.as_str() {
-            "Grant" => EffectType::Grant,
-            "Revoke" => EffectType::Revoke,
-            "Obligation" => EffectType::Obligation,
-            "Prohibition" => EffectType::Prohibition,
-            "MonetaryTransfer" => EffectType::MonetaryTransfer,
-            "StatusChange" => EffectType::StatusChange,
-            "Custom" => EffectType::Custom,
-            other => {
-                return Err(FormatError::InvalidValue(format!(
-                    "Unknown effect type: {}",
-                    other
-                )));
-            }
-        };
-
-        let effect = Effect::new(effect_type, effect_description);
-        let mut statute = Statute::new(&id, &title, effect);
-
-        if let Some(jur) = jurisdiction {
-            statute = statute.with_jurisdiction(jur);
-        }
-        if let Some(ver) = version {
-            statute = statute.with_version(ver);
-        }
-        if let Some(disc) = discretion {
-            statute = statute.with_discretion(disc.trim().to_string());
-        }
-
-        Ok(statute)
-    }
-
-    /// Reverse XML character escaping for attribute values read back from raw strings.
-    fn unescape_xml(s: &str) -> String {
-        s.replace("&amp;", "&")
-            .replace("&lt;", "<")
-            .replace("&gt;", ">")
-            .replace("&quot;", "\"")
-            .replace("&apos;", "'")
+        xml::statute_from_xml(xml)
     }
 }
 
@@ -1108,11 +657,16 @@ impl StreamingDeserializer {
 
 /// Content-addressable hashing for statutes.
 ///
-/// Provides cryptographic hashing of statute content for:
-/// - Deduplication
-/// - Version control
-/// - Integrity verification
-/// - Content-addressable storage
+/// Since 0.1.7 the hash is the canonical statute digest of
+/// [`crate::digest`]: SHA-256 over the RFC 8785 canonical form of every
+/// field of the statute, domain-separated as [`crate::digest::STATUTE_DOMAIN`]
+/// and independent of the order of effect parameters. It is used for
+/// de-duplication, version control, integrity verification and
+/// content-addressable storage.
+///
+/// Hashes stored by 0.1.6 (SHA-256 over a concatenation of some fields and
+/// the display text of the conditions) differ from these; check them with
+/// [`StatuteHasher::verify_legacy_v016`], and re-hash.
 ///
 /// # Examples
 ///
@@ -1126,16 +680,44 @@ impl StreamingDeserializer {
 ///     Effect::new(EffectType::Grant, "Example grant")
 /// );
 ///
-/// let hash = StatuteHasher::hash(&statute);
+/// let hash = StatuteHasher::try_hash(&statute).unwrap();
 /// assert_eq!(hash.len(), 64); // SHA-256 hex string
+/// assert!(StatuteHasher::try_verify(&statute, &hash).unwrap());
 /// ```
 pub struct StatuteHasher;
 
 impl StatuteHasher {
-    /// Compute SHA-256 hash of statute content.
+    /// The canonical content digest of `statute` as lowercase hex (see
+    /// [`crate::digest::statute_digest`]).
     ///
-    /// The hash is computed from a canonical representation of the statute,
-    /// ensuring that identical content always produces the same hash.
+    /// # Errors
+    ///
+    /// [`crate::digest::DigestError`] when the digest cannot be computed.
+    pub fn try_hash(statute: &Statute) -> Result<String, crate::digest::DigestError> {
+        crate::digest::statute_digest(statute).map(|d| d.to_hex())
+    }
+
+    /// Whether `statute` has the canonical digest `expected_hash` (lowercase
+    /// or uppercase hex). Malformed hex is a mismatch.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::digest::DigestError`] when the digest cannot be computed.
+    pub fn try_verify(
+        statute: &Statute,
+        expected_hash: &str,
+    ) -> Result<bool, crate::digest::DigestError> {
+        let Ok(expected) = legalis_crypto::Digest::<32>::from_hex(expected_hash) else {
+            return Ok(false);
+        };
+        crate::digest::verify_statute_digest(statute, &expected)
+    }
+
+    /// Compute the content hash of a statute (hex).
+    ///
+    /// Returns the same value as [`StatuteHasher::try_hash`]. If the digest
+    /// cannot be computed this returns an empty string, which never
+    /// verifies; use `try_hash` to see the error.
     ///
     /// # Examples
     ///
@@ -1143,217 +725,83 @@ impl StatuteHasher {
     /// use legalis_core::{Statute, Effect, EffectType};
     /// use legalis_core::formats::StatuteHasher;
     ///
-    /// let statute1 = Statute::new(
-    ///     "test",
-    ///     "Test Statute",
-    ///     Effect::new(EffectType::Grant, "Grant")
-    /// );
-    ///
-    /// let statute2 = Statute::new(
-    ///     "test",
-    ///     "Test Statute",
-    ///     Effect::new(EffectType::Grant, "Grant")
-    /// );
+    /// let statute1 = Statute::new("test", "Test Statute", Effect::new(EffectType::Grant, "Grant"));
+    /// let statute2 = Statute::new("test", "Test Statute", Effect::new(EffectType::Grant, "Grant"));
     ///
     /// // Identical content produces identical hashes
-    /// assert_eq!(
-    ///     StatuteHasher::hash(&statute1),
-    ///     StatuteHasher::hash(&statute2)
-    /// );
+    /// # #[allow(deprecated)]
+    /// # {
+    /// assert_eq!(StatuteHasher::try_hash(&statute1).unwrap(), StatuteHasher::try_hash(&statute2).unwrap());
+    /// # }
     /// ```
+    #[deprecated(
+        since = "0.1.7",
+        note = "use StatuteHasher::try_hash (or legalis_core::digest::statute_digest), which reports errors"
+    )]
+    ///
+    /// The signature cannot carry an error: if the digest cannot be computed
+    /// this returns an empty string, which is never a valid digest and never
+    /// verifies. The digest model is flat (no nesting deeper than a few
+    /// levels) and holds no number JSON cannot represent, so this case is
+    /// not expected; [`StatuteHasher::try_hash`] reports it.
     pub fn hash(statute: &Statute) -> String {
-        use sha2::{Digest, Sha256};
-
-        let mut hasher = Sha256::new();
-
-        // Hash fields in a deterministic order
-        hasher.update(statute.id.as_bytes());
-        hasher.update(statute.title.as_bytes());
-        hasher.update(statute.effect.description.as_bytes());
-        hasher.update(format!("{:?}", statute.effect.effect_type).as_bytes());
-
-        // Hash preconditions
-        for precondition in &statute.preconditions {
-            hasher.update(format!("{}", precondition).as_bytes());
-        }
-
-        // Hash optional fields
-        if let Some(ref discretion) = statute.discretion_logic {
-            hasher.update(discretion.as_bytes());
-        }
-
-        if let Some(ref jurisdiction) = statute.jurisdiction {
-            hasher.update(jurisdiction.as_bytes());
-        }
-
-        hasher.update(statute.version.to_string().as_bytes());
-
-        // Hash derives_from
-        for source in &statute.derives_from {
-            hasher.update(source.as_bytes());
-        }
-
-        // Hash applies_to
-        for entity_type in &statute.applies_to {
-            hasher.update(entity_type.as_bytes());
-        }
-
-        // Hash exceptions
-        for exception in &statute.exceptions {
-            hasher.update(exception.id.as_bytes());
-            hasher.update(exception.description.as_bytes());
-        }
-
-        let result = hasher.finalize();
-        hex::encode(result)
+        Self::try_hash(statute).unwrap_or_default()
     }
 
-    /// Verify that a statute matches its expected hash.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use legalis_core::{Statute, Effect, EffectType};
-    /// use legalis_core::formats::StatuteHasher;
-    ///
-    /// let statute = Statute::new(
-    ///     "test",
-    ///     "Test Statute",
-    ///     Effect::new(EffectType::Grant, "Grant")
-    /// );
-    ///
-    /// let hash = StatuteHasher::hash(&statute);
-    /// assert!(StatuteHasher::verify(&statute, &hash));
-    ///
-    /// // Modified statute fails verification
-    /// let modified = statute.with_version(2);
-    /// assert!(!StatuteHasher::verify(&modified, &hash));
-    /// ```
+    /// Verify that a statute matches its expected hash (as returned by
+    /// [`StatuteHasher::try_hash`]). A digest that cannot be computed does
+    /// not verify.
+    #[deprecated(
+        since = "0.1.7",
+        note = "use StatuteHasher::try_verify, which reports errors"
+    )]
     pub fn verify(statute: &Statute, expected_hash: &str) -> bool {
-        Self::hash(statute) == expected_hash
-    }
-}
-
-/// Schema migration support for version changes.
-///
-/// Provides utilities for migrating statutes between different schema versions.
-///
-/// # Examples
-///
-/// ```
-/// use legalis_core::{Statute, Effect, EffectType};
-/// use legalis_core::formats::SchemaMigration;
-///
-/// let statute = Statute::new(
-///     "example",
-///     "Example Statute",
-///     Effect::new(EffectType::Grant, "Example grant")
-/// );
-///
-/// // Migrate from version 1 to version 2
-/// let migrated = SchemaMigration::migrate(statute, 1, 2).unwrap();
-/// assert_eq!(migrated.version, 2);
-/// ```
-pub struct SchemaMigration;
-
-impl SchemaMigration {
-    /// Migrate a statute from one schema version to another.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use legalis_core::{Statute, Effect, EffectType};
-    /// use legalis_core::formats::SchemaMigration;
-    ///
-    /// let statute = Statute::new(
-    ///     "test",
-    ///     "Test Statute",
-    ///     Effect::new(EffectType::Grant, "Grant")
-    /// )
-    /// .with_version(1);
-    ///
-    /// let migrated = SchemaMigration::migrate(statute, 1, 3).unwrap();
-    /// assert_eq!(migrated.version, 3);
-    /// ```
-    pub fn migrate(
-        statute: Statute,
-        from_version: u32,
-        to_version: u32,
-    ) -> Result<Statute, FormatError> {
-        if from_version == to_version {
-            return Ok(statute);
-        }
-
-        if from_version > to_version {
-            return Err(FormatError::UnsupportedVersion(format!(
-                "Cannot migrate backwards from {} to {}",
-                from_version, to_version
-            )));
-        }
-
-        // Apply migrations sequentially
-        let mut current = statute;
-        for version in (from_version + 1)..=to_version {
-            current = Self::migrate_to_version(current, version)?;
-        }
-
-        Ok(current)
+        Self::try_verify(statute, expected_hash).unwrap_or(false)
     }
 
-    fn migrate_to_version(statute: Statute, version: u32) -> Result<Statute, FormatError> {
-        match version {
-            1 => Ok(statute.with_version(1)),
-            2 => {
-                // Example migration: add default jurisdiction if missing
-                let mut migrated = statute.with_version(2);
-                if migrated.jurisdiction.is_none() {
-                    migrated = migrated.with_jurisdiction("UNSPECIFIED");
-                }
-                Ok(migrated)
-            }
-            3 => {
-                // Example migration: ensure derives_from is initialized
-                Ok(statute.with_version(3))
-            }
-            _ => Err(FormatError::UnsupportedVersion(format!(
-                "Unknown schema version: {}",
-                version
-            ))),
+    /// Checks a hash stored by legalis-core 0.1.6 (`StatuteHasher::hash` of
+    /// that release). Read path for old records only: that hash covers
+    /// fewer fields (not effect parameters, temporal validity or exception
+    /// conditions) and concatenates them without separators, so different
+    /// statutes can share it. Re-hash with [`StatuteHasher::try_hash`].
+    #[must_use]
+    pub fn verify_legacy_v016(statute: &Statute, expected_hash: &str) -> bool {
+        let mut buf: Vec<u8> = Vec::new();
+        buf.extend_from_slice(statute.id.as_bytes());
+        buf.extend_from_slice(statute.title.as_bytes());
+        buf.extend_from_slice(statute.effect.description.as_bytes());
+        buf.extend_from_slice(format!("{:?}", statute.effect.effect_type).as_bytes());
+        for precondition in &statute.preconditions {
+            buf.extend_from_slice(format!("{}", precondition).as_bytes());
         }
-    }
-
-    /// Check if a statute can be migrated to a target version.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use legalis_core::formats::SchemaMigration;
-    ///
-    /// assert!(SchemaMigration::can_migrate(1, 2));
-    /// assert!(SchemaMigration::can_migrate(1, 3));
-    /// assert!(!SchemaMigration::can_migrate(3, 2)); // Cannot migrate backwards
-    /// ```
-    pub fn can_migrate(from_version: u32, to_version: u32) -> bool {
-        from_version <= to_version && to_version <= 3 // Current max version is 3
-    }
-
-    /// Get the current schema version.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use legalis_core::formats::SchemaMigration;
-    ///
-    /// assert_eq!(SchemaMigration::current_version(), 3);
-    /// ```
-    pub fn current_version() -> u32 {
-        3
+        if let Some(ref discretion) = statute.discretion_logic {
+            buf.extend_from_slice(discretion.as_bytes());
+        }
+        if let Some(ref jurisdiction) = statute.jurisdiction {
+            buf.extend_from_slice(jurisdiction.as_bytes());
+        }
+        buf.extend_from_slice(statute.version.to_string().as_bytes());
+        for source in &statute.derives_from {
+            buf.extend_from_slice(source.as_bytes());
+        }
+        for entity_type in &statute.applies_to {
+            buf.extend_from_slice(entity_type.as_bytes());
+        }
+        for exception in &statute.exceptions {
+            buf.extend_from_slice(exception.id.as_bytes());
+            buf.extend_from_slice(exception.description.as_bytes());
+        }
+        let Ok(expected) = legalis_crypto::Digest::<32>::from_hex(expected_hash) else {
+            return false;
+        };
+        legalis_crypto::hash::sha256(&buf) == expected
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{ComparisonOp, Condition, Effect, EffectType};
 
     #[test]
     #[cfg(feature = "serde")]
@@ -1415,8 +863,11 @@ mod tests {
         let xml = XmlConverter::to_xml(&statute).unwrap();
         assert!(xml.contains("&lt;Statute&gt;"));
         assert!(xml.contains("&amp;"));
-        assert!(xml.contains("&quot;"));
-        assert!(xml.contains("&apos;"));
+        // Quotes need no escaping in element text (they are escaped in
+        // attribute values); the text reads back exactly.
+        let parsed = XmlConverter::from_xml(&xml).unwrap();
+        assert_eq!(parsed.title, statute.title);
+        assert_eq!(parsed.effect.description, statute.effect.description);
     }
 
     #[test]
@@ -1622,8 +1073,8 @@ mod tests {
             Effect::new(EffectType::Grant, "Grant"),
         );
 
-        let hash1 = StatuteHasher::hash(&statute1);
-        let hash2 = StatuteHasher::hash(&statute2);
+        let hash1 = StatuteHasher::try_hash(&statute1).unwrap();
+        let hash2 = StatuteHasher::try_hash(&statute2).unwrap();
 
         // Identical content produces identical hashes
         assert_eq!(hash1, hash2);
@@ -1631,8 +1082,42 @@ mod tests {
 
         // Different content produces different hashes
         let statute3 = statute1.with_version(2);
-        let hash3 = StatuteHasher::hash(&statute3);
+        let hash3 = StatuteHasher::try_hash(&statute3).unwrap();
         assert_ne!(hash1, hash3);
+    }
+
+    // 0.1.6 concatenated fields without framing ("ab"+"c" == "a"+"bc") and
+    // left out effect parameters, temporal validity and exception
+    // conditions; every pair below shared a hash there.
+    #[test]
+    fn statute_hash_is_framed_and_covers_every_field() {
+        let grant = || Effect::new(EffectType::Grant, "g");
+        let h = |s: &Statute| StatuteHasher::try_hash(s).unwrap();
+        assert_ne!(
+            h(&Statute::new("ab", "c", grant())),
+            h(&Statute::new("a", "bc", grant()))
+        );
+        let base = Statute::new("s", "t", grant());
+        let mut param = base.clone();
+        param.effect.parameters.insert("amount".into(), "1".into());
+        let mut temporal = base.clone();
+        temporal.temporal_validity.effective_date = chrono::NaiveDate::from_ymd_opt(2025, 1, 1);
+        let exception = |c: Condition| {
+            let mut s = base.clone();
+            s.exceptions.push(crate::StatuteException {
+                id: "x".into(),
+                description: "d".into(),
+                condition: c,
+            });
+            s
+        };
+        let e1 = exception(Condition::age(ComparisonOp::LessThan, 16));
+        let e2 = exception(Condition::age(ComparisonOp::LessThan, 17));
+        for other in [&param, &temporal, &e1] {
+            assert_ne!(h(&base), h(other));
+            assert!(!StatuteHasher::try_verify(other, &h(&base)).unwrap());
+        }
+        assert_ne!(h(&e1), h(&e2));
     }
 
     #[test]
@@ -1643,66 +1128,12 @@ mod tests {
             Effect::new(EffectType::Grant, "Grant"),
         );
 
-        let hash = StatuteHasher::hash(&statute);
-        assert!(StatuteHasher::verify(&statute, &hash));
+        let hash = StatuteHasher::try_hash(&statute).unwrap();
+        assert!(StatuteHasher::try_verify(&statute, &hash).unwrap());
 
         // Modified statute fails verification
         let modified = statute.with_version(2);
-        assert!(!StatuteHasher::verify(&modified, &hash));
-    }
-
-    #[test]
-    fn test_schema_migration_forward() {
-        let statute = Statute::new(
-            "migrate-test",
-            "Migration Test",
-            Effect::new(EffectType::Grant, "Grant"),
-        )
-        .with_version(1);
-
-        let migrated = SchemaMigration::migrate(statute, 1, 3).unwrap();
-        assert_eq!(migrated.version, 3);
-    }
-
-    #[test]
-    fn test_schema_migration_with_jurisdiction() {
-        let statute = Statute::new(
-            "migrate-test-2",
-            "Migration Test 2",
-            Effect::new(EffectType::Grant, "Grant"),
-        )
-        .with_version(1);
-
-        // Migration to version 2 adds default jurisdiction
-        let migrated = SchemaMigration::migrate(statute, 1, 2).unwrap();
-        assert_eq!(migrated.version, 2);
-        assert_eq!(migrated.jurisdiction, Some("UNSPECIFIED".to_string()));
-    }
-
-    #[test]
-    fn test_schema_migration_no_op() {
-        let statute = Statute::new(
-            "migrate-test-3",
-            "Migration Test 3",
-            Effect::new(EffectType::Grant, "Grant"),
-        )
-        .with_version(2);
-
-        let migrated = SchemaMigration::migrate(statute.clone(), 2, 2).unwrap();
-        assert_eq!(statute.version, migrated.version);
-    }
-
-    #[test]
-    fn test_schema_migration_backwards_fails() {
-        let statute = Statute::new(
-            "migrate-test-4",
-            "Migration Test 4",
-            Effect::new(EffectType::Grant, "Grant"),
-        )
-        .with_version(3);
-
-        let result = SchemaMigration::migrate(statute, 3, 1);
-        assert!(result.is_err());
+        assert!(!StatuteHasher::try_verify(&modified, &hash).unwrap());
     }
 
     #[test]
@@ -1784,19 +1215,5 @@ mod tests {
             parsed.discretion_logic,
             Some("judicial_discretion_allowed".to_string())
         );
-    }
-
-    #[test]
-    fn test_can_migrate() {
-        assert!(SchemaMigration::can_migrate(1, 2));
-        assert!(SchemaMigration::can_migrate(1, 3));
-        assert!(SchemaMigration::can_migrate(2, 3));
-        assert!(!SchemaMigration::can_migrate(3, 2));
-        assert!(!SchemaMigration::can_migrate(2, 1));
-    }
-
-    #[test]
-    fn test_current_version() {
-        assert_eq!(SchemaMigration::current_version(), 3);
     }
 }

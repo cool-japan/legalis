@@ -1,37 +1,64 @@
-//! GPU offloading framework for massively parallel evaluation.
+//! GPU offloading seam for batch evaluation.
 //!
-//! This module provides a trait-based framework for offloading condition evaluation
-//! to GPU accelerators. The framework is backend-agnostic and can be integrated with
-//! CUDA, OpenCL, Vulkan Compute, or other GPU compute APIs.
+//! This module defines [`GpuBackend`], the trait through which an
+//! application can run batch condition evaluation on a GPU, and
+//! [`GpuBatchEvaluator`], which uses such a back end when one is attached
+//! and evaluates on the CPU otherwise.
 //!
-//! ## Features
+//! **No GPU back end exists in this crate.** Driving a GPU needs native
+//! drivers (CUDA, OpenCL, Vulkan, Metal, or WebGPU through them), which a
+//! Pure Rust crate cannot link. An application that has one implements
+//! [`GpuBackend`] (for example on wgpu, in its own crate) and attaches it
+//! with [`GpuBatchEvaluator::with_backend`].
 //!
-//! - **Backend Abstraction**: Trait-based design for pluggable GPU backends
-//! - **Batch Processing**: Efficient batch evaluation across thousands of entities
-//! - **Data Transfer Management**: Optimized host-device memory transfers
-//! - **Fallback Support**: Gracefully falls back to CPU when GPU is unavailable
+//! * [`GpuBatchEvaluator::evaluate_batch`] evaluates every entity of a
+//!   [`GpuBatchData`]: on the attached back end when it reports a device,
+//!   otherwise on the CPU with [`Condition::evaluate`], and counts each
+//!   path in [`GpuStats`].
+//! * [`GpuBatchEvaluator::evaluate_batch_on_gpu`] never takes the CPU path:
+//!   without a usable back end it returns
+//!   [`crate::backend::BackendError::Unsupported`].
+//! * A back end whose result has another length than the batch is
+//!   rejected ([`GpuEvalError::ResultLength`]).
+//!
+//! A batch carries ages and incomes; its `attributes` are a flat list of
+//! numbers without names, so only conditions over age and income (`Age`,
+//! `Income`, `And`, `Or`, `Not`) are decided on the CPU path.
 //!
 //! ## Example
 //!
 //! ```
-//! use legalis_core::gpu_offload::{GpuBatchEvaluator, BatchSize};
+//! use legalis_core::gpu_offload::{GpuBatchData, GpuBatchEvaluator};
+//! use legalis_core::{ComparisonOp, Condition};
 //!
-//! let evaluator = GpuBatchEvaluator::new();
+//! let mut evaluator = GpuBatchEvaluator::new();
+//! assert!(!evaluator.is_gpu_available()); // no back end attached
 //!
-//! // Check GPU availability
-//! assert!(!evaluator.is_gpu_available()); // False in test environment
+//! let data = GpuBatchData::try_new(vec![17, 30, 70], vec![10_000, 40_000, 90_000])?;
+//! let adult_low_income = Condition::age(ComparisonOp::GreaterOrEqual, 18)
+//!     .and(Condition::income(ComparisonOp::LessThan, 50_000));
+//! assert_eq!(evaluator.evaluate_batch(&adult_low_income, &data)?, vec![false, true, false]);
+//! assert_eq!(evaluator.stats().cpu_fallbacks, 1);
 //!
-//! let batch_size = evaluator.optimal_batch_size();
-//! assert!(batch_size > 0);
+//! // Asking for the GPU explicitly is a typed error without a back end.
+//! assert!(evaluator.evaluate_batch_on_gpu(&adult_low_income, &data).is_err());
+//! # Ok::<(), legalis_core::gpu_offload::GpuEvalError>(())
 //! ```
 
 use crate::Condition;
+use std::sync::Arc;
+
+mod evaluate;
+#[cfg(test)]
+mod tests_evaluate;
+
+pub use evaluate::{GpuEvalError, MonotonicStopwatch, Stopwatch};
 
 /// GPU compute backend trait.
 ///
-/// Implementors provide GPU-accelerated evaluation for conditions.
-/// This trait is designed to be backend-agnostic, supporting CUDA,
-/// OpenCL, Vulkan Compute, WebGPU, etc.
+/// The seam for an application-supplied GPU implementation (CUDA, OpenCL,
+/// Vulkan Compute, WebGPU, ...); this crate ships none. `evaluate_batch_gpu`
+/// must return exactly one result per entity of the batch.
 pub trait GpuBackend: Send + Sync {
     /// Returns the name of the GPU backend.
     fn backend_name(&self) -> &str;
@@ -82,10 +109,7 @@ impl Default for GpuDeviceInfo {
     }
 }
 
-/// Batch data prepared for GPU transfer.
-///
-/// This structure organizes entity data into GPU-friendly formats
-/// with proper alignment and padding for efficient SIMD operations.
+/// Entity data of a batch, as parallel arrays (one entry per entity).
 #[derive(Debug, Clone)]
 pub struct GpuBatchData {
     /// Ages (aligned for GPU)
@@ -99,7 +123,34 @@ pub struct GpuBatchData {
 }
 
 impl GpuBatchData {
+    /// Creates a batch, or an error when the arrays have different lengths.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuEvalError::InvalidBatch`].
+    pub fn try_new(ages: Vec<u32>, incomes: Vec<u64>) -> Result<Self, GpuEvalError> {
+        if ages.len() != incomes.len() {
+            return Err(GpuEvalError::InvalidBatch(format!(
+                "{} ages and {} incomes",
+                ages.len(),
+                incomes.len()
+            )));
+        }
+        let count = ages.len();
+        Ok(Self {
+            ages,
+            incomes,
+            attributes: Vec::new(),
+            count,
+        })
+    }
+
     /// Creates a new GPU batch from entity data.
+    ///
+    /// # Panics
+    ///
+    /// When `ages` and `incomes` have different lengths; use
+    /// [`GpuBatchData::try_new`] to get an error instead.
     pub fn new(ages: Vec<u32>, incomes: Vec<u64>) -> Self {
         let count = ages.len();
         assert_eq!(
@@ -193,7 +244,8 @@ impl BatchSize {
     }
 }
 
-/// GPU batch evaluator with automatic fallback.
+/// Batch evaluator: an attached [`GpuBackend`], or the CPU (see the
+/// [module documentation](self)).
 ///
 /// # Example
 ///
@@ -208,10 +260,11 @@ impl BatchSize {
 /// ```
 pub struct GpuBatchEvaluator {
     /// Optional GPU backend
-    #[allow(dead_code)]
     backend: Option<Box<dyn GpuBackend>>,
     /// Statistics
     stats: GpuStats,
+    /// Time source of the statistics.
+    stopwatch: Arc<dyn Stopwatch>,
 }
 
 impl GpuBatchEvaluator {
@@ -220,11 +273,17 @@ impl GpuBatchEvaluator {
         Self {
             backend: None,
             stats: GpuStats::new(),
+            stopwatch: Arc::new(MonotonicStopwatch::new()),
         }
     }
 
+    /// Measures the times in [`GpuStats`] with `stopwatch`.
+    pub fn with_stopwatch(mut self, stopwatch: Arc<dyn Stopwatch>) -> Self {
+        self.stopwatch = stopwatch;
+        self
+    }
+
     /// Sets the GPU backend.
-    #[allow(dead_code)]
     pub fn with_backend(mut self, backend: Box<dyn GpuBackend>) -> Self {
         self.backend = Some(backend);
         self
@@ -259,14 +318,14 @@ impl Default for GpuBatchEvaluator {
     }
 }
 
-/// Statistics for GPU evaluation.
+/// Statistics of [`GpuBatchEvaluator::evaluate_batch`] (counted per batch).
 #[derive(Debug, Clone, Default)]
 pub struct GpuStats {
-    /// Total number of GPU evaluations
+    /// Batches evaluated successfully (GPU or CPU)
     pub total_evaluations: u64,
     /// Number of GPU kernel launches
     pub kernel_launches: u64,
-    /// Number of CPU fallbacks
+    /// Batches evaluated on the CPU path
     pub cpu_fallbacks: u64,
     /// Total GPU execution time in nanoseconds
     pub gpu_time_ns: u64,
@@ -284,7 +343,7 @@ impl GpuStats {
         Self::default()
     }
 
-    /// Returns the average GPU execution time per evaluation.
+    /// Returns the average GPU execution time per kernel launch.
     pub fn avg_gpu_time_ns(&self) -> f64 {
         if self.kernel_launches == 0 {
             0.0
@@ -309,7 +368,7 @@ impl GpuStats {
         self.bytes_to_gpu + self.bytes_from_gpu
     }
 
-    /// Returns the average bandwidth in GB/s (estimated).
+    /// Returns the transfer volume divided by the GPU time, in GB/s.
     pub fn avg_bandwidth_gbps(&self) -> f64 {
         if self.gpu_time_ns == 0 {
             0.0

@@ -106,7 +106,9 @@ pub enum Condition {
         values: Vec<String>,
         negated: bool,
     },
-    /// Pattern matching check (regex for identifiers, codes, etc.)
+    /// Regular-expression check: `pattern` matches somewhere in the
+    /// attribute value (unanchored; anchor with `^` / `$`), or does not
+    /// when `negated`. Syntax, limits and errors: [`crate::pattern`].
     Pattern {
         attribute: String,
         pattern: String,
@@ -288,7 +290,8 @@ impl Condition {
             negated: true,
         }
     }
-    /// Creates a new Pattern condition (attribute matches regex).
+    /// Creates a new Pattern condition (the regular expression `pattern`
+    /// matches the attribute value; see [`crate::pattern`]).
     pub fn matches_pattern(attribute: impl Into<String>, pattern: impl Into<String>) -> Self {
         Self::Pattern {
             attribute: attribute.into(),
@@ -296,7 +299,8 @@ impl Condition {
             negated: false,
         }
     }
-    /// Creates a new Pattern condition (attribute does NOT match regex).
+    /// Creates a new Pattern condition (the regular expression `pattern`
+    /// does NOT match the attribute value).
     pub fn not_matches_pattern(attribute: impl Into<String>, pattern: impl Into<String>) -> Self {
         Self::Pattern {
             attribute: attribute.into(),
@@ -393,6 +397,40 @@ impl Condition {
             membership_points,
             min_membership,
         }
+    }
+    /// Creates a Fuzzy condition after checking its membership function:
+    /// every point finite, membership degrees in `[0, 1]`, no two points at
+    /// the same value, and `min_membership` finite.
+    ///
+    /// [`Condition::fuzzy`] accepts any points; a Fuzzy condition whose
+    /// points fail this check is an evaluation error, never silently false.
+    ///
+    /// # Errors
+    ///
+    /// [`ConditionError::Custom`] naming the offending point.
+    ///
+    /// ```
+    /// # use legalis_core::Condition;
+    /// assert!(Condition::try_fuzzy("age", vec![(0.0, 1.0), (50.0, 0.0)], 0.5).is_ok());
+    /// assert!(Condition::try_fuzzy("age", vec![(10.0, 0.2), (10.0, 0.8)], 0.5).is_err());
+    /// ```
+    pub fn try_fuzzy(
+        attribute: impl Into<String>,
+        membership_points: Vec<(f64, f64)>,
+        min_membership: f64,
+    ) -> Result<Self, ConditionError> {
+        crate::simple_eval::validate_fuzzy_points(&membership_points)
+            .map_err(|message| ConditionError::Custom { message })?;
+        if !min_membership.is_finite() {
+            return Err(ConditionError::Custom {
+                message: format!("fuzzy min_membership {min_membership} is not finite"),
+            });
+        }
+        Ok(Self::Fuzzy {
+            attribute: attribute.into(),
+            membership_points,
+            min_membership,
+        })
     }
     /// Creates a new Probabilistic condition.
     ///
@@ -530,13 +568,36 @@ impl Condition {
     ///
     /// * `ctx` - Evaluation context containing entity data and settings
     ///
+    /// Every variant is evaluated from the attributes of `ctx`, with the
+    /// meaning [`Condition::evaluate`] gives it over the same context:
+    ///
+    /// | Condition | Attribute(s) read |
+    /// |---|---|
+    /// | `Age`, `Income` | `age`, `income` |
+    /// | `ResidencyDuration` | `residency_months` |
+    /// | `DateRange` | `current_date` (`YYYY-MM-DD`) |
+    /// | `Temporal` | `current_timestamp` (Unix seconds) |
+    /// | `Geographic` | `region.<type>` (`region.country`, `region.state`, `region.city`, `region.district`, `region.postal_code`, `region.custom`): a comma-separated list of region ids that must contain the region id; the untyped `region` list only when no `region.<type>` key exists |
+    /// | `EntityRelationship` | `relationship.<type>` (`relationship.spouse`, `relationship.parent_child`, ...): a comma-separated list of target ids that must contain the target id (or be non-empty, without one); the untyped `relationship` list only when no `relationship.<type>` key exists |
+    /// | `Duration` | `duration_days` / `duration_weeks` / `duration_months` / `duration_years` |
+    /// | `Percentage` | `percentage_<context>` |
+    /// | `SetMembership`, `Pattern`, `Threshold`, `Fuzzy` | the attributes they name |
+    /// | `Calculation` | the variables of the formula |
+    ///
+    /// Nothing that cannot be decided from the context is ever read as true
+    /// or false: a missing attribute, a value that does not parse, a
+    /// non-finite computed value, an invalid fuzzy membership function and
+    /// a `Custom` condition (whose meaning is only its description) are
+    /// errors, also under `Not`.
+    ///
     /// # Errors
     ///
     /// Returns [`ConditionError`] if:
-    /// - Required attributes are missing
-    /// - Type mismatches occur
-    /// - Formula evaluation fails
-    /// - Maximum evaluation depth is exceeded
+    /// - Required attributes are missing ([`ConditionError::MissingAttribute`])
+    /// - Values do not parse or a computed value is not finite ([`ConditionError::TypeMismatch`])
+    /// - Formula evaluation fails ([`ConditionError::InvalidFormula`])
+    /// - Maximum evaluation depth is exceeded ([`ConditionError::MaxDepthExceeded`])
+    /// - The condition is `Custom` or its fuzzy membership function is invalid ([`ConditionError::Custom`])
     ///
     /// # Examples
     ///
@@ -622,6 +683,7 @@ impl Condition {
                 value,
             } => {
                 let result = Self::evaluate_formula(formula, ctx)?;
+                let result = crate::simple_eval::finite_result(result, "formula result")?;
                 Ok(operator.compare_f64(result, *value))
             }
             Self::Pattern {
@@ -634,7 +696,12 @@ impl Condition {
                         key: attribute.clone(),
                     }
                 })?;
-                let matches = attr_value.contains(pattern);
+                let matches = crate::pattern::is_match(pattern, attr_value).map_err(|error| {
+                    ConditionError::PatternError {
+                        pattern: pattern.clone(),
+                        error,
+                    }
+                })?;
                 Ok(if *negated { !matches } else { matches })
             }
             Self::ResidencyDuration { operator, months } => {
@@ -652,7 +719,82 @@ impl Condition {
                         })?;
                 Ok(operator.compare_u32(residency, *months))
             }
-            _ => Ok(true),
+            Self::DateRange { start, end } => crate::simple_eval::date_range(ctx, *start, *end),
+            Self::Geographic {
+                region_type,
+                region_id,
+            } => crate::simple_eval::geographic(ctx, *region_type, region_id),
+            Self::EntityRelationship {
+                relationship_type,
+                target_entity_id,
+            } => crate::simple_eval::relationship(
+                ctx,
+                *relationship_type,
+                target_entity_id.as_deref(),
+            ),
+            Self::Duration {
+                operator,
+                value,
+                unit,
+            } => crate::simple_eval::duration(ctx, *operator, *value, *unit),
+            Self::Percentage {
+                operator,
+                value,
+                context,
+            } => crate::simple_eval::percentage(ctx, *operator, *value, context),
+            Self::SetMembership {
+                attribute,
+                values,
+                negated,
+            } => crate::simple_eval::set_membership(ctx, attribute, values, *negated),
+            Self::Composite {
+                conditions,
+                threshold,
+            } => {
+                let mut total_score = 0.0;
+                for (weight, condition) in conditions {
+                    if condition.evaluate_simple_with_depth(ctx, depth + 1)? {
+                        total_score += weight;
+                    }
+                }
+                Ok(total_score >= *threshold)
+            }
+            Self::Threshold {
+                attributes,
+                operator,
+                value,
+            } => crate::simple_eval::threshold(ctx, attributes, *operator, *value),
+            Self::Fuzzy {
+                attribute,
+                membership_points,
+                min_membership,
+            } => crate::simple_eval::fuzzy(ctx, attribute, membership_points, *min_membership),
+            Self::Probabilistic {
+                condition,
+                probability,
+                threshold,
+            } => {
+                let satisfied = condition.evaluate_simple_with_depth(ctx, depth + 1)?;
+                let effective_probability = if satisfied { *probability } else { 0.0 };
+                Ok(effective_probability >= *threshold)
+            }
+            Self::Temporal {
+                base_value,
+                reference_time,
+                rate,
+                operator,
+                target_value,
+            } => crate::simple_eval::temporal(
+                ctx,
+                *base_value,
+                *reference_time,
+                *rate,
+                *operator,
+                *target_value,
+            ),
+            Self::Custom { description } => Err(ConditionError::Custom {
+                message: format!("Cannot evaluate custom condition: {}", description),
+            }),
         }
     }
     /// Evaluates a formula using the shared pure-Rust recursive-descent parser.
@@ -764,11 +906,19 @@ impl Condition {
             Self::Geographic {
                 region_type,
                 region_id,
-            } => Ok(context.check_geographic(*region_type, region_id)),
+            } => context
+                .try_check_geographic(*region_type, region_id)
+                .ok_or_else(|| EvaluationError::MissingContext {
+                    description: format!("region of type {region_type:?}"),
+                }),
             Self::EntityRelationship {
                 relationship_type,
                 target_entity_id,
-            } => Ok(context.check_relationship(*relationship_type, target_entity_id.as_deref())),
+            } => context
+                .try_check_relationship(*relationship_type, target_entity_id.as_deref())
+                .ok_or_else(|| EvaluationError::MissingContext {
+                    description: format!("relationships of type {relationship_type:?}"),
+                }),
             Self::ResidencyDuration { operator, months } => {
                 let residency = context.get_residency_months().ok_or_else(|| {
                     EvaluationError::MissingContext {
@@ -807,12 +957,18 @@ impl Condition {
                 operator,
                 value,
             } => {
-                let result = context.evaluate_formula(formula).ok_or_else(|| {
+                let result = context.try_evaluate_formula(formula).map_err(|reason| {
                     EvaluationError::InvalidFormula {
                         formula: formula.clone(),
-                        reason: "Formula evaluation not supported".to_string(),
+                        reason,
                     }
                 })?;
+                if !result.is_finite() {
+                    return Err(EvaluationError::InvalidFormula {
+                        formula: formula.clone(),
+                        reason: format!("result {result} is not finite"),
+                    });
+                }
                 Ok(operator.compare_f64(result, *value))
             }
             Self::Pattern {
@@ -825,7 +981,12 @@ impl Condition {
                         key: attribute.clone(),
                     }
                 })?;
-                let matches = attr_value.contains(pattern);
+                let matches = crate::pattern::is_match(pattern, &attr_value).map_err(|reason| {
+                    EvaluationError::PatternError {
+                        pattern: pattern.clone(),
+                        reason,
+                    }
+                })?;
                 Ok(if *negated { !matches } else { matches })
             }
             Self::SetMembership {
@@ -880,6 +1041,11 @@ impl Condition {
                         })?;
                     total += attr_value * multiplier;
                 }
+                if !total.is_finite() {
+                    return Err(EvaluationError::Custom {
+                        message: format!("threshold sum {total} is not finite"),
+                    });
+                }
                 Ok(operator.compare_f64(total, *value))
             }
             Self::Fuzzy {
@@ -893,32 +1059,9 @@ impl Condition {
                     .ok_or_else(|| EvaluationError::MissingAttribute {
                         key: attribute.clone(),
                     })?;
-                let membership = if membership_points.is_empty() {
-                    0.0
-                } else if membership_points.len() == 1 {
-                    membership_points[0].1
-                } else {
-                    let mut sorted = membership_points.clone();
-                    sorted
-                        .sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-                    if attr_value <= sorted[0].0 {
-                        sorted[0].1
-                    } else if attr_value >= sorted[sorted.len() - 1].0 {
-                        sorted[sorted.len() - 1].1
-                    } else {
-                        let mut result = 0.0;
-                        for i in 0..sorted.len() - 1 {
-                            if attr_value >= sorted[i].0 && attr_value <= sorted[i + 1].0 {
-                                let (x0, y0) = sorted[i];
-                                let (x1, y1) = sorted[i + 1];
-                                let t = (attr_value - x0) / (x1 - x0);
-                                result = y0 + t * (y1 - y0);
-                                break;
-                            }
-                        }
-                        result
-                    }
-                };
+                let membership =
+                    crate::simple_eval::fuzzy_membership(membership_points, attr_value)
+                        .map_err(|message| EvaluationError::Custom { message })?;
                 Ok(membership >= *min_membership)
             }
             Self::Probabilistic {
@@ -942,9 +1085,13 @@ impl Condition {
                         description: "current timestamp".to_string(),
                     }
                 })?;
-                let time_elapsed =
-                    (current_time - reference_time) as f64 / (365.25 * 24.0 * 3600.0);
-                let current_value = base_value * (1.0 + rate).powf(time_elapsed);
+                let current_value = crate::simple_eval::temporal_value(
+                    *base_value,
+                    *reference_time,
+                    *rate,
+                    current_time,
+                )
+                .map_err(|message| EvaluationError::Custom { message })?;
                 Ok(operator.compare_f64(current_value, *target_value))
             }
             Self::Custom { description } => Err(EvaluationError::Custom {
@@ -1117,6 +1264,15 @@ impl Condition {
     /// - `PartialBool::False` - Definitely false
     /// - `PartialBool::Unknown` - Cannot determine (missing data)
     ///
+    /// `And`, `Or` and `Not` follow Kleene's strong three-valued logic
+    /// (S. C. Kleene, *Introduction to Metamathematics*, 1952, §64): FALSE
+    /// AND x is FALSE and TRUE OR x is TRUE whatever x is; TRUE AND UNKNOWN
+    /// and FALSE OR UNKNOWN are UNKNOWN with the confidence and reason of
+    /// the unknown operand; two known operands give the smaller confidence,
+    /// two unknown ones the smaller confidence and both reasons. A leaf that
+    /// cannot be evaluated is UNKNOWN with confidence 0 and the evaluation
+    /// error as its reason.
+    ///
     /// This is useful for:
     /// - Pre-checking eligibility with incomplete data
     /// - Planning data collection (what's missing?)
@@ -1181,7 +1337,10 @@ impl Condition {
                         let combined_confidence = (*c1).min(*c2);
                         PartialBool::unknown(combined_confidence, &format!("{} AND {}", r1, r2))
                     }
-                    _ => PartialBool::unknown(0.5, "AND with unknown operand"),
+                    // Strong Kleene: TRUE AND UNKNOWN is UNKNOWN, as sure
+                    // and for the same reason as the unknown operand.
+                    (PartialBool::Unknown { .. }, _) => left_result,
+                    (_, PartialBool::Unknown { .. }) => right_result,
                 }
             }
             Self::Or(left, right) => {
@@ -1207,7 +1366,10 @@ impl Condition {
                         let combined_confidence = (*c1).min(*c2);
                         PartialBool::unknown(combined_confidence, &format!("{} OR {}", r1, r2))
                     }
-                    _ => PartialBool::unknown(0.5, "OR with unknown operand"),
+                    // Strong Kleene: FALSE OR UNKNOWN is UNKNOWN, as sure
+                    // and for the same reason as the unknown operand.
+                    (PartialBool::Unknown { .. }, _) => left_result,
+                    (_, PartialBool::Unknown { .. }) => right_result,
                 }
             }
             Self::Not(inner) => {
@@ -1287,7 +1449,7 @@ impl Condition {
                         PartialBool::false_with_confidence(1.0)
                     }
                 }
-                Err(_) => PartialBool::unknown(0.0, "evaluation failed or data missing"),
+                Err(e) => PartialBool::unknown(0.0, &format!("{self}: {e}")),
             },
         }
     }
@@ -1560,10 +1722,11 @@ impl ComposedEffect {
         }
     }
 }
-/// Forward chaining entailment with multi-step inference.
+/// Forward chaining: statutes fire on a working memory of attributes and
+/// their effects' parameters become new facts, until nothing more fires.
 ///
-/// This engine can perform multi-step legal reasoning, where the effects
-/// of one statute can enable the conditions of another statute.
+/// The procedure (which statutes fire, which facts an effect asserts,
+/// conflicts, `depends_on`) is defined in [`crate::forward_chaining`].
 ///
 /// # Examples
 ///
@@ -1572,11 +1735,15 @@ impl ComposedEffect {
 /// use legalis_core::{ForwardChainingEngine, AttributeBasedContext};
 /// use std::collections::HashMap;
 ///
-/// // Step 1: Being 18+ grants eligibility
-/// let eligibility = Statute::new("eligibility", "Eligibility", Effect::grant("eligible"))
-///     .with_precondition(Condition::age(ComparisonOp::GreaterOrEqual, 18));
+/// // Firing asserts the effect parameter `eligible = true` ...
+/// let eligibility = Statute::new(
+///     "eligibility",
+///     "Eligibility",
+///     Effect::grant("eligible").with_parameter("eligible", "true"),
+/// )
+/// .with_precondition(Condition::age(ComparisonOp::GreaterOrEqual, 18));
 ///
-/// // Step 2: Having eligibility grants voting rights
+/// // ... which this statute needs.
 /// let voting = Statute::new("voting", "Voting", Effect::grant("vote"))
 ///     .with_precondition(Condition::has_attribute("eligible"));
 ///
@@ -1584,12 +1751,13 @@ impl ComposedEffect {
 /// attributes.insert("age".to_string(), "25".to_string());
 /// let context = AttributeBasedContext::new(attributes);
 ///
-/// let statutes = vec![eligibility, voting];
-/// let engine = ForwardChainingEngine::new(statutes);
+/// let engine = ForwardChainingEngine::new(vec![voting, eligibility]);
 /// let chain = engine.infer(&context, 5);
 ///
-/// // Should derive both eligibility and voting rights
-/// assert!(!chain.is_empty());
+/// assert_eq!(chain.len(), 2);
+/// assert_eq!(chain[0].statute_id, "eligibility");
+/// assert_eq!(chain[1].statute_id, "voting");
+/// assert_eq!(chain[1].depends_on, vec![0]);
 /// ```
 #[derive(Debug, Clone)]
 pub struct ForwardChainingEngine {
@@ -1601,49 +1769,22 @@ impl ForwardChainingEngine {
     pub fn new(statutes: Vec<Statute>) -> Self {
         Self { statutes }
     }
-    /// Performs forward chaining inference up to max_steps.
-    ///
-    /// Returns the chain of inferences that can be derived.
+    /// Performs forward chaining for at most `max_steps` passes over the
+    /// statutes and returns the statutes that fired, in order (the `steps`
+    /// of [`Self::run`]).
     pub fn infer(&self, context: &AttributeBasedContext, max_steps: usize) -> Vec<InferenceStep> {
-        let mut inferences = Vec::new();
-        let mut changed = true;
-        let mut steps = 0;
-        while changed && steps < max_steps {
-            changed = false;
-            steps += 1;
-            for statute in &self.statutes {
-                if inferences
-                    .iter()
-                    .any(|inf: &InferenceStep| inf.statute_id == statute.id)
-                {
-                    continue;
-                }
-                if self.can_apply_statute(statute, context) {
-                    let depends_on = self.find_dependencies(&inferences, statute);
-                    inferences.push(InferenceStep {
-                        statute_id: statute.id.clone(),
-                        effect: statute.effect.clone(),
-                        depends_on,
-                    });
-                    changed = true;
-                }
-            }
-        }
-        inferences
+        self.run(context, max_steps).steps
     }
-    /// Checks if a statute's conditions can be applied given the current context.
-    fn can_apply_statute(&self, statute: &Statute, context: &AttributeBasedContext) -> bool {
-        if statute.preconditions.is_empty() {
-            return true;
-        }
-        statute
-            .preconditions
-            .iter()
-            .all(|cond| cond.evaluate_simple(context).unwrap_or(false))
-    }
-    /// Finds which previous inferences this statute depends on.
-    fn find_dependencies(&self, _inferences: &[InferenceStep], _statute: &Statute) -> Vec<usize> {
-        Vec::new()
+    /// Performs forward chaining for at most `max_passes` passes and
+    /// returns the full outcome: steps, final facts, conflicts, statutes
+    /// left undetermined and whether the fixpoint was reached.
+    #[must_use]
+    pub fn run(
+        &self,
+        context: &AttributeBasedContext,
+        max_passes: usize,
+    ) -> crate::forward_chaining::ForwardChainingOutcome {
+        crate::forward_chaining::run(&self.statutes, context, max_passes)
     }
 }
 /// Represents differences between two versions of a statute.

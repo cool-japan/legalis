@@ -1,11 +1,37 @@
 //! Scenario Simulation with Digital Twins
 //!
-//! This module provides scenario simulation capabilities using digital twins,
-//! allowing "what-if" analysis of legal outcomes under different conditions.
+//! "What-if" analysis of legal outcomes: a [`Scenario`] changes a copy of a
+//! digital twin's state (attributes, relationships, the time) and the
+//! scenario's statutes are evaluated against the changed state.
+//!
+//! A statute's effect is in the result only when the statute applies to
+//! the simulated state, as decided by [`crate::applicability::assess`]
+//! (temporal validity, every precondition, exceptions) through a
+//! [`crate::applicability::StateContext`]: attributes follow the
+//! conventions of [`crate::AttributeBasedContext`], relationships come from
+//! the state's relationship map and the current time from the state's
+//! timestamp ([`SimulationParameter::Timestamp`]). A statute the simulated
+//! facts cannot decide fails [`ScenarioSimulator::simulate`];
+//! [`ScenarioSimulator::simulate_detailed`] reports it next to the
+//! statutes that applied and those that did not.
+//!
+//! Effects are reported, not written into the state: an [`Effect`] carries
+//! no machine-readable change of attributes.
+//!
+//! [`SimulationComparison`] reports every difference between consecutive
+//! results: attributes added, removed or changed, relationships added or
+//! removed, and effects that apply in one result but not the other.
 
+use crate::clock::{Clock, SystemClock};
 use crate::digital_twin::{EntityState, LegalDigitalTwin};
 use crate::{Effect, Statute};
 use std::collections::HashMap;
+use std::sync::Arc;
+
+mod diff;
+mod outcome;
+
+pub use outcome::{ScenarioOutcome, StatuteOutcome};
 
 /// Scenario for simulation
 ///
@@ -128,12 +154,30 @@ pub struct SimulationResult {
 }
 
 impl SimulationResult {
-    /// Create a successful result
+    /// Create a successful result, stamped with the system clock.
     pub fn success(
         scenario_id: String,
         entity_id: String,
         effects: Vec<Effect>,
         final_state: EntityState,
+    ) -> Self {
+        Self::success_at(
+            scenario_id,
+            entity_id,
+            effects,
+            final_state,
+            current_timestamp(),
+        )
+    }
+
+    /// Create a successful result with an explicit timestamp (Unix
+    /// seconds).
+    pub fn success_at(
+        scenario_id: String,
+        entity_id: String,
+        effects: Vec<Effect>,
+        final_state: EntityState,
+        timestamp: u64,
     ) -> Self {
         Self {
             scenario_id,
@@ -142,7 +186,7 @@ impl SimulationResult {
             final_state,
             success: true,
             error: None,
-            timestamp: current_timestamp(),
+            timestamp,
         }
     }
 
@@ -190,15 +234,25 @@ impl SimulationResult {
 pub struct ScenarioSimulator {
     twins: HashMap<String, LegalDigitalTwin>,
     results: Vec<SimulationResult>,
+    clock: Arc<dyn Clock>,
 }
 
 impl ScenarioSimulator {
-    /// Create a new scenario simulator
+    /// Create a new scenario simulator; results are stamped with the system
+    /// clock (see [`Self::with_clock`]).
     pub fn new() -> Self {
         Self {
             twins: HashMap::new(),
             results: Vec::new(),
+            clock: Arc::new(SystemClock),
         }
+    }
+
+    /// Stamps results with `clock` (builder style).
+    #[must_use]
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
     }
 
     /// Add a digital twin
@@ -206,56 +260,55 @@ impl ScenarioSimulator {
         self.twins.insert(twin.id.clone(), twin);
     }
 
-    /// Simulate a scenario for an entity
+    /// Simulates `scenario` for the twin `entity_id`: applies the
+    /// scenario's parameters to a copy of the twin's state and returns the
+    /// effects of the statutes that apply to it (see the
+    /// [module documentation](self)). The result is also kept
+    /// ([`Self::get_results`]).
+    ///
+    /// # Errors
+    ///
+    /// [`SimulationError::TwinNotFound`]; [`SimulationError::SimulationFailed`]
+    /// when the simulated facts do not decide a statute (it names the
+    /// statutes and what was missing; [`Self::simulate_detailed`] returns
+    /// the full outcome instead).
     pub fn simulate(
         &mut self,
         entity_id: &str,
         scenario: &Scenario,
     ) -> Result<SimulationResult, SimulationError> {
-        // Get the twin
-        let twin = self
-            .twins
-            .get(entity_id)
-            .ok_or_else(|| SimulationError::TwinNotFound(entity_id.to_string()))?;
-
-        // Clone the current state
-        let mut simulated_state = twin.get_current_state().clone();
-
-        // Apply parameters
-        for param in scenario.parameters() {
-            match param {
-                SimulationParameter::Attribute { key, value } => {
-                    simulated_state.set_attribute(key.clone(), value.clone());
-                }
-                SimulationParameter::Relationship {
-                    relationship_type,
-                    target_id,
-                } => {
-                    simulated_state.add_relationship(relationship_type.clone(), target_id.clone());
-                }
-                SimulationParameter::Timestamp(ts) => {
-                    // Timestamp modification would affect time-based conditions
-                    simulated_state.timestamp = *ts;
-                }
-            }
+        let outcome = self.evaluate_scenario(entity_id, scenario)?;
+        let undetermined = outcome.undetermined();
+        if !undetermined.is_empty() {
+            let detail: Vec<String> = undetermined
+                .iter()
+                .map(|(id, reasons)| format!("{id}: {}", reasons.join("; ")))
+                .collect();
+            return Err(SimulationError::SimulationFailed(format!(
+                "the simulated facts do not decide {}",
+                detail.join(" | ")
+            )));
         }
+        self.results.push(outcome.result.clone());
+        Ok(outcome.result)
+    }
 
-        // Apply statutes and collect effects
-        let effects: Vec<Effect> = scenario
-            .statutes()
-            .iter()
-            .map(|statute| statute.effect.clone())
-            .collect();
-
-        let result = SimulationResult::success(
-            scenario.id.clone(),
-            entity_id.to_string(),
-            effects,
-            simulated_state,
-        );
-
-        self.results.push(result.clone());
-        Ok(result)
+    /// Simulates `scenario` and reports, for every statute, whether it
+    /// applied, did not apply (and why) or could not be decided. The result
+    /// (with the effects of the statutes that applied) is kept
+    /// ([`Self::get_results`]) even when some statute was undecided.
+    ///
+    /// # Errors
+    ///
+    /// [`SimulationError::TwinNotFound`].
+    pub fn simulate_detailed(
+        &mut self,
+        entity_id: &str,
+        scenario: &Scenario,
+    ) -> Result<ScenarioOutcome, SimulationError> {
+        let outcome = self.evaluate_scenario(entity_id, scenario)?;
+        self.results.push(outcome.result.clone());
+        Ok(outcome)
     }
 
     /// Run multiple scenarios in batch
@@ -310,45 +363,44 @@ impl Default for ScenarioSimulator {
 pub struct SimulationComparison {
     /// Results being compared
     pub results: Vec<SimulationResult>,
-    /// Differences found
+    /// Differences between each result and the next, in order: for every
+    /// consecutive pair, changed attributes by key, then relationship
+    /// differences by type and target. Only the kinds [`StateDifference`]
+    /// expresses; [`SimulationComparison::changes`] has every change.
     pub differences: Vec<StateDifference>,
 }
 
 impl SimulationComparison {
-    /// Compare multiple simulation results
+    /// Compares each result with the next one. `differences` holds the
+    /// kinds of difference [`StateDifference`] can express (changed
+    /// attributes, added and removed relationships); [`Self::changes`]
+    /// also reports added and removed attributes and effects.
     pub fn compare(results: Vec<SimulationResult>) -> Self {
-        let mut differences = Vec::new();
-
-        if results.len() < 2 {
-            return Self {
-                results,
-                differences,
-            };
-        }
-
-        // Compare each pair of consecutive results
-        for i in 0..results.len() - 1 {
-            let state1 = &results[i].final_state;
-            let state2 = &results[i + 1].final_state;
-
-            // Compare attributes
-            for (key, value1) in state1.all_attributes() {
-                if let Some(value2) = state2.get_attribute(key)
-                    && value1 != value2
-                {
-                    differences.push(StateDifference::AttributeChanged {
-                        key: key.clone(),
-                        old_value: value1.clone(),
-                        new_value: value2.clone(),
-                    });
-                }
-            }
-        }
-
+        let differences = results
+            .windows(2)
+            .flat_map(|w| Self::compare_pair(&w[0], &w[1]))
+            .filter_map(StateChange::into_difference)
+            .collect();
         Self {
             results,
             differences,
         }
+    }
+
+    /// Every change between consecutive results, in the order of
+    /// [`Self::compare_pair`].
+    pub fn changes(&self) -> Vec<StateChange> {
+        self.results
+            .windows(2)
+            .flat_map(|w| Self::compare_pair(&w[0], &w[1]))
+            .collect()
+    }
+
+    /// Every change from `before` to `after`: attributes added, removed
+    /// or changed (by key), relationships added or removed (by type, then
+    /// target), and effects that apply in only one of the two.
+    pub fn compare_pair(before: &SimulationResult, after: &SimulationResult) -> Vec<StateChange> {
+        diff::differences(before, after)
     }
 
     /// Get difference count
@@ -379,12 +431,105 @@ pub enum StateDifference {
     },
 }
 
+/// A change between two simulation results ([`SimulationComparison::changes`]).
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
+pub enum StateChange {
+    /// Attribute value changed
+    AttributeChanged {
+        /// The attribute.
+        key: String,
+        /// Its earlier value.
+        old_value: String,
+        /// Its later value.
+        new_value: String,
+    },
+    /// Attribute present only in the later state
+    AttributeAdded {
+        /// The attribute.
+        key: String,
+        /// Its value.
+        value: String,
+    },
+    /// Attribute present only in the earlier state
+    AttributeRemoved {
+        /// The attribute.
+        key: String,
+        /// Its value.
+        value: String,
+    },
+    /// Relationship added
+    RelationshipAdded {
+        /// The relationship type.
+        relationship_type: String,
+        /// The related entity.
+        target_id: String,
+    },
+    /// Relationship removed
+    RelationshipRemoved {
+        /// The relationship type.
+        relationship_type: String,
+        /// The related entity.
+        target_id: String,
+    },
+    /// Effect in the later result only
+    EffectAdded {
+        /// The effect.
+        effect: Effect,
+    },
+    /// Effect in the earlier result only
+    EffectRemoved {
+        /// The effect.
+        effect: Effect,
+    },
+}
+
+impl StateChange {
+    /// The same change as a [`StateDifference`], for the kinds it can
+    /// express.
+    #[must_use]
+    pub fn into_difference(self) -> Option<StateDifference> {
+        match self {
+            Self::AttributeChanged {
+                key,
+                old_value,
+                new_value,
+            } => Some(StateDifference::AttributeChanged {
+                key,
+                old_value,
+                new_value,
+            }),
+            Self::RelationshipAdded {
+                relationship_type,
+                target_id,
+            } => Some(StateDifference::RelationshipAdded {
+                relationship_type,
+                target_id,
+            }),
+            Self::RelationshipRemoved {
+                relationship_type,
+                target_id,
+            } => Some(StateDifference::RelationshipRemoved {
+                relationship_type,
+                target_id,
+            }),
+            Self::AttributeAdded { .. }
+            | Self::AttributeRemoved { .. }
+            | Self::EffectAdded { .. }
+            | Self::EffectRemoved { .. } => None,
+        }
+    }
+}
+
 /// Helper function to get current timestamp
 fn current_timestamp() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
+    clock_seconds(&SystemClock)
+}
+
+/// `clock`'s Unix seconds; 0 for an instant before 1970.
+fn clock_seconds(clock: &dyn Clock) -> u64 {
+    u64::try_from(clock.unix_seconds()).unwrap_or(0)
 }
 
 /// Simulation errors
@@ -399,6 +544,9 @@ pub enum SimulationError {
     #[error("Simulation failed: {0}")]
     SimulationFailed(String),
 }
+
+#[cfg(test)]
+mod real_tests;
 
 #[cfg(test)]
 mod tests {

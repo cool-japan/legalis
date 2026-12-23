@@ -1,19 +1,49 @@
-//! Formal methods integration for legal reasoning.
+//! Export of statutes to formal-methods tools: Coq, Lean 4, TLA+, Alloy and
+//! SMT-LIB.
 //!
-//! This module provides exports to formal verification tools including:
-//! - Coq proof assistant
-//! - Lean 4 theorem prover
-//! - TLA+ specification language
-//! - Alloy modeling language
-//! - SMT-LIB solver format
+//! ## Meaning
 //!
-//! ## Overview
+//! Every exporter translates conditions the same way (the shared
+//! translation is described in the `ir` submodule's documentation): a
+//! condition stands for "[`Condition::evaluate`] returns `Ok(true)`", with
+//! `AND`/`OR` following the engine's left-to-right short-circuit rules and
+//! errors (missing facts) neither true nor false. A statute's `applies`
+//! formula holds exactly where [`crate::applicability::assess`] returns
+//! [`Applies`](crate::applicability::Applicability::Applies): in force on
+//! the current day, every precondition true, every exception false.
 //!
-//! Formal methods allow rigorous verification of legal reasoning properties:
-//! - **Consistency**: No contradictory conclusions
-//! - **Completeness**: All cases are covered
-//! - **Correctness**: Rules match intended semantics
-//! - **Termination**: Evaluation always completes
+//! The translation is checked against the engine in this crate's tests: for
+//! random contexts, evaluating the translated formulas in exact decimal
+//! arithmetic gives true, false or neither exactly where
+//! [`Condition::evaluate`] gives `Ok(true)`, `Ok(false)` or an error, and
+//! the OxiZ solver finds the SMT-LIB script satisfiable with a context's
+//! facts exactly when `assess` says the statute applies. (The solver runs
+//! use comparisons with constants around 0: OxiZ 0.3.4 computes with
+//! 64-bit rationals and overflows on the bound `v / (1 - 1e-15)` that the
+//! relative tolerance gives other constants.) The Lean 4 output is
+//! type-checked by the OxiLean kernel in the tests. No Coq, TLA+ or Alloy
+//! tool runs in the tests; that output is compared with hand-checked
+//! expected text.
+//!
+//! ## What is not exact
+//!
+//! - Lean, Coq, TLA+ and Alloy output has no real arithmetic, so
+//!   `Calculation`, `Threshold` and `Fuzzy` become *opaque* predicates
+//!   there (declared, uninterpreted, keyed by the condition's full text, so
+//!   different conditions never share one). `Temporal` with a non-zero rate
+//!   (an exponential in time) is opaque in every target, and so is
+//!   `Custom`, which the engine never decides. A `Pattern` is exact only
+//!   when its regular expression is a literal (no metacharacters: then it
+//!   matches exactly the texts containing it); any other regular
+//!   expression is opaque in every target.
+//! - The `export_*` methods return text in every case (opaque predicates
+//!   stand in where needed and are commented as such); the `try_export_*`
+//!   methods return [`FormalExportError`] instead: the SMT-LIB exporter for
+//!   any opaque predicate, the others for `Custom` conditions, statute ids
+//!   that collide as identifiers and text a literal cannot hold.
+//! - `f64` constants are read as the shortest decimal that converts back
+//!   to the same `f64`, and arithmetic as exact; at a boundary the engine's
+//!   floating-point rounding can differ.
 //!
 //! ## Example
 //!
@@ -26,15 +56,26 @@
 //!
 //! let exporter = CoqExporter::new();
 //! let coq_code = exporter.export_statute(&statute);
-//! assert!(coq_code.contains("Definition"));
+//! assert!(coq_code.contains("Definition s1_applies"));
+//! assert!(coq_code.contains("((entity_age e) >= 18)%N"));
 //! ```
 
-use crate::{ComparisonOp, Condition, Effect, EffectType, Statute};
+mod alloy;
+mod coq;
+mod ir;
+mod lean;
+mod smt;
+mod tla;
 
-/// Coq proof assistant exporter.
-///
-/// Exports legal statutes and conditions as Coq definitions and theorems
-/// for formal verification.
+#[cfg(test)]
+mod tests;
+
+pub use ir::FormalExportError;
+use ir::Strictness;
+
+use crate::{Condition, Statute};
+
+/// Coq exporter (binary naturals `N`, `string`, one `Parameter` per fact).
 pub struct CoqExporter {
     /// Module name for exported Coq code
     module_name: String,
@@ -71,7 +112,9 @@ impl CoqExporter {
         }
     }
 
-    /// Exports a statute as Coq definition.
+    /// Exports a statute: `Definition <id>_preconditions`, `<id>_applies`,
+    /// `<id>_effect` and `Axiom <id>_rule`. The `Parameter`s these use are
+    /// declared by [`Self::export_module`].
     ///
     /// # Example
     ///
@@ -91,45 +134,21 @@ impl CoqExporter {
     /// assert!(coq.contains("Definition adult_benefit"));
     /// ```
     pub fn export_statute(&self, statute: &Statute) -> String {
-        let mut output = String::new();
-
-        // Generate a valid Coq identifier from statute ID
-        let coq_id = self.sanitize_identifier(&statute.id);
-
-        // Export statute definition
-        output.push_str(&format!("(* Statute: {} *)\n", statute.title));
-        output.push_str(&format!("Definition {}_preconditions : Prop :=\n", coq_id));
-
-        if statute.preconditions.is_empty() {
-            output.push_str("  True.\n");
-        } else {
-            for (i, cond) in statute.preconditions.iter().enumerate() {
-                if i > 0 {
-                    output.push_str("  /\\ ");
-                } else {
-                    output.push_str("  ");
-                }
-                output.push_str(&self.export_condition(cond));
-                output.push('\n');
-            }
-            output.push_str(".\n");
-        }
-
-        output.push('\n');
-        output.push_str(&format!("Definition {}_effect : Prop :=\n", coq_id));
-        output.push_str(&format!("  {}.\n", self.export_effect(&statute.effect)));
-
-        output.push('\n');
-        output.push_str("(* Legal rule: if preconditions hold, then effect applies *)\n");
-        output.push_str(&format!(
-            "Axiom {}_rule : {}_preconditions -> {}_effect.\n",
-            coq_id, coq_id, coq_id
-        ));
-
-        output
+        coq::statute(statute, Strictness::Lenient)
+            .unwrap_or_else(|e| format!("(* {} *)\n", coq::comment_text(&e.to_string())))
     }
 
-    /// Exports a condition as Coq proposition.
+    /// [`Self::export_statute`], refusing `Custom` conditions and text that
+    /// is not printable ASCII.
+    ///
+    /// # Errors
+    ///
+    /// [`FormalExportError`].
+    pub fn try_export_statute(&self, statute: &Statute) -> Result<String, FormalExportError> {
+        coq::statute(statute, Strictness::RejectUndecidable)
+    }
+
+    /// Exports a condition as a Coq proposition about `e : Entity`.
     ///
     /// # Example
     ///
@@ -144,112 +163,25 @@ impl CoqExporter {
     ///
     /// let exporter = CoqExporter::new();
     /// let coq = exporter.export_condition(&condition);
-    /// assert!(coq.contains("age"));
+    /// assert_eq!(coq, "((entity_age e) >= 18)%N");
     /// ```
     pub fn export_condition(&self, condition: &Condition) -> String {
-        match condition {
-            Condition::Age { operator, value } => {
-                format!("(age {} {})", self.export_comparison_op(operator), value)
-            }
-            Condition::Income { operator, value } => {
-                format!("(income {} {})", self.export_comparison_op(operator), value)
-            }
-            Condition::HasAttribute { key } => {
-                format!("(has_attribute \"{}\")", key)
-            }
-            Condition::AttributeEquals { key, value } => {
-                format!("(attribute_equals \"{}\" \"{}\")", key, value)
-            }
-            Condition::And(left, right) => {
-                format!(
-                    "({} /\\ {})",
-                    self.export_condition(left),
-                    self.export_condition(right)
-                )
-            }
-            Condition::Or(left, right) => {
-                format!(
-                    "({} \\/ {})",
-                    self.export_condition(left),
-                    self.export_condition(right)
-                )
-            }
-            Condition::Not(condition) => {
-                format!("(~ {})", self.export_condition(condition))
-            }
-            Condition::Geographic { region_id, .. } => {
-                format!("(in_region \"{}\")", region_id)
-            }
-            Condition::DateRange { .. } => "(date_in_range)".to_string(),
-            Condition::EntityRelationship { .. } => "(has_relationship)".to_string(),
-            Condition::Custom { description } => {
-                format!("(custom_condition \"{}\")", description)
-            }
-            Condition::ResidencyDuration { .. } => "(residency_duration_satisfied)".to_string(),
-            Condition::Duration { .. } => "(duration_satisfied)".to_string(),
-            Condition::Percentage {
-                operator, value, ..
-            } => {
-                format!(
-                    "(percentage {} {})",
-                    self.export_comparison_op(operator),
-                    value
-                )
-            }
-            Condition::SetMembership {
-                attribute, values, ..
-            } => {
-                format!("(set_membership \"{}\" {:?})", attribute, values)
-            }
-            Condition::Pattern {
-                attribute, pattern, ..
-            } => {
-                format!("(matches_pattern \"{}\" \"{}\")", attribute, pattern)
-            }
-            Condition::Calculation { .. } => "(calculation_satisfied)".to_string(),
-            Condition::Composite { .. } => "(composite_satisfied)".to_string(),
-            Condition::Threshold { .. } => "(threshold_satisfied)".to_string(),
-            Condition::Fuzzy { .. } => "(fuzzy_satisfied)".to_string(),
-            Condition::Probabilistic { .. } => "(probabilistic_satisfied)".to_string(),
-            Condition::Temporal { .. } => "(temporal_satisfied)".to_string(),
-        }
+        coq::condition(condition, Strictness::Lenient)
+            .unwrap_or_else(|e| format!("(* {} *) False", coq::comment_text(&e.to_string())))
     }
 
-    /// Exports a comparison operator to Coq syntax.
-    fn export_comparison_op(&self, op: &ComparisonOp) -> &'static str {
-        match op {
-            ComparisonOp::Equal => "=",
-            ComparisonOp::NotEqual => "<>",
-            ComparisonOp::LessThan => "<",
-            ComparisonOp::LessOrEqual => "<=",
-            ComparisonOp::GreaterThan => ">",
-            ComparisonOp::GreaterOrEqual => ">=",
-        }
+    /// [`Self::export_condition`], refusing `Custom` conditions and text
+    /// that is not printable ASCII.
+    ///
+    /// # Errors
+    ///
+    /// [`FormalExportError`].
+    pub fn try_export_condition(&self, condition: &Condition) -> Result<String, FormalExportError> {
+        coq::condition(condition, Strictness::RejectUndecidable)
     }
 
-    /// Exports an effect as Coq proposition.
-    fn export_effect(&self, effect: &Effect) -> String {
-        let effect_str = match effect.effect_type {
-            EffectType::Grant => "grants",
-            EffectType::Revoke => "revokes",
-            EffectType::Obligation => "obligates",
-            EffectType::Prohibition => "prohibits",
-            EffectType::MonetaryTransfer => "transfers",
-            EffectType::StatusChange => "changes_status",
-            EffectType::Custom => "custom_effect",
-        };
-
-        format!("({} \"{}\")", effect_str, effect.description)
-    }
-
-    /// Sanitizes a statute ID to be a valid Coq identifier.
-    fn sanitize_identifier(&self, id: &str) -> String {
-        id.chars()
-            .map(|c| if c.is_alphanumeric() { c } else { '_' })
-            .collect()
-    }
-
-    /// Exports multiple statutes with module header.
+    /// Exports statutes as a module: the `Require`s, a `Parameter` for each
+    /// fact used and each statute's definitions.
     ///
     /// # Example
     ///
@@ -267,37 +199,19 @@ impl CoqExporter {
     /// assert!(coq_module.contains("Module LegalReasoning"));
     /// ```
     pub fn export_module(&self, statutes: &[Statute]) -> String {
-        let mut output = String::new();
+        coq::module(&self.module_name, statutes, Strictness::Lenient)
+            .unwrap_or_else(|e| format!("(* {} *)\n", coq::comment_text(&e.to_string())))
+    }
 
-        // Module header
-        output.push_str(&format!("Module {}.\n\n", self.module_name));
-
-        // Type definitions
-        output.push_str("(* Basic types for legal reasoning *)\n");
-        output.push_str("Parameter age : nat -> Prop.\n");
-        output.push_str("Parameter income : nat -> Prop.\n");
-        output.push_str("Parameter has_attribute : string -> Prop.\n");
-        output.push_str("Parameter attribute_equals : string -> string -> Prop.\n");
-        output.push_str("Parameter in_region : string -> Prop.\n");
-        output.push_str("Parameter grants : string -> Prop.\n");
-        output.push_str("Parameter revokes : string -> Prop.\n");
-        output.push_str("Parameter obligates : string -> Prop.\n");
-        output.push_str("Parameter prohibits : string -> Prop.\n");
-        output.push_str("Parameter transfers : string -> Prop.\n");
-        output.push_str("Parameter changes_status : string -> Prop.\n");
-        output.push_str("Parameter custom_effect : string -> Prop.\n");
-        output.push('\n');
-
-        // Export each statute
-        for statute in statutes {
-            output.push_str(&self.export_statute(statute));
-            output.push('\n');
-        }
-
-        // Module footer
-        output.push_str(&format!("End {}.\n", self.module_name));
-
-        output
+    /// [`Self::export_module`], refusing `Custom` conditions, statute ids
+    /// that become the same identifier and text that is not printable
+    /// ASCII.
+    ///
+    /// # Errors
+    ///
+    /// [`FormalExportError`].
+    pub fn try_export_module(&self, statutes: &[Statute]) -> Result<String, FormalExportError> {
+        coq::module(&self.module_name, statutes, Strictness::RejectUndecidable)
     }
 }
 
@@ -307,10 +221,7 @@ impl Default for CoqExporter {
     }
 }
 
-/// Lean 4 theorem prover exporter.
-///
-/// Exports legal statutes and conditions as Lean 4 definitions and theorems
-/// for formal verification and interactive theorem proving.
+/// Lean 4 exporter (axiomatised `Entity`, `noncomputable def`s, `Nat`).
 pub struct Lean4Exporter {
     /// Namespace for exported Lean code
     namespace: String,
@@ -347,7 +258,9 @@ impl Lean4Exporter {
         }
     }
 
-    /// Exports a statute as Lean 4 definition.
+    /// Exports a statute: `<id>_preconditions`, `<id>_applies`,
+    /// `<id>_effect` and the axiom `<id>_rule`. The axioms these use are
+    /// declared by [`Self::export_module`].
     ///
     /// # Example
     ///
@@ -367,44 +280,20 @@ impl Lean4Exporter {
     /// assert!(lean.contains("def adult_benefit_preconditions"));
     /// ```
     pub fn export_statute(&self, statute: &Statute) -> String {
-        let mut output = String::new();
-
-        // Generate a valid Lean identifier from statute ID
-        let lean_id = self.sanitize_identifier(&statute.id);
-
-        // Export statute definition
-        output.push_str(&format!("/-- Statute: {} -/\n", statute.title));
-        output.push_str(&format!("def {}_preconditions : Prop :=\n", lean_id));
-
-        if statute.preconditions.is_empty() {
-            output.push_str("  True\n");
-        } else {
-            for (i, cond) in statute.preconditions.iter().enumerate() {
-                if i > 0 {
-                    output.push_str("  ∧ ");
-                } else {
-                    output.push_str("  ");
-                }
-                output.push_str(&self.export_condition(cond));
-                output.push('\n');
-            }
-        }
-
-        output.push('\n');
-        output.push_str(&format!("def {}_effect : Prop :=\n", lean_id));
-        output.push_str(&format!("  {}\n", self.export_effect(&statute.effect)));
-
-        output.push('\n');
-        output.push_str("/-- Legal rule: if preconditions hold, then effect applies -/\n");
-        output.push_str(&format!(
-            "axiom {}_rule : {}_preconditions → {}_effect\n",
-            lean_id, lean_id, lean_id
-        ));
-
-        output
+        lean::statute(statute, Strictness::Lenient)
+            .unwrap_or_else(|e| format!("/- {} -/\n", lean::comment_text(&e.to_string())))
     }
 
-    /// Exports a condition as Lean 4 proposition.
+    /// [`Self::export_statute`], refusing `Custom` conditions.
+    ///
+    /// # Errors
+    ///
+    /// [`FormalExportError`].
+    pub fn try_export_statute(&self, statute: &Statute) -> Result<String, FormalExportError> {
+        lean::statute(statute, Strictness::RejectUndecidable)
+    }
+
+    /// Exports a condition as a Lean 4 proposition about `e : Entity`.
     ///
     /// # Example
     ///
@@ -419,112 +308,24 @@ impl Lean4Exporter {
     ///
     /// let exporter = Lean4Exporter::new();
     /// let lean = exporter.export_condition(&condition);
-    /// assert!(lean.contains("age"));
+    /// assert_eq!(lean, "(Nat.le 18 (Entity.age e))");
     /// ```
     pub fn export_condition(&self, condition: &Condition) -> String {
-        match condition {
-            Condition::Age { operator, value } => {
-                format!("(age {} {})", self.export_comparison_op(operator), value)
-            }
-            Condition::Income { operator, value } => {
-                format!("(income {} {})", self.export_comparison_op(operator), value)
-            }
-            Condition::HasAttribute { key } => {
-                format!("(hasAttribute \"{}\")", key)
-            }
-            Condition::AttributeEquals { key, value } => {
-                format!("(attributeEquals \"{}\" \"{}\")", key, value)
-            }
-            Condition::And(left, right) => {
-                format!(
-                    "({} ∧ {})",
-                    self.export_condition(left),
-                    self.export_condition(right)
-                )
-            }
-            Condition::Or(left, right) => {
-                format!(
-                    "({} ∨ {})",
-                    self.export_condition(left),
-                    self.export_condition(right)
-                )
-            }
-            Condition::Not(condition) => {
-                format!("(¬ {})", self.export_condition(condition))
-            }
-            Condition::Geographic { region_id, .. } => {
-                format!("(inRegion \"{}\")", region_id)
-            }
-            Condition::DateRange { .. } => "(dateInRange)".to_string(),
-            Condition::EntityRelationship { .. } => "(hasRelationship)".to_string(),
-            Condition::Custom { description } => {
-                format!("(customCondition \"{}\")", description)
-            }
-            Condition::ResidencyDuration { .. } => "(residencyDurationSatisfied)".to_string(),
-            Condition::Duration { .. } => "(durationSatisfied)".to_string(),
-            Condition::Percentage {
-                operator, value, ..
-            } => {
-                format!(
-                    "(percentage {} {})",
-                    self.export_comparison_op(operator),
-                    value
-                )
-            }
-            Condition::SetMembership {
-                attribute, values, ..
-            } => {
-                format!("(setMembership \"{}\" {:?})", attribute, values)
-            }
-            Condition::Pattern {
-                attribute, pattern, ..
-            } => {
-                format!("(matchesPattern \"{}\" \"{}\")", attribute, pattern)
-            }
-            Condition::Calculation { .. } => "(calculationSatisfied)".to_string(),
-            Condition::Composite { .. } => "(compositeSatisfied)".to_string(),
-            Condition::Threshold { .. } => "(thresholdSatisfied)".to_string(),
-            Condition::Fuzzy { .. } => "(fuzzySatisfied)".to_string(),
-            Condition::Probabilistic { .. } => "(probabilisticSatisfied)".to_string(),
-            Condition::Temporal { .. } => "(temporalSatisfied)".to_string(),
-        }
+        lean::condition(condition, Strictness::Lenient)
+            .unwrap_or_else(|e| format!("/- {} -/ False", lean::comment_text(&e.to_string())))
     }
 
-    /// Exports a comparison operator to Lean 4 syntax.
-    fn export_comparison_op(&self, op: &ComparisonOp) -> &'static str {
-        match op {
-            ComparisonOp::Equal => "=",
-            ComparisonOp::NotEqual => "≠",
-            ComparisonOp::LessThan => "<",
-            ComparisonOp::LessOrEqual => "≤",
-            ComparisonOp::GreaterThan => ">",
-            ComparisonOp::GreaterOrEqual => "≥",
-        }
+    /// [`Self::export_condition`], refusing `Custom` conditions.
+    ///
+    /// # Errors
+    ///
+    /// [`FormalExportError`].
+    pub fn try_export_condition(&self, condition: &Condition) -> Result<String, FormalExportError> {
+        lean::condition(condition, Strictness::RejectUndecidable)
     }
 
-    /// Exports an effect as Lean 4 proposition.
-    fn export_effect(&self, effect: &Effect) -> String {
-        let effect_str = match effect.effect_type {
-            EffectType::Grant => "grants",
-            EffectType::Revoke => "revokes",
-            EffectType::Obligation => "obligates",
-            EffectType::Prohibition => "prohibits",
-            EffectType::MonetaryTransfer => "transfers",
-            EffectType::StatusChange => "changesStatus",
-            EffectType::Custom => "customEffect",
-        };
-
-        format!("({} \"{}\")", effect_str, effect.description)
-    }
-
-    /// Sanitizes a statute ID to be a valid Lean identifier.
-    fn sanitize_identifier(&self, id: &str) -> String {
-        id.chars()
-            .map(|c| if c.is_alphanumeric() { c } else { '_' })
-            .collect()
-    }
-
-    /// Exports multiple statutes with namespace header.
+    /// Exports statutes as a namespace: the axioms for each fact used and
+    /// each statute's definitions.
     ///
     /// # Example
     ///
@@ -542,37 +343,18 @@ impl Lean4Exporter {
     /// assert!(lean_module.contains("namespace LegalReasoning"));
     /// ```
     pub fn export_module(&self, statutes: &[Statute]) -> String {
-        let mut output = String::new();
+        lean::module(&self.namespace, statutes, Strictness::Lenient)
+            .unwrap_or_else(|e| format!("/- {} -/\n", lean::comment_text(&e.to_string())))
+    }
 
-        // Namespace header
-        output.push_str(&format!("namespace {}\n\n", self.namespace));
-
-        // Type definitions
-        output.push_str("/-- Basic types for legal reasoning -/\n");
-        output.push_str("axiom age : Nat → Prop\n");
-        output.push_str("axiom income : Nat → Prop\n");
-        output.push_str("axiom hasAttribute : String → Prop\n");
-        output.push_str("axiom attributeEquals : String → String → Prop\n");
-        output.push_str("axiom inRegion : String → Prop\n");
-        output.push_str("axiom grants : String → Prop\n");
-        output.push_str("axiom revokes : String → Prop\n");
-        output.push_str("axiom obligates : String → Prop\n");
-        output.push_str("axiom prohibits : String → Prop\n");
-        output.push_str("axiom transfers : String → Prop\n");
-        output.push_str("axiom changesStatus : String → Prop\n");
-        output.push_str("axiom customEffect : String → Prop\n");
-        output.push('\n');
-
-        // Export each statute
-        for statute in statutes {
-            output.push_str(&self.export_statute(statute));
-            output.push('\n');
-        }
-
-        // Namespace footer
-        output.push_str(&format!("end {}\n", self.namespace));
-
-        output
+    /// [`Self::export_module`], refusing `Custom` conditions and statute ids
+    /// that become the same identifier.
+    ///
+    /// # Errors
+    ///
+    /// [`FormalExportError`].
+    pub fn try_export_module(&self, statutes: &[Statute]) -> Result<String, FormalExportError> {
+        lean::module(&self.namespace, statutes, Strictness::RejectUndecidable)
     }
 }
 
@@ -582,9 +364,12 @@ impl Default for Lean4Exporter {
     }
 }
 
-/// TLA+ specification exporter for temporal properties.
+/// TLA+ exporter: a specification with `TypeOK`, `Init`, one guarded
+/// action per statute, `Next` and `Spec`.
 ///
-/// Exports legal statutes with temporal validity as TLA+ specifications.
+/// `Init` is `TypeOK`, which lets each fact range over its whole domain
+/// (`0..4294967295`, `STRING`, ...): TLC needs a model that narrows these
+/// domains (or fixes the facts) before it can enumerate initial states.
 pub struct TLAPlusExporter {
     module_name: String,
 }
@@ -605,7 +390,14 @@ impl TLAPlusExporter {
         }
     }
 
-    /// Exports statutes as TLA+ specification.
+    /// Creates a TLA+ exporter with a custom module name.
+    pub fn with_module(module_name: &str) -> Self {
+        Self {
+            module_name: module_name.to_string(),
+        }
+    }
+
+    /// Exports statutes as a TLA+ specification.
     ///
     /// # Example
     ///
@@ -620,31 +412,21 @@ impl TLAPlusExporter {
     /// let exporter = TLAPlusExporter::new();
     /// let spec = exporter.export_module(&statutes);
     /// assert!(spec.contains("MODULE LegalReasoning"));
+    /// assert!(spec.contains("Spec == Init /\\ [][Next]_vars"));
     /// ```
     pub fn export_module(&self, statutes: &[Statute]) -> String {
-        let mut output = String::new();
+        tla::module(&self.module_name, statutes, Strictness::Lenient)
+            .unwrap_or_else(|e| format!("\\* {e}\n"))
+    }
 
-        output.push_str(&format!("---- MODULE {} ----\n", self.module_name));
-        output.push_str("EXTENDS Naturals, Sequences\n\n");
-
-        output.push_str("VARIABLES\n");
-        output.push_str("  entity_age,\n");
-        output.push_str("  entity_income,\n");
-        output.push_str("  entity_attributes,\n");
-        output.push_str("  active_effects\n\n");
-
-        for statute in statutes {
-            let id = statute.id.replace('-', "_");
-            output.push_str(&format!("\\* Statute: {}\n", statute.title));
-            output.push_str(&format!("{}Applies ==\n", id));
-            output.push_str(&format!(
-                "  /\\ active_effects' = active_effects \\cup {{\"{}\"}} \n\n",
-                statute.effect.description
-            ));
-        }
-
-        output.push_str("====\n");
-        output
+    /// [`Self::export_module`], refusing `Custom` conditions, statute ids
+    /// that become the same identifier and non-ASCII text.
+    ///
+    /// # Errors
+    ///
+    /// [`FormalExportError`].
+    pub fn try_export_module(&self, statutes: &[Statute]) -> Result<String, FormalExportError> {
+        tla::module(&self.module_name, statutes, Strictness::RejectUndecidable)
     }
 }
 
@@ -654,9 +436,8 @@ impl Default for TLAPlusExporter {
     }
 }
 
-/// Alloy model exporter for constraint analysis.
-///
-/// Exports legal statutes as Alloy models for constraint solving.
+/// Alloy exporter: an `Entity` signature, a predicate per statute and a
+/// `run` command with an integer width that fits the constants.
 pub struct AlloyExporter {
     module_name: String,
 }
@@ -677,7 +458,14 @@ impl AlloyExporter {
         }
     }
 
-    /// Exports statutes as Alloy model.
+    /// Creates an Alloy exporter with a custom module name.
+    pub fn with_module(module_name: &str) -> Self {
+        Self {
+            module_name: module_name.to_string(),
+        }
+    }
+
+    /// Exports statutes as an Alloy model.
     ///
     /// # Example
     ///
@@ -692,30 +480,21 @@ impl AlloyExporter {
     /// let exporter = AlloyExporter::new();
     /// let spec = exporter.export_module(&statutes);
     /// assert!(spec.contains("module LegalReasoning"));
+    /// assert!(spec.contains("pred applies_s1[e: Entity]"));
     /// ```
     pub fn export_module(&self, statutes: &[Statute]) -> String {
-        let mut output = String::new();
+        alloy::module(&self.module_name, statutes, Strictness::Lenient)
+            .unwrap_or_else(|e| format!("// {e}\n"))
+    }
 
-        output.push_str(&format!("module {}\n\n", self.module_name));
-
-        output.push_str("sig Entity {\n");
-        output.push_str("  age: Int,\n");
-        output.push_str("  income: Int,\n");
-        output.push_str("  attributes: set Attribute\n");
-        output.push_str("}\n\n");
-
-        output.push_str("sig Attribute {}\n\n");
-        output.push_str("sig Effect {}\n\n");
-
-        for statute in statutes {
-            let id = statute.id.replace('-', "_");
-            output.push_str(&format!("// Statute: {}\n", statute.title));
-            output.push_str(&format!("pred {}[e: Entity] {{\n", id));
-            output.push_str("  // preconditions go here\n");
-            output.push_str("}\n\n");
-        }
-
-        output
+    /// [`Self::export_module`], refusing `Custom` conditions and statute ids
+    /// that become the same identifier.
+    ///
+    /// # Errors
+    ///
+    /// [`FormalExportError`].
+    pub fn try_export_module(&self, statutes: &[Statute]) -> Result<String, FormalExportError> {
+        alloy::module(&self.module_name, statutes, Strictness::RejectUndecidable)
     }
 }
 
@@ -725,9 +504,7 @@ impl Default for AlloyExporter {
     }
 }
 
-/// SMT-LIB exporter for solver interoperability.
-///
-/// Exports legal conditions as SMT-LIB format for use with SMT solvers.
+/// SMT-LIB 2.6 exporter (logic `QF_LIRA`).
 pub struct SMTLIBExporter;
 
 impl SMTLIBExporter {
@@ -744,7 +521,9 @@ impl SMTLIBExporter {
         Self
     }
 
-    /// Exports a condition as SMT-LIB formula.
+    /// Exports a condition as an SMT-LIB term ("evaluates to `Ok(true)`")
+    /// over generated constant names; [`Self::export_condition_script`]
+    /// declares them.
     ///
     /// # Example
     ///
@@ -759,49 +538,37 @@ impl SMTLIBExporter {
     ///
     /// let exporter = SMTLIBExporter::new();
     /// let smt = exporter.export_condition(&condition);
-    /// assert!(smt.contains(">="));
+    /// assert_eq!(smt, "(>= age 18)");
     /// ```
     pub fn export_condition(&self, condition: &Condition) -> String {
-        match condition {
-            Condition::Age { operator, value } => {
-                format!("({} age {})", self.export_op(operator), value)
-            }
-            Condition::Income { operator, value } => {
-                format!("({} income {})", self.export_op(operator), value)
-            }
-            Condition::And(left, right) => {
-                format!(
-                    "(and {} {})",
-                    self.export_condition(left),
-                    self.export_condition(right)
-                )
-            }
-            Condition::Or(left, right) => {
-                format!(
-                    "(or {} {})",
-                    self.export_condition(left),
-                    self.export_condition(right)
-                )
-            }
-            Condition::Not(cond) => {
-                format!("(not {})", self.export_condition(cond))
-            }
-            _ => "true".to_string(),
-        }
+        smt::condition_term(condition, Strictness::Lenient)
+            .unwrap_or_else(|e| format!("false ; {e}"))
     }
 
-    fn export_op(&self, op: &ComparisonOp) -> &'static str {
-        match op {
-            ComparisonOp::Equal => "=",
-            ComparisonOp::NotEqual => "distinct",
-            ComparisonOp::LessThan => "<",
-            ComparisonOp::LessOrEqual => "<=",
-            ComparisonOp::GreaterThan => ">",
-            ComparisonOp::GreaterOrEqual => ">=",
-        }
+    /// [`Self::export_condition`], refusing anything not encoded exactly.
+    ///
+    /// # Errors
+    ///
+    /// [`FormalExportError`].
+    pub fn try_export_condition(&self, condition: &Condition) -> Result<String, FormalExportError> {
+        smt::condition_term(condition, Strictness::RejectOpaque)
     }
 
-    /// Exports a statute as SMT-LIB script.
+    /// A complete script: declarations, domain axioms, the definitions
+    /// `condition_true` / `condition_false` and `(assert condition_true)`.
+    ///
+    /// # Errors
+    ///
+    /// [`FormalExportError`] for anything not encoded exactly.
+    pub fn export_condition_script(
+        &self,
+        condition: &Condition,
+    ) -> Result<String, FormalExportError> {
+        smt::condition_script(condition, Strictness::RejectOpaque)
+    }
+
+    /// Exports a statute as a script whose models are the contexts in which
+    /// the statute applies.
     ///
     /// # Example
     ///
@@ -818,275 +585,25 @@ impl SMTLIBExporter {
     ///
     /// let exporter = SMTLIBExporter::new();
     /// let smt = exporter.export_statute(&statute);
-    /// assert!(smt.contains("declare-const"));
+    /// assert!(smt.contains("(declare-const age Int)"));
+    /// assert!(smt.contains("(define-fun s1_applies () Bool (>= age 18))"));
     /// ```
     pub fn export_statute(&self, statute: &Statute) -> String {
-        let mut output = String::new();
+        smt::statute_script(statute, Strictness::Lenient).unwrap_or_else(|e| format!("; {e}\n"))
+    }
 
-        output.push_str("; Statute: ");
-        output.push_str(&statute.title);
-        output.push('\n');
-        output.push_str("(declare-const age Int)\n");
-        output.push_str("(declare-const income Int)\n");
-
-        if !statute.preconditions.is_empty() {
-            output.push_str("(assert ");
-            if statute.preconditions.len() == 1 {
-                output.push_str(&self.export_condition(&statute.preconditions[0]));
-            } else {
-                output.push_str("(and");
-                for cond in &statute.preconditions {
-                    output.push(' ');
-                    output.push_str(&self.export_condition(cond));
-                }
-                output.push(')');
-            }
-            output.push_str(")\n");
-        }
-
-        output.push_str("(check-sat)\n");
-        output
+    /// [`Self::export_statute`], refusing anything not encoded exactly.
+    ///
+    /// # Errors
+    ///
+    /// [`FormalExportError`].
+    pub fn try_export_statute(&self, statute: &Statute) -> Result<String, FormalExportError> {
+        smt::statute_script(statute, Strictness::RejectOpaque)
     }
 }
 
 impl Default for SMTLIBExporter {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_coq_exporter_new() {
-        let exporter = CoqExporter::new();
-        assert_eq!(exporter.module_name, "LegalReasoning");
-    }
-
-    #[test]
-    fn test_coq_exporter_with_module() {
-        let exporter = CoqExporter::with_module("TaxLaw");
-        assert_eq!(exporter.module_name, "TaxLaw");
-    }
-
-    #[test]
-    fn test_export_simple_statute() {
-        let statute = Statute::new(
-            "s1",
-            "Adult Benefit",
-            Effect::new(EffectType::Grant, "Benefit"),
-        )
-        .with_precondition(Condition::Age {
-            operator: ComparisonOp::GreaterOrEqual,
-            value: 18,
-        });
-
-        let exporter = CoqExporter::new();
-        let coq = exporter.export_statute(&statute);
-
-        assert!(coq.contains("Definition s1_preconditions"));
-        assert!(coq.contains("age >= 18"));
-        assert!(coq.contains("grants \"Benefit\""));
-        assert!(coq.contains("Axiom s1_rule"));
-    }
-
-    #[test]
-    fn test_export_compound_conditions() {
-        let condition = Condition::And(
-            Box::new(Condition::Age {
-                operator: ComparisonOp::GreaterOrEqual,
-                value: 18,
-            }),
-            Box::new(Condition::Income {
-                operator: ComparisonOp::LessThan,
-                value: 50000,
-            }),
-        );
-
-        let exporter = CoqExporter::new();
-        let coq = exporter.export_condition(&condition);
-
-        assert!(coq.contains("/\\"));
-        assert!(coq.contains("age >= 18"));
-        assert!(coq.contains("income < 50000"));
-    }
-
-    #[test]
-    fn test_export_module() {
-        let statutes = vec![
-            Statute::new("s1", "Statute 1", Effect::new(EffectType::Grant, "Benefit")),
-            Statute::new(
-                "s2",
-                "Statute 2",
-                Effect::new(EffectType::Revoke, "Penalty"),
-            ),
-        ];
-
-        let exporter = CoqExporter::new();
-        let module = exporter.export_module(&statutes);
-
-        assert!(module.contains("Module LegalReasoning"));
-        assert!(module.contains("End LegalReasoning"));
-        assert!(module.contains("Parameter age"));
-        assert!(module.contains("s1_preconditions"));
-        assert!(module.contains("s2_preconditions"));
-    }
-
-    #[test]
-    fn test_sanitize_identifier() {
-        let exporter = CoqExporter::new();
-        assert_eq!(
-            exporter.sanitize_identifier("tax-credit-2024"),
-            "tax_credit_2024"
-        );
-        assert_eq!(exporter.sanitize_identifier("section.42.a"), "section_42_a");
-    }
-
-    // Lean 4 exporter tests
-    #[test]
-    fn test_lean4_exporter_new() {
-        let exporter = Lean4Exporter::new();
-        assert_eq!(exporter.namespace, "LegalReasoning");
-    }
-
-    #[test]
-    fn test_lean4_exporter_with_namespace() {
-        let exporter = Lean4Exporter::with_namespace("TaxLaw");
-        assert_eq!(exporter.namespace, "TaxLaw");
-    }
-
-    #[test]
-    fn test_lean4_export_simple_statute() {
-        let statute = Statute::new(
-            "s1",
-            "Adult Benefit",
-            Effect::new(EffectType::Grant, "Benefit"),
-        )
-        .with_precondition(Condition::Age {
-            operator: ComparisonOp::GreaterOrEqual,
-            value: 18,
-        });
-
-        let exporter = Lean4Exporter::new();
-        let lean = exporter.export_statute(&statute);
-
-        assert!(lean.contains("def s1_preconditions"));
-        assert!(lean.contains("age ≥ 18"));
-        assert!(lean.contains("grants \"Benefit\""));
-        assert!(lean.contains("axiom s1_rule"));
-    }
-
-    #[test]
-    fn test_lean4_export_compound_conditions() {
-        let condition = Condition::And(
-            Box::new(Condition::Age {
-                operator: ComparisonOp::GreaterOrEqual,
-                value: 18,
-            }),
-            Box::new(Condition::Income {
-                operator: ComparisonOp::LessThan,
-                value: 50000,
-            }),
-        );
-
-        let exporter = Lean4Exporter::new();
-        let lean = exporter.export_condition(&condition);
-
-        assert!(lean.contains("∧"));
-        assert!(lean.contains("age ≥ 18"));
-        assert!(lean.contains("income < 50000"));
-    }
-
-    #[test]
-    fn test_lean4_export_module() {
-        let statutes = vec![
-            Statute::new("s1", "Statute 1", Effect::new(EffectType::Grant, "Benefit")),
-            Statute::new(
-                "s2",
-                "Statute 2",
-                Effect::new(EffectType::Revoke, "Penalty"),
-            ),
-        ];
-
-        let exporter = Lean4Exporter::new();
-        let module = exporter.export_module(&statutes);
-
-        assert!(module.contains("namespace LegalReasoning"));
-        assert!(module.contains("end LegalReasoning"));
-        assert!(module.contains("axiom age"));
-        assert!(module.contains("s1_preconditions"));
-        assert!(module.contains("s2_preconditions"));
-    }
-
-    // TLA+ exporter tests
-    #[test]
-    fn test_tlaplus_exporter() {
-        let statutes = vec![Statute::new(
-            "s1",
-            "Statute 1",
-            Effect::new(EffectType::Grant, "Benefit"),
-        )];
-
-        let exporter = TLAPlusExporter::new();
-        let spec = exporter.export_module(&statutes);
-
-        assert!(spec.contains("MODULE LegalReasoning"));
-        assert!(spec.contains("VARIABLES"));
-        assert!(spec.contains("entity_age"));
-    }
-
-    // Alloy exporter tests
-    #[test]
-    fn test_alloy_exporter() {
-        let statutes = vec![Statute::new(
-            "s1",
-            "Statute 1",
-            Effect::new(EffectType::Grant, "Benefit"),
-        )];
-
-        let exporter = AlloyExporter::new();
-        let spec = exporter.export_module(&statutes);
-
-        assert!(spec.contains("module LegalReasoning"));
-        assert!(spec.contains("sig Entity"));
-        assert!(spec.contains("age: Int"));
-    }
-
-    // SMT-LIB exporter tests
-    #[test]
-    fn test_smtlib_exporter_condition() {
-        let condition = Condition::Age {
-            operator: ComparisonOp::GreaterOrEqual,
-            value: 18,
-        };
-
-        let exporter = SMTLIBExporter::new();
-        let smt = exporter.export_condition(&condition);
-
-        assert!(smt.contains(">="));
-        assert!(smt.contains("age"));
-        assert!(smt.contains("18"));
-    }
-
-    #[test]
-    fn test_smtlib_exporter_statute() {
-        let statute = Statute::new(
-            "s1",
-            "Adult Benefit",
-            Effect::new(EffectType::Grant, "Benefit"),
-        )
-        .with_precondition(Condition::Age {
-            operator: ComparisonOp::GreaterOrEqual,
-            value: 18,
-        });
-
-        let exporter = SMTLIBExporter::new();
-        let smt = exporter.export_statute(&statute);
-
-        assert!(smt.contains("declare-const"));
-        assert!(smt.contains("assert"));
-        assert!(smt.contains("check-sat"));
     }
 }

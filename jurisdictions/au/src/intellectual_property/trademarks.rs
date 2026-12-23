@@ -405,7 +405,10 @@ pub fn check_relative_grounds(
     })
 }
 
-/// Simple Levenshtein distance check for similarity
+/// Whether two marks are similar by normalised Levenshtein similarity
+/// (case-insensitive, over Unicode scalar values): more than 0.7, with the
+/// lengths differing by at most two characters. The distance is legalis-core's
+/// shared implementation; 0.1.6 counted shared letters regardless of order.
 fn levenshtein_similar(a: &str, b: &str) -> bool {
     let a = a.to_lowercase();
     let b = b.to_lowercase();
@@ -414,16 +417,11 @@ fn levenshtein_similar(a: &str, b: &str) -> bool {
         return true;
     }
 
-    let len_diff = (a.len() as i32 - b.len() as i32).unsigned_abs() as usize;
-    if len_diff > 2 {
+    if a.chars().count().abs_diff(b.chars().count()) > 2 {
         return false;
     }
 
-    // Simple character match check
-    let common_chars = a.chars().filter(|c| b.contains(*c)).count();
-    let similarity = common_chars as f32 / a.len().max(b.len()) as f32;
-
-    similarity > 0.7
+    legalis_core::text::distance::char_similarity(&a, &b) > 0.7
 }
 
 /// Assesses likelihood of confusion (s.120)
@@ -492,6 +490,17 @@ pub fn assess_likelihood_of_confusion(
 mod tests {
     use super::*;
     use crate::intellectual_property::types::OwnerType;
+
+    #[test]
+    fn test_levenshtein_similar_respects_letter_order() {
+        // One substitution in five letters: similarity 0.8 > 0.7.
+        assert!(levenshtein_similar("ACMEX", "ACMEY"));
+        // Same letters, different order: 0.1.6 counted shared letters and
+        // called these similar; their edit distance is 2 of 5 (0.6).
+        assert!(!levenshtein_similar("LEMON", "MELON"));
+        assert!(!levenshtein_similar("TOPS", "STOP"));
+        assert!(levenshtein_similar("Café", "CAFÉ"));
+    }
 
     fn create_test_application() -> TradeMarkApplication {
         TradeMarkApplication {

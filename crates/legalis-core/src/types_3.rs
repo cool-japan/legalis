@@ -39,6 +39,15 @@ use uuid::Uuid;
 pub struct StatuteRegistry {
     pub(super) statutes: Vec<Statute>,
 }
+/// Result of [`StatuteRegistry::analyze_conflicts`].
+#[derive(Debug, Clone, Default)]
+pub struct RegistryConflicts<'a> {
+    /// Pairs with contradicting effects that can apply together.
+    pub conflicts: Vec<(&'a Statute, &'a Statute)>,
+    /// Pairs with contradicting effects whose overlap was not decided, with
+    /// the reason.
+    pub undecided: Vec<(&'a Statute, &'a Statute, String)>,
+}
 impl StatuteRegistry {
     /// Creates a new empty statute registry.
     #[must_use]
@@ -104,28 +113,44 @@ impl StatuteRegistry {
         &self.statutes
     }
     /// Finds statutes that conflict with each other at a given date.
+    ///
+    /// Two statutes in force on `date` conflict when their effects contradict
+    /// (`Grant`/`Revoke` or `Obligation`/`Prohibition` of the same
+    /// description, see [`crate::contradiction::effects_conflict`]) **and**
+    /// some context exists in which both apply on that day (preconditions
+    /// hold, no exception holds), decided exactly by
+    /// [`crate::contradiction`]. Pairs with disjoint conditions (age ranges
+    /// that do not meet) are not reported. Pairs whose overlap the procedure
+    /// cannot decide are not listed here; [`Self::analyze_conflicts`] lists
+    /// them separately.
     #[must_use]
     pub fn find_conflicts(&self, date: NaiveDate) -> Vec<(&Statute, &Statute)> {
-        let mut conflicts = Vec::new();
-        let effective: Vec<_> = self
+        self.analyze_conflicts(date).conflicts
+    }
+    /// [`Self::find_conflicts`] together with the pairs whose overlap could
+    /// not be decided (conflicting effects, but a condition the exact
+    /// procedure does not support).
+    #[must_use]
+    pub fn analyze_conflicts(&self, date: NaiveDate) -> RegistryConflicts<'_> {
+        let mut out = RegistryConflicts::default();
+        let effective: Vec<&Statute> = self
             .statutes
             .iter()
             .filter(|s| s.temporal_validity.is_active(date))
             .collect();
-        for i in 0..effective.len() {
-            for j in (i + 1)..effective.len() {
-                let a = effective[i];
-                let b = effective[j];
-                if a.effect.effect_type == b.effect.effect_type
-                    && a.effect.description != b.effect.description
-                    && !a.preconditions.is_empty()
-                    && !b.preconditions.is_empty()
-                {
-                    conflicts.push((a, b));
+        for (i, a) in effective.iter().enumerate() {
+            for b in effective.iter().skip(i + 1) {
+                if !crate::contradiction::effects_conflict(&a.effect, &b.effect) {
+                    continue;
+                }
+                match crate::contradiction::joint_applicability_on(a, b, date) {
+                    Ok(Some(_witness)) => out.conflicts.push((*a, *b)),
+                    Ok(None) => {}
+                    Err(reason) => out.undecided.push((*a, *b, reason)),
                 }
             }
         }
-        conflicts
+        out
     }
     /// Merges another registry into this one.
     pub fn merge(&mut self, other: StatuteRegistry) {
@@ -146,7 +171,8 @@ impl StatuteRegistry {
 ///     .description("Tax credit")
 ///     .parameter("amount", "1000")
 ///     .parameter("currency", "USD")
-///     .build();
+///     .try_build()
+///     .unwrap();
 ///
 /// assert_eq!(effect.effect_type, EffectType::Grant);
 /// assert_eq!(effect.parameters.get("amount"), Some(&"1000".to_string()));
@@ -176,7 +202,8 @@ impl EffectBuilder {
     ///
     /// let effect = EffectBuilder::grant("Tax credit")
     ///     .parameter("amount", "1000")
-    ///     .build();
+    ///     .try_build()
+    ///     .unwrap();
     ///
     /// assert_eq!(effect.effect_type, EffectType::Grant);
     /// ```
@@ -230,7 +257,8 @@ impl EffectBuilder {
     ///     .description("Tax payment")
     ///     .parameter("amount", "5000")
     ///     .parameter("currency", "USD")
-    ///     .build();
+    ///     .try_build()
+    ///     .unwrap();
     ///
     /// assert_eq!(effect.parameters.len(), 2);
     /// ```
@@ -243,8 +271,13 @@ impl EffectBuilder {
     ///
     /// # Panics
     ///
-    /// Panics if effect_type or description is not set.
+    /// Panics if effect_type or description is not set. Use
+    /// [`EffectBuilder::try_build`], which returns an error instead.
     #[must_use]
+    #[deprecated(
+        since = "0.1.7",
+        note = "panics when the effect type or description is missing; use EffectBuilder::try_build"
+    )]
     pub fn build(self) -> Effect {
         Effect {
             effect_type: self.effect_type.expect("Effect type must be set"),
@@ -253,6 +286,15 @@ impl EffectBuilder {
         }
     }
     /// Builds the effect, returning an error if required fields are missing.
+    ///
+    /// # Errors
+    ///
+    /// `"Effect type not set"` or `"Description not set"`.
+    ///
+    /// ```
+    /// use legalis_core::EffectBuilder;
+    /// assert!(EffectBuilder::new().description("x").try_build().is_err());
+    /// ```
     pub fn try_build(self) -> Result<Effect, String> {
         let effect_type = self.effect_type.ok_or("Effect type not set")?;
         let description = self.description.ok_or("Description not set")?;
@@ -393,7 +435,8 @@ impl PartialBool {
 /// # Examples
 ///
 /// ```
-/// use legalis_core::{Condition, ComparisonOp, ConditionEvaluator};
+/// use legalis_core::{Condition, ComparisonOp};
+/// use legalis_core::types_3::ConditionEvaluator;
 /// use legalis_core::{EvaluationContext, RegionType, RelationshipType, DurationUnit};
 /// use chrono::NaiveDate;
 ///
@@ -686,13 +729,33 @@ impl EvaluationAuditTrail {
             max_records: capacity,
         }
     }
-    /// Records an evaluation.
+    /// Records an evaluation, timestamped by the system clock (see
+    /// [`EvaluationAuditTrail::record_at`]).
     pub fn record(&mut self, condition: String, result: bool, duration_micros: u64) {
+        use crate::clock::Clock;
+        self.record_at(
+            condition,
+            result,
+            duration_micros,
+            crate::clock::SystemClock.now(),
+        );
+    }
+    /// Records an evaluation made at `timestamp`.
+    pub fn record_at(
+        &mut self,
+        condition: String,
+        result: bool,
+        duration_micros: u64,
+        timestamp: DateTime<Utc>,
+    ) {
+        if self.max_records == 0 {
+            return;
+        }
         if self.records.len() >= self.max_records {
             self.records.remove(0);
         }
         self.records.push(EvaluationRecord {
-            timestamp: Utc::now(),
+            timestamp,
             condition,
             result,
             duration_micros,
@@ -1232,9 +1295,10 @@ pub enum ContradictionType {
 ///     .age(ComparisonOp::GreaterOrEqual, 18)
 ///     .and()
 ///     .income(ComparisonOp::LessThan, 50000)
-///     .build();
+///     .try_build()?;
 ///
 /// assert!(!condition.to_string().is_empty());
+/// # Ok::<(), legalis_core::build_error::BuildError>(())
 /// ```
 #[derive(Debug, Clone)]
 pub struct ConditionBuilder {
@@ -1259,7 +1323,8 @@ impl ConditionBuilder {
     ///
     /// let cond = ConditionBuilder::new()
     ///     .age(ComparisonOp::GreaterOrEqual, 21)
-    ///     .build();
+    ///     .try_build()?;
+    /// # Ok::<(), legalis_core::build_error::BuildError>(())
     /// ```
     #[must_use]
     pub fn age(mut self, operator: ComparisonOp, value: u32) -> Self {
@@ -1307,7 +1372,8 @@ impl ConditionBuilder {
     ///     .age(ComparisonOp::GreaterOrEqual, 18)
     ///     .and()
     ///     .income(ComparisonOp::LessThan, 50000)
-    ///     .build();
+    ///     .try_build()?;
+    /// # Ok::<(), legalis_core::build_error::BuildError>(())
     /// ```
     #[must_use]
     pub fn and(mut self) -> Self {
@@ -1320,32 +1386,57 @@ impl ConditionBuilder {
         self.operation = ConditionOperation::Or;
         self
     }
-    /// Builds the final condition.
+    /// Builds the condition, or reports that nothing was added.
     ///
     /// If multiple conditions were added, they are combined according to the
     /// specified operations (AND/OR).
-    #[must_use]
-    pub fn build(self) -> Condition {
-        if self.conditions.is_empty() {
-            Condition::Custom {
-                description: "true".to_string(),
-            }
-        } else if self.conditions.len() == 1 {
-            self.conditions
-                .into_iter()
-                .next()
-                .expect("invariant: conditions.len() == 1 checked above")
-        } else {
-            let mut result = self.conditions[0].clone();
-            for cond in self.conditions.into_iter().skip(1) {
-                result = match self.operation {
-                    ConditionOperation::And => Condition::And(Box::new(result), Box::new(cond)),
-                    ConditionOperation::Or => Condition::Or(Box::new(result), Box::new(cond)),
-                    ConditionOperation::None => Condition::And(Box::new(result), Box::new(cond)),
-                };
-            }
-            result
+    ///
+    /// # Errors
+    ///
+    /// [`crate::build_error::BuildError::Empty`] when no condition was added
+    /// (the deprecated [`ConditionBuilder::build`] returns a
+    /// `Custom("true")` placeholder in that case, which no evaluator can
+    /// decide).
+    ///
+    /// ```
+    /// use legalis_core::{ConditionBuilder, ComparisonOp};
+    /// assert!(ConditionBuilder::new().try_build().is_err());
+    /// assert!(ConditionBuilder::new().age(ComparisonOp::GreaterOrEqual, 18).try_build().is_ok());
+    /// ```
+    pub fn try_build(self) -> Result<Condition, crate::build_error::BuildError> {
+        let mut iter = self.conditions.into_iter();
+        let Some(mut result) = iter.next() else {
+            return Err(crate::build_error::BuildError::Empty {
+                builder: "ConditionBuilder",
+                what: "no condition was added",
+            });
+        };
+        for cond in iter {
+            result = match self.operation {
+                ConditionOperation::And | ConditionOperation::None => {
+                    Condition::And(Box::new(result), Box::new(cond))
+                }
+                ConditionOperation::Or => Condition::Or(Box::new(result), Box::new(cond)),
+            };
         }
+        Ok(result)
+    }
+    /// Builds the final condition.
+    ///
+    /// If multiple conditions were added, they are combined according to the
+    /// specified operations (AND/OR). An empty builder yields
+    /// `Condition::Custom { description: "true" }`, a placeholder that
+    /// evaluates to an error, not to true; [`ConditionBuilder::try_build`]
+    /// rejects an empty builder.
+    #[must_use]
+    #[deprecated(
+        since = "0.1.7",
+        note = "an empty builder gives a Custom(\"true\") placeholder; use ConditionBuilder::try_build"
+    )]
+    pub fn build(self) -> Condition {
+        self.try_build().unwrap_or_else(|_| Condition::Custom {
+            description: "true".to_string(),
+        })
     }
 }
 /// Condition evaluation errors.
@@ -1417,7 +1508,7 @@ impl ConditionError {
                 formula, error
             )),
             Self::PatternError { pattern, error } => Some(format!(
-                "Fix the regex pattern '{}': {}. Ensure the pattern is valid regex syntax.",
+                "Fix the pattern '{}': {}. Patterns are regular expressions (regex crate syntax, unanchored); escape metacharacters to match text literally.",
                 pattern, error
             )),
             Self::MaxDepthExceeded { max_depth } => Some(format!(
@@ -1467,9 +1558,9 @@ impl ConditionError {
             }
             Self::PatternError { .. } => {
                 vec![
-                    "Fix regex syntax".to_string(),
-                    "Escape special regex characters".to_string(),
-                    "Use simpler string comparison instead".to_string(),
+                    "Fix the regular expression syntax".to_string(),
+                    "Escape metacharacters (regex::escape) to match plain text".to_string(),
+                    "Use AttributeEquals or SetMembership for exact comparisons".to_string(),
                 ]
             }
             Self::MaxDepthExceeded { .. } => {

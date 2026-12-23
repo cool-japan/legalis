@@ -368,17 +368,21 @@ impl SimEngine {
                 pattern,
                 negated,
             } => match agent.get_attribute(attribute) {
-                Some(attr_value) => {
-                    // Simple pattern matching - check if pattern is contained in value
-                    // For full regex support, would need regex crate
-                    let matches = attr_value.contains(pattern);
-                    let result = if *negated { !matches } else { matches };
-                    if result {
-                        ConditionResult::True
-                    } else {
-                        ConditionResult::False
+                // Same semantics as `Condition::evaluate`: the pattern is a
+                // bounded regular expression (unanchored search). A pattern
+                // that does not compile leaves the condition undecided.
+                Some(attr_value) => match legalis_core::pattern::is_match(pattern, &attr_value) {
+                    Ok(matches) => {
+                        if matches != *negated {
+                            ConditionResult::True
+                        } else {
+                            ConditionResult::False
+                        }
                     }
-                }
+                    Err(error) => ConditionResult::Indeterminate(format!(
+                        "Pattern for attribute '{attribute}' is invalid: {error}"
+                    )),
+                },
                 None => ConditionResult::Indeterminate(format!(
                     "Attribute '{}' not found for pattern check",
                     attribute
@@ -783,6 +787,32 @@ mod tests {
 
         let result = SimEngine::apply_law(&entity, &statute);
         assert!(result.is_deterministic());
+    }
+
+    #[test]
+    fn test_pattern_condition_uses_core_regex_semantics() {
+        let mut entity = BasicEntity::new();
+        entity.set_attribute("tax_id", "123-4567".to_string());
+        let anchored = Condition::Pattern {
+            attribute: "tax_id".to_string(),
+            pattern: r"^\d{3}-\d{4}$".to_string(),
+            negated: false,
+        };
+        // 0.1.6 used substring search, under which this regex never matched.
+        assert!(matches!(
+            SimEngine::evaluate_condition(&entity, &anchored),
+            ConditionResult::True
+        ));
+        let invalid = Condition::Pattern {
+            attribute: "tax_id".to_string(),
+            pattern: "(unclosed".to_string(),
+            negated: true,
+        };
+        // An invalid regex is undecided, never "does not match" (negated: true).
+        assert!(matches!(
+            SimEngine::evaluate_condition(&entity, &invalid),
+            ConditionResult::Indeterminate(_)
+        ));
     }
 
     #[test]

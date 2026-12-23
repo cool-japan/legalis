@@ -25,7 +25,7 @@
 //! vocabulary.
 
 use legalis_core::multi_jurisdictional::{
-    ConflictResolution, JurisdictionConflictResolver, JurisdictionLevel,
+    ConflictError, ConflictResolution, JurisdictionConflictResolver, JurisdictionLevel,
 };
 use legalis_core::{Effect, Statute};
 use serde::{Deserialize, Serialize};
@@ -168,9 +168,30 @@ impl JurisdictionHierarchy {
 
     /// Resolve which of the listed laws controls, using the core resolver's
     /// precedence rules (federal > state > local; then later version).
+    ///
+    /// For a conflict that no canon decides, or for unknown ids, this returns
+    /// a resolution with an empty `winner` (see
+    /// [`ConflictResolution::is_resolved`]); use
+    /// [`try_resolve`](Self::try_resolve) to get the reason as an error.
+    #[deprecated(
+        since = "0.1.7",
+        note = "an unresolved conflict yields an empty winner; use JurisdictionHierarchy::try_resolve"
+    )]
     #[must_use]
     pub fn resolve(&self, ids: &[&str]) -> ConflictResolution {
+        #[allow(deprecated)]
         self.resolver.resolve_conflict(ids)
+    }
+
+    /// Resolve which of the listed laws controls, using the core resolver's
+    /// precedence rules (federal > state > local; then later version).
+    ///
+    /// # Errors
+    ///
+    /// [`ConflictError`] when no id is given, an id is not registered, or no
+    /// canon decides between the candidates.
+    pub fn try_resolve(&self, ids: &[&str]) -> Result<ConflictResolution, ConflictError> {
+        self.resolver.try_resolve_conflict(ids)
     }
 
     /// Whether a registered federal law is present that would supersede a
@@ -189,6 +210,14 @@ impl JurisdictionHierarchy {
     /// * `traditional_state_police_power` triggers the presumption against
     ///   preemption, which (for field/conflict, the *implied* doctrines) defeats
     ///   preemption absent a clear and manifest purpose of Congress.
+    ///
+    /// When the core resolver cannot decide (unknown ids, or two laws no canon
+    /// orders) the preempting arm reports an empty `winner`; use
+    /// [`try_analyze_conflict`](Self::try_analyze_conflict) to get the error.
+    #[deprecated(
+        since = "0.1.7",
+        note = "an unresolved core conflict yields an empty winner; use JurisdictionHierarchy::try_analyze_conflict"
+    )]
     #[must_use]
     pub fn analyze_conflict(
         &self,
@@ -197,8 +226,52 @@ impl JurisdictionHierarchy {
         kind: PreemptionKind,
         traditional_state_police_power: bool,
     ) -> JurisdictionConflict {
+        #[allow(deprecated)]
         let core = self.resolver.resolve_conflict(&[federal_id, state_id]);
+        Self::overlay_preemption(
+            core,
+            federal_id,
+            state_id,
+            kind,
+            traditional_state_police_power,
+        )
+    }
 
+    /// Analyze a federal–state conflict, layering the US preemption doctrine on
+    /// top of the core resolver's lex-superior determination.
+    ///
+    /// Arguments are those of [`analyze_conflict`](Self::analyze_conflict).
+    ///
+    /// # Errors
+    ///
+    /// [`ConflictError`] when either id is not registered or the core resolver
+    /// cannot order the two laws.
+    pub fn try_analyze_conflict(
+        &self,
+        federal_id: &str,
+        state_id: &str,
+        kind: PreemptionKind,
+        traditional_state_police_power: bool,
+    ) -> Result<JurisdictionConflict, ConflictError> {
+        let core = self
+            .resolver
+            .try_resolve_conflict(&[federal_id, state_id])?;
+        Ok(Self::overlay_preemption(
+            core,
+            federal_id,
+            state_id,
+            kind,
+            traditional_state_police_power,
+        ))
+    }
+
+    fn overlay_preemption(
+        core: ConflictResolution,
+        federal_id: &str,
+        state_id: &str,
+        kind: PreemptionKind,
+        traditional_state_police_power: bool,
+    ) -> JurisdictionConflict {
         // Express preemption is not defeated by the presumption (Congress has
         // spoken). Implied preemption (field/conflict) yields to the presumption
         // in fields of traditional state police power.
@@ -280,7 +353,9 @@ mod tests {
     fn test_federal_beats_state_by_lex_superior() {
         let h = fed_vs_state();
         assert!(h.has_federal_law());
-        let resolution = h.resolve(&["fda-labeling", "ca-warning"]);
+        let resolution = h
+            .try_resolve(&["fda-labeling", "ca-warning"])
+            .expect("federal and state laws are ordered by lex superior");
         // Federal law (precedence 30) supersedes state law (precedence 20).
         assert_eq!(resolution.winner, "fda-labeling");
     }
@@ -288,8 +363,9 @@ mod tests {
     #[test]
     fn test_express_preemption_displaces_state() {
         let h = fed_vs_state();
-        let conflict =
-            h.analyze_conflict("fda-labeling", "ca-warning", PreemptionKind::Express, false);
+        let conflict = h
+            .try_analyze_conflict("fda-labeling", "ca-warning", PreemptionKind::Express, false)
+            .expect("registered federal and state laws");
         assert_eq!(conflict.preemption, PreemptionKind::Express);
         assert_eq!(conflict.winner, "fda-labeling");
         assert!(!conflict.presumption_against_preemption);
@@ -300,8 +376,9 @@ mod tests {
     fn test_express_preemption_survives_presumption() {
         // Express preemption is NOT defeated by the presumption against preemption.
         let h = fed_vs_state();
-        let conflict =
-            h.analyze_conflict("fda-labeling", "ca-warning", PreemptionKind::Express, true);
+        let conflict = h
+            .try_analyze_conflict("fda-labeling", "ca-warning", PreemptionKind::Express, true)
+            .expect("registered federal and state laws");
         assert_eq!(conflict.winner, "fda-labeling");
         assert_eq!(conflict.preemption, PreemptionKind::Express);
         assert!(!conflict.presumption_against_preemption);
@@ -312,8 +389,9 @@ mod tests {
         // Implied field preemption yields to the presumption in a field of
         // traditional state police power (e.g., health and safety).
         let h = fed_vs_state();
-        let conflict =
-            h.analyze_conflict("fda-labeling", "ca-warning", PreemptionKind::Field, true);
+        let conflict = h
+            .try_analyze_conflict("fda-labeling", "ca-warning", PreemptionKind::Field, true)
+            .expect("registered federal and state laws");
         assert_eq!(conflict.winner, "ca-warning");
         assert_eq!(conflict.preemption, PreemptionKind::None);
         assert!(conflict.presumption_against_preemption);
@@ -327,12 +405,14 @@ mod tests {
     #[test]
     fn test_conflict_preemption_without_presumption_displaces_state() {
         let h = fed_vs_state();
-        let conflict = h.analyze_conflict(
-            "fda-labeling",
-            "ca-warning",
-            PreemptionKind::Conflict,
-            false,
-        );
+        let conflict = h
+            .try_analyze_conflict(
+                "fda-labeling",
+                "ca-warning",
+                PreemptionKind::Conflict,
+                false,
+            )
+            .expect("registered federal and state laws");
         assert_eq!(conflict.winner, "fda-labeling");
         assert_eq!(conflict.preemption, PreemptionKind::Conflict);
     }
@@ -340,11 +420,22 @@ mod tests {
     #[test]
     fn test_no_preemption_coexistence() {
         let h = fed_vs_state();
-        let conflict =
-            h.analyze_conflict("fda-labeling", "ca-warning", PreemptionKind::None, false);
+        let conflict = h
+            .try_analyze_conflict("fda-labeling", "ca-warning", PreemptionKind::None, false)
+            .expect("registered federal and state laws");
         assert_eq!(conflict.winner, "ca-warning");
         assert_eq!(conflict.preemption, PreemptionKind::None);
         assert!(conflict.explanation.contains("coexist"));
+    }
+
+    #[test]
+    fn test_unknown_law_is_an_error_not_a_blank_winner() {
+        let h = fed_vs_state();
+        assert!(matches!(
+            h.try_analyze_conflict("fda-labeling", "nope", PreemptionKind::Express, false),
+            Err(ConflictError::UnknownStatute(id)) if id == "nope"
+        ));
+        assert!(matches!(h.try_resolve(&[]), Err(ConflictError::NoStatutes)));
     }
 
     #[test]

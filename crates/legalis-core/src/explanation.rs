@@ -32,6 +32,12 @@ use crate::{ComparisonOp, Condition, Effect, EffectType, Statute};
 use std::collections::HashMap;
 use std::fmt;
 
+pub mod counterfactual;
+pub mod trace;
+
+pub use counterfactual::ExplanationError;
+pub use trace::{EvaluationTrace, Verdict};
+
 /// Natural language explanation for a condition or evaluation
 #[derive(Debug, Clone, PartialEq)]
 pub struct Explanation {
@@ -314,110 +320,6 @@ impl CounterfactualExplainer {
         self.max_suggestions = max;
         self
     }
-
-    /// Explain why a condition failed and what would need to change
-    pub fn explain_failure(
-        &self,
-        condition: &Condition,
-        attribute_name: &str,
-        current_value: &str,
-    ) -> Explanation {
-        match condition {
-            Condition::Age { operator, value } => {
-                let suggestion = self.suggest_age_change(operator, *value, current_value);
-                Explanation::new(format!(
-                    "The age requirement is not met. Current age is {}, but it needs to be {}.",
-                    current_value, suggestion
-                ))
-                .with_detail(format!(
-                    "Requirement: age {} {}",
-                    self.operator_text(operator),
-                    value
-                ))
-                .with_confidence(0.9)
-            }
-            Condition::Income { operator, value } => {
-                let suggestion = self.suggest_income_change(operator, *value, current_value);
-                Explanation::new(format!(
-                    "The income requirement is not met. Current income is ${}, but it needs to be {}.",
-                    current_value, suggestion
-                ))
-                .with_detail(format!("Requirement: income {} ${}", self.operator_text(operator), value))
-                .with_confidence(0.9)
-            }
-            Condition::HasAttribute { key } => Explanation::new(format!(
-                "The required attribute '{}' is missing. You would need to add this attribute.",
-                key
-            ))
-            .with_detail(format!("Add the '{}' attribute to your entity", key))
-            .with_confidence(1.0),
-            Condition::AttributeEquals { key, value } => Explanation::new(format!(
-                "The '{}' attribute has value '{}', but it needs to be '{}'.",
-                key, current_value, value
-            ))
-            .with_detail(format!(
-                "Change '{}' from '{}' to '{}'",
-                key, current_value, value
-            ))
-            .with_confidence(1.0),
-            Condition::And(_left, _right) => Explanation::new(
-                "This compound condition requires ALL parts to be satisfied.".to_string(),
-            )
-            .with_detail("Left condition may have failed".to_string())
-            .with_detail("Right condition may have failed".to_string())
-            .with_detail("Check each part individually".to_string())
-            .with_confidence(0.6),
-            Condition::Or(_left, _right) => Explanation::new(
-                "This compound condition requires AT LEAST ONE part to be satisfied.".to_string(),
-            )
-            .with_detail("Neither left nor right condition was satisfied".to_string())
-            .with_detail("Satisfy at least one of the alternatives".to_string())
-            .with_confidence(0.6),
-            Condition::Not(_inner) => Explanation::new(
-                "This is a negation - the inner condition must be FALSE.".to_string(),
-            )
-            .with_detail("The inner condition is currently TRUE, but needs to be FALSE".to_string())
-            .with_confidence(0.8),
-            _ => Explanation::new(format!(
-                "The condition '{}' is not satisfied with current value '{}'.",
-                attribute_name, current_value
-            ))
-            .with_confidence(0.5),
-        }
-    }
-
-    fn suggest_age_change(&self, op: &ComparisonOp, threshold: u32, _current: &str) -> String {
-        match op {
-            ComparisonOp::GreaterThan => format!("greater than {}", threshold),
-            ComparisonOp::GreaterOrEqual => format!("at least {}", threshold),
-            ComparisonOp::LessThan => format!("less than {}", threshold),
-            ComparisonOp::LessOrEqual => format!("at most {}", threshold),
-            ComparisonOp::Equal => format!("exactly {}", threshold),
-            ComparisonOp::NotEqual => format!("anything except {}", threshold),
-        }
-    }
-
-    fn suggest_income_change(&self, op: &ComparisonOp, threshold: u64, _current: &str) -> String {
-        match op {
-            ComparisonOp::GreaterThan => format!("greater than ${}", threshold),
-            ComparisonOp::GreaterOrEqual => format!("at least ${}", threshold),
-            ComparisonOp::LessThan => format!("less than ${}", threshold),
-            ComparisonOp::LessOrEqual => format!("at most ${}", threshold),
-            ComparisonOp::Equal => format!("exactly ${}", threshold),
-            ComparisonOp::NotEqual => format!("anything except ${}", threshold),
-        }
-    }
-
-    fn operator_text(&self, op: &ComparisonOp) -> &'static str {
-        match op {
-            ComparisonOp::Equal => "=",
-            ComparisonOp::NotEqual => "≠",
-            ComparisonOp::GreaterThan => ">",
-            ComparisonOp::LessThan => "<",
-            ComparisonOp::GreaterOrEqual => "≥",
-            ComparisonOp::LessOrEqual => "≤",
-        }
-    }
 }
 
 impl Default for CounterfactualExplainer {
@@ -505,22 +407,6 @@ impl ContrastiveExplainer {
             .with_confidence(confidence)
             .with_metadata("statute1_id".to_string(), statute1.id.clone())
             .with_metadata("statute2_id".to_string(), statute2.id.clone())
-    }
-
-    /// Explain why one statute applies but another doesn't
-    pub fn explain_application_difference(
-        &self,
-        applies: &Statute,
-        does_not_apply: &Statute,
-    ) -> Explanation {
-        Explanation::new(format!(
-            "'{}' applies because its conditions are satisfied, \
-             while '{}' does not apply because its conditions are not met.",
-            applies.title, does_not_apply.title
-        ))
-        .with_detail(format!("Applying statute: {}", applies.id))
-        .with_detail(format!("Non-applying statute: {}", does_not_apply.id))
-        .with_confidence(0.9)
     }
 }
 
@@ -726,3 +612,6 @@ mod tests {
         assert!(rendered.contains("AND"));
     }
 }
+
+#[cfg(test)]
+mod behaviour_tests;

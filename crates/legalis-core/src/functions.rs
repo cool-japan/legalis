@@ -101,6 +101,44 @@ pub trait EvaluationContext {
     fn get_percentage(&self, context: &str) -> Option<u32>;
     /// Evaluate a custom formula and return the result.
     fn evaluate_formula(&self, formula: &str) -> Option<f64>;
+
+    /// Geographic membership, or `None` when the context does not know the
+    /// entity's region of `region_type` at all.
+    ///
+    /// [`crate::Condition::evaluate`] reports `None` as
+    /// [`crate::EvaluationError::MissingContext`] instead of reading an
+    /// unknown region as "not in the region". The default answers
+    /// `Some(self.check_geographic(..))`, for contexts that always know;
+    /// contexts that can lack the fact override it.
+    fn try_check_geographic(&self, region_type: RegionType, region_id: &str) -> Option<bool> {
+        Some(self.check_geographic(region_type, region_id))
+    }
+
+    /// Relationship check, or `None` when the context does not know the
+    /// entity's relationships of `relationship_type` at all (see
+    /// [`EvaluationContext::try_check_geographic`]).
+    fn try_check_relationship(
+        &self,
+        relationship_type: RelationshipType,
+        target_id: Option<&str>,
+    ) -> Option<bool> {
+        Some(self.check_relationship(relationship_type, target_id))
+    }
+
+    /// The value of `formula`, or the reason it has none.
+    ///
+    /// The default is [`EvaluationContext::evaluate_formula`], with the
+    /// reason that the context returned no value; contexts that evaluate
+    /// formulas themselves override it with the evaluator's own reason
+    /// (an unknown variable, a division by zero, ...).
+    ///
+    /// # Errors
+    ///
+    /// Why the formula has no value.
+    fn try_evaluate_formula(&self, formula: &str) -> Result<f64, String> {
+        self.evaluate_formula(formula)
+            .ok_or_else(|| "the context returned no value for the formula".to_string())
+    }
 }
 /// Parallel evaluation support for EntailmentEngine.
 #[cfg(feature = "parallel")]

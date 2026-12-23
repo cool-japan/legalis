@@ -1,62 +1,27 @@
-//! Decentralized Legal Registry
+//! Decentralized legal registry: content-addressed statute storage, IPFS
+//! replication and Kademlia provider discovery.
 //!
-//! This module provides a decentralized registry for legal statutes using
-//! content-addressable storage and peer-to-peer synchronization.
+//! * [`ContentId`]: the CIDv1 of a statute's canonical JSON-LD block (see
+//!   [`cid`]); every block received from elsewhere is verified against its
+//!   CID before it is stored.
+//! * [`DecentralizedRegistry`]: the local content-addressed store of one
+//!   node. [`DecentralizedRegistry::sync_with_peer`] merges two registries
+//!   of the same process; replication between processes goes through an
+//!   IPFS node ([`ipfs`], cargo feature `ipfs`), whose answers are verified
+//!   block by block.
+//! * [`DistributedHashTable`]: the provider records held by one node (a
+//!   local table). The network lookup is [`kademlia::KademliaNode`], a
+//!   Kademlia DHT over the crate's [`crate::transport::Transport`].
 
 use crate::Statute;
-use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
-use std::fmt;
 
-/// Content identifier (CID) for statutes
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct ContentId(String);
+pub mod cid;
+#[cfg(feature = "ipfs")]
+pub mod ipfs;
+pub mod kademlia;
 
-impl ContentId {
-    /// Create a new CID from statute content
-    pub fn from_statute(statute: &Statute) -> Self {
-        let mut hasher = Sha256::new();
-        hasher.update(statute.id.as_bytes());
-        hasher.update(statute.title.as_bytes());
-        hasher.update(statute.effect.description.as_bytes());
-
-        for condition in &statute.preconditions {
-            hasher.update(format!("{:?}", condition).as_bytes());
-        }
-
-        let hash = hasher.finalize();
-        let cid = format!("bafk{}", hex::encode(&hash[..20])); // Simplified CID format
-        ContentId(cid)
-    }
-
-    /// Get the CID as a string
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-
-    /// Parse a CID from string
-    pub fn parse(s: &str) -> Result<Self, RegistryError> {
-        if s.starts_with("bafk") && s.len() > 4 {
-            Ok(ContentId(s.to_string()))
-        } else {
-            Err(RegistryError::InvalidCid(s.to_string()))
-        }
-    }
-}
-
-impl fmt::Display for ContentId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.0)
-    }
-}
-
-// Hex encoding helper
-mod hex {
-    pub fn encode(bytes: &[u8]) -> String {
-        bytes.iter().map(|b| format!("{:02x}", b)).collect()
-    }
-}
+pub use cid::{ContentId, MAX_STATUTE_BLOCK, STATUTE_BLOCK_CODEC, STATUTE_BLOCK_HASH};
 
 /// Decentralized statute registry using content-addressable storage
 ///
@@ -99,9 +64,15 @@ impl DecentralizedRegistry {
         }
     }
 
-    /// Add a statute to the registry
+    /// Add a statute to the registry under its [`ContentId`].
+    ///
+    /// # Errors
+    ///
+    /// [`RegistryError::DuplicateContent`] when the same content is already
+    /// stored, [`RegistryError::encoding`] for a statute without a canonical
+    /// block (see [`ContentId::canonical_block`]).
     pub fn add_statute(&mut self, statute: Statute) -> Result<ContentId, RegistryError> {
-        let cid = ContentId::from_statute(&statute);
+        let cid = ContentId::try_from_statute(&statute)?;
 
         if self.storage.contains_key(&cid) {
             return Err(RegistryError::DuplicateContent(cid.to_string()));
@@ -116,6 +87,43 @@ impl DecentralizedRegistry {
     /// Get a statute by CID
     pub fn get_statute(&self, cid: &ContentId) -> Option<&Statute> {
         self.storage.get(cid)
+    }
+
+    /// The canonical block of the statute stored under `cid` (the bytes the
+    /// CID hashes), for serving it to other nodes.
+    ///
+    /// # Errors
+    ///
+    /// [`RegistryError::ContentNotFound`] when nothing is stored under
+    /// `cid`; [`RegistryError::encoding`] as for
+    /// [`ContentId::canonical_block`].
+    pub fn block(&self, cid: &ContentId) -> Result<Vec<u8>, RegistryError> {
+        let statute = self
+            .storage
+            .get(cid)
+            .ok_or_else(|| RegistryError::ContentNotFound(cid.to_string()))?;
+        ContentId::canonical_block(statute)
+    }
+
+    /// Stores a block received for `cid` after verifying it
+    /// ([`ContentId::decode_block`]). Returns `false` if the content was
+    /// already stored.
+    ///
+    /// # Errors
+    ///
+    /// As for [`ContentId::decode_block`]; nothing is stored on error.
+    pub fn insert_verified_block(
+        &mut self,
+        cid: &ContentId,
+        block: &[u8],
+    ) -> Result<bool, RegistryError> {
+        if self.storage.contains_key(cid) {
+            return Ok(false);
+        }
+        let statute = cid.decode_block(block)?;
+        self.id_index.insert(statute.id.clone(), cid.clone());
+        self.storage.insert(cid.clone(), statute);
+        Ok(true)
     }
 
     /// Get a statute by its ID
@@ -158,36 +166,57 @@ impl DecentralizedRegistry {
         self.peers.iter().map(|s| s.as_str()).collect()
     }
 
-    /// Synchronize with a peer (simulated)
+    /// Merges this registry with another registry **of the same process**
+    /// in both directions.
+    ///
+    /// No network is involved: replication between processes goes through
+    /// an IPFS node ([`ipfs`], cargo feature `ipfs`). Every statute is
+    /// copied as its canonical block and stored only after the block
+    /// verified against its CID ([`ContentId::decode_block`]), exactly as a
+    /// block fetched from a remote node.
+    ///
+    /// In the result, `added` counts the statutes copied in either
+    /// direction, `skipped` the statutes both registries already held, and
+    /// `errors` the statutes that failed verification (not copied).
     pub fn sync_with_peer(&mut self, peer: &mut DecentralizedRegistry) -> SyncResult {
-        let mut added = 0;
-        let mut skipped = 0;
-
-        // Copy statutes from peer that we don't have
-        for (cid, statute) in &peer.storage {
-            if !self.storage.contains_key(cid) {
-                self.storage.insert(cid.clone(), statute.clone());
-                self.id_index.insert(statute.id.clone(), cid.clone());
-                added += 1;
-            } else {
-                skipped += 1;
-            }
-        }
-
-        // Copy our statutes to peer
-        for (cid, statute) in &self.storage {
-            if !peer.storage.contains_key(cid) {
-                peer.storage.insert(cid.clone(), statute.clone());
-                peer.id_index.insert(statute.id.clone(), cid.clone());
-                added += 1;
-            }
-        }
-
-        SyncResult {
-            added,
-            skipped,
+        let mut result = SyncResult {
+            added: 0,
+            skipped: 0,
             errors: 0,
+        };
+        let pulled = Self::copy_verified(peer, self, &mut result);
+        let pushed = Self::copy_verified(self, peer, &mut result);
+        result.skipped = self
+            .storage
+            .keys()
+            .filter(|cid| peer.storage.contains_key(*cid))
+            .count()
+            .saturating_sub(pulled + pushed);
+        result
+    }
+
+    /// Copies what `from` holds and `to` lacks, verified; returns how many
+    /// were copied.
+    fn copy_verified(
+        from: &DecentralizedRegistry,
+        to: &mut DecentralizedRegistry,
+        result: &mut SyncResult,
+    ) -> usize {
+        let mut copied = 0;
+        for (cid, statute) in &from.storage {
+            if to.storage.contains_key(cid) {
+                continue;
+            }
+            let stored = ContentId::canonical_block(statute)
+                .and_then(|block| to.insert_verified_block(cid, &block));
+            match stored {
+                Ok(true) => copied += 1,
+                Ok(false) => {}
+                Err(_) => result.errors += 1,
+            }
         }
+        result.added += copied;
+        copied
     }
 
     /// Get all CIDs in the registry
@@ -210,7 +239,8 @@ impl DecentralizedRegistry {
         &self.node_id
     }
 
-    /// Garbage collection - remove unpinned items (simulated)
+    /// Garbage collection: removes every unpinned statute from this
+    /// registry's local storage and returns how many were removed.
     pub fn garbage_collect(&mut self) -> usize {
         let to_remove: Vec<_> = self
             .storage
@@ -255,7 +285,13 @@ impl SyncResult {
     }
 }
 
-/// Distributed hash table for statute discovery
+/// The provider records held by one node: which peers announced that they
+/// provide a [`ContentId`].
+///
+/// This is a local table, not a network service. It is the record store of
+/// one Kademlia node ([`kademlia::KademliaNode`] keeps its records in one),
+/// and it can serve as a directory inside a single process. Finding
+/// providers across nodes is [`kademlia::KademliaNode::find_providers`].
 ///
 /// # Example
 ///
@@ -266,7 +302,7 @@ impl SyncResult {
 /// let statute = Statute::new("dht-test", "DHT Test", Effect::new(EffectType::Grant, "Test"));
 ///
 /// let mut dht = DistributedHashTable::new();
-/// let cid = ContentId::from_statute(&statute);
+/// let cid = ContentId::try_from_statute(&statute).unwrap();
 /// dht.announce(&cid, "node-1");
 ///
 /// let providers = dht.find_providers(&cid);
@@ -279,7 +315,7 @@ pub struct DistributedHashTable {
 }
 
 impl DistributedHashTable {
-    /// Create a new DHT
+    /// An empty table.
     pub fn new() -> Self {
         Self {
             providers: HashMap::new(),
@@ -328,6 +364,9 @@ impl Default for DistributedHashTable {
 /// Registry errors
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum RegistryError {
+    /// The text is not a statute CID; also a CID mismatch
+    /// ([`RegistryError::is_cid_mismatch`]) and a statute or block without
+    /// a canonical encoding ([`RegistryError::is_encoding`]).
     #[error("Invalid CID: {0}")]
     InvalidCid(String),
 
@@ -344,6 +383,38 @@ pub enum RegistryError {
     NetworkError(String),
 }
 
+/// Message prefixes that type [`RegistryError::InvalidCid`] (the enum keeps
+/// its 0.1.6 variants, so exhaustive matches still compile).
+const CID_MISMATCH: &str = "CID mismatch for ";
+const ENCODING: &str = "encoding: ";
+
+impl RegistryError {
+    /// Bytes received for `cid` do not hash to it.
+    #[must_use]
+    pub fn cid_mismatch(cid: impl std::fmt::Display, reason: impl std::fmt::Display) -> Self {
+        Self::InvalidCid(format!("{CID_MISMATCH}{cid}: {reason}"))
+    }
+
+    /// A statute has no canonical block, or a block is not the canonical
+    /// encoding of a statute.
+    #[must_use]
+    pub fn encoding(message: impl std::fmt::Display) -> Self {
+        Self::InvalidCid(format!("{ENCODING}{message}"))
+    }
+
+    /// Whether this is [`RegistryError::cid_mismatch`].
+    #[must_use]
+    pub fn is_cid_mismatch(&self) -> bool {
+        matches!(self, Self::InvalidCid(m) if m.starts_with(CID_MISMATCH))
+    }
+
+    /// Whether this is [`RegistryError::encoding`].
+    #[must_use]
+    pub fn is_encoding(&self) -> bool {
+        matches!(self, Self::InvalidCid(m) if m.starts_with(ENCODING))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -353,8 +424,8 @@ mod tests {
     fn test_content_id_generation() {
         let statute = Statute::new("test-001", "Test", Effect::new(EffectType::Grant, "Test"));
 
-        let cid = ContentId::from_statute(&statute);
-        assert!(cid.as_str().starts_with("bafk"));
+        let cid = ContentId::try_from_statute(&statute).unwrap();
+        assert!(cid.as_str().starts_with("bafkrei"));
     }
 
     #[test]
@@ -477,7 +548,7 @@ mod tests {
             Effect::new(EffectType::Grant, "Test"),
         );
 
-        let cid = ContentId::from_statute(&statute);
+        let cid = ContentId::try_from_statute(&statute).unwrap();
 
         dht.announce(&cid, "node-1");
         dht.announce(&cid, "node-2");
@@ -495,11 +566,63 @@ mod tests {
 
     #[test]
     fn test_cid_parse() {
-        let cid_str = "bafkabc123";
-        let cid = ContentId::parse(cid_str).unwrap();
-        assert_eq!(cid.as_str(), cid_str);
+        // 0.1.6 accepted any string starting with "bafk".
+        assert!(ContentId::parse("bafkabc123").is_err());
+        assert!(ContentId::parse("invalid").is_err());
 
-        let invalid = ContentId::parse("invalid");
-        assert!(invalid.is_err());
+        let statute = Statute::new("p", "P", Effect::new(EffectType::Grant, "Test"));
+        let cid = ContentId::try_from_statute(&statute).unwrap();
+        assert_eq!(ContentId::parse(cid.as_str()).unwrap(), cid);
+    }
+
+    #[test]
+    fn sync_rejects_a_statute_that_does_not_match_its_cid() {
+        let good = Statute::new("good", "Good", Effect::new(EffectType::Grant, "Test"));
+        let original = Statute::new("t", "Original", Effect::new(EffectType::Grant, "Test"));
+        let mut peer = DecentralizedRegistry::new("node-2");
+        peer.add_statute(good).unwrap();
+        let cid = peer.add_statute(original).unwrap();
+        // Tamper with the content behind the CID (a lying peer).
+        let forged = Statute::new("t", "Forged", Effect::new(EffectType::Grant, "Test"));
+        peer.storage.insert(cid.clone(), forged);
+
+        let mut local = DecentralizedRegistry::new("node-1");
+        let result = local.sync_with_peer(&mut peer);
+        assert_eq!(result.errors, 1);
+        assert_eq!(result.added, 1);
+        assert!(!result.is_success());
+        assert!(local.get_statute(&cid).is_none());
+        assert_eq!(local.len(), 1);
+    }
+
+    #[test]
+    fn sync_counts_shared_statutes_as_skipped() {
+        let shared = Statute::new("s", "Shared", Effect::new(EffectType::Grant, "Test"));
+        let only_b = Statute::new("b", "B", Effect::new(EffectType::Grant, "Test"));
+        let mut a = DecentralizedRegistry::new("a");
+        let mut b = DecentralizedRegistry::new("b");
+        a.add_statute(shared.clone()).unwrap();
+        b.add_statute(shared).unwrap();
+        b.add_statute(only_b).unwrap();
+        let result = a.sync_with_peer(&mut b);
+        assert_eq!((result.added, result.skipped, result.errors), (1, 1, 0));
+        assert_eq!(a.len(), 2);
+    }
+
+    #[test]
+    fn insert_verified_block_rejects_other_content() {
+        let a = Statute::new("a", "A", Effect::new(EffectType::Grant, "Test"));
+        let b = Statute::new("b", "B", Effect::new(EffectType::Grant, "Test"));
+        let cid_a = ContentId::try_from_statute(&a).unwrap();
+        let block_b = ContentId::canonical_block(&b).unwrap();
+        let mut registry = DecentralizedRegistry::new("n");
+        assert!(matches!(
+            registry.insert_verified_block(&cid_a, &block_b),
+            Err(e) if e.is_cid_mismatch()
+        ));
+        assert!(registry.is_empty());
+        let block_a = ContentId::canonical_block(&a).unwrap();
+        assert!(registry.insert_verified_block(&cid_a, &block_a).unwrap());
+        assert_eq!(registry.block(&cid_a).unwrap(), block_a);
     }
 }

@@ -4,19 +4,31 @@
 //! allowing multiple operations to be grouped together and committed or rolled
 //! back as a unit.
 //!
-//! # Features
+//! A [`Transaction`] records operations; [`Transaction::commit_to`] applies
+//! them to a [`StatuteStore`] (a [`crate::StatuteRegistry`], a `HashMap` or
+//! `BTreeMap` of statutes by id, or your own store) **atomically**: every
+//! applied step is recorded in an undo log, and when a step fails the steps
+//! before it are undone in reverse order, so the store is left exactly as it
+//! was (order included, for the registry). A committed transaction can be
+//! undone later with [`Transaction::rollback_from`].
+//! [`BatchProcessor::execute_on`] commits several transactions and, when it
+//! stops on an error, undoes the ones it already committed.
 //!
-//! - **Atomic Updates**: All changes succeed or all fail
-//! - **Rollback**: Undo changes if validation fails
-//! - **Audit Trail**: Track all changes made in a transaction
-//! - **Validation**: Ensure consistency before committing
+//! Operations check what they change: adding an id that exists, updating a
+//! statute that is not the expected old version, removing or modifying an
+//! id that does not exist all fail (and roll the transaction back).
+//!
+//! [`Transaction::commit`] and [`BatchProcessor::execute`] of 0.1.6 had no
+//! store and applied nothing while reporting success; they are deprecated
+//! and now return an error.
 //!
 //! # Examples
 //!
 //! ```
-//! use legalis_core::{Statute, Effect, EffectType};
+//! use legalis_core::{Statute, Effect, EffectType, StatuteRegistry};
 //! use legalis_core::transactions::{Transaction, TransactionBuilder};
 //!
+//! let mut registry = StatuteRegistry::new();
 //! let mut txn = TransactionBuilder::new()
 //!     .with_description("Update tax laws")
 //!     .build();
@@ -28,14 +40,73 @@
 //! txn.add_statute(statute1);
 //! txn.add_statute(statute2);
 //!
-//! // Commit the transaction
-//! let result = txn.commit();
+//! // Commit the transaction to the registry
+//! let result = txn.commit_to(&mut registry);
 //! assert!(result.is_ok());
+//! assert_eq!(registry.len(), 2);
+//!
+//! // A transaction whose second step fails leaves the registry unchanged.
+//! let mut bad = Transaction::new();
+//! bad.remove_statute("tax-1");
+//! bad.remove_statute("no-such-statute");
+//! assert!(bad.commit_to(&mut registry).is_err());
+//! assert_eq!(registry.len(), 2);
 //! ```
 
+use crate::clock::{Clock, SystemClock};
 use crate::{Effect, Statute, ValidationError};
 use chrono::{DateTime, Utc};
 use std::collections::HashMap;
+use std::sync::Arc;
+
+mod store;
+#[cfg(test)]
+mod tests_store;
+
+pub use store::{RemovedStatute, StatuteStore, StoreError};
+use store::{Undo, apply_operation, undo_all};
+
+/// Why [`Transaction::commit_to`], [`Transaction::rollback_from`] or
+/// [`BatchProcessor::execute_on`] failed.
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+pub enum CommitError {
+    /// The transaction was committed before.
+    #[error("transaction already committed")]
+    AlreadyCommitted,
+    /// The transaction is not committed, so there is nothing to undo.
+    #[error("transaction is not committed")]
+    NotCommitted,
+    /// A statute of the transaction is invalid; nothing was applied.
+    #[error("validation failed with {} error(s)", errors.len())]
+    Validation {
+        /// The validation errors.
+        errors: Vec<ValidationError>,
+    },
+    /// Operation `index` failed; the operations before it were undone and
+    /// the store is unchanged.
+    #[error(
+        "operation {index} ({description}) failed and the transaction was rolled back: {error}"
+    )]
+    OperationFailed {
+        /// Index of the failed operation.
+        index: usize,
+        /// [`Operation::description`] of it.
+        description: String,
+        /// The store's error.
+        error: StoreError,
+    },
+    /// Undoing failed: the store may be partly changed. `cause` says why
+    /// the undo was needed.
+    #[error(
+        "rollback failed, the store may be inconsistent: {error} (rolling back because: {cause})"
+    )]
+    RollbackFailed {
+        /// Why the undo was needed.
+        cause: String,
+        /// The store's error while undoing.
+        error: StoreError,
+    },
+}
 
 /// Represents a single operation in a transaction.
 #[derive(Debug, Clone)]
@@ -110,19 +181,36 @@ pub struct Transaction {
     created_at: DateTime<Utc>,
     /// Whether transaction is committed
     committed: bool,
+    /// Undo log of the commit made by `commit_to`, for `rollback_from`.
+    undo_log: Vec<Undo>,
+    /// Source of `created_at` and commit timestamps.
+    clock: Arc<dyn Clock>,
 }
 
 impl Transaction {
-    /// Create a new transaction.
+    /// Create a new transaction (timestamps from the system clock).
     pub fn new() -> Self {
+        Self::new_with_clock(Arc::new(SystemClock))
+    }
+
+    /// Create a new transaction whose creation and commit times come from
+    /// `clock`.
+    pub fn new_with_clock(clock: Arc<dyn Clock>) -> Self {
         Self {
             id: uuid::Uuid::new_v4().to_string(),
             description: None,
             operations: Vec::new(),
             metadata: HashMap::new(),
-            created_at: Utc::now(),
+            created_at: clock.now(),
             committed: false,
+            undo_log: Vec::new(),
+            clock,
         }
+    }
+
+    /// When the transaction was created.
+    pub fn created_at(&self) -> DateTime<Utc> {
+        self.created_at
     }
 
     /// Add a statute to the transaction.
@@ -198,47 +286,148 @@ impl Transaction {
         }
     }
 
-    /// Commit the transaction.
+    /// Applies the transaction to `store` atomically (see the
+    /// [module documentation](self)).
     ///
-    /// This validates all operations and marks the transaction as committed.
+    /// Returns [`TransactionResult::Success`] with the commit time of the
+    /// transaction's clock once every operation is applied.
     ///
     /// # Examples
     ///
     /// ```
-    /// use legalis_core::{Statute, Effect, EffectType};
-    /// use legalis_core::transactions::Transaction;
+    /// use legalis_core::{Statute, Effect, StatuteRegistry};
+    /// use legalis_core::transactions::{CommitError, Transaction};
+    ///
+    /// let mut registry = StatuteRegistry::new();
+    /// registry.add(Statute::new("a", "A", Effect::grant("A")));
     ///
     /// let mut txn = Transaction::new();
-    /// txn.add_statute(Statute::new("test", "Test", Effect::grant("Test")));
+    /// txn.add_statute(Statute::new("b", "B", Effect::grant("B")));
+    /// txn.add_statute(Statute::new("a", "A again", Effect::grant("A"))); // id taken
     ///
-    /// let result = txn.commit();
-    /// assert!(result.is_ok());
+    /// let err = txn.commit_to(&mut registry).unwrap_err();
+    /// assert!(matches!(err, CommitError::OperationFailed { index: 1, .. }));
+    /// assert_eq!(registry.len(), 1); // "b" was undone
+    /// assert!(!txn.is_committed());
     /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`CommitError::AlreadyCommitted`]; [`CommitError::Validation`]
+    /// (nothing applied); [`CommitError::OperationFailed`] (rolled back,
+    /// store unchanged); [`CommitError::RollbackFailed`] when the store
+    /// refused to undo a step.
+    pub fn commit_to<S: StatuteStore + ?Sized>(
+        &mut self,
+        store: &mut S,
+    ) -> Result<TransactionResult, CommitError> {
+        if self.committed {
+            return Err(CommitError::AlreadyCommitted);
+        }
+        self.validate()
+            .map_err(|errors| CommitError::Validation { errors })?;
+        let mut log = Vec::new();
+        for (index, operation) in self.operations.iter().enumerate() {
+            if let Err(error) = apply_operation(store, operation, &mut log) {
+                let failure = CommitError::OperationFailed {
+                    index,
+                    description: operation.description(),
+                    error,
+                };
+                return Err(match undo_all(store, log) {
+                    Ok(()) => failure,
+                    Err(undo_error) => CommitError::RollbackFailed {
+                        cause: failure.to_string(),
+                        error: undo_error,
+                    },
+                });
+            }
+        }
+        self.undo_log = log;
+        self.committed = true;
+        Ok(TransactionResult::Success {
+            operations_count: self.operations.len(),
+            timestamp: self.clock.now(),
+        })
+    }
+
+    /// Undoes a transaction committed with [`Transaction::commit_to`] in the
+    /// same `store`, in reverse order. The store must not have been changed
+    /// in between in a way that conflicts with the undo.
+    ///
+    /// # Errors
+    ///
+    /// [`CommitError::NotCommitted`]; [`CommitError::RollbackFailed`] when
+    /// the store refused a step (the transaction stays committed).
+    pub fn rollback_from<S: StatuteStore + ?Sized>(
+        &mut self,
+        store: &mut S,
+    ) -> Result<TransactionResult, CommitError> {
+        if !self.committed {
+            return Err(CommitError::NotCommitted);
+        }
+        let log = std::mem::take(&mut self.undo_log);
+        match undo_all(store, log.clone()) {
+            Ok(()) => {
+                self.committed = false;
+                Ok(TransactionResult::RolledBack {
+                    reason: "undone in the store".to_string(),
+                })
+            }
+            Err(error) => {
+                self.undo_log = log;
+                Err(CommitError::RollbackFailed {
+                    cause: "rollback_from".to_string(),
+                    error,
+                })
+            }
+        }
+    }
+
+    /// 0.1.6 entry point without a store.
+    ///
+    /// It used to validate and report success while applying nothing. It
+    /// now validates (returning [`TransactionResult::ValidationFailed`] for
+    /// invalid statutes) and otherwise returns
+    /// [`TransactionResult::RolledBack`] saying that nothing was applied;
+    /// the transaction is not marked committed.
+    ///
+    /// # Errors
+    ///
+    /// Always: there is no store to commit to.
+    #[deprecated(
+        since = "0.1.7",
+        note = "applies nothing; use Transaction::commit_to(&mut store)"
+    )]
     pub fn commit(&mut self) -> Result<TransactionResult, TransactionResult> {
         if self.committed {
             return Err(TransactionResult::RolledBack {
                 reason: "Transaction already committed".to_string(),
             });
         }
-
         match self.validate() {
-            Ok(()) => {
-                self.committed = true;
-                Ok(TransactionResult::Success {
-                    operations_count: self.operations.len(),
-                    timestamp: Utc::now(),
-                })
-            }
+            Ok(()) => Err(TransactionResult::RolledBack {
+                reason: "nothing applied: commit() has no store; use Transaction::commit_to"
+                    .to_string(),
+            }),
             Err(errors) => Err(TransactionResult::ValidationFailed { errors }),
         }
     }
 
-    /// Rollback the transaction.
+    /// Discards the recorded operations of a transaction that is not
+    /// committed.
     ///
-    /// Clears all operations and marks the transaction as not committed.
+    /// A committed transaction is left as it is (operations, committed
+    /// flag and undo log): this method has no store to undo it in, and the
+    /// returned reason says so. Use [`Transaction::rollback_from`] for that.
     pub fn rollback(&mut self) -> TransactionResult {
+        if self.committed {
+            return TransactionResult::RolledBack {
+                reason: "not rolled back: the transaction is committed; use rollback_from(store)"
+                    .to_string(),
+            };
+        }
         self.operations.clear();
-        self.committed = false;
         TransactionResult::RolledBack {
             reason: "Manually rolled back".to_string(),
         }
@@ -283,6 +472,7 @@ impl Default for Transaction {
 pub struct TransactionBuilder {
     description: Option<String>,
     metadata: HashMap<String, String>,
+    clock: Option<Arc<dyn Clock>>,
 }
 
 impl TransactionBuilder {
@@ -291,7 +481,14 @@ impl TransactionBuilder {
         Self {
             description: None,
             metadata: HashMap::new(),
+            clock: None,
         }
+    }
+
+    /// Takes the transaction's timestamps from `clock`.
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = Some(clock);
+        self
     }
 
     /// Set the transaction description.
@@ -308,7 +505,10 @@ impl TransactionBuilder {
 
     /// Build the transaction.
     pub fn build(self) -> Transaction {
-        let mut txn = Transaction::new();
+        let mut txn = match self.clock {
+            Some(clock) => Transaction::new_with_clock(clock),
+            None => Transaction::new(),
+        };
         txn.description = self.description;
         txn.metadata = self.metadata;
         txn
@@ -326,9 +526,10 @@ impl Default for TransactionBuilder {
 /// # Examples
 ///
 /// ```
-/// use legalis_core::{Statute, Effect, EffectType};
-/// use legalis_core::transactions::{BatchProcessor, Transaction};
+/// use legalis_core::{Statute, Effect, EffectType, StatuteRegistry};
+/// use legalis_core::transactions::{BatchProcessor, Transaction, TransactionResult};
 ///
+/// let mut registry = StatuteRegistry::new();
 /// let mut batch = BatchProcessor::new();
 ///
 /// let mut txn1 = Transaction::new();
@@ -340,8 +541,11 @@ impl Default for TransactionBuilder {
 /// batch.add_transaction(txn1);
 /// batch.add_transaction(txn2);
 ///
-/// let results = batch.execute();
+/// let results = batch.execute_on(&mut registry)?;
 /// assert_eq!(results.len(), 2);
+/// assert!(results.iter().all(|r| matches!(r, TransactionResult::Success { .. })));
+/// assert_eq!(registry.len(), 2);
+/// # Ok::<(), legalis_core::transactions::CommitError>(())
 /// ```
 pub struct BatchProcessor {
     transactions: Vec<Transaction>,
@@ -368,13 +572,73 @@ impl BatchProcessor {
         self
     }
 
-    /// Execute all transactions in the batch.
+    /// Commits the transactions to `store` in order, each atomically.
     ///
-    /// Returns a vector of results, one for each transaction.
+    /// Returns one result per transaction that was attempted:
+    /// [`TransactionResult::Success`], [`TransactionResult::ValidationFailed`],
+    /// or [`TransactionResult::RolledBack`] for a transaction whose
+    /// operation failed (its own steps undone). With `stop_on_error` (the
+    /// default) the batch is all-or-nothing: at the first failure the
+    /// transactions committed before it are undone in reverse order and
+    /// reported as `RolledBack`, and the remaining ones are not attempted.
+    /// A transaction committed before counts as a failure
+    /// ([`CommitError::AlreadyCommitted`], reported as `RolledBack`).
+    ///
+    /// # Errors
+    ///
+    /// [`CommitError::RollbackFailed`] when an undo failed: the store may
+    /// then be partly changed.
+    pub fn execute_on<S: StatuteStore + ?Sized>(
+        &mut self,
+        store: &mut S,
+    ) -> Result<Vec<TransactionResult>, CommitError> {
+        let mut results = Vec::new();
+        let mut committed_here: Vec<usize> = Vec::new();
+        for index in 0..self.transactions.len() {
+            let outcome = self.transactions[index].commit_to(store);
+            let failed = match outcome {
+                Ok(result) => {
+                    committed_here.push(index);
+                    results.push(result);
+                    false
+                }
+                Err(CommitError::Validation { errors }) => {
+                    results.push(TransactionResult::ValidationFailed { errors });
+                    true
+                }
+                Err(err @ CommitError::RollbackFailed { .. }) => return Err(err),
+                Err(err) => {
+                    results.push(TransactionResult::RolledBack {
+                        reason: err.to_string(),
+                    });
+                    true
+                }
+            };
+            if failed && self.stop_on_error {
+                for &done in committed_here.iter().rev() {
+                    self.transactions[done].rollback_from(store)?;
+                    results[done] = TransactionResult::RolledBack {
+                        reason: format!("undone because transaction {index} of the batch failed"),
+                    };
+                }
+                break;
+            }
+        }
+        Ok(results)
+    }
+
+    /// 0.1.6 entry point without a store: calls the deprecated
+    /// [`Transaction::commit`], which applies nothing and reports an error
+    /// for every transaction.
+    #[deprecated(
+        since = "0.1.7",
+        note = "applies nothing; use BatchProcessor::execute_on(&mut store)"
+    )]
     pub fn execute(&mut self) -> Vec<TransactionResult> {
         let mut results = Vec::new();
 
         for txn in &mut self.transactions {
+            #[allow(deprecated)]
             match txn.commit() {
                 Ok(result) => results.push(result),
                 Err(error) => {
@@ -432,8 +696,17 @@ mod tests {
         let statute = Statute::new("test", "Test", Effect::grant("Test"));
         txn.add_statute(statute);
 
-        let _result = txn.commit();
+        let mut registry = crate::StatuteRegistry::new();
+        let result = txn.commit_to(&mut registry);
+        assert!(matches!(
+            result,
+            Ok(TransactionResult::Success {
+                operations_count: 1,
+                ..
+            })
+        ));
         assert!(txn.is_committed());
+        assert_eq!(registry.len(), 1);
     }
 
     #[test]
@@ -454,8 +727,10 @@ mod tests {
         let statute = Statute::new("", "Test", Effect::grant("Test"));
         txn.add_statute(statute);
 
-        let result = txn.commit();
-        assert!(result.is_err());
+        let mut registry = crate::StatuteRegistry::new();
+        let result = txn.commit_to(&mut registry);
+        assert!(matches!(result, Err(CommitError::Validation { .. })));
+        assert!(registry.is_empty());
     }
 
     #[test]
@@ -484,7 +759,9 @@ mod tests {
 
         assert_eq!(batch.transaction_count(), 2);
 
-        let results = batch.execute();
+        let mut registry = crate::StatuteRegistry::new();
+        let results = batch.execute_on(&mut registry).unwrap();
         assert_eq!(results.len(), 2);
+        assert_eq!(registry.len(), 2);
     }
 }

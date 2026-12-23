@@ -33,20 +33,34 @@
 //! assert!(tracker.is_hot(&condition));
 //! ```
 
-use crate::Condition;
+pub mod tape;
+
+use crate::{Condition, EvaluationContext, EvaluationError};
 use std::collections::HashMap;
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
+pub use tape::{CompiledCondition, Instruction};
+
+/// Why a condition could not be compiled.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum JitError {
+    /// The condition is nested deeper than evaluation accepts.
+    #[error("condition nested deeper than {max_depth} levels")]
+    TooDeep {
+        /// The nesting limit.
+        max_depth: usize,
+    },
+}
 
 /// Trait for JIT compilation backends.
 ///
 /// Implementors can provide custom JIT compilation logic using
-/// their preferred JIT engine (Cranelift, LLVM, etc.).
+/// their preferred JIT engine (Cranelift, LLVM, etc.). The crate itself
+/// contains no native code generator: without a backend, or when the backend
+/// does not execute, [`JitCompiler`] runs its own instruction tape
+/// ([`CompiledCondition`]).
 pub trait JitBackend: Send + Sync {
     /// Compiles a condition to native code.
     ///
-    /// Returns a function pointer that can be called to evaluate the condition,
-    /// or None if compilation failed.
+    /// Returns a handle to the compiled code, or None if compilation failed.
     fn compile_condition(&mut self, condition: &Condition) -> Option<CompiledCode>;
 
     /// Returns the name of the JIT backend.
@@ -54,6 +68,18 @@ pub trait JitBackend: Send + Sync {
 
     /// Returns whether the backend supports the given condition type.
     fn supports_condition(&self, condition: &Condition) -> bool;
+
+    /// Runs code this backend produced. `None` means this backend cannot
+    /// execute `code`; the caller then runs its own tape. The default
+    /// executes nothing.
+    fn execute(
+        &self,
+        code: &CompiledCode,
+        context: &dyn EvaluationContext,
+    ) -> Option<Result<bool, EvaluationError>> {
+        let _ = (code, context);
+        None
+    }
 }
 
 /// Compiled code representation.
@@ -64,7 +90,8 @@ pub trait JitBackend: Send + Sync {
 pub struct CompiledCode {
     /// Unique identifier for the compiled code
     pub id: u64,
-    /// Estimated execution time in nanoseconds
+    /// Estimated cost, in the unit the producer defines (the instruction
+    /// tape of this crate reports its number of instructions)
     pub estimated_cost: u64,
     /// Backend-specific data (opaque)
     #[allow(dead_code)]
@@ -88,6 +115,10 @@ impl CompiledCode {
 }
 
 /// Tracks hot evaluation paths to identify compilation candidates.
+///
+/// Conditions are identified by the SHA-256 digest of their full canonical
+/// form ([`crate::digest::condition_digest`], first 8 bytes): two conditions
+/// that differ in any field, whatever their variant, are counted apart.
 ///
 /// # Example
 ///
@@ -136,8 +167,9 @@ impl HotPathTracker {
     /// Records an evaluation of a condition.
     pub fn record_evaluation(&mut self, condition: &Condition) {
         let hash = Self::hash_condition(condition);
-        *self.eval_counts.entry(hash).or_insert(0) += 1;
-        self.total_evaluations += 1;
+        let count = self.eval_counts.entry(hash).or_insert(0);
+        *count = count.saturating_add(1);
+        self.total_evaluations = self.total_evaluations.saturating_add(1);
     }
 
     /// Checks if a condition is a hot path.
@@ -172,44 +204,43 @@ impl HotPathTracker {
         self.total_evaluations = 0;
     }
 
-    /// Computes a hash for a condition.
+    /// The identifier of a condition: the first 8 bytes (big endian) of its
+    /// canonical SHA-256 digest. If the canonical form cannot be computed
+    /// (which no `Condition` is known to cause), the digest of its `Debug`
+    /// text is used, which is also structural.
     fn hash_condition(condition: &Condition) -> u64 {
-        let mut hasher = DefaultHasher::new();
-        // Simple hash based on condition type (in real impl, would be more sophisticated)
-        match condition {
-            Condition::Age { operator, value } => {
-                "age".hash(&mut hasher);
-                operator.hash(&mut hasher);
-                value.hash(&mut hasher);
+        let first_eight = |bytes: &[u8]| {
+            let mut out = [0u8; 8];
+            for (slot, byte) in out.iter_mut().zip(bytes) {
+                *slot = *byte;
             }
-            Condition::Income { operator, value } => {
-                "income".hash(&mut hasher);
-                operator.hash(&mut hasher);
-                value.hash(&mut hasher);
-            }
-            Condition::And(left, right) => {
-                "and".hash(&mut hasher);
-                Self::hash_condition(left).hash(&mut hasher);
-                Self::hash_condition(right).hash(&mut hasher);
-            }
-            Condition::Or(left, right) => {
-                "or".hash(&mut hasher);
-                Self::hash_condition(left).hash(&mut hasher);
-                Self::hash_condition(right).hash(&mut hasher);
-            }
-            Condition::Not(inner) => {
-                "not".hash(&mut hasher);
-                Self::hash_condition(inner).hash(&mut hasher);
-            }
-            _ => {
-                "other".hash(&mut hasher);
+            u64::from_be_bytes(out)
+        };
+        match crate::digest::condition_digest(condition) {
+            Ok(digest) => first_eight(digest.as_bytes()),
+            Err(_) => {
+                let text = format!("{condition:?}");
+                first_eight(legalis_crypto::hash::sha256(text.as_bytes()).as_bytes())
             }
         }
-        hasher.finish()
     }
 }
 
+/// An entry of the compiled cache.
+struct CompiledEntry {
+    tape: CompiledCondition,
+    /// Handle returned by the backend, when one compiled the condition.
+    native: Option<CompiledCode>,
+}
+
 /// JIT compiler that manages hot path compilation and caching.
+///
+/// A condition that has been evaluated through [`Self::evaluate`] (or
+/// [`Self::record_evaluation`]) at least the tracker's threshold number of
+/// times is compiled; later evaluations run the compiled form. Without a
+/// backend that executes, the compiled form is the instruction tape of
+/// [`CompiledCondition`], whose results are those of
+/// [`Condition::evaluate`].
 ///
 /// # Example
 ///
@@ -225,13 +256,14 @@ pub struct JitCompiler {
     /// Hot path tracker
     tracker: HotPathTracker,
     /// Compiled code cache
-    compiled_cache: HashMap<u64, CompiledCode>,
+    compiled_cache: HashMap<u64, CompiledEntry>,
     /// JIT backend (optional)
-    #[allow(dead_code)]
     backend: Option<Box<dyn JitBackend>>,
     /// Statistics
     compilation_count: u64,
     cache_hits: u64,
+    cache_misses: u64,
+    compilation_time_ns: u64,
 }
 
 impl JitCompiler {
@@ -243,11 +275,14 @@ impl JitCompiler {
             backend: None,
             compilation_count: 0,
             cache_hits: 0,
+            cache_misses: 0,
+            compilation_time_ns: 0,
         }
     }
 
-    /// Sets the JIT backend.
-    #[allow(dead_code)]
+    /// Sets the JIT backend. Conditions it supports are also handed to it
+    /// for compilation; if it executes code ([`JitBackend::execute`]) its
+    /// answers are used, otherwise the instruction tape runs.
     pub fn with_backend(mut self, backend: Box<dyn JitBackend>) -> Self {
         self.backend = Some(backend);
         self
@@ -258,7 +293,44 @@ impl JitCompiler {
         self.tracker.record_evaluation(condition);
 
         if self.tracker.is_hot(condition) && !self.is_compiled(condition) {
-            self.try_compile(condition);
+            // A condition that cannot be compiled keeps being interpreted.
+            let _ = self.try_compile(condition);
+        }
+    }
+
+    /// Evaluates `condition` in `context`, counting the evaluation. A
+    /// compiled condition runs its compiled form (a cache hit); otherwise
+    /// the condition is interpreted (a cache miss), and compiled when this
+    /// evaluation makes it hot. The result is that of
+    /// [`Condition::evaluate`].
+    ///
+    /// # Errors
+    ///
+    /// The errors of `Condition::evaluate`.
+    pub fn evaluate<C: EvaluationContext>(
+        &mut self,
+        condition: &Condition,
+        context: &C,
+    ) -> Result<bool, EvaluationError> {
+        let key = HotPathTracker::hash_condition(condition);
+        let was_compiled = self.compiled_cache.contains_key(&key);
+        self.record_evaluation(condition);
+        if was_compiled {
+            self.cache_hits = self.cache_hits.saturating_add(1);
+        } else {
+            self.cache_misses = self.cache_misses.saturating_add(1);
+        }
+        match self.compiled_cache.get(&key) {
+            Some(entry) => {
+                if let (Some(backend), Some(code)) = (&self.backend, &entry.native)
+                    && let Some(result) =
+                        backend.execute(code, &crate::applicability::Unsized::new(context))
+                {
+                    return result;
+                }
+                entry.tape.evaluate(context)
+            }
+            None => condition.evaluate(context),
         }
     }
 
@@ -268,14 +340,39 @@ impl JitCompiler {
         self.compiled_cache.contains_key(&hash)
     }
 
-    /// Attempts to compile a condition.
-    fn try_compile(&mut self, condition: &Condition) {
+    /// The handle the backend returned for a compiled condition, if a
+    /// backend compiled it.
+    pub fn native_code(&self, condition: &Condition) -> Option<&CompiledCode> {
         let hash = HotPathTracker::hash_condition(condition);
+        self.compiled_cache
+            .get(&hash)
+            .and_then(|e| e.native.as_ref())
+    }
 
-        // Placeholder compilation (real implementation would use JIT backend)
-        let compiled = CompiledCode::new(hash, 10);
-        self.compiled_cache.insert(hash, compiled);
-        self.compilation_count += 1;
+    /// Compiles `condition` now (if it is not compiled yet) and caches it.
+    ///
+    /// # Errors
+    ///
+    /// [`JitError::TooDeep`]; the cache is unchanged.
+    pub fn try_compile(&mut self, condition: &Condition) -> Result<(), JitError> {
+        let hash = HotPathTracker::hash_condition(condition);
+        if self.compiled_cache.contains_key(&hash) {
+            return Ok(());
+        }
+        let started = std::time::Instant::now();
+        let tape = CompiledCondition::compile(condition)?;
+        let native = match self.backend.as_mut() {
+            Some(backend) if backend.supports_condition(condition) => {
+                backend.compile_condition(condition)
+            }
+            _ => None,
+        };
+        self.compiled_cache
+            .insert(hash, CompiledEntry { tape, native });
+        self.compilation_count = self.compilation_count.saturating_add(1);
+        let elapsed = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        self.compilation_time_ns = self.compilation_time_ns.saturating_add(elapsed);
+        Ok(())
     }
 
     /// Returns the number of compiled conditions.
@@ -283,9 +380,21 @@ impl JitCompiler {
         self.compilation_count
     }
 
-    /// Returns the number of cache hits.
+    /// Returns the number of [`Self::evaluate`] calls that ran compiled code.
     pub fn cache_hits(&self) -> u64 {
         self.cache_hits
+    }
+
+    /// Statistics of this compiler: compilations, evaluations that ran
+    /// compiled code (hits) and that interpreted (misses), and the time spent
+    /// compiling, measured with the monotonic clock.
+    pub fn stats(&self) -> JitStats {
+        JitStats {
+            compilations: self.compilation_count,
+            cache_hits: self.cache_hits,
+            cache_misses: self.cache_misses,
+            compilation_time_ns: self.compilation_time_ns,
+        }
     }
 
     /// Returns the hot path tracker.
@@ -446,3 +555,6 @@ mod tests {
         assert_eq!(code.estimated_cost, 50);
     }
 }
+
+#[cfg(test)]
+mod behaviour_tests;

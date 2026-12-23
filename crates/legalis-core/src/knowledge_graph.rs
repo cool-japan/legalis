@@ -3,13 +3,19 @@
 //! This module provides knowledge graph capabilities for representing
 //! and reasoning about legal statutes, entities, and their relationships.
 //!
+//! **Status (0.1.7):** graph construction, traversal, the query builder,
+//! quoted Cypher export ([`KnowledgeGraph::try_to_cypher`]), lexical label
+//! similarity (TF-IDF cosine, hashing-trick vectors) and entity linking to
+//! ontology concepts by normalised label ([`semantic`]) are implemented.
+//! There are no learned embeddings: similarity is by shared words.
+//!
 //! ## Features
 //!
 //! - **Graph Construction**: Convert statutes to knowledge graph nodes and edges
 //! - **Entity Linking**: Link legal entities to ontology concepts
 //! - **Graph Reasoning**: Traverse and query the knowledge graph
 //! - **Query DSL**: Fluent API for graph queries
-//! - **Embeddings**: Semantic similarity using vector embeddings
+//! - **Similarity**: TF-IDF / hashed word vectors over labels (lexical, not learned)
 //!
 //! ## Example
 //!
@@ -31,6 +37,12 @@
 
 use crate::Statute;
 use std::collections::HashMap;
+
+pub mod cypher;
+pub mod semantic;
+
+pub use cypher::CypherError;
+pub use semantic::{Concept, EntityLink, HashingEmbedder, SemanticError};
 
 /// Node in the knowledge graph.
 #[derive(Clone, Debug, PartialEq)]
@@ -322,49 +334,6 @@ impl KnowledgeGraph {
     pub fn query(&self) -> GraphQuery<'_> {
         GraphQuery::new(self)
     }
-
-    /// Exports the graph to Cypher (Neo4j) format.
-    ///
-    /// # Example
-    ///
-    /// ```
-    /// use legalis_core::knowledge_graph::KnowledgeGraph;
-    /// use legalis_core::{Statute, Effect, EffectType};
-    ///
-    /// let mut kg = KnowledgeGraph::new();
-    /// let statute = Statute::new("s1", "Tax Law", Effect::new(EffectType::Grant, "Credit"));
-    /// kg.add_statute(&statute);
-    ///
-    /// let cypher = kg.to_cypher();
-    /// assert!(cypher.contains("CREATE"));
-    /// ```
-    pub fn to_cypher(&self) -> String {
-        let mut output = String::new();
-
-        // Create nodes
-        for node in self.nodes.values() {
-            output.push_str(&format!(
-                "CREATE (n_{}:{} {{",
-                node.id.replace('-', "_"),
-                node.node_type
-            ));
-            output.push_str(&format!("id: '{}', label: '{}'", node.id, node.label));
-            for (key, value) in &node.properties {
-                output.push_str(&format!(", {}: '{}'", key, value));
-            }
-            output.push_str("});\n");
-        }
-
-        // Create edges
-        for edge in &self.edges {
-            output.push_str(&format!(
-                "MATCH (a {{id: '{}'}}), (b {{id: '{}'}}) CREATE (a)-[:{} {{weight: {}}}]->(b);\n",
-                edge.from, edge.to, edge.relation, edge.weight
-            ));
-        }
-
-        output
-    }
 }
 
 impl Default for KnowledgeGraph {
@@ -523,8 +492,11 @@ mod tests {
         let statute = Statute::new("s1", "Tax Law", Effect::new(EffectType::Grant, "Credit"));
         kg.add_statute(&statute);
 
-        let cypher = kg.to_cypher();
+        let cypher = kg.try_to_cypher().unwrap();
         assert!(cypher.contains("CREATE"));
         assert!(cypher.contains("MATCH"));
     }
 }
+
+#[cfg(test)]
+mod behaviour_tests;

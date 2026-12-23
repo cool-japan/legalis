@@ -23,18 +23,37 @@ pub struct Amendment {
 }
 
 impl Amendment {
-    /// Creates a new Amendment.
+    /// Creates a new Amendment enacted now by the system clock (see
+    /// [`Amendment::new_at`]).
     pub fn new(
         id: impl Into<String>,
         amending_statute_id: impl Into<String>,
         description: impl Into<String>,
         amendment_type: AmendmentType,
     ) -> Self {
+        use crate::clock::Clock;
+        Self::new_at(
+            id,
+            amending_statute_id,
+            description,
+            amendment_type,
+            crate::clock::SystemClock.now(),
+        )
+    }
+
+    /// Creates a new Amendment enacted at `enacted_at`.
+    pub fn new_at(
+        id: impl Into<String>,
+        amending_statute_id: impl Into<String>,
+        description: impl Into<String>,
+        amendment_type: AmendmentType,
+        enacted_at: DateTime<Utc>,
+    ) -> Self {
         Self {
             id: id.into(),
             amending_statute_id: amending_statute_id.into(),
             description: description.into(),
-            enacted_at: Utc::now(),
+            enacted_at,
             amendment_type,
         }
     }

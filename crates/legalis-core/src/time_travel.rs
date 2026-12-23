@@ -54,11 +54,22 @@ impl TimeTravelDebugger {
         self.event_store.append(event);
     }
 
-    /// Create a checkpoint for an entity
+    /// Create a checkpoint for an entity, timestamped by the system clock
+    /// (see [`TimeTravelDebugger::create_checkpoint_at`]).
     pub fn create_checkpoint(
         &mut self,
         entity_id: &str,
         label: impl Into<String>,
+    ) -> Result<String, TimeTravelError> {
+        self.create_checkpoint_at(entity_id, label, current_timestamp())
+    }
+
+    /// Create a checkpoint for an entity at `timestamp` (Unix seconds).
+    pub fn create_checkpoint_at(
+        &mut self,
+        entity_id: &str,
+        label: impl Into<String>,
+        timestamp: u64,
     ) -> Result<String, TimeTravelError> {
         let twin = self
             .twins
@@ -66,11 +77,11 @@ impl TimeTravelDebugger {
             .ok_or_else(|| TimeTravelError::EntityNotFound(entity_id.to_string()))?;
 
         let checkpoint = Checkpoint {
-            id: format!("checkpoint-{}-{}", entity_id, current_timestamp()),
+            id: format!("checkpoint-{entity_id}-{timestamp}"),
             label: label.into(),
             entity_id: entity_id.to_string(),
             state: twin.get_current_state().clone(),
-            timestamp: current_timestamp(),
+            timestamp,
         };
 
         let checkpoint_id = checkpoint.id.clone();
@@ -103,39 +114,108 @@ impl TimeTravelDebugger {
         self.reconstruct_state_at(entity_id, timestamp)
     }
 
-    /// Reconstruct state from events at a given timestamp
-    fn reconstruct_state_at(
+    /// Reconstructs the state of an entity at `timestamp` from its events.
+    ///
+    /// The events are the entity's events, in version order, up to the first
+    /// one recorded after `timestamp`. The fold starts from the latest
+    /// snapshot (see [`Self::snapshot_entity`]) taken at or before
+    /// `timestamp` that covers no event outside that window, or from the
+    /// empty state, and applies the remaining events:
+    ///
+    /// * `AttributeChanged` sets the attribute (a stated `old_value` must be
+    ///   the current value);
+    /// * `RelationshipEstablished` adds the target once,
+    ///   `RelationshipDissolved` removes it (it must exist);
+    /// * `EffectGranted` / `EffectRevoked` apply or revert the effect as
+    ///   defined in [`crate::digital_twin::effects`];
+    /// * `StatuteApplied` and `SnapshotCreated` do not change the state.
+    ///
+    /// # Errors
+    ///
+    /// [`TimeTravelError::ReconstructionFailed`] when there is neither a
+    /// snapshot nor an event at or before `timestamp`, when an event
+    /// contradicts the state it is applied to, or when an effect cannot be
+    /// applied or reverted.
+    pub fn reconstruct_state_at(
         &self,
         entity_id: &str,
         timestamp: u64,
     ) -> Result<EntityState, TimeTravelError> {
-        // Get all events up to the timestamp
-        let events = self
+        let failed = |reason: String| TimeTravelError::ReconstructionFailed(reason);
+        let window: Vec<&LegalEvent> = self
             .event_store
-            .get_events_in_range(entity_id, 0, timestamp);
-
-        // Start with empty state
+            .get_events(entity_id)
+            .into_iter()
+            .take_while(|e| e.timestamp <= timestamp)
+            .collect();
+        let max_version = window.last().map(|e| e.version);
+        let snapshot = self
+            .snapshot_store
+            .get_at_or_before(entity_id, timestamp, max_version);
+        if window.is_empty() {
+            return Err(failed(format!(
+                "no event of {entity_id} at or before {timestamp}"
+            )));
+        }
         let mut state = EntityState::new();
-
-        // Apply each event
-        for event in events {
-            match &event.event_type {
-                crate::event_sourcing::EventType::AttributeChanged { key, new_value, .. } => {
-                    state.set_attribute(key.clone(), new_value.clone());
-                }
-                crate::event_sourcing::EventType::RelationshipEstablished {
-                    relationship_type,
-                    target_id,
-                } => {
-                    state.add_relationship(relationship_type.clone(), target_id.clone());
-                }
-                _ => {
-                    // Other event types don't directly modify state
+        let mut applied_through: Option<u64> = None;
+        if let Some(snapshot) = snapshot {
+            state.timestamp = snapshot.timestamp;
+            for (key, value) in &snapshot.attributes {
+                state.set_attribute(key.clone(), value.clone());
+            }
+            for (kind, targets) in &snapshot.relationships {
+                for target in targets {
+                    state.add_relationship(kind.clone(), target.clone());
                 }
             }
+            applied_through = Some(snapshot.version);
         }
-
+        for event in window
+            .into_iter()
+            .filter(|e| applied_through.is_none_or(|v| e.version > v))
+        {
+            apply_event(&mut state, event).map_err(failed)?;
+            state.timestamp = event.timestamp;
+        }
         Ok(state)
+    }
+
+    /// Stores a snapshot of the entity's state after all its recorded
+    /// events, so that later reconstructions start from it. The snapshot is
+    /// stamped with the time of the last event.
+    ///
+    /// # Errors
+    ///
+    /// [`TimeTravelError::ReconstructionFailed`] as for
+    /// [`Self::reconstruct_state_at`] (also when the entity has no events).
+    pub fn snapshot_entity(
+        &mut self,
+        entity_id: &str,
+        snapshot_id: impl Into<String>,
+    ) -> Result<(), TimeTravelError> {
+        let last = self
+            .event_store
+            .get_events(entity_id)
+            .last()
+            .map(|e| (e.version, e.timestamp))
+            .ok_or_else(|| {
+                TimeTravelError::ReconstructionFailed(format!("{entity_id} has no events"))
+            })?;
+        let state = self.reconstruct_state_at(entity_id, last.1)?;
+        let mut snapshot =
+            crate::event_sourcing::StateSnapshot::new(snapshot_id, entity_id, last.0);
+        snapshot.timestamp = last.1;
+        for (key, value) in state.all_attributes() {
+            snapshot.set_attribute(key.clone(), value.clone());
+        }
+        for (kind, targets) in state.all_relationships() {
+            for target in targets {
+                snapshot.add_relationship(kind.clone(), target.clone());
+            }
+        }
+        self.snapshot_store.save(snapshot);
+        Ok(())
     }
 
     /// Get checkpoint by ID
@@ -223,6 +303,62 @@ impl Default for TimeTravelDebugger {
     }
 }
 
+/// Applies one event to a state (see
+/// [`TimeTravelDebugger::reconstruct_state_at`]).
+fn apply_event(state: &mut EntityState, event: &LegalEvent) -> Result<(), String> {
+    use crate::event_sourcing::EventType;
+    match &event.event_type {
+        EventType::AttributeChanged {
+            key,
+            old_value,
+            new_value,
+        } => {
+            if let Some(old) = old_value
+                && state.get_attribute(key) != Some(old)
+            {
+                return Err(format!(
+                    "event {}: attribute {key} is {:?}, the event says it was {old:?}",
+                    event.id,
+                    state.get_attribute(key)
+                ));
+            }
+            state.set_attribute(key.clone(), new_value.clone());
+        }
+        EventType::RelationshipEstablished {
+            relationship_type,
+            target_id,
+        } => {
+            let known = state
+                .get_relationships(relationship_type)
+                .is_some_and(|t| t.contains(target_id));
+            if !known {
+                state.add_relationship(relationship_type.clone(), target_id.clone());
+            }
+        }
+        EventType::RelationshipDissolved {
+            relationship_type,
+            target_id,
+        } => {
+            if !state.remove_relationship(relationship_type, target_id) {
+                return Err(format!(
+                    "event {}: no {relationship_type} relationship to {target_id} to dissolve",
+                    event.id
+                ));
+            }
+        }
+        EventType::EffectGranted { effect } => {
+            crate::digital_twin::apply_effect_to_state(state, effect)
+                .map_err(|e| format!("event {}: {e}", event.id))?;
+        }
+        EventType::EffectRevoked { effect } => {
+            crate::digital_twin::revert_effect_on_state(state, effect)
+                .map_err(|e| format!("event {}: {e}", event.id))?;
+        }
+        EventType::StatuteApplied { .. } | EventType::SnapshotCreated { .. } => {}
+    }
+    Ok(())
+}
+
 /// Checkpoint in time for an entity
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -284,7 +420,9 @@ pub struct StateComparison {
 }
 
 impl StateComparison {
-    /// Compare two states
+    /// Compares two states: attributes by key, relationships as sets of
+    /// (type, target) pairs (`Removed` for pairs only in `state1`, `Added` for
+    /// pairs only in `state2`).
     pub fn compare(state1: EntityState, state2: EntityState, ts1: u64, ts2: u64) -> Self {
         let mut changed_attributes = HashMap::new();
 
@@ -304,11 +442,35 @@ impl StateComparison {
             }
         }
 
+        // Relationships: set difference per (type, target).
+        let pairs = |state: &EntityState| -> std::collections::BTreeSet<(String, String)> {
+            state
+                .all_relationships()
+                .iter()
+                .flat_map(|(kind, targets)| targets.iter().map(move |t| (kind.clone(), t.clone())))
+                .collect()
+        };
+        let before = pairs(&state1);
+        let after = pairs(&state2);
+        let mut changed_relationships: Vec<RelationshipChange> = before
+            .difference(&after)
+            .map(|(kind, target)| RelationshipChange::Removed {
+                relationship_type: kind.clone(),
+                target_id: target.clone(),
+            })
+            .collect();
+        changed_relationships.extend(after.difference(&before).map(|(kind, target)| {
+            RelationshipChange::Added {
+                relationship_type: kind.clone(),
+                target_id: target.clone(),
+            }
+        }));
+
         Self {
             timestamp1: ts1,
             timestamp2: ts2,
             changed_attributes,
-            changed_relationships: Vec::new(),
+            changed_relationships,
         }
     }
 
@@ -367,10 +529,7 @@ impl TimeRange {
 
 /// Helper function to get current timestamp
 fn current_timestamp() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
+    crate::clock::unix_seconds_u64(&crate::clock::SystemClock)
 }
 
 /// Time-travel errors
@@ -562,3 +721,6 @@ mod tests {
         assert!(result.is_err());
     }
 }
+
+#[cfg(test)]
+mod behaviour_tests;

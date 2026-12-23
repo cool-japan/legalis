@@ -1,18 +1,37 @@
-//! Autonomous Legal Agents (v0.3.4)
+//! Autonomous legal agents.
 //!
-//! This module provides autonomous legal agent capabilities including:
-//! - Autonomous negotiation agents with various strategies
-//! - Multi-agent legal systems with communication protocols
-//! - Agent-based compliance monitoring
-//! - Legal chatbot framework
-//! - Self-improving legal reasoning agents with reinforcement learning
+//! - Negotiation agents with single-issue utilities, the Nash bargaining
+//!   solution and Pareto optimality ([`negotiation`]).
+//! - A multi-agent society with FIPA-style messages, a shared knowledge
+//!   base and ballot-based conflict resolution ([`voting`]).
+//! - A compliance monitor that evaluates prohibitions and obligations
+//!   against an entity's facts ([`compliance`]).
+//! - A chatbot that answers by retrieving and citing the statutes it was
+//!   given ([`chatbot`]).
+//! - A reinforcement-learning agent: tabular Q-learning, epsilon-greedy
+//!   exploration, experience replay and a REINFORCE softmax policy
+//!   ([`rl`]).
+//!
+//! Timestamps come from an injectable [`Clock`] (the system clock by
+//! default) and randomness from a seedable [`crate::sim_rng::SimRng`].
 
-use crate::{LegalEntity, Statute};
+use crate::Statute;
+use crate::clock::{Clock, SystemClock};
 
-#[allow(unused)]
-use crate::{Condition, Effect};
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
+use std::sync::Arc;
+
+pub mod chatbot;
+pub mod compliance;
+pub mod negotiation;
+pub mod rl;
+pub mod voting;
+
+pub use compliance::{ViolationKind, obligation_met_attribute};
+pub use negotiation::{NegotiationError, PreferenceDirection};
+pub use rl::RlError;
+pub use voting::{VoteOutcome, VotingError, VotingRule};
 
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
@@ -119,6 +138,8 @@ pub struct NegotiationAgent {
     aspiration_level: f64,
     proposals_made: Vec<Proposal>,
     proposals_received: Vec<Proposal>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    preference: PreferenceDirection,
 }
 
 impl NegotiationAgent {
@@ -130,6 +151,7 @@ impl NegotiationAgent {
             aspiration_level: 100.0,
             proposals_made: Vec::new(),
             proposals_received: Vec::new(),
+            preference: PreferenceDirection::Higher,
         }
     }
 
@@ -242,6 +264,8 @@ pub struct MultiPartyNegotiation {
     agents: Vec<NegotiationAgent>,
     proposals: Vec<Proposal>,
     agreement_reached: bool,
+    #[cfg_attr(feature = "serde", serde(default))]
+    agreed_value: Option<f64>,
 }
 
 impl MultiPartyNegotiation {
@@ -251,7 +275,18 @@ impl MultiPartyNegotiation {
             agents: Vec::new(),
             proposals: Vec::new(),
             agreement_reached: false,
+            agreed_value: None,
         }
+    }
+
+    /// The negotiation id.
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// The agents.
+    pub fn agents(&self) -> &[NegotiationAgent] {
+        &self.agents
     }
 
     pub fn add_agent(&mut self, agent: NegotiationAgent) {
@@ -262,28 +297,27 @@ impl MultiPartyNegotiation {
         self.agents.len()
     }
 
+    /// Records a proposal. When no agreement exists yet and every agent
+    /// accepts the proposal (it is individually rational for all of them,
+    /// see [`Self::try_is_individually_rational`]), its value becomes the
+    /// agreed value and the agreement is reached.
     pub fn submit_proposal(&mut self, proposal: Proposal) {
+        if !self.agreement_reached
+            && self
+                .try_is_individually_rational(proposal.value)
+                .unwrap_or(false)
+        {
+            self.agreement_reached = true;
+            self.agreed_value = Some(proposal.value);
+        }
         self.proposals.push(proposal);
     }
 
-    /// Find Nash bargaining solution (simplified implementation)
-    pub fn nash_bargaining_solution(&self) -> Option<f64> {
-        if self.agents.is_empty() {
-            return None;
-        }
-
-        // Nash solution maximizes product of utilities
-        // Simplified: average of aspiration levels
-        let sum: f64 = self.agents.iter().map(|a| a.aspiration_level).sum();
-        Some(sum / self.agents.len() as f64)
-    }
-
-    /// Check if outcome is Pareto optimal
+    /// Whether `value` is Pareto optimal (see [`negotiation`]); `false`
+    /// when [`Self::try_is_pareto_optimal`] fails (no agents, an invalid
+    /// agent, a non-finite value).
     pub fn is_pareto_optimal(&self, value: f64) -> bool {
-        // Simplified: check if all agents benefit above reservation
-        self.agents
-            .iter()
-            .all(|agent| value >= agent.reservation_value)
+        self.try_is_pareto_optimal(value).unwrap_or(false)
     }
 
     pub fn is_agreement_reached(&self) -> bool {
@@ -324,12 +358,13 @@ pub enum MessageType {
 /// ```
 /// use legalis_core::autonomous_agents::{Message, MessageType};
 ///
-/// let message = Message::new(
+/// let message = Message::new_at(
 ///     MessageType::Inform,
 ///     "agent1".to_string(),
 ///     "agent2".to_string(),
 ///     "compliance_status".to_string(),
 ///     "compliant".to_string(),
+///     1_700_000_000_000, // ms since the Unix epoch; `new` reads the system clock
 /// );
 ///
 /// assert_eq!(message.message_type(), &MessageType::Inform);
@@ -347,6 +382,7 @@ pub struct Message {
 }
 
 impl Message {
+    /// A message stamped with the system clock.
     pub fn new(
         message_type: MessageType,
         sender: String,
@@ -354,13 +390,52 @@ impl Message {
         subject: String,
         content: String,
     ) -> Self {
+        Self::new_with_clock(
+            message_type,
+            sender,
+            receiver,
+            subject,
+            content,
+            &SystemClock,
+        )
+    }
+
+    /// A message stamped with `clock`.
+    pub fn new_with_clock(
+        message_type: MessageType,
+        sender: String,
+        receiver: String,
+        subject: String,
+        content: String,
+        clock: &dyn Clock,
+    ) -> Self {
+        Self::new_at(
+            message_type,
+            sender,
+            receiver,
+            subject,
+            content,
+            clock.unix_millis(),
+        )
+    }
+
+    /// A message with an explicit timestamp (milliseconds since the Unix
+    /// epoch).
+    pub fn new_at(
+        message_type: MessageType,
+        sender: String,
+        receiver: String,
+        subject: String,
+        content: String,
+        timestamp_millis: i64,
+    ) -> Self {
         Self {
             message_type,
             sender,
             receiver,
             subject,
             content,
-            timestamp: 0, // In real implementation, use actual timestamp
+            timestamp: timestamp_millis,
         }
     }
 
@@ -384,6 +459,7 @@ impl Message {
         &self.content
     }
 
+    /// When the message was created, in milliseconds since the Unix epoch.
     pub fn timestamp(&self) -> i64 {
         self.timestamp
     }
@@ -460,12 +536,13 @@ impl Default for SharedKnowledgeBase {
 /// society.register_agent("compliance_agent");
 /// society.register_agent("audit_agent");
 ///
-/// let message = Message::new(
+/// let message = Message::new_at(
 ///     MessageType::Inform,
 ///     "compliance_agent".to_string(),
 ///     "audit_agent".to_string(),
 ///     "status".to_string(),
 ///     "all_clear".to_string(),
+///     1_700_000_000_000,
 /// );
 ///
 /// society.send_message(message);
@@ -478,6 +555,11 @@ pub struct LegalAgentSociety {
     agents: Vec<String>,
     knowledge_base: SharedKnowledgeBase,
     message_queue: VecDeque<Message>,
+    /// issue -> agent -> ranking (best first)
+    #[cfg_attr(feature = "serde", serde(default))]
+    ballots: HashMap<String, HashMap<String, Vec<String>>>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    quorum: Option<usize>,
 }
 
 impl LegalAgentSociety {
@@ -487,7 +569,14 @@ impl LegalAgentSociety {
             agents: Vec::new(),
             knowledge_base: SharedKnowledgeBase::new(),
             message_queue: VecDeque::new(),
+            ballots: HashMap::new(),
+            quorum: None,
         }
+    }
+
+    /// The society id.
+    pub fn id(&self) -> &str {
+        &self.id
     }
 
     pub fn register_agent(&mut self, agent_id: &str) {
@@ -524,17 +613,6 @@ impl LegalAgentSociety {
 
     pub fn knowledge_base_mut(&mut self) -> &mut SharedKnowledgeBase {
         &mut self.knowledge_base
-    }
-
-    /// Resolve conflicts between agents using voting or other mechanisms
-    pub fn resolve_conflict(&self, _issue: &str) -> Option<String> {
-        // Simplified: majority vote among agents
-        // In real implementation, would have more sophisticated conflict resolution
-        if !self.agents.is_empty() {
-            Some(self.agents[0].clone())
-        } else {
-            None
-        }
     }
 }
 
@@ -573,6 +651,8 @@ pub struct ComplianceViolation {
     severity: ViolationSeverity,
     detected_at: i64,
     suggestion: Option<String>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    kind: ViolationKind,
 }
 
 impl ComplianceViolation {
@@ -589,6 +669,7 @@ impl ComplianceViolation {
             severity,
             detected_at: 0,
             suggestion: None,
+            kind: ViolationKind::Recorded,
         }
     }
 
@@ -677,14 +758,10 @@ impl ComplianceMonitorAgent {
         &self.violations
     }
 
-    /// Check for violations autonomously
-    pub fn monitor<E: LegalEntity>(
-        &mut self,
-        _entity: &E,
-        _statutes: &[Statute],
-    ) -> Vec<ComplianceViolation> {
-        // Simplified: In real implementation, would evaluate statutes against entity
-        Vec::new()
+    /// The monitoring rules (added by hand or by
+    /// [`Self::learn_from_violations`]).
+    pub fn monitoring_rules(&self) -> &[String] {
+        &self.monitoring_rules
     }
 
     /// Generate alert for violations above threshold
@@ -775,13 +852,29 @@ pub struct ConversationTurn {
 }
 
 impl ConversationTurn {
+    /// A turn stamped with the system clock.
     pub fn new(user_message: String, bot_response: String, intent: LegalIntent) -> Self {
+        Self::new_with_clock(user_message, bot_response, intent, &SystemClock)
+    }
+
+    /// A turn stamped with `clock` (milliseconds since the Unix epoch).
+    pub fn new_with_clock(
+        user_message: String,
+        bot_response: String,
+        intent: LegalIntent,
+        clock: &dyn Clock,
+    ) -> Self {
         Self {
             user_message,
             bot_response,
             intent,
-            timestamp: 0,
+            timestamp: clock.unix_millis(),
         }
+    }
+
+    /// When the turn happened, in milliseconds since the Unix epoch.
+    pub fn timestamp(&self) -> i64 {
+        self.timestamp
     }
 
     pub fn user_message(&self) -> &str {
@@ -802,13 +895,25 @@ impl ConversationTurn {
 /// # Examples
 ///
 /// ```
-/// use legalis_core::autonomous_agents::{LegalChatbot, SimpleLegalChatbot, LegalIntent};
+/// use legalis_core::autonomous_agents::{LegalChatbot, SimpleLegalChatbot};
+/// use legalis_core::clock::FixedClock;
+/// use legalis_core::{ComparisonOp, Condition, Effect, EffectType, Statute};
+/// use std::sync::Arc;
 ///
-/// let mut chatbot = SimpleLegalChatbot::new("assistant".to_string());
+/// let clock = Arc::new(FixedClock::from_unix_seconds(1_700_000_000).unwrap());
+/// let mut chatbot = SimpleLegalChatbot::new("assistant".to_string())
+///     .with_clock(clock)
+///     .with_statutes([Statute::new(
+///         "income-tax-filing",
+///         "Income tax return filing",
+///         Effect::new(EffectType::Obligation, "file an income tax return"),
+///     )
+///     .with_precondition(Condition::income(ComparisonOp::GreaterThan, 20_000))]);
 /// let response = chatbot.process_query("What are my tax obligations?");
 ///
-/// assert!(!response.is_empty());
+/// assert!(response.contains("[income-tax-filing]"));
 /// assert_eq!(chatbot.conversation_length(), 1);
+/// assert_eq!(chatbot.conversation_history()[0].timestamp(), 1_700_000_000_000);
 /// ```
 pub trait LegalChatbot {
     /// Process user query and return response
@@ -827,12 +932,22 @@ pub trait LegalChatbot {
     fn clear_conversation(&mut self);
 }
 
-/// Simple implementation of legal chatbot
+fn system_clock() -> Arc<dyn Clock> {
+    Arc::new(SystemClock)
+}
+
+/// A legal chatbot that answers from the statutes it is given (see
+/// [`chatbot`]): keyword intent recognition, BM25 retrieval and an answer
+/// citing the matching statutes.
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct SimpleLegalChatbot {
     id: String,
     conversation: Vec<ConversationTurn>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    statutes: Vec<Statute>,
+    #[cfg_attr(feature = "serde", serde(skip, default = "system_clock"))]
+    clock: Arc<dyn Clock>,
 }
 
 impl SimpleLegalChatbot {
@@ -840,7 +955,16 @@ impl SimpleLegalChatbot {
         Self {
             id,
             conversation: Vec::new(),
+            statutes: Vec::new(),
+            clock: system_clock(),
         }
+    }
+
+    /// Stamps conversation turns with `clock` (builder style).
+    #[must_use]
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
     }
 
     pub fn id(&self) -> &str {
@@ -857,7 +981,12 @@ impl LegalChatbot for SimpleLegalChatbot {
         let intent = self.recognize_intent(query);
         let response = self.generate_response(query, &intent);
 
-        let turn = ConversationTurn::new(query.to_string(), response.clone(), intent);
+        let turn = ConversationTurn::new_with_clock(
+            query.to_string(),
+            response.clone(),
+            intent,
+            self.clock.as_ref(),
+        );
         self.conversation.push(turn);
 
         response
@@ -887,27 +1016,10 @@ impl LegalChatbot for SimpleLegalChatbot {
         }
     }
 
-    fn generate_response(&self, _query: &str, intent: &LegalIntent) -> String {
-        match intent {
-            LegalIntent::QueryRights => {
-                "Your rights depend on the specific statute and jurisdiction. Let me help you find the relevant information.".to_string()
-            }
-            LegalIntent::QueryObligations => {
-                "Regarding your obligations, I can help you understand the applicable requirements. Could you provide more details?".to_string()
-            }
-            LegalIntent::RequestAdvice => {
-                "I can provide general legal information. For specific advice, please consult a licensed attorney.".to_string()
-            }
-            LegalIntent::CheckCompliance => {
-                "To check compliance, I'll need to review the relevant statutes and your current status.".to_string()
-            }
-            LegalIntent::GeneralInfo => {
-                "I can provide general legal information. What specific topic are you interested in?".to_string()
-            }
-            LegalIntent::Unknown => {
-                "I'm not sure I understand. Could you rephrase your question?".to_string()
-            }
-        }
+    /// Answers `query` by citing the loaded statutes that match it (see
+    /// [`chatbot`]); says so when no statute is loaded or none matches.
+    fn generate_response(&self, query: &str, intent: &LegalIntent) -> String {
+        self.answer(query, intent)
     }
 
     fn conversation_history(&self) -> &[ConversationTurn] {
@@ -1007,18 +1119,34 @@ impl Experience {
 /// buffer.add(exp);
 /// assert_eq!(buffer.len(), 1);
 /// ```
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct ExperienceReplayBuffer {
     buffer: VecDeque<Experience>,
     capacity: usize,
+    #[cfg_attr(feature = "serde", serde(skip, default = "rl::entropy_slot"))]
+    rng: rl::RngSlot,
+}
+
+impl Clone for ExperienceReplayBuffer {
+    fn clone(&self) -> Self {
+        Self {
+            buffer: self.buffer.clone(),
+            capacity: self.capacity,
+            rng: rl::clone_slot(&self.rng),
+        }
+    }
 }
 
 impl ExperienceReplayBuffer {
+    /// A buffer of at most `capacity` experiences (the oldest is dropped
+    /// first) whose sampling generator is seeded from system entropy; see
+    /// [`Self::with_seed`] for reproducible sampling.
     pub fn new(capacity: usize) -> Self {
         Self {
             buffer: VecDeque::with_capacity(capacity),
             capacity,
+            rng: rl::entropy_slot(),
         }
     }
 
@@ -1029,14 +1157,12 @@ impl ExperienceReplayBuffer {
         self.buffer.push_back(experience);
     }
 
+    /// A uniform random sample of `min(batch_size, len)` distinct
+    /// experiences (see [`rl`]). Empty only when the buffer is empty or,
+    /// for an unseeded buffer, when system entropy is unavailable;
+    /// [`Self::try_sample`] reports that case.
     pub fn sample(&self, batch_size: usize) -> Vec<&Experience> {
-        // Simplified: return last N experiences
-        // In real implementation, would do random sampling
-        self.buffer
-            .iter()
-            .rev()
-            .take(batch_size.min(self.buffer.len()))
-            .collect()
+        self.try_sample(batch_size).unwrap_or_default()
     }
 
     pub fn len(&self) -> usize {
@@ -1059,13 +1185,16 @@ impl ExperienceReplayBuffer {
 /// ```
 /// use legalis_core::autonomous_agents::{ReinforcementLearningAgent, Experience};
 ///
-/// let mut agent = ReinforcementLearningAgent::new("rl_agent".to_string(), 4, 10);
+/// let mut agent = ReinforcementLearningAgent::with_seed("rl_agent".to_string(), 4, 10, 7);
 /// let exp = Experience::new(vec![1.0, 2.0], 0, 1.0, vec![1.5, 2.5], false);
 ///
-/// agent.learn_from_experience(exp);
+/// agent.try_learn_from_experience(exp).unwrap();
 /// assert!(agent.experience_count() > 0);
+/// // An action outside 0..4 is refused instead of panicking.
+/// let bad = Experience::new(vec![1.0, 2.0], 9, 1.0, vec![1.5, 2.5], false);
+/// assert!(agent.try_learn_from_experience(bad).is_err());
 /// ```
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct ReinforcementLearningAgent {
     id: String,
@@ -1075,9 +1204,35 @@ pub struct ReinforcementLearningAgent {
     discount_factor: f64,
     epsilon: f64, // exploration rate
     num_actions: usize,
+    /// state_key -> softmax preferences of the policy-gradient learner
+    #[cfg_attr(feature = "serde", serde(default))]
+    policy: HashMap<String, Vec<f64>>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    state_dim: Option<usize>,
+    #[cfg_attr(feature = "serde", serde(skip, default = "rl::entropy_slot"))]
+    rng: rl::RngSlot,
+}
+
+impl Clone for ReinforcementLearningAgent {
+    fn clone(&self) -> Self {
+        Self {
+            id: self.id.clone(),
+            q_table: self.q_table.clone(),
+            replay_buffer: self.replay_buffer.clone(),
+            learning_rate: self.learning_rate,
+            discount_factor: self.discount_factor,
+            epsilon: self.epsilon,
+            num_actions: self.num_actions,
+            policy: self.policy.clone(),
+            state_dim: self.state_dim,
+            rng: rl::clone_slot(&self.rng),
+        }
+    }
 }
 
 impl ReinforcementLearningAgent {
+    /// An agent with `num_actions` actions whose generator is seeded from
+    /// system entropy; see [`Self::with_seed`] for reproducible runs.
     pub fn new(id: String, num_actions: usize, buffer_capacity: usize) -> Self {
         Self {
             id,
@@ -1087,6 +1242,9 @@ impl ReinforcementLearningAgent {
             discount_factor: 0.95,
             epsilon: 0.1,
             num_actions,
+            policy: HashMap::new(),
+            state_dim: None,
+            rng: rl::entropy_slot(),
         }
     }
 
@@ -1114,84 +1272,34 @@ impl ReinforcementLearningAgent {
             .join(",")
     }
 
-    /// Choose action using epsilon-greedy policy
+    /// Epsilon-greedy action for `state` with the agent's generator (see
+    /// [`rl`]). Returns 0 when [`Self::try_choose_action`] fails: the agent
+    /// has no actions, the state is invalid, or an unseeded agent cannot
+    /// reach system entropy.
     pub fn choose_action(&self, state: &[f64]) -> usize {
-        let key = Self::state_key(state);
-
-        // Exploration: random action
-        if self.epsilon > 0.5 {
-            0 // Simplified: return first action
-        } else {
-            // Exploitation: best known action
-            if let Some(q_values) = self.q_table.get(&key) {
-                q_values
-                    .iter()
-                    .enumerate()
-                    .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
-                    .map(|(idx, _)| idx)
-                    .unwrap_or(0)
-            } else {
-                0
-            }
-        }
+        self.try_choose_action(state).unwrap_or(0)
     }
 
-    /// Update Q-values using Q-learning
+    /// Q-learning update from `experience`, stored in the replay buffer.
+    /// An invalid experience (see [`Self::try_learn_from_experience`]) is
+    /// neither learned nor stored.
+    #[deprecated(
+        since = "0.1.7",
+        note = "use try_learn_from_experience, which reports an invalid experience instead of dropping it"
+    )]
     pub fn learn_from_experience(&mut self, experience: Experience) {
-        self.update_q_values(&experience);
-
-        // Add to replay buffer
-        self.replay_buffer.add(experience);
+        let _ = self.try_learn_from_experience(experience);
     }
 
-    /// Update Q-values without adding to replay buffer
-    fn update_q_values(&mut self, experience: &Experience) {
-        let state_key = Self::state_key(&experience.state);
-        let next_state_key = Self::state_key(&experience.next_state);
-
-        // Get current Q-value
-        let q_values = self
-            .q_table
-            .entry(state_key.clone())
-            .or_insert_with(|| vec![0.0; self.num_actions]);
-        let current_q = q_values[experience.action];
-
-        // Get max Q-value for next state
-        let next_q_values = self
-            .q_table
-            .entry(next_state_key)
-            .or_insert_with(|| vec![0.0; self.num_actions]);
-        let max_next_q = next_q_values
-            .iter()
-            .cloned()
-            .fold(f64::NEG_INFINITY, f64::max);
-
-        // Q-learning update: Q(s,a) = Q(s,a) + α[r + γ*max(Q(s',a')) - Q(s,a)]
-        let target = experience.reward
-            + if experience.done {
-                0.0
-            } else {
-                self.discount_factor * max_next_q
-            };
-        let q_values = self
-            .q_table
-            .get_mut(&state_key)
-            .expect("invariant: state_key was just inserted via entry().or_insert_with()");
-        q_values[experience.action] = current_q + self.learning_rate * (target - current_q);
-    }
-
-    /// Train on batch from replay buffer
+    /// Replays a uniform random batch of `batch_size` stored experiences
+    /// (see [`Self::try_train_on_batch`], which also reports an unavailable
+    /// generator).
+    #[deprecated(
+        since = "0.1.7",
+        note = "drops the error of an unavailable random generator; use try_train_on_batch"
+    )]
     pub fn train_on_batch(&mut self, batch_size: usize) {
-        let experiences: Vec<Experience> = self
-            .replay_buffer
-            .sample(batch_size)
-            .into_iter()
-            .cloned()
-            .collect();
-
-        for exp in experiences {
-            self.update_q_values(&exp);
-        }
+        let _ = self.try_train_on_batch(batch_size);
     }
 
     pub fn experience_count(&self) -> usize {
@@ -1210,16 +1318,31 @@ impl ReinforcementLearningAgent {
         if count > 0 { total / count as f64 } else { 0.0 }
     }
 
-    /// Policy gradient method (simplified)
-    pub fn update_policy(&mut self, _state: &[f64], _action: usize, _advantage: f64) {
-        // Simplified implementation
-        // In real implementation, would update policy network parameters
+    /// REINFORCE update of the softmax policy (see [`rl`]). Invalid input
+    /// (an action out of range, a non-finite advantage or state) changes
+    /// nothing; [`Self::try_update_policy`] reports it.
+    #[deprecated(
+        since = "0.1.7",
+        note = "drops the error for invalid input; use try_update_policy"
+    )]
+    pub fn update_policy(&mut self, state: &[f64], action: usize, advantage: f64) {
+        let _ = self.try_update_policy(state, action, advantage);
     }
 }
 
 #[cfg(test)]
+mod real_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_clock() -> Arc<dyn Clock> {
+        match crate::clock::FixedClock::from_unix_seconds(1_700_000_000) {
+            Some(c) => Arc::new(c),
+            None => Arc::new(SystemClock),
+        }
+    }
 
     #[test]
     fn test_negotiation_agent_cooperative() {
@@ -1287,18 +1410,24 @@ mod tests {
         negotiation.add_agent(agent1);
         negotiation.add_agent(agent2);
 
-        assert!(negotiation.is_pareto_optimal(60.0));
-        assert!(!negotiation.is_pareto_optimal(30.0));
+        // Both agents prefer higher values (aspiration 100): 60 is beaten
+        // by any higher value up to 100, so only 100 and above are Pareto
+        // optimal; 60 is still individually rational, 30 is not.
+        assert!(!negotiation.is_pareto_optimal(60.0));
+        assert!(negotiation.is_pareto_optimal(100.0));
+        assert!(negotiation.is_individually_rational(60.0));
+        assert!(!negotiation.is_individually_rational(30.0));
     }
 
     #[test]
     fn test_message_passing() {
-        let message = Message::new(
+        let message = Message::new_at(
             MessageType::Inform,
             "agent1".to_string(),
             "agent2".to_string(),
             "status".to_string(),
             "compliant".to_string(),
+            1_700_000_000_000,
         );
 
         assert_eq!(message.sender(), "agent1");
@@ -1314,12 +1443,13 @@ mod tests {
 
         assert_eq!(society.agent_count(), 2);
 
-        let message = Message::new(
+        let message = Message::new_at(
             MessageType::Query,
             "agent1".to_string(),
             "agent2".to_string(),
             "compliance".to_string(),
             "check status".to_string(),
+            1_700_000_000_000,
         );
 
         society.send_message(message);
@@ -1395,7 +1525,7 @@ mod tests {
 
     #[test]
     fn test_legal_chatbot_intent_recognition() {
-        let chatbot = SimpleLegalChatbot::new("bot1".to_string());
+        let chatbot = SimpleLegalChatbot::new("bot1".to_string()).with_clock(test_clock());
 
         let intent1 = chatbot.recognize_intent("What are my rights?");
         assert_eq!(intent1, LegalIntent::QueryRights);
@@ -1409,7 +1539,7 @@ mod tests {
 
     #[test]
     fn test_legal_chatbot_conversation() {
-        let mut chatbot = SimpleLegalChatbot::new("bot1".to_string());
+        let mut chatbot = SimpleLegalChatbot::new("bot1".to_string()).with_clock(test_clock());
 
         let response1 = chatbot.process_query("What are my tax obligations?");
         assert!(!response1.is_empty());
@@ -1425,7 +1555,7 @@ mod tests {
 
     #[test]
     fn test_experience_replay_buffer() {
-        let mut buffer = ExperienceReplayBuffer::new(10);
+        let mut buffer = ExperienceReplayBuffer::with_seed(10, 42);
 
         let exp1 = Experience::new(vec![1.0, 2.0], 0, 1.0, vec![1.5, 2.5], false);
         let exp2 = Experience::new(vec![2.0, 3.0], 1, 0.5, vec![2.5, 3.5], false);
@@ -1441,12 +1571,12 @@ mod tests {
 
     #[test]
     fn test_reinforcement_learning_agent() {
-        let mut agent = ReinforcementLearningAgent::new("rl1".to_string(), 4, 10);
+        let mut agent = ReinforcementLearningAgent::with_seed("rl1".to_string(), 4, 10, 42);
         agent.set_learning_rate(0.1);
         agent.set_discount_factor(0.95);
 
         let exp = Experience::new(vec![1.0, 2.0], 0, 1.0, vec![1.5, 2.5], false);
-        agent.learn_from_experience(exp);
+        agent.try_learn_from_experience(exp).unwrap();
 
         assert_eq!(agent.experience_count(), 1);
 
@@ -1456,12 +1586,12 @@ mod tests {
 
     #[test]
     fn test_q_learning_update() {
-        let mut agent = ReinforcementLearningAgent::new("rl1".to_string(), 2, 10);
+        let mut agent = ReinforcementLearningAgent::with_seed("rl1".to_string(), 2, 10, 42);
         agent.set_learning_rate(0.5);
         agent.set_discount_factor(0.9);
 
         let exp = Experience::new(vec![1.0], 0, 10.0, vec![2.0], false);
-        agent.learn_from_experience(exp);
+        agent.try_learn_from_experience(exp).unwrap();
 
         // After learning, agent should have updated Q-values
         let eval = agent.self_evaluate();
@@ -1470,15 +1600,15 @@ mod tests {
 
     #[test]
     fn test_batch_training() {
-        let mut agent = ReinforcementLearningAgent::new("rl1".to_string(), 2, 10);
+        let mut agent = ReinforcementLearningAgent::with_seed("rl1".to_string(), 2, 10, 42);
 
         // Add multiple experiences
         for i in 0..5 {
             let exp = Experience::new(vec![i as f64], i % 2, 1.0, vec![(i + 1) as f64], false);
-            agent.learn_from_experience(exp);
+            agent.try_learn_from_experience(exp).unwrap();
         }
 
-        agent.train_on_batch(3);
+        assert_eq!(agent.try_train_on_batch(3).unwrap(), 3);
         assert_eq!(agent.experience_count(), 5);
     }
 }

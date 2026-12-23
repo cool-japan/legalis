@@ -16,13 +16,33 @@
 //! // Resolve conflicts between different jurisdictions
 //! ```
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
 use crate::Statute;
+
+/// A witness for people: the entailment procedure describes the empty
+/// context (no atoms) with an empty string.
+pub(crate) fn witness_text(witness: String) -> String {
+    if witness.trim().is_empty() {
+        "any context (neither statute has a condition)".to_string()
+    } else {
+        witness
+    }
+}
+
+mod precedence;
+mod preemption;
+mod resolution;
+mod similarity;
+
+pub use precedence::PrecedenceTable;
+pub use preemption::{
+    Preemption, PreemptionError, PreemptionKind, PreemptionReport, UndecidedPreemption,
+};
 
 /// Jurisdiction hierarchy level
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -50,14 +70,12 @@ impl fmt::Display for JurisdictionLevel {
 }
 
 impl JurisdictionLevel {
-    /// Get the precedence value (higher = more authoritative)
+    /// Get the precedence value (higher = more authoritative) under the
+    /// default [`PrecedenceTable`]: international 40, federal 30, state 20,
+    /// local 10 (0.1.6 ranked international law equal to local law, below
+    /// state law). A legal system with another order uses its own table.
     pub fn precedence(&self) -> u8 {
-        match self {
-            JurisdictionLevel::International => 10,
-            JurisdictionLevel::Federal => 30,
-            JurisdictionLevel::State => 20,
-            JurisdictionLevel::Local => 10,
-        }
+        PrecedenceTable::default().rank(*self)
     }
 
     /// Check if this level supersedes another
@@ -165,6 +183,33 @@ impl ConflictResolution {
             alternatives,
         }
     }
+
+    /// Whether a winner was determined (the deprecated
+    /// `JurisdictionConflictResolver::resolve_conflict` returns an empty
+    /// winner for a conflict no canon decides).
+    #[must_use]
+    pub fn is_resolved(&self) -> bool {
+        !self.winner.is_empty()
+    }
+}
+
+/// Why a conflict could not be resolved.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ConflictError {
+    /// No statute was given.
+    #[error("no statutes to resolve")]
+    NoStatutes,
+    /// A statute id is not registered with the resolver.
+    #[error("unknown statute: {0}")]
+    UnknownStatute(String),
+    /// No canon decided between the candidates.
+    #[error("conflict between {candidates:?} is not resolved: {reason}")]
+    Unresolved {
+        /// The candidates that remained.
+        candidates: Vec<String>,
+        /// What was tried.
+        reason: String,
+    },
 }
 
 /// Jurisdiction conflict resolver
@@ -187,8 +232,9 @@ impl ConflictResolution {
 /// resolver.add_statute_with_level(state_statute, JurisdictionLevel::State);
 ///
 /// // Federal law should win due to lex superior
-/// let resolution = resolver.resolve_conflict(&["fed-1", "state-1"]);
+/// let resolution = resolver.try_resolve_conflict(&["fed-1", "state-1"])?;
 /// assert_eq!(resolution.winner, "fed-1");
+/// # Ok::<(), legalis_core::multi_jurisdictional::ConflictError>(())
 /// ```
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
@@ -197,6 +243,9 @@ pub struct JurisdictionConflictResolver {
     statutes: HashMap<String, Statute>,
     /// Jurisdiction levels for each statute
     levels: HashMap<String, JurisdictionLevel>,
+    /// Ranks of the levels for lex superior
+    #[cfg_attr(feature = "serde", serde(default))]
+    precedence: PrecedenceTable,
 }
 
 impl JurisdictionConflictResolver {
@@ -205,7 +254,16 @@ impl JurisdictionConflictResolver {
         Self {
             statutes: HashMap::new(),
             levels: HashMap::new(),
+            precedence: PrecedenceTable::default(),
         }
+    }
+
+    /// Replaces the ranks of the levels used by lex superior (the default
+    /// is [`PrecedenceTable::international_supreme`]).
+    #[must_use]
+    pub fn with_precedence_table(mut self, table: PrecedenceTable) -> Self {
+        self.precedence = table;
+        self
     }
 
     /// Add a statute with its jurisdiction level
@@ -215,119 +273,178 @@ impl JurisdictionConflictResolver {
         self.levels.insert(id, level);
     }
 
-    /// Resolve conflict between multiple statutes
+    /// Resolve conflict between multiple statutes.
+    ///
+    /// The same as [`JurisdictionConflictResolver::try_resolve_conflict`],
+    /// except that an error becomes a resolution with an empty `winner`
+    /// ([`ConflictResolution::is_resolved`] is false), the reason in
+    /// `explanation` (prefixed `Unresolved: `) and all candidates as
+    /// `alternatives`. Its `rule` is then
+    /// [`ConflictRule::MostSignificantRelationship`], the rule 0.1.6 named
+    /// when nothing decided, only because the 0.1.6 type has no value for
+    /// "no rule decided": it was not applied.
+    #[deprecated(
+        since = "0.1.7",
+        note = "an unresolved conflict needs a rule value that was not applied; use JurisdictionConflictResolver::try_resolve_conflict"
+    )]
     pub fn resolve_conflict(&self, statute_ids: &[&str]) -> ConflictResolution {
-        if statute_ids.is_empty() {
-            return ConflictResolution::new(
+        match self.try_resolve_conflict(statute_ids) {
+            Ok(resolution) => resolution,
+            Err(error) => ConflictResolution::new(
                 "",
-                ConflictRule::LexSuperior,
-                "No statutes to resolve",
-                vec![],
-            );
+                ConflictRule::MostSignificantRelationship,
+                format!("Unresolved: {error}"),
+                statute_ids.iter().map(|s| s.to_string()).collect(),
+            ),
         }
+    }
 
-        if statute_ids.len() == 1 {
-            return ConflictResolution::new(
-                statute_ids[0],
+    /// Resolves a conflict by the canons of lex superior, lex specialis and
+    /// lex posterior, in that order (see the `resolution` module of this
+    /// crate for what each decides). One statute is no conflict and wins
+    /// with the rule `LexSuperior`.
+    ///
+    /// # Errors
+    ///
+    /// [`ConflictError`]: no statute, an unregistered statute, or no canon
+    /// decides.
+    pub fn try_resolve_conflict(
+        &self,
+        statute_ids: &[&str],
+    ) -> Result<ConflictResolution, ConflictError> {
+        if statute_ids.is_empty() {
+            return Err(ConflictError::NoStatutes);
+        }
+        let mut ids: Vec<&str> = Vec::new();
+        for &id in statute_ids {
+            if !self.statutes.contains_key(id) || !self.levels.contains_key(id) {
+                return Err(ConflictError::UnknownStatute(id.to_string()));
+            }
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        let others = |winner: &str| -> Vec<String> {
+            ids.iter()
+                .filter(|id| **id != winner)
+                .map(|s| s.to_string())
+                .collect()
+        };
+        if let [only] = ids.as_slice() {
+            return Ok(ConflictResolution::new(
+                *only,
                 ConflictRule::LexSuperior,
                 "Only one statute - no conflict",
                 vec![],
-            );
+            ));
         }
 
-        // Try lex superior first (hierarchy)
-        if let Some(resolution) = self.apply_lex_superior(statute_ids) {
-            return resolution;
-        }
-
-        // Then try lex posterior (temporal precedence)
-        if let Some(resolution) = self.apply_lex_posterior(statute_ids) {
-            return resolution;
-        }
-
-        // Default to first statute
-        let alternatives: Vec<String> = statute_ids[1..].iter().map(|s| s.to_string()).collect();
-
-        ConflictResolution::new(
-            statute_ids[0],
-            ConflictRule::MostSignificantRelationship,
-            "Unable to determine clear winner - using first statute",
-            alternatives,
-        )
-    }
-
-    fn apply_lex_superior(&self, statute_ids: &[&str]) -> Option<ConflictResolution> {
-        let mut max_level: Option<JurisdictionLevel> = None;
-        let mut winner = None;
-
-        for &id in statute_ids {
-            if let Some(&level) = self.levels.get(id)
-                && (max_level.is_none()
-                    || level.precedence()
-                        > max_level
-                            .expect(
-                                "invariant: max_level is Some in the else branch of is_none check",
-                            )
-                            .precedence())
-            {
-                max_level = Some(level);
-                winner = Some(id);
-            }
-        }
-
-        winner.map(|w| {
-            let alternatives: Vec<String> = statute_ids
-                .iter()
-                .filter(|&&id| id != w)
-                .map(|s| s.to_string())
-                .collect();
-
-            ConflictResolution::new(
-                w,
+        // 1. Lex superior.
+        let rank = |id: &str| -> u8 {
+            self.levels
+                .get(id)
+                .map_or(0, |level| self.precedence.rank(*level))
+        };
+        let top_rank = ids.iter().map(|id| rank(id)).max().unwrap_or(0);
+        let group: Vec<&str> = ids
+            .iter()
+            .copied()
+            .filter(|id| rank(id) == top_rank)
+            .collect();
+        if let [winner] = group.as_slice() {
+            let level = self.levels.get(*winner).copied();
+            return Ok(ConflictResolution::new(
+                *winner,
                 ConflictRule::LexSuperior,
                 format!(
                     "{} law supersedes lower jurisdiction laws",
-                    max_level.expect("invariant: winner.map is only called when max_level is Some")
+                    level.map_or_else(|| "Higher".to_string(), |l| l.to_string())
                 ),
-                alternatives,
-            )
+                others(winner),
+            ));
+        }
+
+        // 2. Lex specialis.
+        let mut notes: Vec<String> = Vec::new();
+        match self.most_specific(&group) {
+            Ok(Some(winner)) => {
+                return Ok(ConflictResolution::new(
+                    winner,
+                    ConflictRule::LexSpecialis,
+                    format!(
+                        "'{winner}' applies in strictly fewer cases than each competing statute of the same rank, so it is the more specific law"
+                    ),
+                    others(winner),
+                ));
+            }
+            Ok(None) => notes.push("none is more specific than all the others".to_string()),
+            Err(reason) => notes.push(format!("specificity is not decided ({reason})")),
+        }
+
+        // 3. Lex posterior.
+        let dates: Vec<_> = group
+            .iter()
+            .map(|id| self.statutes.get(*id).and_then(resolution::enactment_date))
+            .collect();
+        if dates.iter().all(Option::is_some) {
+            let latest = dates.iter().flatten().max().copied();
+            let at_latest: Vec<&str> = group
+                .iter()
+                .zip(&dates)
+                .filter(|(_, d)| **d == latest)
+                .map(|(id, _)| *id)
+                .collect();
+            if let ([winner], Some(date)) = (at_latest.as_slice(), latest) {
+                return Ok(ConflictResolution::new(
+                    *winner,
+                    ConflictRule::LexPosterior,
+                    format!("'{winner}' was enacted last ({date})"),
+                    others(winner),
+                ));
+            }
+            notes.push("the latest date of enactment is shared".to_string());
+        } else {
+            notes.push("a candidate has no date of enactment".to_string());
+        }
+
+        Err(ConflictError::Unresolved {
+            candidates: group.iter().map(|s| s.to_string()).collect(),
+            reason: notes.join("; "),
         })
     }
 
-    fn apply_lex_posterior(&self, statute_ids: &[&str]) -> Option<ConflictResolution> {
-        let mut latest_version = 0;
+    /// The candidate that is strictly more specific than every other, if
+    /// there is one.
+    fn most_specific<'a>(&self, group: &[&'a str]) -> Result<Option<&'a str>, String> {
         let mut winner = None;
-
-        for &id in statute_ids {
-            if let Some(statute) = self.statutes.get(id)
-                && statute.version > latest_version
-            {
-                latest_version = statute.version;
-                winner = Some(id);
+        for &candidate in group {
+            let Some(narrow) = self.statutes.get(candidate) else {
+                continue;
+            };
+            let mut dominates = true;
+            for &other in group {
+                if other == candidate {
+                    continue;
+                }
+                let Some(wide) = self.statutes.get(other) else {
+                    dominates = false;
+                    break;
+                };
+                let forward = crate::subsumption::applicability_entails(narrow, wide)
+                    .map_err(|e| e.to_string())?;
+                let backward = crate::subsumption::applicability_entails(wide, narrow)
+                    .map_err(|e| e.to_string())?;
+                if !forward || backward {
+                    dominates = false;
+                    break;
+                }
+            }
+            if dominates {
+                winner = Some(candidate);
+                break;
             }
         }
-
-        if latest_version > 0 {
-            winner.map(|w| {
-                let alternatives: Vec<String> = statute_ids
-                    .iter()
-                    .filter(|&&id| id != w)
-                    .map(|s| s.to_string())
-                    .collect();
-
-                ConflictResolution::new(
-                    w,
-                    ConflictRule::LexPosterior,
-                    format!(
-                        "Later version (v{}) supersedes earlier versions",
-                        latest_version
-                    ),
-                    alternatives,
-                )
-            })
-        } else {
-            None
-        }
+        Ok(winner)
     }
 
     /// Get statute by ID
@@ -634,13 +751,18 @@ impl Treaty {
 ///
 /// ```
 /// use legalis_core::multi_jurisdictional::{HierarchyManager, JurisdictionLevel};
-/// use legalis_core::{Statute, Effect, EffectType};
+/// use legalis_core::{ComparisonOp, Condition, Statute, Effect, EffectType};
 ///
 /// let mut manager = HierarchyManager::new();
 ///
-/// let federal = Statute::new("fed-1", "Federal Rule", Effect::new(EffectType::Grant, "R"));
+/// let federal = Statute::new("fed-1", "Federal Rule", Effect::new(EffectType::Grant, "Voting"))
+///     .with_precondition(Condition::age(ComparisonOp::GreaterOrEqual, 18));
+/// let state = Statute::new("state-1", "State Rule", Effect::new(EffectType::Revoke, "Voting"))
+///     .with_precondition(Condition::age(ComparisonOp::GreaterOrEqual, 21));
 /// manager.add_statute(federal, JurisdictionLevel::Federal, None);
+/// manager.add_statute(state, JurisdictionLevel::State, Some("fed-1".to_string()));
 ///
+/// // Both apply to a 25-year-old and give opposite effects.
 /// assert!(manager.has_federal_preemption("fed-1"));
 /// ```
 #[derive(Debug, Clone)]
@@ -650,6 +772,12 @@ pub struct HierarchyManager {
     statutes: HashMap<String, (Statute, JurisdictionLevel)>,
     /// Parent jurisdiction relationships
     parent_jurisdiction: HashMap<String, String>,
+    /// Federal statutes that declare express preemption
+    #[cfg_attr(feature = "serde", serde(default))]
+    express_preemption: HashSet<String>,
+    /// Ranks of the levels
+    #[cfg_attr(feature = "serde", serde(default))]
+    precedence: PrecedenceTable,
 }
 
 impl HierarchyManager {
@@ -658,7 +786,17 @@ impl HierarchyManager {
         Self {
             statutes: HashMap::new(),
             parent_jurisdiction: HashMap::new(),
+            express_preemption: HashSet::new(),
+            precedence: PrecedenceTable::default(),
         }
+    }
+
+    /// Replaces the ranks of the levels (the default is
+    /// [`PrecedenceTable::international_supreme`]).
+    #[must_use]
+    pub fn with_precedence_table(mut self, table: PrecedenceTable) -> Self {
+        self.precedence = table;
+        self
     }
 
     /// Add a statute at a specific level with optional parent jurisdiction
@@ -675,13 +813,19 @@ impl HierarchyManager {
         }
     }
 
-    /// Check if a federal statute preempts state/local law
+    /// Whether a federal statute preempts at least one lower-level statute
+    /// below it, expressly or by conflict (see the `preemption` module of
+    /// this crate for the definitions).
+    ///
+    /// In 0.1.6 this was true for every federal statute. It is now true
+    /// only when a preempted statute was found; it is false for an unknown
+    /// or non-federal id, for a federal statute with nothing below it, and
+    /// when the question could not be decided; use
+    /// [`HierarchyManager::try_has_federal_preemption`] or
+    /// [`HierarchyManager::preemption_report`] to tell those apart.
     pub fn has_federal_preemption(&self, federal_statute_id: &str) -> bool {
-        if let Some((_, level)) = self.statutes.get(federal_statute_id) {
-            *level == JurisdictionLevel::Federal
-        } else {
-            false
-        }
+        self.try_has_federal_preemption(federal_statute_id)
+            .unwrap_or(false)
     }
 
     /// Get the hierarchy path for a jurisdiction (local -> state -> federal)
@@ -697,27 +841,21 @@ impl HierarchyManager {
         path
     }
 
-    /// Find the highest authority statute that applies
+    /// Find the highest authority statute that applies. Of statutes of the
+    /// same rank the first in `statute_ids` is returned.
     pub fn highest_authority(&self, statute_ids: &[&str]) -> Option<String> {
-        let mut highest: Option<(String, JurisdictionLevel)> = None;
+        let mut highest: Option<(&str, u8)> = None;
 
         for &id in statute_ids {
-            if let Some((_, level)) = self.statutes.get(id)
-                && (highest.is_none()
-                    || level.precedence()
-                        > highest
-                            .as_ref()
-                            .expect(
-                                "invariant: highest is Some in the else branch of is_none check",
-                            )
-                            .1
-                            .precedence())
-            {
-                highest = Some((id.to_string(), *level));
+            if let Some((_, level)) = self.statutes.get(id) {
+                let rank = self.precedence.rank(*level);
+                if highest.is_none_or(|(_, best)| rank > best) {
+                    highest = Some((id, rank));
+                }
             }
         }
 
-        highest.map(|(id, _)| id)
+        highest.map(|(id, _)| id.to_string())
     }
 
     /// Get statute by ID
@@ -741,6 +879,27 @@ impl Default for HierarchyManager {
     }
 }
 
+/// A pair of statutes of two jurisdictions that conflict.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HarmonizationConflict {
+    /// The statute of the first jurisdiction.
+    pub statute_a_id: String,
+    /// The statute of the second jurisdiction.
+    pub statute_b_id: String,
+    /// A context in which both apply.
+    pub witness: String,
+}
+
+/// The result of [`StatuteHarmonizer::analyze_conflicts`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct HarmonizationReport {
+    /// Conflicting pairs.
+    pub conflicts: Vec<HarmonizationConflict>,
+    /// Pairs with opposed effects whose joint applicability was not
+    /// decided: (id of the first, id of the second, reason).
+    pub undecided: Vec<(String, String, String)>,
+}
+
 /// Cross-border statute harmonizer
 ///
 /// Identifies similarities and conflicts between statutes from
@@ -762,6 +921,7 @@ impl Default for HierarchyManager {
 ///
 /// let similarities = harmonizer.find_similarities("US", "UK");
 /// assert!(similarities >= 0.0 && similarities <= 1.0);
+/// assert!(harmonizer.find_conflicts("US", "UK").is_empty());
 /// ```
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
@@ -786,69 +946,136 @@ impl StatuteHarmonizer {
             .push(statute);
     }
 
-    /// Find similarity score between two jurisdictions' statutes (0.0 to 1.0)
+    fn corpus(&self) -> similarity::SimilarityModel {
+        let mut jurisdictions: Vec<&String> = self.statutes_by_jurisdiction.keys().collect();
+        jurisdictions.sort();
+        similarity::SimilarityModel::new(
+            jurisdictions
+                .into_iter()
+                .flat_map(|j| self.statutes_by_jurisdiction.get(j).into_iter().flatten()),
+        )
+    }
+
+    /// The similarity of two statutes in `[0, 1]`: 0.5 TF-IDF cosine of
+    /// title and effect description, 0.3 soft Jaccard similarity of the
+    /// leaf conditions, 0.2 equality of the effect types (see the
+    /// `similarity` module of this crate). The term statistics come from
+    /// every statute added to the harmonizer, so the value depends on the
+    /// corpus.
+    pub fn statute_similarity(&self, a: &Statute, b: &Statute) -> f64 {
+        self.corpus().statute_similarity(a, b)
+    }
+
+    /// Find similarity score between two jurisdictions' statutes (0.0 to 1.0).
+    ///
+    /// Every statute of one jurisdiction is paired with its most similar
+    /// statute of the other ([`StatuteHarmonizer::statute_similarity`]) and
+    /// the score is the mean of those best similarities over the statutes
+    /// of both jurisdictions. It is 0 when a jurisdiction is unknown or has
+    /// no statutes.
     pub fn find_similarities(&self, jurisdiction_a: &str, jurisdiction_b: &str) -> f64 {
         let statutes_a = self.statutes_by_jurisdiction.get(jurisdiction_a);
         let statutes_b = self.statutes_by_jurisdiction.get(jurisdiction_b);
 
         match (statutes_a, statutes_b) {
-            (Some(a), Some(b)) => {
-                if a.is_empty() || b.is_empty() {
-                    return 0.0;
-                }
-
-                // Simple similarity: count matching effect types
-                let mut matches = 0;
-                for statute_a in a {
-                    for statute_b in b {
-                        if statute_a.effect.effect_type == statute_b.effect.effect_type {
-                            matches += 1;
-                        }
-                    }
-                }
-
-                let total = a.len() * b.len();
-                if total == 0 {
-                    0.0
-                } else {
-                    matches as f64 / total as f64
-                }
+            (Some(a), Some(b)) if !a.is_empty() && !b.is_empty() => {
+                let model = self.corpus();
+                let best = |from: &[Statute], to: &[Statute]| -> f64 {
+                    from.iter()
+                        .map(|x| {
+                            to.iter()
+                                .map(|y| model.statute_similarity(x, y))
+                                .fold(0.0, f64::max)
+                        })
+                        .sum()
+                };
+                (best(a, b) + best(b, a)) / (a.len() + b.len()) as f64
             }
             _ => 0.0,
         }
     }
 
-    /// Find potential conflicts between jurisdictions
+    /// Find potential conflicts between jurisdictions.
+    ///
+    /// A pair `(a, b)` of statute ids is a conflict when the effects of the
+    /// two statutes are opposed (Grant against Revoke, Obligation against
+    /// Prohibition) on the same subject, and both statutes can apply in one
+    /// context. The subject is the same when the effect descriptions are
+    /// equal or their TF-IDF cosine similarity is at least
+    /// [`StatuteHarmonizer::SAME_SUBJECT_THRESHOLD`]. Whether both can
+    /// apply is decided exactly; pairs that could not be decided are not
+    /// listed here: use [`StatuteHarmonizer::analyze_conflicts`].
     pub fn find_conflicts(
         &self,
         jurisdiction_a: &str,
         jurisdiction_b: &str,
     ) -> Vec<(String, String)> {
-        let statutes_a = self.statutes_by_jurisdiction.get(jurisdiction_a);
-        let statutes_b = self.statutes_by_jurisdiction.get(jurisdiction_b);
+        self.analyze_conflicts(jurisdiction_a, jurisdiction_b)
+            .conflicts
+            .into_iter()
+            .map(|c| (c.statute_a_id, c.statute_b_id))
+            .collect()
+    }
 
-        let mut conflicts = Vec::new();
+    /// The effect-description similarity from which two opposed effects
+    /// count as being about the same subject.
+    pub const SAME_SUBJECT_THRESHOLD: f64 = 0.5;
 
-        if let (Some(a), Some(b)) = (statutes_a, statutes_b) {
-            for statute_a in a {
-                for statute_b in b {
-                    // Simple conflict detection: same title but different effect types
-                    if statute_a.title.to_lowercase().contains(
-                        statute_b
-                            .title
-                            .to_lowercase()
-                            .split_whitespace()
-                            .next()
-                            .unwrap_or(""),
-                    ) && statute_a.effect.effect_type != statute_b.effect.effect_type
-                    {
-                        conflicts.push((statute_a.id.clone(), statute_b.id.clone()));
+    /// Conflicts between two jurisdictions with their witnesses, and the
+    /// pairs whose overlap could not be decided. Pairs are in order of
+    /// `jurisdiction_a`'s statutes, then `jurisdiction_b`'s.
+    pub fn analyze_conflicts(
+        &self,
+        jurisdiction_a: &str,
+        jurisdiction_b: &str,
+    ) -> HarmonizationReport {
+        let mut report = HarmonizationReport::default();
+        let (Some(a), Some(b)) = (
+            self.statutes_by_jurisdiction.get(jurisdiction_a),
+            self.statutes_by_jurisdiction.get(jurisdiction_b),
+        ) else {
+            return report;
+        };
+        let model = self.corpus();
+        for statute_a in a {
+            for statute_b in b {
+                let opposed = {
+                    use crate::EffectType::{Grant, Obligation, Prohibition, Revoke};
+                    matches!(
+                        (&statute_a.effect.effect_type, &statute_b.effect.effect_type),
+                        (Grant, Revoke)
+                            | (Revoke, Grant)
+                            | (Obligation, Prohibition)
+                            | (Prohibition, Obligation)
+                    )
+                };
+                if !opposed {
+                    continue;
+                }
+                let same_subject = statute_a.effect.description == statute_b.effect.description
+                    || model.text_similarity(
+                        &statute_a.effect.description,
+                        &statute_b.effect.description,
+                    ) >= Self::SAME_SUBJECT_THRESHOLD;
+                if !same_subject {
+                    continue;
+                }
+                match crate::contradiction::joint_applicability(statute_a, statute_b) {
+                    Ok(Some(witness)) => report.conflicts.push(HarmonizationConflict {
+                        statute_a_id: statute_a.id.clone(),
+                        statute_b_id: statute_b.id.clone(),
+                        witness: witness_text(witness),
+                    }),
+                    Ok(None) => {}
+                    Err(reason) => {
+                        report
+                            .undecided
+                            .push((statute_a.id.clone(), statute_b.id.clone(), reason))
                     }
                 }
             }
         }
-
-        conflicts
+        report
     }
 
     /// Get all jurisdictions
@@ -913,7 +1140,9 @@ mod tests {
         resolver.add_statute_with_level(fed, JurisdictionLevel::Federal);
         resolver.add_statute_with_level(state, JurisdictionLevel::State);
 
-        let resolution = resolver.resolve_conflict(&["fed-1", "state-1"]);
+        let resolution = resolver
+            .try_resolve_conflict(&["fed-1", "state-1"])
+            .unwrap();
         assert_eq!(resolution.winner, "fed-1");
         assert_eq!(resolution.rule, ConflictRule::LexSuperior);
     }
@@ -992,7 +1221,9 @@ mod tests {
         manager.add_statute(federal, JurisdictionLevel::Federal, None);
         manager.add_statute(state, JurisdictionLevel::State, Some("fed-1".to_string()));
 
-        assert!(manager.has_federal_preemption("fed-1"));
+        // The state statute does not conflict with the federal one: not
+        // preempted (0.1.6 answered true for every federal statute).
+        assert!(!manager.has_federal_preemption("fed-1"));
         assert!(!manager.has_federal_preemption("state-1"));
 
         let path = manager.get_hierarchy_path("state-1");
@@ -1038,3 +1269,6 @@ mod tests {
         assert_eq!(highest.as_deref(), Some("fed-1"));
     }
 }
+
+#[cfg(test)]
+mod behaviour_tests;

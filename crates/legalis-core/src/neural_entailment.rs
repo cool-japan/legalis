@@ -23,12 +23,22 @@
 //! let premise = "All persons over 18 may vote";
 //! let hypothesis = "A 25-year-old may vote";
 //!
-//! // In a real implementation with a trained model, this would return Entails
-//! // For now, without a backend, it returns an error
+//! // Without a backend there is no model to ask, so the answer is an error,
+//! // never a guess.
 //! assert!(checker.check_entailment(premise, hypothesis).is_err());
 //! ```
+//!
+//! ## Backends
+//!
+//! This crate contains no neural network. A model is plugged in through
+//! [`NeuralBackend`]; [`command::CommandBackend`] runs a user-configured
+//! executable (for instance a script around an NLI model) that speaks a
+//! small JSON protocol, and reports `NotConfigured` when no executable is
+//! given.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+
+pub mod command;
 
 /// Neural entailment backend trait.
 ///
@@ -155,13 +165,19 @@ impl std::error::Error for NeuralError {}
 /// ```
 pub struct EntailmentChecker {
     /// Optional neural backend
-    #[allow(dead_code)]
     backend: Option<Box<dyn NeuralBackend>>,
     /// Prediction cache
     cache: HashMap<(String, String), EntailmentPrediction>,
+    /// Insertion order of the cache keys (oldest first), for eviction
+    cache_order: VecDeque<(String, String)>,
+    /// Maximum number of cached predictions
+    cache_capacity: usize,
     /// Statistics
     stats: EntailmentStats,
 }
+
+/// Default number of predictions kept by [`EntailmentChecker`].
+pub const DEFAULT_CACHE_CAPACITY: usize = 10_000;
 
 impl EntailmentChecker {
     /// Creates a new entailment checker.
@@ -169,31 +185,207 @@ impl EntailmentChecker {
         Self {
             backend: None,
             cache: HashMap::new(),
+            cache_order: VecDeque::new(),
+            cache_capacity: DEFAULT_CACHE_CAPACITY,
             stats: EntailmentStats::new(),
         }
     }
 
     /// Sets the neural backend.
-    #[allow(dead_code)]
     pub fn with_backend(mut self, backend: Box<dyn NeuralBackend>) -> Self {
         self.backend = Some(backend);
         self
     }
 
-    /// Checks if premise entails hypothesis.
+    /// Sets the number of predictions kept (the oldest is dropped first); 0
+    /// disables caching.
+    #[must_use]
+    pub fn with_cache_capacity(mut self, capacity: usize) -> Self {
+        self.cache_capacity = capacity;
+        while self.cache.len() > capacity {
+            self.evict_oldest();
+        }
+        self
+    }
+
+    fn evict_oldest(&mut self) {
+        if let Some(key) = self.cache_order.pop_front() {
+            self.cache.remove(&key);
+        }
+    }
+
+    fn validated(prediction: EntailmentPrediction) -> Result<EntailmentPrediction, NeuralError> {
+        let unit = |p: f64| p.is_finite() && (0.0..=1.0).contains(&p);
+        if !unit(prediction.confidence) || !prediction.probabilities.values().copied().all(unit) {
+            return Err(NeuralError::InferenceError(format!(
+                "backend returned probabilities outside [0, 1] (confidence {})",
+                prediction.confidence
+            )));
+        }
+        Ok(prediction)
+    }
+
+    fn require_backend(&self) -> Result<&dyn NeuralBackend, NeuralError> {
+        match self.backend.as_deref() {
+            Some(backend) if backend.is_ready() => Ok(backend),
+            _ => Err(NeuralError::BackendNotReady),
+        }
+    }
+
+    fn require_texts(premise: &str, hypothesis: &str) -> Result<(), NeuralError> {
+        if premise.trim().is_empty() || hypothesis.trim().is_empty() {
+            return Err(NeuralError::InvalidInput(
+                "premise and hypothesis must not be empty".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Checks if premise entails hypothesis, without recording anything.
+    ///
+    /// A cached prediction is returned; otherwise the backend is asked. The
+    /// answer is not cached and the statistics are not updated, because this
+    /// method takes `&self`; use [`Self::check_entailment_cached`] for that.
+    ///
+    /// # Errors
+    ///
+    /// [`NeuralError::BackendNotReady`] without a ready backend,
+    /// [`NeuralError::InvalidInput`] for an empty text, and whatever the
+    /// backend reports ([`NeuralError::InferenceError`] also for
+    /// probabilities outside `[0, 1]`).
     pub fn check_entailment(
         &self,
         premise: &str,
         hypothesis: &str,
     ) -> Result<EntailmentPrediction, NeuralError> {
-        // Check cache first
         let key = (premise.to_string(), hypothesis.to_string());
         if let Some(cached) = self.cache.get(&key) {
             return Ok(cached.clone());
         }
+        Self::require_texts(premise, hypothesis)?;
+        let backend = self.require_backend()?;
+        Self::validated(backend.predict_entailment(premise, hypothesis)?)
+    }
 
-        // In a real implementation, would call backend.predict_entailment()
-        Err(NeuralError::BackendNotReady)
+    fn record(&mut self, prediction: &EntailmentPrediction) {
+        self.stats.total_checks += 1;
+        match prediction.label {
+            EntailmentLabel::Entails => self.stats.entails_count += 1,
+            EntailmentLabel::Contradicts => self.stats.contradicts_count += 1,
+            EntailmentLabel::Neutral => self.stats.neutral_count += 1,
+        }
+    }
+
+    fn remember(&mut self, key: (String, String), prediction: &EntailmentPrediction) {
+        if self.cache_capacity == 0 || self.cache.contains_key(&key) {
+            return;
+        }
+        while self.cache.len() >= self.cache_capacity {
+            self.evict_oldest();
+        }
+        self.cache_order.push_back(key.clone());
+        self.cache.insert(key, prediction.clone());
+    }
+
+    /// Like [`Self::check_entailment`], and counts the check in the
+    /// statistics (a hit or a miss of the cache, the predicted label) and
+    /// caches a backend answer. Failed checks are not counted.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::check_entailment`].
+    pub fn check_entailment_cached(
+        &mut self,
+        premise: &str,
+        hypothesis: &str,
+    ) -> Result<EntailmentPrediction, NeuralError> {
+        let key = (premise.to_string(), hypothesis.to_string());
+        if let Some(cached) = self.cache.get(&key).cloned() {
+            self.stats.cache_hits += 1;
+            self.record(&cached);
+            return Ok(cached);
+        }
+        let prediction = self.check_entailment(premise, hypothesis)?;
+        self.stats.cache_misses += 1;
+        self.record(&prediction);
+        self.remember(key, &prediction);
+        Ok(prediction)
+    }
+
+    /// Checks many pairs; cached pairs are answered from the cache and the
+    /// others are sent to the backend in one batch. The result has one
+    /// prediction per pair, in order. Nothing is recorded when the batch
+    /// fails.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::check_entailment`]; also [`NeuralError::InferenceError`]
+    /// when the backend returns a different number of predictions than
+    /// pairs.
+    pub fn check_batch(
+        &mut self,
+        pairs: &[(String, String)],
+    ) -> Result<Vec<EntailmentPrediction>, NeuralError> {
+        for (premise, hypothesis) in pairs {
+            Self::require_texts(premise, hypothesis)?;
+        }
+        let missing: Vec<(String, String)> = pairs
+            .iter()
+            .filter(|p| !self.cache.contains_key(*p))
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let mut fresh: HashMap<(String, String), EntailmentPrediction> = HashMap::new();
+        if !missing.is_empty() {
+            let backend = self.require_backend()?;
+            let predictions = backend.batch_predict(&missing)?;
+            if predictions.len() != missing.len() {
+                return Err(NeuralError::InferenceError(format!(
+                    "backend returned {} predictions for {} pairs",
+                    predictions.len(),
+                    missing.len()
+                )));
+            }
+            for (pair, prediction) in missing.into_iter().zip(predictions) {
+                fresh.insert(pair, Self::validated(prediction)?);
+            }
+        }
+        let mut out = Vec::with_capacity(pairs.len());
+        for pair in pairs {
+            if let Some(cached) = self.cache.get(pair).cloned() {
+                self.stats.cache_hits += 1;
+                self.record(&cached);
+                out.push(cached);
+            } else if let Some(prediction) = fresh.get(pair).cloned() {
+                self.stats.cache_misses += 1;
+                self.record(&prediction);
+                self.remember(pair.clone(), &prediction);
+                out.push(prediction);
+            } else {
+                return Err(NeuralError::InferenceError(
+                    "internal: pair neither cached nor predicted".to_string(),
+                ));
+            }
+        }
+        Ok(out)
+    }
+
+    /// The embedding of `text` from the backend.
+    ///
+    /// # Errors
+    ///
+    /// [`NeuralError::BackendNotReady`] without a ready backend, otherwise
+    /// the backend's error; [`NeuralError::EmbeddingError`] for an empty or
+    /// non-finite embedding.
+    pub fn embed(&self, text: &str) -> Result<Vec<f32>, NeuralError> {
+        let embedding = self.require_backend()?.embed_text(text)?;
+        if embedding.is_empty() || embedding.iter().any(|x| !x.is_finite()) {
+            return Err(NeuralError::EmbeddingError(
+                "backend returned an empty or non-finite embedding".to_string(),
+            ));
+        }
+        Ok(embedding)
     }
 
     /// Returns whether the checker is ready (backend loaded).
@@ -209,9 +401,11 @@ impl EntailmentChecker {
     /// Clears the prediction cache.
     pub fn clear_cache(&mut self) {
         self.cache.clear();
+        self.cache_order.clear();
     }
 
-    /// Returns entailment statistics.
+    /// Returns entailment statistics (updated by
+    /// [`Self::check_entailment_cached`] and [`Self::check_batch`]).
     pub fn stats(&self) -> &EntailmentStats {
         &self.stats
     }
@@ -394,3 +588,6 @@ mod tests {
         assert_eq!(pred.probability(&EntailmentLabel::Neutral), 0.10);
     }
 }
+
+#[cfg(test)]
+mod behaviour_tests;

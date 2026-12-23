@@ -17,7 +17,8 @@
 //!     .with_random_title()
 //!     .with_grant_effect()
 //!     .with_age_condition(18)
-//!     .build();
+//!     .try_build()
+//!     .unwrap();
 //!
 //! assert!(!statute.id.is_empty());
 //! assert!(!statute.title.is_empty());
@@ -44,7 +45,8 @@ use std::collections::HashMap;
 ///     .with_grant_effect()
 ///     .with_age_condition(21)
 ///     .with_jurisdiction("US")
-///     .build();
+///     .try_build()
+///     .unwrap();
 ///
 /// assert_eq!(statute.id, "test-1");
 /// assert_eq!(statute.preconditions.len(), 1);
@@ -74,7 +76,8 @@ impl StatuteTestBuilder {
     ///     .with_id("test")
     ///     .with_title("Test")
     ///     .with_grant_effect()
-    ///     .build();
+    ///     .try_build()
+    ///     .unwrap();
     /// ```
     pub fn new() -> Self {
         Self {
@@ -107,7 +110,8 @@ impl StatuteTestBuilder {
     ///     .with_random_id()
     ///     .with_title("Test")
     ///     .with_grant_effect()
-    ///     .build();
+    ///     .try_build()
+    ///     .unwrap();
     ///
     /// assert!(!statute.id.is_empty());
     /// ```
@@ -134,7 +138,8 @@ impl StatuteTestBuilder {
     ///     .with_id("test")
     ///     .with_random_title()
     ///     .with_grant_effect()
-    ///     .build();
+    ///     .try_build()
+    ///     .unwrap();
     ///
     /// assert!(!statute.title.is_empty());
     /// ```
@@ -212,11 +217,52 @@ impl StatuteTestBuilder {
         self
     }
 
+    /// Build the statute, or report which required field is missing.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::build_error::BuildError::MissingField`] for a missing id,
+    /// title or effect.
+    pub fn try_build(self) -> Result<Statute, crate::build_error::BuildError> {
+        let missing = |field| crate::build_error::BuildError::MissingField {
+            builder: "StatuteTestBuilder",
+            field,
+        };
+        let id = self.id.ok_or_else(|| missing("id"))?;
+        let title = self.title.ok_or_else(|| missing("title"))?;
+        let effect = self.effect.ok_or_else(|| missing("effect"))?;
+
+        let mut statute = Statute::new(id, title, effect);
+
+        for condition in self.preconditions {
+            statute = statute.with_precondition(condition);
+        }
+
+        if let Some(discretion) = self.discretion_logic {
+            statute = statute.with_discretion(discretion);
+        }
+
+        if let Some(temporal) = self.temporal_validity {
+            statute = statute.with_temporal_validity(temporal);
+        }
+
+        if let Some(jurisdiction) = self.jurisdiction {
+            statute = statute.with_jurisdiction(jurisdiction);
+        }
+
+        Ok(statute.with_version(self.version))
+    }
+
     /// Build the statute.
     ///
     /// # Panics
     ///
-    /// Panics if ID, title, or effect are not set.
+    /// Panics if ID, title, or effect are not set. Use
+    /// [`StatuteTestBuilder::try_build`], which returns an error instead.
+    #[deprecated(
+        since = "0.1.7",
+        note = "panics when the id, title or effect is missing; use StatuteTestBuilder::try_build"
+    )]
     pub fn build(self) -> Statute {
         let id = self.id.expect("ID must be set");
         let title = self.title.expect("Title must be set");
@@ -399,6 +445,8 @@ pub struct EvaluationContextMock {
     income: Option<u64>,
     attributes: HashMap<String, String>,
     date: Option<NaiveDate>,
+    timestamp: Option<i64>,
+    regions: Vec<(RegionType, String)>,
 }
 
 impl EvaluationContextMock {
@@ -409,6 +457,8 @@ impl EvaluationContextMock {
             income: None,
             attributes: HashMap::new(),
             date: None,
+            timestamp: None,
+            regions: Vec::new(),
         }
     }
 
@@ -433,6 +483,20 @@ impl EvaluationContextMock {
     /// Set date for temporal conditions.
     pub fn with_date(mut self, date: NaiveDate) -> Self {
         self.date = Some(date);
+        self
+    }
+
+    /// Place the entity in a region (for `Geographic` conditions; an
+    /// entity is in no region unless one is added).
+    pub fn with_region(mut self, region_type: RegionType, region_id: impl Into<String>) -> Self {
+        self.regions.push((region_type, region_id.into()));
+        self
+    }
+
+    /// Set the current time (Unix seconds) for `Temporal` conditions;
+    /// without it the time is unknown.
+    pub fn with_timestamp(mut self, timestamp: i64) -> Self {
+        self.timestamp = Some(timestamp);
         self
     }
 }
@@ -461,12 +525,14 @@ impl EvaluationContext for EvaluationContextMock {
     }
 
     fn get_current_timestamp(&self) -> Option<i64> {
-        Some(chrono::Utc::now().timestamp())
+        self.timestamp
     }
 
-    fn check_geographic(&self, _region_type: RegionType, _region_id: &str) -> bool {
-        // Default implementation for testing
-        true
+    fn check_geographic(&self, region_type: RegionType, region_id: &str) -> bool {
+        // 0.1.6 answered true for every region.
+        self.regions
+            .iter()
+            .any(|(t, id)| *t == region_type && id == region_id)
     }
 
     fn check_relationship(
@@ -512,7 +578,8 @@ impl EvaluationContext for EvaluationContextMock {
 ///     .with_id("snapshot-test")
 ///     .with_title("Snapshot Test")
 ///     .with_grant_effect()
-///     .build();
+///     .try_build()
+///     .unwrap();
 ///
 /// let tester = SnapshotTester::new();
 /// let snapshot = tester.create_snapshot(&statute);
@@ -562,7 +629,8 @@ impl SnapshotTester {
     ///     .with_id("test")
     ///     .with_title("Test")
     ///     .with_grant_effect()
-    ///     .build();
+    ///     .try_build()
+    ///     .unwrap();
     ///
     /// let tester = SnapshotTester::new();
     /// let snapshot = tester.create_snapshot(&statute);
@@ -595,7 +663,8 @@ impl SnapshotTester {
     ///     .with_id("test")
     ///     .with_title("Test")
     ///     .with_grant_effect()
-    ///     .build();
+    ///     .try_build()
+    ///     .unwrap();
     ///
     /// let tester = SnapshotTester::new();
     /// let snapshot = tester.create_snapshot(&statute);
@@ -768,7 +837,8 @@ mod tests {
             .with_grant_effect()
             .with_age_condition(18)
             .with_jurisdiction("US")
-            .build();
+            .try_build()
+            .unwrap();
 
         assert_eq!(statute.id, "test-1");
         assert_eq!(statute.title, "Test Statute");
@@ -782,7 +852,8 @@ mod tests {
             .with_random_id()
             .with_random_title()
             .with_grant_effect()
-            .build();
+            .try_build()
+            .unwrap();
 
         assert!(!statute.id.is_empty());
         assert!(!statute.title.is_empty());
@@ -832,7 +903,8 @@ mod tests {
             .with_id("snapshot-test")
             .with_title("Snapshot Test")
             .with_grant_effect()
-            .build();
+            .try_build()
+            .unwrap();
 
         let tester = SnapshotTester::new();
         let snapshot = tester.create_snapshot(&statute);

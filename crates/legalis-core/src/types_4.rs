@@ -2,7 +2,7 @@
 //!
 //! 🤖 Generated with [SplitRS](https://github.com/cool-japan/splitrs)
 
-use chrono::{DateTime, Datelike, NaiveDate, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 #[cfg(feature = "schema")]
 use schemars::JsonSchema;
 #[cfg(feature = "serde")]
@@ -196,10 +196,15 @@ impl StatuteConflictAnalyzer {
     }
     /// Detects contradictions across a set of statutes.
     ///
-    /// A contradiction occurs when:
-    /// - Two statutes have conflicting effects (Grant vs Revoke) for the same thing
-    /// - Two statutes have mutually exclusive preconditions but same effects
-    /// - Statutes create logical inconsistencies in the legal system
+    /// Two statutes contradict when their effects conflict (the same
+    /// description with Grant and Revoke, or Obligation and Prohibition) and
+    /// there is a context in which both apply (periods of validity,
+    /// preconditions and exceptions), decided exactly by
+    /// [`crate::contradiction::analyze_contradictions`]; the description
+    /// names a witness context. A pair whose overlap the exact procedure
+    /// does not decide is reported too, with [`ErrorSeverity::Warning`] and
+    /// a description saying that it may contradict and why it was not
+    /// decided; use [`Self::analyze_contradictions`] to tell the two apart.
     ///
     /// # Examples
     ///
@@ -210,118 +215,102 @@ impl StatuteConflictAnalyzer {
     ///     .with_precondition(Condition::age(ComparisonOp::GreaterOrEqual, 18));
     ///
     /// let revoke = Statute::new("revoke-1", "Revoke Right", Effect::new(EffectType::Revoke, "Voting"))
-    ///     .with_precondition(Condition::age(ComparisonOp::GreaterOrEqual, 18));
+    ///     .with_precondition(Condition::age(ComparisonOp::GreaterOrEqual, 21));
     ///
     /// let statutes = vec![grant, revoke];
     /// let contradictions = StatuteConflictAnalyzer::detect_contradictions(&statutes);
     ///
-    /// assert!(!contradictions.is_empty());
+    /// assert_eq!(contradictions.len(), 1);
     /// ```
     #[must_use]
     pub fn detect_contradictions(statutes: &[Statute]) -> Vec<Contradiction> {
-        let mut contradictions = Vec::new();
-        for (i, statute_a) in statutes.iter().enumerate() {
-            for statute_b in statutes.iter().skip(i + 1) {
-                if Self::effects_contradict(&statute_a.effect, &statute_b.effect)
-                    && Self::conditions_may_overlap(
-                        &statute_a.preconditions,
-                        &statute_b.preconditions,
-                    )
-                {
-                    contradictions.push(Contradiction {
-                        statute_a_id: statute_a.id.clone(),
-                        statute_b_id: statute_b.id.clone(),
-                        contradiction_type: ContradictionType::ConflictingEffects,
-                        description: format!(
-                            "Statute '{}' grants while '{}' revokes the same right",
-                            statute_a.id, statute_b.id
-                        ),
-                        severity: ErrorSeverity::Critical,
-                    });
-                }
-                if statute_a.preconditions == statute_b.preconditions
-                    && statute_a.effect.effect_type != statute_b.effect.effect_type
-                {
-                    contradictions
-                        .push(Contradiction {
-                            statute_a_id: statute_a.id.clone(),
-                            statute_b_id: statute_b.id.clone(),
-                            contradiction_type: ContradictionType::IdenticalConditionsConflictingEffects,
-                            description: format!(
-                                "Statutes '{}' and '{}' have identical conditions but conflicting effects",
-                                statute_a.id, statute_b.id
-                            ),
-                            severity: ErrorSeverity::Critical,
-                        });
-                }
-            }
-        }
+        let report = crate::contradiction::analyze_contradictions(statutes);
+        let mut contradictions = report.contradictions;
+        contradictions.extend(report.undecided.into_iter().map(|u| Contradiction {
+            description: format!(
+                "Statutes '{}' and '{}' have conflicting effects and may contradict; their overlap was not decided: {}",
+                u.statute_a_id, u.statute_b_id, u.reason
+            ),
+            statute_a_id: u.statute_a_id,
+            statute_b_id: u.statute_b_id,
+            contradiction_type: ContradictionType::ConflictingEffects,
+            severity: ErrorSeverity::Warning,
+        }));
         contradictions
     }
-    /// Checks if two effects contradict each other.
-    fn effects_contradict(effect_a: &Effect, effect_b: &Effect) -> bool {
-        matches!(
-            (&effect_a.effect_type, &effect_b.effect_type),
-            (EffectType::Grant, EffectType::Revoke) | (EffectType::Revoke, EffectType::Grant)
-        ) && effect_a.description == effect_b.description
-    }
-    /// Checks if two sets of conditions may overlap (both could be true).
-    /// This is a simplified heuristic - full overlap detection requires SAT solving.
-    #[allow(dead_code)]
-    fn conditions_may_overlap(conds_a: &[Condition], conds_b: &[Condition]) -> bool {
-        conds_a.is_empty() || conds_b.is_empty() || conds_a == conds_b
+    /// The full result of the exact contradiction analysis: contradictions
+    /// with witnesses, and pairs whose overlap was not decided (see
+    /// [`crate::contradiction`]).
+    #[must_use]
+    pub fn analyze_contradictions(
+        statutes: &[Statute],
+    ) -> crate::contradiction::ContradictionReport {
+        crate::contradiction::analyze_contradictions(statutes)
     }
 }
 /// Recurrence patterns for temporal effects.
+///
+/// The meaning of each pattern, and of `Custom` descriptions (five-field
+/// cron expressions and RFC 5545 `RRULE`s), is defined in
+/// [`crate::recurrence`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 pub enum RecurrencePattern {
     /// Recurs daily.
     Daily,
-    /// Recurs weekly (every N weeks).
+    /// Recurs weekly (every N weeks, N >= 1).
     Weekly { interval: u32 },
-    /// Recurs monthly (every N months, on same day).
+    /// Recurs monthly (every N months, N >= 1, on the same day; months
+    /// without that day are skipped).
     Monthly { interval: u32 },
-    /// Recurs yearly (every N years, on same date).
+    /// Recurs yearly (every N years, N >= 1, on the same date).
     Yearly { interval: u32 },
     /// Recurs on specific days of week (0=Sunday, 6=Saturday).
     DaysOfWeek { days: Vec<u32> },
-    /// Custom cron-like pattern (simplified).
+    /// A five-field cron expression (`"0 0 1 * *"`) or an RFC 5545
+    /// recurrence rule (`"FREQ=YEARLY;INTERVAL=2"`); see
+    /// [`crate::recurrence::CustomRule::parse`].
     Custom { description: String },
 }
 impl RecurrencePattern {
     /// Checks if the pattern matches a given date.
+    ///
+    /// `false` for an invalid pattern (interval 0, a `Custom` description
+    /// that does not parse); [`Self::try_matches`] reports why. `Daily` and
+    /// `DaysOfWeek` do not look at `start`; the other patterns never match
+    /// before it.
     #[must_use]
     pub fn matches(&self, date: NaiveDate, start: NaiveDate) -> bool {
-        match self {
-            Self::Daily => true,
-            Self::Weekly { interval } => {
-                let days_diff = (date - start).num_days();
-                days_diff >= 0 && days_diff % ((*interval as i64) * 7) == 0
-            }
-            Self::Monthly { interval } => {
-                let months_diff = (date.year() - start.year()) * 12
-                    + (date.month() as i32 - start.month() as i32);
-                months_diff >= 0
-                    && months_diff % (*interval as i32) == 0
-                    && date.day() == start.day()
-            }
-            Self::Yearly { interval } => {
-                let years_diff = date.year() - start.year();
-                years_diff >= 0
-                    && years_diff % (*interval as i32) == 0
-                    && date.month() == start.month()
-                    && date.day() == start.day()
-            }
-            Self::DaysOfWeek { days } => {
-                let weekday = date.weekday().num_days_from_sunday();
-                days.contains(&weekday)
-            }
-            Self::Custom { .. } => true,
-        }
+        self.try_matches(date, start).unwrap_or(false)
     }
-    /// Finds the next occurrence after a given date.
+    /// [`Self::matches`] with invalid patterns reported.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::recurrence::RecurrenceError`].
+    pub fn try_matches(
+        &self,
+        date: NaiveDate,
+        start: NaiveDate,
+    ) -> Result<bool, crate::recurrence::RecurrenceError> {
+        crate::recurrence::matches(self, date, start)
+    }
+    /// Checks that the pattern is valid.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::recurrence::RecurrenceError`] for interval 0 and `Custom`
+    /// descriptions that do not parse.
+    pub fn validate(&self) -> Result<(), crate::recurrence::RecurrenceError> {
+        crate::recurrence::validate(self)
+    }
+    /// Finds the next occurrence after a given date (not before `start`,
+    /// not after `end`).
+    ///
+    /// The search is exact (see [`crate::recurrence`]): `None` means there
+    /// is no further occurrence up to `end`, or the pattern is invalid
+    /// ([`Self::try_next_occurrence`] tells the two apart).
     #[must_use]
     pub fn next_occurrence(
         &self,
@@ -329,19 +318,20 @@ impl RecurrencePattern {
         start: NaiveDate,
         end: Option<NaiveDate>,
     ) -> Option<NaiveDate> {
-        let mut candidate = after.succ_opt()?;
-        for _ in 0..365 {
-            if let Some(end_date) = end
-                && candidate > end_date
-            {
-                return None;
-            }
-            if candidate >= start && self.matches(candidate, start) {
-                return Some(candidate);
-            }
-            candidate = candidate.succ_opt()?;
-        }
-        None
+        self.try_next_occurrence(after, start, end).ok().flatten()
+    }
+    /// [`Self::next_occurrence`] with invalid patterns reported.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::recurrence::RecurrenceError`].
+    pub fn try_next_occurrence(
+        &self,
+        after: NaiveDate,
+        start: NaiveDate,
+        end: Option<NaiveDate>,
+    ) -> Result<Option<NaiveDate>, crate::recurrence::RecurrenceError> {
+        crate::recurrence::next_occurrence(self, after, start, end)
     }
 }
 /// Enhanced validation error with diagnostic context.
@@ -635,15 +625,29 @@ impl ComparisonOp {
         }
     }
     /// Compares two f64 values using this operator.
+    ///
+    /// Equality is tolerant: a relative tolerance with an absolute floor,
+    /// defined once in [`crate::numeric`]. The orderings agree with it, so
+    /// two values that compare equal also satisfy `>=` and `<=` and neither
+    /// `>` nor `<`. NaN satisfies only `!=`.
+    ///
+    /// ```
+    /// use legalis_core::ComparisonOp;
+    /// // 300000.30000000005 vs 300000.3 (unequal under an absolute f64::EPSILON)
+    /// assert!(ComparisonOp::Equal.compare_f64(100_000.1 + 200_000.2, 300_000.3));
+    /// assert!(!ComparisonOp::GreaterThan.compare_f64(100_000.1 + 200_000.2, 300_000.3));
+    /// assert!(!ComparisonOp::GreaterThan.compare_f64(0.1 + 0.2, 0.3));
+    /// ```
     #[must_use]
     pub fn compare_f64(&self, left: f64, right: f64) -> bool {
+        use crate::numeric::{approx_eq, approx_ge, approx_gt, approx_le, approx_lt};
         match self {
-            Self::Equal => (left - right).abs() < f64::EPSILON,
-            Self::NotEqual => (left - right).abs() >= f64::EPSILON,
-            Self::GreaterThan => left > right,
-            Self::GreaterOrEqual => left >= right,
-            Self::LessThan => left < right,
-            Self::LessOrEqual => left <= right,
+            Self::Equal => approx_eq(left, right),
+            Self::NotEqual => !approx_eq(left, right),
+            Self::GreaterThan => approx_gt(left, right),
+            Self::GreaterOrEqual => approx_ge(left, right),
+            Self::LessThan => approx_lt(left, right),
+            Self::LessOrEqual => approx_le(left, right),
         }
     }
 }
@@ -676,57 +680,88 @@ impl ComparisonOp {
 /// ```
 pub struct SubsumptionAnalyzer;
 impl SubsumptionAnalyzer {
-    /// Checks if statute A subsumes statute B.
+    /// Checks if statute A subsumes statute B: equal effect type and
+    /// description, and B's preconditions entail A's (wherever every
+    /// precondition of B evaluates to true, every precondition of A does).
     ///
-    /// Returns `true` if B is more specific than A (A subsumes B).
+    /// `false` also when the entailment is not decided; see
+    /// [`Self::try_subsumes`]. Unlike [`crate::Statute::subsumes`] this
+    /// compares only effect type, description and preconditions (not effect
+    /// parameters, jurisdiction, exceptions or periods of validity).
     #[must_use]
     pub fn subsumes(a: &Statute, b: &Statute) -> bool {
+        Self::try_subsumes(a, b).unwrap_or(false)
+    }
+    /// [`Self::subsumes`] with undecided cases reported.
+    ///
+    /// The entailment between the preconditions is decided exactly by
+    /// [`crate::quantum::entailment`]. When that procedure refuses (a
+    /// `Pattern`, `Calculation`, `Threshold`, `Fuzzy` or `Temporal` atom, or
+    /// a problem too large), a sound syntactic test is tried: every
+    /// precondition of A must be equivalent to, or weaker on the same
+    /// quantity than, a precondition of B or a conjunct of one (a part of
+    /// an `Or` counts only when both sides imply it; nothing under `Not`
+    /// counts).
+    ///
+    /// # Errors
+    ///
+    /// [`crate::subsumption::SubsumptionError::Undecidable`] when neither
+    /// test establishes the answer.
+    pub fn try_subsumes(
+        a: &Statute,
+        b: &Statute,
+    ) -> Result<bool, crate::subsumption::SubsumptionError> {
         if !Self::effects_compatible(&a.effect, &b.effect) {
-            return false;
+            return Ok(false);
         }
-        if a.preconditions.is_empty() {
-            return true;
+        let premise = crate::quantum::entailment::Conjunction {
+            positive: b.preconditions.iter().collect(),
+            negative: Vec::new(),
+        };
+        let hypothesis = crate::quantum::entailment::Conjunction {
+            positive: a.preconditions.iter().collect(),
+            negative: Vec::new(),
+        };
+        match crate::quantum::entailment::decide_conjunctions(&premise, &hypothesis) {
+            Ok(check) => Ok(check.entailed),
+            Err(e) => {
+                if Self::conditions_subsume(&a.preconditions, &b.preconditions) {
+                    Ok(true)
+                } else {
+                    Err(e.into())
+                }
+            }
         }
-        if b.preconditions.is_empty() {
-            return false;
-        }
-        Self::conditions_subsume(&a.preconditions, &b.preconditions)
     }
     /// Checks if effects are compatible for subsumption.
     fn effects_compatible(a: &Effect, b: &Effect) -> bool {
         a.effect_type == b.effect_type && a.description == b.description
     }
-    /// Checks if condition set A subsumes condition set B.
-    ///
-    /// Returns `true` if B is more specific (adds more constraints).
+    /// Sound syntactic test: every condition of A is implied by a condition
+    /// of B.
     fn conditions_subsume(a_conds: &[Condition], b_conds: &[Condition]) -> bool {
-        for a_cond in a_conds {
-            if !Self::condition_present_in(a_cond, b_conds) {
-                return false;
-            }
-        }
-        true
+        a_conds.iter().all(|a_cond| {
+            b_conds
+                .iter()
+                .any(|b_cond| Self::implied_by(a_cond, b_cond))
+        })
     }
-    /// Checks if a single condition from A is present (or implied) in B's conditions.
-    fn condition_present_in(a_cond: &Condition, b_conds: &[Condition]) -> bool {
-        if b_conds
-            .iter()
-            .any(|b_cond| Self::conditions_equivalent(a_cond, b_cond))
+    /// Whether `cond` evaluating to true guarantees that `target` does.
+    fn implied_by(target: &Condition, cond: &Condition) -> bool {
+        if Self::conditions_equivalent(target, cond)
+            || Self::condition_subsumes_condition(target, cond)
         {
             return true;
         }
-        if b_conds
-            .iter()
-            .any(|b_cond| Self::condition_subsumes_condition(a_cond, b_cond))
-        {
-            return true;
-        }
-        for b_cond in b_conds {
-            if Self::condition_in_compound(a_cond, b_cond) {
-                return true;
+        match cond {
+            Condition::And(left, right) => {
+                Self::implied_by(target, left) || Self::implied_by(target, right)
             }
+            Condition::Or(left, right) => {
+                Self::implied_by(target, left) && Self::implied_by(target, right)
+            }
+            _ => false,
         }
-        false
     }
     /// Checks if condition A subsumes condition B (B is stricter than A).
     fn condition_subsumes_condition(a: &Condition, b: &Condition) -> bool {
@@ -833,25 +868,8 @@ impl SubsumptionAnalyzer {
                     region_id: rid_b,
                 },
             ) => rt_a == rt_b && rid_a == rid_b,
-            _ => false,
-        }
-    }
-    /// Checks if a condition appears within a compound condition.
-    fn condition_in_compound(target: &Condition, compound: &Condition) -> bool {
-        match compound {
-            Condition::And(left, right) | Condition::Or(left, right) => {
-                Self::conditions_equivalent(target, left)
-                    || Self::conditions_equivalent(target, right)
-                    || Self::condition_subsumes_condition(target, left)
-                    || Self::condition_subsumes_condition(target, right)
-                    || Self::condition_in_compound(target, left)
-                    || Self::condition_in_compound(target, right)
-            }
-            Condition::Not(inner) => {
-                Self::conditions_equivalent(target, inner)
-                    || Self::condition_in_compound(target, inner)
-            }
-            _ => false,
+            // Structurally equal conditions are equivalent.
+            _ => a == b,
         }
     }
     /// Finds all statutes that are subsumed by the given statute.

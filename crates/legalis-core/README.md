@@ -161,6 +161,118 @@ citizen.set_string("citizenship", "JP");   // Explicit type
 // and work seamlessly with the rest of the framework
 ```
 
+## Shared Legal Utilities
+
+Modules that jurisdiction, simulation, diff and porting crates use instead
+of their own approximations:
+
+- `period`: calendar months and years with an explicit end-of-month rule;
+  statutory periods under named rule families (Japanese Civil Code arts.
+  138-143, BGB §§ 187-193, AO § 108, Regulation (EEC, Euratom) No 1182/71
+  art. 3, CPR rr. 2.8 and 2.10), forward and backward, with an injected
+  business-day calendar; common-law clear days; ages under the Japanese Act
+  on the Calculation of Ages, BGB § 187(2), the Family Law Reform Act 1969
+  s. 9 and *Re Shurey*. Periods in hours are not modelled.
+- `effective_table`: values valid on `[from, until)` with a source citation
+  per entry; overlapping entries are rejected, and a date before the first
+  entry, in a gap, after the last entry or beyond the date the table is
+  known through is a typed error, never the nearest value.
+- `money`: exact `Decimal` (i128 units, up to 30 places), `Ratio` for
+  shares, `Money` with ISO 4217 minor units, rounding modes named after the
+  rules that prescribe them (Regulation 1103/97 art. 5, Japanese cash
+  payment and national-claims rounding, IEEE 754), allocation whose parts
+  sum exactly to the total.
+- `text`: NFC / NFKC, full case folding, the compatibility caseless
+  matching key, width and kana folding, Levenshtein and OSA distances over
+  characters or grapheme clusters, TF-IDF and BM25 over an injectable
+  tokenizer (UAX #29 words or character n-grams).
+- `transport`: a `Transport` trait for framed messages to named peers, an
+  in-process hub and a TCP implementation with size limits, timeouts and
+  acknowledged delivery; TLS through legalis-net with the
+  `transport-tls` feature.
+- `distributed`: statute replication between nodes over a `Transport`,
+  vector-clock conflict resolution (manual conflicts are reported and
+  queued), gossip with uniformly random peers and push-pull anti-entropy,
+  and sharded entailment (in process or over a transport) whose complete
+  result equals the single-node `EntailmentEngine`; late and failed shards
+  are reported, never dropped silently.
+- `decentralized_registry`: statute CIDs (CIDv1, raw, sha2-256 over the
+  canonical JSON-LD block), verified block exchange, replication through an
+  IPFS (Kubo) node with the `ipfs` feature, and a Kademlia DHT for finding
+  providers. Messages are not authenticated; see the module documentation.
+
+- `applicability`: whether a statute applies in an evaluation context:
+  in force on the current date, every precondition true, no exception
+  true, with the reason when it does not apply and `Undetermined` (naming
+  what is missing) instead of a guess. `EntityContext` and `StateContext`
+  adapt a `LegalEntity` or a simulation state.
+- `formal_methods`: Coq, Lean 4, TLA+, Alloy and SMT-LIB export of the
+  same translation of conditions (a condition means "evaluates to true",
+  with the engine's short-circuit rules and missing facts neither true nor
+  false). The tests check SMT-LIB scripts with the OxiZ solver against the
+  engine and type-check Lean output with the OxiLean kernel. Lean, Coq,
+  TLA+ and Alloy have no real arithmetic here: `Calculation`, `Threshold`
+  and `Fuzzy` become declared opaque predicates there, as do `Temporal`
+  with a non-zero rate and `Custom` in every target; the `try_export_*`
+  methods report what is not exact.
+- `blockchain_verification`: statute proofs over the canonical content
+  digest, RFC 6962 Merkle batch proofs with inclusion proofs, and (with the
+  `ethereum` feature) anchoring digests in Ethereum transactions and
+  verifying such anchors through a JSON-RPC node, which is trusted for the
+  chain it reports. Without that feature nothing is written to a chain.
+- `zkp`: zero-knowledge proofs that private integers satisfy an `Age`,
+  `Income` or `ResidencyDuration` condition (with `And` / `Or` / `Not`),
+  built on legalis-crypto's commitments, sigma protocols and Bulletproofs
+  range proofs. SNARK, STARK, Groth16 and PLONK are refused as
+  unsupported. The proofs are not post-quantum; check them against an
+  issuer's commitments for them to say anything about the real value.
+- `compact`: interned, memory-compact statutes that convert back with every
+  field.
+- `subsumption` / `amendment`: `Statute::subsumes` decides exactly whether
+  a statute applies wherever another does (preconditions, exceptions,
+  period of validity; undecidable conditions are reported by
+  `check_subsumption`); `amendment_diff` lists every change between two
+  versions, aligning preconditions and exceptions.
+- `transactions`: `Transaction::commit_to` applies operations to a
+  `StatuteStore` (the registry or a map) atomically with an undo log;
+  `BatchProcessor::execute_on` rolls a batch back on failure.
+- `smart_contract`: statutes compiled to Solidity, TEAL, WebAssembly
+  binaries, Untyped Plutus Core validators for Cardano (text and `flat`
+  bytes), ink! and Solana source (numeric, attribute and date conditions
+  only; no gas estimate). The tests run the WebAssembly, TEAL and Plutus
+  output and check every target against `applicability::assess`.
+- `oracle`: feeds answer the evaluation engine's questions; `oracle::abi`
+  decodes Chainlink, API3 and Band results; with the `oracle` feature
+  `oracle::fetch` reads values from HTTP JSON sources, on-chain feeds
+  through an Ethereum node and IPFS (with `ipfs`), checking freshness
+  against the source's own time.
+- `contradiction`: two statutes contradict when their effects conflict
+  (Grant/Revoke, Obligation/Prohibition on the same subject) and some
+  context makes both apply; decided exactly, with a witness, and
+  undecidable pairs are listed. `SubsumptionAnalyzer` decides precondition
+  entailment the same way.
+- `pattern`: `Pattern` conditions are regular expressions (bounded size,
+  linear-time matching); invalid patterns are errors.
+- `recurrence`: `RecurrencePattern` rules, including five-field cron
+  expressions and a day-level subset of RFC 5545 `RRULE`s as `Custom`
+  patterns; exact next-occurrence search.
+- `forward_chaining`: statutes fire on a working memory of attributes and
+  their effect parameters become facts, with provenance, conflicts and
+  conclusions defeated by later facts reported.
+- `workflows`: eligibility (every missing attribute listed, exceptions
+  honoured) and compliance of an action (statutes name the actions they
+  govern in the effect parameter `action`).
+- `llm_interpretation` / `finetuned_llm`: LLM queries through an
+  `LlmBackend` with a SHA-256-keyed cache; with the `llm-http` feature an
+  OpenAI-compatible chat-completions back end (`llm_backends`); fine-tuning
+  datasets as chat-format JSONL.
+- `simd_eval`: batch age and income comparisons on SIMD vectors (`wide`)
+  with packed bit masks.
+- `gpu_offload`: a `GpuBackend` seam for application GPU back ends; there
+  is none in this crate, and batches run on the CPU path.
+- `formats::SchemaMigration`: rewrites JSON-LD and XML documents of format
+  version 1 (0.1.6) as version 2.
+
 ## Design Philosophy
 
 The explicit separation of `Deterministic` and `JudicialDiscretion` outcomes is intentional. It serves as a safeguard against "AI theocracy" - the system explicitly acknowledges areas where human judgment is irreplaceable and must not be automated away.

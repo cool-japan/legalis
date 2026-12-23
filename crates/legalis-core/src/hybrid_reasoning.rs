@@ -2,13 +2,45 @@
 //!
 //! This module combines symbolic legal reasoning (rule-based, deterministic) with
 //! neural predictions to leverage the strengths of both approaches.
+//!
+//! [`HybridReasoner::reason`] decides whether a statute applies, combining
+//! [`crate::applicability::assess`] with a [`crate::neural_entailment::NeuralBackend`]
+//! according to a [`ReasoningStrategy`]; see [`reason`] for what each side
+//! votes. This crate contains no model: without a backend the strategies
+//! that need one return [`HybridError::NeuralRequired`].
 
 use crate::LegalResult;
+use crate::neural_entailment::NeuralError;
 
-#[allow(unused_imports)]
-use crate::{Condition, Statute};
-#[allow(unused_imports)]
-use std::collections::HashMap;
+pub mod reason;
+
+/// Why hybrid reasoning gave no answer.
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+pub enum HybridError {
+    /// The strategy needs the neural side and there is no ready backend.
+    #[error("a neural backend is required: {reason}")]
+    NeuralRequired {
+        /// Why the neural side was needed.
+        reason: String,
+    },
+    /// The neural backend failed.
+    #[error("neural backend failed: {0}")]
+    Neural(#[from] NeuralError),
+    /// Neither side decides.
+    #[error("undecided: {reason}")]
+    Undecided {
+        /// Why.
+        reason: String,
+    },
+    /// The weights are not finite, not non-negative, or do not sum to 1.
+    #[error("weights {symbolic} and {neural} must be finite, non-negative and sum to 1")]
+    InvalidWeights {
+        /// The symbolic weight given.
+        symbolic: f64,
+        /// The neural weight given.
+        neural: f64,
+    },
+}
 
 /// Hybrid reasoning strategy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,15 +95,48 @@ impl HybridReasoner {
         self
     }
 
-    /// Sets weights for ensemble (must sum to 1.0).
-    pub fn with_weights(mut self, symbolic: f64, neural: f64) -> Self {
-        assert!(
-            (symbolic + neural - 1.0).abs() < 0.001,
-            "Weights must sum to 1.0"
-        );
+    /// Sets the weights of the ensemble vote.
+    ///
+    /// # Errors
+    ///
+    /// [`HybridError::InvalidWeights`] unless both are finite and
+    /// non-negative and sum to 1 within 0.001.
+    pub fn try_with_weights(mut self, symbolic: f64, neural: f64) -> Result<Self, HybridError> {
+        let valid = symbolic.is_finite()
+            && neural.is_finite()
+            && symbolic >= 0.0
+            && neural >= 0.0
+            && (symbolic + neural - 1.0).abs() < 0.001;
+        if !valid {
+            return Err(HybridError::InvalidWeights { symbolic, neural });
+        }
         self.symbolic_weight = symbolic;
         self.neural_weight = neural;
-        self
+        Ok(self)
+    }
+
+    /// Sets weights for ensemble (must sum to 1.0).
+    ///
+    /// Weights that do not sum to 1 (or are negative or not finite) are
+    /// ignored and the previous weights stay; nothing reports this.
+    #[deprecated(
+        since = "0.1.7",
+        note = "invalid weights are ignored silently; use `try_with_weights`"
+    )]
+    pub fn with_weights(self, symbolic: f64, neural: f64) -> Self {
+        let valid = symbolic.is_finite()
+            && neural.is_finite()
+            && symbolic >= 0.0
+            && neural >= 0.0
+            && (symbolic + neural - 1.0).abs() < 0.001;
+        if !valid {
+            return self;
+        }
+        Self {
+            symbolic_weight: symbolic,
+            neural_weight: neural,
+            ..self
+        }
     }
 
     /// Returns hybrid statistics.
@@ -102,6 +167,7 @@ pub struct HybridStats {
 }
 
 impl HybridStats {
+    /// Zeroed statistics.
     pub fn new() -> Self {
         Self::default()
     }
@@ -142,3 +208,6 @@ mod tests {
         assert_eq!(stats.agreement_rate(), 0.8);
     }
 }
+
+#[cfg(test)]
+mod behaviour_tests;

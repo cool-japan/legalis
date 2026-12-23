@@ -29,49 +29,9 @@ use crate::ChangeType;
 /// The Levenshtein distance is the minimum number of single-character
 /// edits (insertions, deletions, or substitutions) required to change
 /// one string into another.
-#[allow(clippy::needless_range_loop)]
 pub fn levenshtein_distance(s1: &str, s2: &str) -> usize {
-    let len1 = s1.chars().count();
-    let len2 = s2.chars().count();
-
-    if len1 == 0 {
-        return len2;
-    }
-    if len2 == 0 {
-        return len1;
-    }
-
-    let mut matrix = vec![vec![0; len2 + 1]; len1 + 1];
-
-    for i in 0..=len1 {
-        matrix[i][0] = i;
-    }
-    for j in 0..=len2 {
-        matrix[0][j] = j;
-    }
-
-    let s1_chars: Vec<char> = s1.chars().collect();
-    let s2_chars: Vec<char> = s2.chars().collect();
-
-    for i in 1..=len1 {
-        for j in 1..=len2 {
-            let cost = if s1_chars[i - 1] == s2_chars[j - 1] {
-                0
-            } else {
-                1
-            };
-
-            matrix[i][j] = std::cmp::min(
-                std::cmp::min(
-                    matrix[i - 1][j] + 1, // deletion
-                    matrix[i][j - 1] + 1, // insertion
-                ),
-                matrix[i - 1][j - 1] + cost, // substitution
-            );
-        }
-    }
-
-    matrix[len1][len2]
+    // Levenshtein over Unicode scalar values, shared with legalis-core.
+    legalis_core::text::distance::char_levenshtein(s1, s2)
 }
 
 /// Calculates a normalized similarity score between two strings.

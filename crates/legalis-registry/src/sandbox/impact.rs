@@ -533,6 +533,23 @@ mod tests {
     }
 
     #[test]
+    fn test_undecidable_custom_condition_is_not_affected() {
+        // legalis-core 0.1.6 evaluated `Custom` as Ok(true) in evaluate_simple,
+        // which counted every entity as affected. It is now an error, so the
+        // entity is indeterminate and contributes no monetary delta.
+        let predictor = ImpactPredictionSandbox::with_default_model();
+        let statute = eligibility_statute().with_precondition(Condition::Custom {
+            description: "good character".to_string(),
+        });
+        let entities = vec![entity("e1", 70, 20000, "north")];
+        let report = predictor.predict_statute(&statute, &entities, None);
+        assert_eq!(report.affected_count, 0);
+        assert_eq!(report.indeterminate_count, 1);
+        assert!(report.per_entity[0].indeterminate);
+        assert_eq!(report.per_entity[0].effect_type, None);
+    }
+
+    #[test]
     fn test_empty_preconditions_apply_universally() {
         let predictor = ImpactPredictionSandbox::with_default_model();
         let statute = Statute::new("universal", "Applies to all", Effect::grant("right"));

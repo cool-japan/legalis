@@ -2,9 +2,261 @@
 
 ## Status Summary
 
-Version: 0.3.4 | Status: Stable | Tests: 808 passing | Warnings: 0
+Version: 0.1.7 (in development)
 
-All v0.1.x, v0.2.x, v0.3.0 (AI-Native Legal Reasoning), v0.3.1 (Blockchain & Smart Contract Bridge), v0.3.2 (Legal Digital Twins), v0.3.3 (Quantum-Ready Legal Logic), and v0.3.4 (Autonomous Legal Agents) features are complete.
+The roadmap sections below were written ahead of the code: their version
+numbers (v0.2.x, v0.3.x) are roadmap labels, not releases, and a section
+marked "API PRESENT" has its types and functions in the crate but not
+everything its bullets describe. What is not real yet is listed under
+"Known gaps"; a gap that is closed is removed from that list.
+
+## Known gaps (0.1.7 audit)
+
+- [ ] `simd_eval`: only `Age` / `Income` comparisons and `And` / `Or` /
+      `Not` run on SIMD vectors (`try_evaluate_batch`, `PackedMask`); the
+      `bool`-slice helpers are plain loops; no speed-up has been measured.
+- [ ] `gpu_offload`: no GPU backend can live in this Pure Rust crate (a
+      wgpu / CUDA back end belongs in a separate adapter crate implementing
+      `GpuBackend`); `evaluate_batch` runs on the CPU without one, and
+      `evaluate_batch_on_gpu` returns `BackendError::Unsupported`. The CPU
+      path decides `Age` / `Income` / `And` / `Or` / `Not` only (batch
+      attributes have no names).
+- [x] `adaptive_cache`: real ARC (Megiddo and Modha 2003) with ghost lists
+      and an adaptive target; capacity is adaptive through
+      `AdaptiveCache::with_sizing` (hill climbing on hit rate against size).
+- [ ] `case_law::find_conflicting_precedents`: holdings are compared by
+      token-level polarity (negation cues, an antonym table, double
+      negation) on a shared issue; no semantic understanding beyond that.
+- [ ] `document_processing::LegalNER`: rule-based (validated dates, money,
+      durations, courts, persons, organisations, statutes, cases); no
+      statistical model. `ReferenceResolver` resolves by registered titles,
+      aliases and case citations only.
+- [ ] `multi_jurisdictional`: lex specialis and preemption conflicts are
+      decided by exact entailment, and are undecided (reported, not
+      guessed) for `Pattern`, `Calculation`, `Threshold`, `Fuzzy` and
+      `Temporal` conditions; `StatuteHarmonizer` similarity is TF-IDF plus
+      soft Jaccard over conditions, not semantic.
+- [ ] `probabilistic`: exact inference is variable elimination (at most 22
+      variables in an intermediate table, 16 parents per node); larger
+      networks need `likelihood_weighting`, whose interval describes the
+      sample drawn (a rare event nobody hit gets a narrow interval around 0).
+      The legacy `add_conditional_probability` records only the
+      all-parents-true row; use `set_cpt` or `add_noisy_or`.
+- [ ] `realtime_sync`: in-process replication only (per-pair log cursors,
+      deterministic conflict handling, manual queue); nothing crosses a
+      process boundary, and `transport` is not wired in.
+- [ ] `rule_learning`: `InductiveLearner` learns one conjunction of
+      structurally equal conditions (FOIL); no variables or relations.
+      `StatuteClusterer` is k-medoids on a four-feature Gower distance.
+      `AnomalyDetector` contradiction check skips unsupported conditions.
+- [ ] `knowledge_graph`: similarity is lexical (TF-IDF cosine and hashing-trick
+      vectors over node labels), not learned embeddings; entity linking is by
+      normalised label / alias, exact or by edit similarity. Cypher export
+      quotes every value and fails (`CypherError`) for graphs it cannot name
+      (empty label, dangling edge, reserved property key).
+- [ ] `oracle`: fetching (feature `oracle`) covers JSON over HTTP,
+      Chainlink / API3 / Band through an Ethereum node (trusted for the
+      state it reports) and IPFS through a verifying gateway; no
+      aggregation across several sources or nodes.
+- [ ] `smart_contract`: the Cardano validator is Untyped Plutus Core
+      (`flat` bytes, not yet CBOR-wrapped, no cost estimate) and is checked
+      by a Plutus machine written for the tests, not by the Cardano node;
+      Solidity, ink! and Solana source is generated but not compiled here (no solc /
+      cargo-contract / Solana toolchain); only `Age`, `Income`,
+      `HasAttribute`, `AttributeEquals`, `DateRange` and `And` / `Or` /
+      `Not` compile; no gas estimate.
+- [ ] `quantum`: classical simulation only (exact state vector, at most 20
+      qubits); no hardware back end. Falcon signatures are unsupported
+      (legalis-crypto has no FN-DSA). Entailment refuses `Pattern`,
+      `Calculation`, `Threshold`, `Fuzzy` and `Temporal` atoms.
+- [ ] `ForwardChainingEngine`: monotone only (effect parameters are asserted
+      as facts and never retracted; a conflicting assertion is reported, not
+      applied); `depends_on` lists the steps whose facts the statute refers
+      to, not a minimal support set.
+- [ ] `zkp`: only Bulletproofs-style proofs (legalis-crypto's sigma
+      protocols and range proofs) over unsigned integers (`Age`, `Income`,
+      `ResidencyDuration` with `And` / `Or` / `Not`); SNARK, STARK,
+      Groth16 and PLONK are refused as unsupported. The proofs are not
+      post-quantum (discrete logarithm), and a proof over the prover's own
+      commitments says nothing about the real value unless the verifier
+      checks it against an issuer's commitments.
+- [ ] `blockchain_verification`: on-chain anchoring is Ethereum JSON-RPC only
+      (feature `ethereum`); the node consulted is trusted for the chain it
+      reports.
+- [ ] `llm_interpretation` / `finetuned_llm`: the only built-in back end is
+      OpenAI-compatible chat completions over HTTP (feature `llm-http`); no
+      Anthropic Messages back end and no local model runtime; confidence is
+      known only when the server returns token log-probabilities.
+- [ ] `recurrence`: RRULE subset (no `BYSETPOS`, `BYYEARDAY`, `BYWEEKNO` or
+      time-of-day parts); cron and RRULE are evaluated per day.
+- [ ] `contradiction` / `SubsumptionAnalyzer`: pairs with `Pattern`,
+      `Calculation`, `Threshold`, `Fuzzy` or `Temporal` atoms are reported
+      as undecided (subsumption falls back to a sound syntactic test).
+- [ ] `workflows::ComplianceVerifier`: statutes are tied to actions through
+      the effect parameter `action`; an obligation is checked only when it
+      names a `fulfilled_when` attribute.
+- [ ] `neural_entailment`: no model ships with the crate; the only back end
+      is `command::CommandBackend`, which runs a user-configured executable
+      (JSON on stdin / stdout, one process per request) and is
+      `NotConfigured` without one. No ONNX / candle runtime and no tokenizer
+      are bundled. `check_entailment(&self)` does not cache or count (use
+      `check_entailment_cached`).
+- [ ] `hybrid_reasoning`: decides one question, whether a statute applies
+      (`assess` versus an entailment backend asked about a text rendering of
+      the statute and the facts); needs a back end for every strategy but
+      `SymbolicFirst` / `Adaptive` on decided statutes.
+- [ ] `jit_framework`: compiles to an instruction tape run by safe Rust
+      (`CompiledCondition`), not to machine code; a native back end plugs in
+      through `JitBackend` (none ships). Conditions are keyed by a SHA-256 of
+      their canonical form, which costs more per evaluation than
+      interpreting small conditions: use `JitCompiler::try_compile` and run
+      the `CompiledCondition` directly in hot loops.
+- [ ] `explainable_ai`: Shapley values over the atoms of one condition
+      (exact up to 12 atoms, permutation sampling above); no attention maps
+      and no model explanations. Counterfactual search is exhaustive over
+      at most 20 atoms and changes one attribute per atom.
+- [ ] `digital_twin` / `time_travel`: effects map to attributes by the table
+      in `digital_twin::effects`; a status change cannot be reverted when an
+      `EffectRevoked` event is replayed (the previous status is not
+      recorded). Wall-clock timestamps remain in `EntityState::new`,
+      `LegalEvent::new` and `update_state` (use the `_at` variants).
+- [ ] `similarity` (`CrossJurisdictionAnalyzer`): lexical and structural, not
+      semantic; effect descriptions in different languages score 0.
+- [ ] `StatuteRegistry::find_conflicts`: pairs whose overlap cannot be decided
+      (`Pattern`, `Calculation`, `Threshold`, `Fuzzy`, `Temporal`) are listed
+      only by `analyze_conflicts`.
+- [ ] `autonomous_agents`: negotiation covers one numeric issue with
+      linear utilities; the chatbot ranks loaded statutes by BM25 and
+      recognises intent by keywords (no language model); compliance
+      monitoring checks obligations and prohibitions only (an obligation
+      is met through the `obligation_met:<id>` attribute); the RL agent is
+      tabular, with states rounded to two decimals.
+- [ ] `formal_methods`: Lean, Coq, TLA+ and Alloy output has no real
+      arithmetic (`Calculation`, `Threshold`, `Fuzzy` are opaque
+      predicates there); `Temporal` with a non-zero rate and `Custom` are
+      opaque in every target; no Coq, TLA+ or Alloy checker runs in the
+      tests. OxiZ 0.3.4 (64-bit rationals) overflows on the bound
+      `v / (1 - 1e-15)` that the relative tolerance gives non-zero
+      constants, so solver tests use constants around 0 (and formula values
+      below 1e4) and a direct exact evaluation covers the rest; constants
+      of magnitude 5e14 or more are opaque in the SMT encoding. The TLA+,
+      Alloy and Coq output is compared with expected text; only comment
+      and string-literal escaping is checked beyond that (no parser,
+      checker or cross-evaluation).
+- [ ] `scenario_simulation`: applicable effects are reported, not applied
+      to the state, so statutes do not chain within one run.
+- [ ] `distributed` / `decentralized_registry` / `kademlia`: messages are
+      not authenticated (sender names are transport claims); Sybil and
+      eclipse attacks on the DHT are not addressed; DHT bucket refresh and
+      provider republishing run only when called.
+- [ ] Entry points without a time argument (`LegalEvent::new`,
+      `OracleFeed::is_stale`, `Amendment::new`, ...) still read the system
+      clock; each now has an `_at` sibling (or `OracleContext::with_clock`)
+      for injected time.
+
+Closed in 0.1.7 (slice 6): `Pattern` conditions are regular expressions
+(they were substring tests); `partial_evaluate` follows strong Kleene logic
+(no constant 0.5 confidence); contradictions are decided exactly with a
+witness; `SubsumptionAnalyzer` no longer treats atoms under `Not` / `Or` as
+implied; `RecurrencePattern` parses cron and RRULE `Custom` rules, rejects
+interval 0 and searches without a 365-day horizon; the compliance verifier
+looks at the action and honours exceptions and entity types; eligibility
+lists every missing attribute and honours exceptions; `LlmInterpreter`
+calls its back end and caches; `FineTunedLlmManager::generate`;
+`simd_eval` uses SIMD vectors.
+
+Closed in 0.1.7: `Condition::evaluate_simple` no longer reports `true` for
+conditions it cannot decide; JSON-LD and XML carry every condition variant,
+effect parameters and exceptions (format version 2); `statute!` keeps
+exceptions; `EffectBuilder::try_build`; relative floating-point tolerance (1e-15,
+integers below 2^53 compared exactly);
+fuzzy membership rejects duplicate points; statute digests use RFC 8785
+canonical JSON with domain separation. `parallel_eval` evaluates in a
+context (`evaluate_batch_with`, `evaluate_all_with`; the context-free
+methods are deprecated). `quantum`: state-vector simulator, reversible
+condition oracles, penalty QUBOs, Metropolis annealing, exact Ising to QUBO
+conversion, QAOA and VQE trained by Nelder–Mead, context-aware hybrid
+evaluation with shot statistics, an exact entailment decision procedure,
+ML-DSA / SLH-DSA proofs verified against a trusted key and a signed SHA3-256
+hash-chained audit trail. `event_sourcing`: subscriptions and replay.
+`distributed`: `LocalNode::connected` sends and receives over a
+`Transport` (an unconnected node refuses to send instead of pretending);
+manual conflict resolution reports and queues conflicts; gossip picks peers
+uniformly at random (seedable) and runs push-pull anti-entropy; sharded
+entailment evaluates every shard (in process or over a transport) and
+equals the single-node engine; scatter-gather reports late and failed
+shards. `decentralized_registry`: `ContentId` is a real CIDv1 (raw,
+sha2-256) over the canonical JSON-LD block and parses strictly; received
+blocks are verified; replication through an IPFS node (feature `ipfs`);
+Kademlia DHT for provider discovery. `applicability::assess` decides
+whether a statute applies (with `Undetermined` instead of a guess).
+`autonomous_agents`: compliance monitoring evaluates statutes against the
+entity; the chatbot answers from loaded statutes (BM25); Nash bargaining is
+solved for linear utilities and Pareto optimality is checked; conflicts are
+resolved by recorded ballots (plurality or Borda, with a quorum); replay
+sampling is random and seedable; epsilon-greedy exploration; REINFORCE
+policy updates; message timestamps come from an injectable clock.
+`scenario_simulation`: statutes are assessed in each scenario's state (an
+undecidable statute fails the run instead of counting as applied) and
+comparisons list every attribute, relationship and effect difference.
+`formal_methods`: every exporter translates every condition (0.1.6 exported
+most conditions as `true` in SMT-LIB, ill-typed Lean and Coq, comments for
+Alloy predicates and a TLA+ module without `Init`/`Next`).
+`compact`: `CompactStatute::to_statute` restores every field (0.1.6 dropped
+preconditions, discretion, temporal validity, exceptions and effect
+parameters). `SchemaMigration`: `migrate_json_ld` / `migrate_xml` rewrite
+format-version-1 documents as version 2; the in-memory `migrate` no longer
+overwrites the legal version or writes the jurisdiction "UNSPECIFIED".
+`blockchain_verification`: proofs carry the canonical statute digest (0.1.6
+omitted the effect type, parameters, exceptions and temporal validity), batch
+proofs are RFC 6962 Merkle trees with inclusion proofs and `verify_batch`
+recomputes the root; anchoring on and verification against an Ethereum chain
+through legalis-net (feature `ethereum`); the transaction details of a proof
+are documented as a claim. `zkp`: real zero-knowledge proofs through
+legalis-crypto (0.1.6 hashed the witness, "proved" unsatisfied conditions and
+verified any non-empty bytes); conditions that cannot be compiled are errors.
+`Statute::subsumes` decides exactly whether one statute applies wherever
+another does (0.1.6 compared the number of preconditions, so `age >= 21`
+"subsumed" `age >= 18`), with exceptions and periods of validity;
+`check_subsumption` reports undecidable conditions. `Statute::diff` counts
+added / removed / modified preconditions by alignment (0.1.6 reported 0 / 0
+for a changed threshold) and `amendment_diff` lists every change entry by
+entry. `transactions`: `commit_to` applies a transaction to a store
+atomically with an undo log, `rollback_from` undoes it, `execute_on` rolls a
+batch back on failure (0.1.6 `commit` applied nothing and reported success;
+it is deprecated and returns an error). `gpu_offload`: `evaluate_batch`
+exists (CPU path with real statistics, attached back ends counted, results
+of the wrong length rejected). `smart_contract`: every precondition,
+exception and period of validity is compiled for Solidity, TEAL,
+WebAssembly (a real module, executed in the tests), ink! and Solana; 0.1.6
+compiled only the first precondition for Solidity and returned templates
+answering `true` for the others. `oracle`: `OracleContext` answers region,
+relationship and duration questions from feeds and no longer wraps negative
+numbers; on-chain feed ABI decoding (`oracle::abi`) and fetching from sources
+(`oracle::fetch`, feature `oracle`).
+
+Shared legal utilities added in 0.1.7 (new modules; nothing in this crate or
+above uses them yet):
+
+- [x] `period`: calendar month / year arithmetic with an explicit
+      end-of-month rule; statutory periods (JP Civil Code arts. 138-143, BGB
+      §§ 187-193, AO § 108, Regulation 1182/71 art. 3, CPR rr. 2.8 / 2.10),
+      backward periods, clear days, ages, injected business-day calendar.
+      Not modelled: periods in hours; national holiday tables.
+- [x] `effective_table`: date-ranged values with provenance and typed
+      out-of-range errors.
+- [x] `money`: exact decimal / ratio / money with named rounding modes and
+      exact allocation.
+- [x] `text`: Unicode normalisation and folding, grapheme edit distance,
+      TF-IDF and BM25.
+- [x] `transport`: `Transport` trait, in-process hub, TCP (optional TLS).
+- [ ] Move this crate's own approximations onto them: the ad-hoc scorers in
+      `knowledge_graph` and `multi_jurisdictional::StatuteHarmonizer`
+      (`text`), the node-to-node
+      claims of `realtime_sync` (`transport`, still open: it replicates
+      in-process only), f64 money (`money`).
+      (`distributed` and `decentralized_registry` use `transport`, and the
+      `autonomous_agents` chatbot uses `text`, since 0.1.7.)
 
 ---
 
@@ -200,7 +452,7 @@ All v0.1.x, v0.2.x, v0.3.0 (AI-Native Legal Reasoning), v0.3.1 (Blockchain & Sma
   - All error codes follow consistent naming: E001-E999 for validation, C001-C999 for conditions
 
 ### Advanced Legal Reasoning
-- [x] **Subsumption checking for statutes**
+- [x] **Subsumption checking for statutes** (exact since 0.1.7, see `subsumption`)
   - `Statute::subsumes()` - checks if one statute's conditions subsume another's
   - `Statute::is_subsumed_by()` - inverse check
   - Heuristic-based implementation (framework for future logical analysis)
@@ -389,7 +641,7 @@ All v0.1.x, v0.2.x, v0.3.0 (AI-Native Legal Reasoning), v0.3.1 (Blockchain & Sma
   - Implements lex superior (higher authority prevails)
   - Automatic conflict detection and resolution
   - Resolves multiple statutes at a given date with precedence ordering
-- [x] Add subsumption checking (does statute A subsume statute B?) - heuristic-based implementation
+- [x] Add subsumption checking (does statute A subsume statute B?) - exact decision since 0.1.7 (`Statute::subsumes`, and `SubsumptionAnalyzer` for preconditions)
 - [x] Add contradiction detection across statute sets (detect logical conflicts)
 - [x] **Implement legal entailment (what follows from a set of rules?)**
   - Added `EntailmentEngine` for determining legal conclusions from statutes and facts
@@ -832,7 +1084,10 @@ core data-structure ADRs; the new workspace-level ADRs live in `docs/adr/`.)
 - [x] Add `Statute::to_yaml()` / `from_yaml()` - YAML serialization
 - [x] Add `Statute::to_toml()` / `from_toml()` - TOML serialization
 - [x] Add streaming deserialization for large statute collections
-- [x] Add schema migration support for version changes
+- [x] Add schema migration support for version changes (0.1.7: the
+      migrations of this entry were examples that overwrote the legal
+      version; replaced by document migration between format versions 1
+      and 2, `SchemaMigration::migrate_json_ld` / `migrate_xml`)
 - [x] Add `Statute::hash()` - content-addressable statute hashing
 - [x] Added `YamlConverter` struct with `to_yaml()`, `from_yaml()`, and `from_yaml_multi()` methods
 - [x] Added `TomlConverter` struct with `to_toml()` and `from_toml()` methods
@@ -875,7 +1130,9 @@ core data-structure ADRs; the new workspace-level ADRs live in `docs/adr/`.)
   - 7 unit tests, all passing ✓
 - [x] Add `CompactStatute` - memory-optimized statute representation
   - Bit-packed flags instead of Option<bool>
-  - String interning for all string fields
+  - String interning for the identifier, title, description, jurisdiction
+    and string lists; the remaining fields in one boxed block (0.1.6 dropped
+    them; restored in 0.1.7)
   - `CompactStatuteCollection` with shared interner
   - Memory size tracking with `memory_size()` and `memory_usage()` methods
   - `InternerStats` for analyzing string deduplication efficiency
@@ -906,7 +1163,12 @@ core data-structure ADRs; the new workspace-level ADRs live in `docs/adr/`.)
 
 ## Roadmap for 0.2.0 Series
 
-### Distributed Legal Reasoning (v0.2.0) - COMPLETED
+### Distributed Legal Reasoning (v0.2.0)
+
+Up to 0.1.6 the node exchange, entailment and coordination listed below
+were placeholders (sends discarded, nothing evaluated, the first peers
+taken); since 0.1.7 they are implemented (see the 0.1.7 notes at the top).
+
 - [x] Add distributed statute evaluation across nodes
   - `NodeId` for unique node identification
   - `VectorClock` for causality tracking with happens-before relation
@@ -923,7 +1185,8 @@ core data-structure ADRs; the new workspace-level ADRs live in `docs/adr/`.)
   - Deterministic tie-breaking using node IDs
   - 2 unit tests, all passing ✓
 - [x] Add eventual consistency for statute registries
-  - `GossipProtocol` for peer selection and syncing
+  - `GossipProtocol`: uniform random peer selection, push-pull
+    anti-entropy (`DistributedRegistry::gossip_round` / `sync_report`)
   - Configurable sync interval and batch size
   - `DistributedRegistry::merge()` for conflict-free updates
   - `DistributedRegistry::sync()` for pulling remote updates
@@ -933,13 +1196,16 @@ core data-structure ADRs; the new workspace-level ADRs live in `docs/adr/`.)
   - `ShardId` and `ShardRouter` for consistent hashing
   - `DistributedEntailmentEngine` for multi-shard reasoning
   - Dynamic shard addition with `add_shard()`
-  - `query_all_shards()` for cross-shard aggregation
+  - `DistributedEntailmentEngine::entail()` over `EntailmentShard`s
+    (`LocalShard`, `RemoteShard` / `ShardServer`); `query_all_shards()`
+    only lists available member nodes
   - Pluggable node implementations
   - 2 unit tests, all passing ✓
 - [x] Add cross-shard legal query coordination
   - `CrossShardCoordinator` for query coordination
   - Configurable timeout for distributed operations
-  - `coordinate_query()` for multi-shard queries
+  - `scatter_gather()` for parallel shard queries under one deadline
+    (`coordinate_query()` is deprecated: it queries nothing)
   - `aggregate_results()` for result consolidation
   - Generic result aggregation
   - 2 unit tests, all passing ✓
@@ -951,7 +1217,12 @@ core data-structure ADRs; the new workspace-level ADRs live in `docs/adr/`.)
 - 0 errors ✓
 - Total: 191 unit tests + 207 doc tests + 1 compile_fail test = 399 tests (up from 372)
 
-### Formal Methods Integration (v0.2.1) - COMPLETED
+### Formal Methods Integration (v0.2.1) - API PRESENT
+Note (0.1.7): SMT-LIB translated only `Age`, `Income` and the connectives
+(`true` for every other condition); Lean and Coq printed most conditions as
+fixed atoms such as `(date_in_range)` (so different conditions became the
+same proposition) and did not type-check; Alloy predicates were comments.
+Rewritten in 0.1.7, see the open list.
 - [x] Add Coq proof export for legal theorems
   - `CoqExporter` with module export and proposition generation
   - Full condition and effect translation to Coq syntax
@@ -980,7 +1251,7 @@ core data-structure ADRs; the new workspace-level ADRs live in `docs/adr/`.)
 - 0 errors ✓
 - Total: 212 unit tests + 236 doc tests + 1 compile_fail test = 449 tests (up from 399)
 
-### Legal Knowledge Graphs (v0.2.2) - COMPLETED
+### Legal Knowledge Graphs (v0.2.2) - API PRESENT
 - [x] Add statute-to-knowledge-graph conversion
   - `KnowledgeGraph` with nodes and edges representation
   - Automatic statute-to-graph conversion via `add_statute()`
@@ -999,13 +1270,14 @@ core data-structure ADRs; the new workspace-level ADRs live in `docs/adr/`.)
   - Filter by node type, label, and properties
   - Methods: `execute()`, `count()`, `first()`
   - 2 doc tests passing ✓
-- [x] Add graph embeddings for semantic similarity
-  - `RelationType::SimilarTo` for similarity edges
-  - Edge weights for similarity scores
-  - Framework ready for vector embedding integration
+- [x] Lexical label similarity (0.1.7: the 0.1.6 entry claimed embeddings)
+  - `KnowledgeGraph::{label_index, search_nodes, similar_nodes}`: TF-IDF cosine
+  - `HashingEmbedder`: hashing-trick vectors; not learned embeddings
+  - `link_entities`: ontology linking by normalised label (exact or fuzzy)
 
 ### Export Capabilities
-- [x] Cypher (Neo4j) export via `to_cypher()` method
+- [x] Cypher (Neo4j) export via `try_to_cypher()` (0.1.7: every value quoted;
+      `to_cypher()` is deprecated)
   - Generates CREATE statements for nodes
   - Generates MATCH and CREATE for relationships
   - Preserves node properties and edge weights
@@ -1017,7 +1289,7 @@ core data-structure ADRs; the new workspace-level ADRs live in `docs/adr/`.)
 - 0 errors ✓
 - Total: 218 unit tests + 244 doc tests + 1 compile_fail test = 463 tests (up from 449)
 
-### Advanced Temporal Logic (v0.2.3) - COMPLETED
+### Advanced Temporal Logic (v0.2.3) - API PRESENT
 - [x] Add Allen's interval algebra for temporal relations
   - Complete implementation of all 13 Allen relations (Before, Meets, Overlaps, etc.)
   - `TimeInterval` type with relation computation
@@ -1061,7 +1333,7 @@ core data-structure ADRs; the new workspace-level ADRs live in `docs/adr/`.)
 
 ## Roadmap for 0.2.0 Series (Continued)
 
-### Legal Document Processing (v0.2.4) - COMPLETED
+### Legal Document Processing (v0.2.4) - API PRESENT
 - [x] Add legal NLP integration for entity extraction
   - `NamedEntity` type for extracted entities
   - `LegalNER` framework for pattern-based NER
@@ -1105,7 +1377,7 @@ core data-structure ADRs; the new workspace-level ADRs live in `docs/adr/`.)
 - 0 errors ✓
 - Total: 223 unit tests + 247 doc tests + 1 compile_fail test = 471 tests (up from 459)
 
-### Probabilistic Legal Reasoning (v0.2.5) - COMPLETED
+### Probabilistic Legal Reasoning (v0.2.5) - API PRESENT
 - [x] Add Bayesian network integration for uncertainty
   - `BayesianNetwork` for modeling conditional dependencies
   - `BayesianNode` with conditional probability tables (CPT)
@@ -1149,7 +1421,7 @@ core data-structure ADRs; the new workspace-level ADRs live in `docs/adr/`.)
 - 0 errors ✓
 - Total: 241 unit tests + 263 doc tests + 1 compile_fail test = 505 tests (up from 487)
 
-### Multi-Jurisdictional Support (v0.2.6) - COMPLETED
+### Multi-Jurisdictional Support (v0.2.6) - API PRESENT
 - [x] Add jurisdiction conflict resolution rules
   - `JurisdictionConflictResolver` for resolving conflicts between different jurisdictions
   - `ConflictRule` enum (LexSuperior, LexSpecialis, LexPosterior, LexFori, LexLoci, MostSignificantRelationship)
@@ -1194,7 +1466,7 @@ core data-structure ADRs; the new workspace-level ADRs live in `docs/adr/`.)
 - 0 errors ✓
 - Total: 252 unit tests + 271 doc tests + 1 compile_fail test = 524 tests (up from 517)
 
-### Legal Explanation Generation (v0.2.7) - COMPLETED
+### Legal Explanation Generation (v0.2.7) - API PRESENT
 - [x] Add natural language explanation for evaluations
   - `NaturalLanguageExplainer` with verbosity levels
   - Human-readable condition and statute explanations
@@ -1233,7 +1505,7 @@ core data-structure ADRs; the new workspace-level ADRs live in `docs/adr/`.)
 - 0 errors ✓
 - Total: 257 unit tests + 276 doc tests + 1 compile_fail test = 534 tests (up from 524)
 
-### Rule Learning & Discovery (v0.2.8) - COMPLETED
+### Rule Learning & Discovery (v0.2.8) - API PRESENT
 - [x] Add inductive logic programming for rule learning
   - `InductiveLearner` for learning rules from positive/negative examples
   - Pattern extraction and best pattern selection
@@ -1277,27 +1549,27 @@ core data-structure ADRs; the new workspace-level ADRs live in `docs/adr/`.)
 - 0 errors ✓
 - Total: 262 unit tests + 281 doc tests + 1 compile_fail test = 544 tests (up from 534)
 
-### Performance Optimization (v0.2.9) - COMPLETED
+### Performance Optimization (v0.2.9) - API PRESENT
 - [x] Add SIMD-accelerated condition evaluation
-  - `SimdEvaluator` for batch evaluation with SIMD instructions
+  - `SimdEvaluator` for batch evaluation with SIMD instructions (`wide` vectors since 0.1.7)
   - `BatchEvaluationContext` for organizing entity data
   - Vectorized AND/OR/NOT operations
   - Batch age and income comparisons
   - Satisfaction rate calculation
   - 8 unit tests, 5 doc tests
-- [x] Implement GPU offloading for parallel evaluation
-  - `GpuBackend` trait for pluggable GPU compute backends
-  - `GpuBatchEvaluator` with automatic CPU fallback
-  - `GpuBatchData` for GPU-friendly data layout
+- [x] GPU offloading seam (no GPU back end in this crate)
+  - `GpuBackend` trait for application-supplied GPU compute backends
+  - `GpuBatchEvaluator::evaluate_batch` with the CPU path when no device is attached
+  - `GpuBatchData` (ages and incomes as parallel arrays)
   - `GpuDeviceInfo` and `GpuStats` for monitoring
   - Framework ready for CUDA/OpenCL/Vulkan integration
   - 6 unit tests, 3 doc tests
 - [x] Add JIT compilation for hot evaluation paths
   - `JitBackend` trait for pluggable JIT engines
   - `HotPathTracker` for identifying frequently evaluated conditions
-  - `JitCompiler` with compilation caching
-  - `CompiledCode` representation
-  - Framework ready for Cranelift/LLVM integration
+  - `JitCompiler` with compilation caching; `CompiledCondition` instruction
+    tape (0.1.7; bytecode in safe Rust, not native code)
+  - `CompiledCode` handle for a native back end (none ships)
   - 6 unit tests, 4 doc tests
 - [x] Create adaptive caching strategies
   - `AdaptiveCache` with automatic policy switching
@@ -1320,7 +1592,7 @@ core data-structure ADRs; the new workspace-level ADRs live in `docs/adr/`.)
 - 0 errors ✓
 - Total: 296 unit tests + 303 doc tests + 1 compile_fail test = 600 tests (up from 544)
 
-### AI-Native Legal Reasoning (v0.3.0) - COMPLETED
+### AI-Native Legal Reasoning (v0.3.0) - API PRESENT
 - [x] Add LLM-assisted condition interpretation
   - `LlmBackend` trait for pluggable LLM providers (OpenAI, Anthropic, etc.)
   - `LlmInterpreter` with response caching
@@ -1329,7 +1601,8 @@ core data-structure ADRs; the new workspace-level ADRs live in `docs/adr/`.)
   - `LlmStats` for usage tracking
   - 8 unit tests, 3 doc tests
 - [x] Implement neural legal entailment
-  - `NeuralBackend` trait for ML frameworks (PyTorch, TensorFlow, ONNX)
+  - `NeuralBackend` trait for ML frameworks; `CommandBackend` runs an external
+    program (no model ships with the crate)
   - `EntailmentChecker` for premise-hypothesis validation
   - `EntailmentLabel` (Entails, Contradicts, Neutral)
   - `EntailmentPrediction` with probabilities
@@ -1351,7 +1624,7 @@ core data-structure ADRs; the new workspace-level ADRs live in `docs/adr/`.)
   - `LegalLlmConfig` for model configuration
   - `LegalFineTuningDataset` for domain-specific training
   - `LegalDomain` enum (Contract, Criminal, Tort, Property, etc.)
-  - `FineTunedLlmManager` for inference management
+  - `FineTunedLlmManager` for inference management (`generate` through an attached back end since 0.1.7)
   - 3 unit tests
 
 ### Test Coverage (v0.3.0)
@@ -1361,41 +1634,49 @@ core data-structure ADRs; the new workspace-level ADRs live in `docs/adr/`.)
 - 0 errors ✓
 - Total: 319 unit tests + 311 doc tests + 1 compile_fail test = 631 tests (up from 600)
 
-### Blockchain & Smart Contract Bridge (v0.3.1) - COMPLETED
+### Blockchain & Smart Contract Bridge (v0.3.1) - API PRESENT
 - [x] Add statute-to-smart-contract compilation
   - `SmartContractCompiler` for compiling statutes to smart contracts
-  - Support for multiple platforms: Ethereum (Solidity), Solana (Rust), Cardano (Plutus), Polkadot (ink!), Algorand (TEAL), WebAssembly
-  - Automatic ABI generation and gas estimation
+  - Platforms: Ethereum (Solidity), Solana (Rust), Polkadot (ink!), Algorand (TEAL), WebAssembly, Cardano (Untyped Plutus Core)
+  - JSON ABI generation for Solidity (no gas estimation)
   - Condition compilation to blockchain-compatible expressions
   - 6 unit tests, all passing ✓
 - [x] Implement on-chain statute verification
   - `OnChainVerifier` for cryptographic proof generation and verification
-  - SHA-256 based content hashing for statute integrity
-  - Merkle tree construction for batch proofs
+  - Canonical statute digest (RFC 8785, domain-separated SHA-256; 0.1.6
+    hashed only some fields)
+  - RFC 6962 Merkle trees for batch proofs, with inclusion proofs (0.1.7)
+  - Anchoring on and verification against Ethereum through legalis-net
+    (feature `ethereum`, 0.1.7); 0.1.6 stored proofs in memory only
   - `BatchVerifier` for efficient multi-statute verification
   - Support for multiple blockchain networks (Ethereum, Polygon, Arbitrum, Optimism, BSC, Avalanche)
   - 9 unit tests, all passing ✓
 - [x] Add decentralized legal registry
-  - `DecentralizedRegistry` with content-addressable storage (CID-based)
-  - Peer-to-peer synchronization between nodes
+  - `DecentralizedRegistry` with content-addressable storage (CIDv1 since
+    0.1.7; 0.1.6 used a "bafk"+hex string that was not a CID)
+  - In-process merge (`sync_with_peer`) and, since 0.1.7, replication
+    through an IPFS node (feature `ipfs`)
   - Pinning system for persistent storage
   - Garbage collection for unpinned content
-  - `DistributedHashTable` for statute discovery
+  - `DistributedHashTable`: one node's local provider records; network
+    discovery is `kademlia::KademliaNode` (since 0.1.7)
   - 9 unit tests, all passing ✓
 - [x] Create oracle integration for off-chain facts
   - `OracleRegistry` for managing data feeds
   - Support for multiple oracle sources (Chainlink, API3, Band Protocol, HTTP, IPFS, Government DB)
   - `OracleContext` implementing `EvaluationContext` trait
   - Stale data detection and feed management
-  - `OracleRequest`/`OracleResponse` for asynchronous data fetching
+  - `OracleRequest`/`OracleResponse` types; fetching through `oracle::fetch::OracleFetcher` (feature `oracle`)
   - 9 unit tests, all passing ✓
 - [x] Add zero-knowledge proofs for privacy-preserving evaluation
-  - `ZkCircuit` for compiling conditions into ZK circuits
-  - Support for multiple ZK proof systems (zk-SNARKs, zk-STARKs, Bulletproofs, Groth16, PLONK)
+  - `ZkCircuit` for compiling `Age` / `Income` / `ResidencyDuration` with
+    `And` / `Or` / `Not` into circuits (other conditions are errors)
+  - Bulletproofs-style proofs through legalis-crypto (0.1.7; 0.1.6 hashed
+    the witness and accepted any proof); zk-SNARKs, zk-STARKs, Groth16 and
+    PLONK are named but refused as unsupported
   - `ZkProver` for generating proofs
-  - `ZkVerifier` for verifying proofs
+  - `ZkVerifier` for verifying proofs, also against trusted commitments
   - `PrivateWitness` for managing private inputs
-  - Framework ready for integration with actual ZK libraries
   - 8 unit tests, all passing ✓
 
 ### Test Coverage (v0.3.1)
@@ -1407,7 +1688,7 @@ core data-structure ADRs; the new workspace-level ADRs live in `docs/adr/`.)
 
 ## Roadmap for 0.3.0 Series (Next-Gen Features)
 
-### Legal Digital Twins (v0.3.2) - COMPLETED
+### Legal Digital Twins (v0.3.2) - API PRESENT
 - [x] Add digital twin modeling for legal entities
   - Implemented `LegalDigitalTwin` for modeling legal entities with state history
   - Added `EntityState` for tracking entity attributes and relationships over time
@@ -1434,7 +1715,8 @@ core data-structure ADRs; the new workspace-level ADRs live in `docs/adr/`.)
   - Implemented `LegalEvent` for representing state changes
   - Added `EventStore` for persisting and retrieving events
   - Support for event versioning and temporal queries
-  - Added `EventStream` for publish/subscribe event processing
+  - Added `EventStream` for publish/subscribe event processing (the
+    subscribe API and `EventStore::replay` were added in 0.1.7)
   - Implemented `StateSnapshot` for optimization
   - Added `SnapshotStore` for managing snapshots
   - Support for snapshot pruning and version-based queries
@@ -1464,7 +1746,12 @@ core data-structure ADRs; the new workspace-level ADRs live in `docs/adr/`.)
 - `time_travel.rs` - Time-travel debugging (537 lines)
 - Total: 2,624 lines of new code
 
-### Quantum-Ready Legal Logic (v0.3.3) - COMPLETED
+### Quantum-Ready Legal Logic (v0.3.3) - API PRESENT
+
+0.1.7: the bullets below describe the 0.3.3 roadmap. Until 0.1.7 the
+circuits, QUBOs, proofs and entailment were canned (fixed templates, a
+keyless digest, `entails` always `true`); see "Closed in 0.1.7" above for
+what is real now. Everything runs on the classical simulator.
 - [x] Add quantum circuit generation for legal problems
   - Implemented `QuantumCircuit` for legal decision problems
   - `QuantumGate` enum for all major quantum gates (H, X, Y, Z, CNOT, RZ, RY, Toffoli, Measure)
@@ -1492,7 +1779,8 @@ core data-structure ADRs; the new workspace-level ADRs live in `docs/adr/`.)
 - [x] Create quantum-safe cryptographic proofs
   - `PostQuantumScheme` enum (Dilithium, Falcon, SPHINCS+, Kyber)
   - `QuantumProof` for post-quantum signature generation and verification
-  - SHA-256 based simulation for framework demonstration
+  - (0.1.7) ML-DSA / SLH-DSA through legalis-crypto, verified against a
+    trusted public key; the 0.1.6 SHA-256 digest is read-only legacy
   - `QuantumAuditTrail` for quantum-resistant audit logging
   - Tamper-proof audit entry verification
   - Future-proof proof generation for long-term legal validity
@@ -1503,7 +1791,8 @@ core data-structure ADRs; the new workspace-level ADRs live in `docs/adr/`.)
   - `to_ising_model()` and `ising_to_qubo()` conversion methods
   - D-Wave compatible format export via `to_dwave_format()`
   - External field and coupling support for spin interactions
-  - Framework ready for actual quantum annealing hardware integration
+  - Export for annealing hardware via `to_dwave_format()`; no hardware
+    back end is built in
   - 2 unit tests, 2 doc tests
 
 ### Test Coverage (v0.3.3)
@@ -1519,10 +1808,17 @@ core data-structure ADRs; the new workspace-level ADRs live in `docs/adr/`.)
   - 5 major feature areas fully implemented
   - 16 unit tests covering all functionality
   - 11 comprehensive doc tests
-  - Framework ready for quantum hardware integration
-  - Qiskit, D-Wave, and general quantum backend compatible
+  - Circuits export to Qiskit and Ising models to D-Wave text; no
+    hardware back end is built in
 
-### Autonomous Legal Agents (v0.3.4) - COMPLETED
+### Autonomous Legal Agents (v0.3.4) - API PRESENT
+Note (0.1.7): before 0.1.7 the monitor reported nothing, the chatbot gave
+one canned reply per intent, the Nash solution was the mean of the
+aspiration levels, "Pareto optimal" only checked the reservation values,
+conflict resolution picked the first agent, replay sampling took the most
+recent experiences, exploration returned action 0 instead of a random one
+and the policy update did nothing; "self-healing suggestions" and "learning from past violations" were
+never implemented. See the open list for what 0.1.7 implements.
 - [x] Add autonomous negotiation agents
   - `NegotiationAgent` with strategies (cooperative, competitive, mixed)
   - `MultiPartyNegotiation` for multi-party coordination

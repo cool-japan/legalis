@@ -108,11 +108,53 @@ fn test_like_lowers_to_pattern() {
             negated,
         } => {
             assert_eq!(attribute, "name");
-            assert_eq!(pattern, "Smith%");
+            // SQL-style `Smith%` is the anchored prefix regex `^Smith`.
+            assert_eq!(pattern, "^Smith");
             assert!(!negated);
         }
         other => panic!("expected Pattern, got {other:?}"),
     }
+}
+
+/// `LIKE` text is matched literally: regex metacharacters are escaped and
+/// only leading / trailing `%` are wildcards, as in the SMT-LIB backend.
+#[test]
+fn test_like_pattern_keeps_sql_meaning_under_core_regex() {
+    use legalis_core::{AttributeBasedContext, Condition};
+    use std::collections::HashMap;
+
+    let lower = |pattern: &str| match (ConditionNode::Like {
+        field: "name".to_string(),
+        pattern: pattern.to_string(),
+    })
+    .to_core()
+    .expect("Like node must lower")
+    {
+        cond @ Condition::Pattern { .. } => cond,
+        other => panic!("expected Pattern, got {other:?}"),
+    };
+    let holds = |cond: &Condition, value: &str| {
+        let mut attrs = HashMap::new();
+        attrs.insert("name".to_string(), value.to_string());
+        cond.evaluate_simple(&AttributeBasedContext::new(attrs))
+            .expect("pattern on a present attribute is decidable")
+    };
+
+    let prefix = lower("Smith%");
+    assert!(holds(&prefix, "Smithson"));
+    assert!(!holds(&prefix, "Goldsmith"));
+
+    let suffix = lower("%LLC");
+    assert!(holds(&suffix, "Acme LLC"));
+    assert!(!holds(&suffix, "LLC Acme"));
+
+    let exact = lower("a.b");
+    assert!(holds(&exact, "a.b"));
+    // Under a raw regex `a.b` would also match `axb`.
+    assert!(!holds(&exact, "axb"));
+
+    let contains = lower("%(note)%");
+    assert!(holds(&contains, "see (note) below"));
 }
 
 /// Logical composition still lowers recursively, now preserving the leaf

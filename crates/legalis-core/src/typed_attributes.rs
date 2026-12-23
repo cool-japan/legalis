@@ -676,35 +676,50 @@ pub struct AttributeChange {
 }
 
 impl AttributeChange {
-    /// Creates a new attribute change record.
+    /// Creates a new attribute change record, timestamped by the system
+    /// clock (see [`AttributeChange::new_at`]).
     pub fn new(
         key: String,
         old_value: Option<AttributeValue>,
         new_value: Option<AttributeValue>,
     ) -> Self {
+        use crate::clock::Clock;
+        Self::new_at(key, old_value, new_value, crate::clock::SystemClock.now())
+    }
+
+    /// Creates a new attribute change record made at `timestamp`.
+    pub fn new_at(
+        key: String,
+        old_value: Option<AttributeValue>,
+        new_value: Option<AttributeValue>,
+        timestamp: DateTime<Utc>,
+    ) -> Self {
         Self {
             key,
             old_value,
             new_value,
-            timestamp: Utc::now(),
+            timestamp,
             reason: None,
         }
     }
 
-    /// Creates a new attribute change record with a reason.
+    /// Creates a new attribute change record with a reason, timestamped by
+    /// the system clock (see [`AttributeChange::new_at`] and
+    /// [`AttributeChange::reason_given`]).
     pub fn with_reason(
         key: String,
         old_value: Option<AttributeValue>,
         new_value: Option<AttributeValue>,
         reason: impl Into<String>,
     ) -> Self {
-        Self {
-            key,
-            old_value,
-            new_value,
-            timestamp: Utc::now(),
-            reason: Some(reason.into()),
-        }
+        Self::new(key, old_value, new_value).reason_given(reason)
+    }
+
+    /// The same change with `reason`.
+    #[must_use]
+    pub fn reason_given(mut self, reason: impl Into<String>) -> Self {
+        self.reason = Some(reason.into());
+        self
     }
 
     /// Returns true if this change represents a creation (no old value).

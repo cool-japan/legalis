@@ -857,6 +857,22 @@ pub(crate) fn like_shape(pattern: &str) -> LikeShape {
     }
 }
 
+/// Translates a DSL `LIKE` pattern into the regular expression that
+/// [`legalis_core::Condition::Pattern`] evaluates (see
+/// [`legalis_core::pattern`]), with the meaning [`like_shape`] gives it in the
+/// SMT-LIB backend: a leading `%` leaves the start unanchored, a trailing `%`
+/// leaves the end unanchored, and everything else (including any inner `%`)
+/// is matched literally. `"consulting%"` becomes `^consulting`, `"%llc"`
+/// becomes `llc$`, `"%tax%"` becomes `tax` and `"Smith"` becomes `^Smith$`.
+pub(crate) fn like_to_regex(pattern: &str) -> String {
+    match like_shape(pattern) {
+        LikeShape::Contains(inner) => regex::escape(&inner),
+        LikeShape::Prefix(inner) => format!("^{}", regex::escape(&inner)),
+        LikeShape::Suffix(inner) => format!("{}$", regex::escape(&inner)),
+        LikeShape::Exact(inner) => format!("^{}$", regex::escape(&inner)),
+    }
+}
+
 /// Dependency-ordering of statutes by their `REQUIRES` edges (Kahn-style DFS).
 fn ordered_indices(specs: &[StatuteSpec]) -> Vec<usize> {
     use std::collections::HashMap;

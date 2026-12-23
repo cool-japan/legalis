@@ -249,19 +249,16 @@ impl StatuteBuilder {
         if self.effect.is_none() {
             errors.push(ValidationError::EmptyEffectDescription);
         }
+        let (Some(id), Some(title), Some(effect)) = (self.id, self.title, self.effect) else {
+            return Err(errors);
+        };
         if !errors.is_empty() {
             return Err(errors);
         }
         let statute = Statute {
-            id: self
-                .id
-                .expect("invariant: id validated as Some before this point"),
-            title: self
-                .title
-                .expect("invariant: title validated as Some before this point"),
-            effect: self
-                .effect
-                .expect("invariant: effect validated as Some before this point"),
+            id,
+            title,
+            effect,
             preconditions: self.preconditions,
             discretion_logic: self.discretion_logic,
             temporal_validity: self.temporal_validity,
@@ -437,13 +434,20 @@ impl<'a> StatuteQuery<'a> {
             .push(Box::new(move |s| s.temporal_validity.is_active(date)));
         self
     }
-    /// Filters statutes that are currently effective.
+    /// Filters statutes that are currently effective, by the system clock.
+    ///
+    /// Equivalent to `currently_effective_with(&SystemClock)`; use
+    /// [`StatuteQuery::currently_effective_with`] (or
+    /// [`StatuteQuery::effective_at`]) where the result must be
+    /// reproducible.
     #[must_use]
-    pub fn currently_effective(mut self) -> Self {
-        let today = chrono::Utc::now().date_naive();
-        self.filters
-            .push(Box::new(move |s| s.temporal_validity.is_active(today)));
-        self
+    pub fn currently_effective(self) -> Self {
+        self.currently_effective_with(&crate::clock::SystemClock)
+    }
+    /// Filters statutes effective on the current date of `clock` (UTC).
+    #[must_use]
+    pub fn currently_effective_with(self, clock: &dyn crate::clock::Clock) -> Self {
+        self.effective_at(clock.today())
     }
     /// Filters statutes with a specific version.
     #[must_use]
@@ -946,18 +950,16 @@ impl Statute {
             _ => None,
         }
     }
-    /// Checks if this statute subsumes another statute.
+    /// Checks if this statute subsumes another statute: wherever `other`
+    /// applies, `self` applies too, with an equal effect (type, description
+    /// and parameters) and a jurisdiction that covers `other`'s.
     ///
-    /// Statute A subsumes statute B if:
-    /// - A's preconditions are more general than (or equal to) B's preconditions
-    /// - A's effect is the same or broader than B's effect
-    /// - Whenever B applies, A also applies
-    ///
-    /// This is useful for detecting redundancy and logical relationships between statutes.
-    ///
-    /// **Note**: This is a simplified heuristic-based implementation.
-    /// Full subsumption checking would require logical analysis of condition relationships
-    /// (e.g., recognizing that age >= 18 subsumes age >= 21).
+    /// The decision is exact (see [`crate::subsumption`]): `age >= 18`
+    /// subsumes `age >= 21` and not the reverse, exceptions and periods of
+    /// validity are taken into account. Returns `true` only when
+    /// subsumption is proven; `false` also when it cannot be decided (for
+    /// `Pattern`, `Calculation`, `Threshold`, `Fuzzy` or `Temporal`
+    /// conditions). Use [`Statute::check_subsumption`] to tell these apart.
     ///
     /// # Examples
     ///
@@ -970,27 +972,34 @@ impl Statute {
     /// let specific = Statute::new("specific", "Voting Rights (21+)", Effect::grant("Vote"))
     ///     .with_precondition(Condition::age(ComparisonOp::GreaterOrEqual, 21));
     ///
-    /// // General (no conditions) subsumes specific (has conditions)
     /// assert_eq!(general.subsumes(&specific), true);
     /// assert_eq!(specific.subsumes(&general), false);
+    ///
+    /// // 18+ subsumes 21+, never the reverse.
+    /// let adults = Statute::new("adults", "Voting Rights (18+)", Effect::grant("Vote"))
+    ///     .with_precondition(Condition::age(ComparisonOp::GreaterOrEqual, 18));
+    /// assert!(adults.subsumes(&specific));
+    /// assert!(!specific.subsumes(&adults));
     /// ```
     #[must_use]
     pub fn subsumes(&self, other: &Self) -> bool {
-        if self.effect.effect_type != other.effect.effect_type
-            || self.effect.description != other.effect.description
-        {
-            return false;
-        }
-        if self.jurisdiction != other.jurisdiction && self.jurisdiction.is_some() {
-            return false;
-        }
-        if self.preconditions.is_empty() {
-            return true;
-        }
-        if other.preconditions.is_empty() {
-            return false;
-        }
-        self.preconditions.len() <= other.preconditions.len()
+        matches!(
+            crate::subsumption::check_subsumption(self, other),
+            Ok(crate::subsumption::Subsumption::Subsumes)
+        )
+    }
+    /// Decides whether this statute subsumes `other`, with the reason when
+    /// it does not (see [`crate::subsumption::check_subsumption`]).
+    ///
+    /// # Errors
+    ///
+    /// [`crate::subsumption::SubsumptionError::Undecidable`] when the
+    /// conditions are outside what the exact procedure decides.
+    pub fn check_subsumption(
+        &self,
+        other: &Self,
+    ) -> Result<crate::subsumption::Subsumption, crate::subsumption::SubsumptionError> {
+        crate::subsumption::check_subsumption(self, other)
     }
     /// Checks if this statute is subsumed by another statute.
     ///
@@ -1013,15 +1022,22 @@ impl Statute {
     pub fn is_subsumed_by(&self, other: &Self) -> bool {
         other.subsumes(self)
     }
-    /// Computes the differences between this statute and another version.
+    /// Computes the differences between this statute and another version,
+    /// in the coarse form of 0.1.6.
     ///
-    /// This is useful for tracking amendments, understanding changes over time,
-    /// and generating change logs for legal documents.
+    /// Preconditions are aligned as in [`crate::amendment`]:
+    /// `PreconditionsChanged { added, removed }` counts the added and the
+    /// removed preconditions, a modified one (same subject, other content,
+    /// e.g. `income < 50000` to `income < 60000`) counting once in each.
+    /// `EffectChanged` shows the effect parameters when only they differ.
+    /// This form has no entry for exceptions, discretionary logic,
+    /// `derives_from` or `applies_to`; [`Statute::amendment_diff`] reports
+    /// every field, entry by entry.
     ///
     /// # Examples
     ///
     /// ```
-    /// use legalis_core::{Statute, Effect, EffectType, Condition, ComparisonOp};
+    /// use legalis_core::{Statute, Effect, EffectType, Condition, ComparisonOp, StatuteChange};
     ///
     /// let version1 = Statute::new("tax-1", "Tax Law", Effect::grant("Tax Credit"))
     ///     .with_precondition(Condition::income(ComparisonOp::LessThan, 50000))
@@ -1032,7 +1048,7 @@ impl Statute {
     ///     .with_version(2);
     ///
     /// let diff = version1.diff(&version2);
-    /// assert!(!diff.changes.is_empty());
+    /// assert!(diff.changes.contains(&StatuteChange::PreconditionsChanged { added: 1, removed: 1 }));
     /// ```
     #[must_use]
     pub fn diff(&self, other: &Self) -> StatuteDiff {
@@ -1050,22 +1066,16 @@ impl Statute {
             });
         }
         if self.effect != other.effect {
-            changes.push(StatuteChange::EffectChanged {
-                old: format!("{}", self.effect),
-                new: format!("{}", other.effect),
-            });
+            let (mut old, mut new) = (format!("{}", self.effect), format!("{}", other.effect));
+            if old == new {
+                old = effect_with_parameters(&self.effect);
+                new = effect_with_parameters(&other.effect);
+            }
+            changes.push(StatuteChange::EffectChanged { old, new });
         }
         if self.preconditions != other.preconditions {
-            changes.push(StatuteChange::PreconditionsChanged {
-                added: other
-                    .preconditions
-                    .len()
-                    .saturating_sub(self.preconditions.len()),
-                removed: self
-                    .preconditions
-                    .len()
-                    .saturating_sub(other.preconditions.len()),
-            });
+            let (added, removed) = crate::amendment::precondition_counts(self, other);
+            changes.push(StatuteChange::PreconditionsChanged { added, removed });
         }
         if self.temporal_validity != other.temporal_validity {
             changes.push(StatuteChange::TemporalValidityChanged);
@@ -1087,4 +1097,21 @@ impl Statute {
             changes,
         }
     }
+    /// Every change from this version to `other`, entry by entry (see
+    /// [`crate::amendment::diff_statutes`]).
+    #[must_use]
+    pub fn amendment_diff(&self, other: &Self) -> crate::amendment::StatuteAmendment {
+        crate::amendment::diff_statutes(self, other)
+    }
+}
+
+/// `"<type>: <description> {k=v, ...}"` with the parameters sorted by name.
+fn effect_with_parameters(effect: &Effect) -> String {
+    let mut params: Vec<String> = effect
+        .parameters
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect();
+    params.sort();
+    format!("{effect} {{{}}}", params.join(", "))
 }

@@ -11,17 +11,68 @@ repository.workspace = true
 homepage.workspace = true
 documentation = "https://docs.rs/legalis-core"
 
+# Features. The default set keeps every public module of 0.1.6.
+#
+# Smallest build: `default-features = false` drops `serde` (the serde
+# derives on the public types, JSON-LD conversion and the JSON streaming
+# reader). legalis-crypto is not optional: the content digests
+# (`digest`, `formats::StatuteHasher`) and the hashing modules of 0.1.6
+# (`blockchain_verification`, `decentralized_registry`, `zkp`, `quantum`)
+# need it, and serde_json comes with it.
+#
+# `net` (off by default) adds legalis-net for modules that do network I/O;
+# it brings reqwest, rustls and tokio, so only turn it on where a module
+# needs it. `transport-tls` (off by default, implies `net`) runs the TCP
+# message transport over TLS. `ipfs` (off by default, implies `net`) adds
+# statute replication through an IPFS node. `ethereum` (off by default,
+# implies `net`) anchors statute proofs on an Ethereum chain. `oracle` (off
+# by default, implies `net`) fetches oracle values. The plain TCP
+# transport and the in-process hub need no feature.
 [features]
 default = ["serde"]
-serde = ["dep:serde", "dep:serde_json", "uuid/serde", "chrono/serde"]
+serde = ["dep:serde", "uuid/serde", "chrono/serde"]
 schema = ["dep:schemars", "serde"]
 parallel = ["dep:rayon"]
 yaml = ["dep:serde_yaml", "serde"]
 toml = ["dep:toml", "serde"]
+net = ["dep:legalis-net"]
+# TLS for `transport::tcp::TcpTransport` through legalis-net's rustls
+# configuration (Pure Rust provider, hybrid post-quantum key exchange).
+transport-tls = ["net"]
+# Test-only: runs the TLS transport tests against legalis-net's in-process
+# test PKI. Not for use by dependents.
+transport-tls-tests = ["transport-tls", "legalis-net/test-util"]
+# `decentralized_registry::ipfs`: replication of statute blocks through an
+# IPFS (Kubo) node with legalis-net's verifying Kubo RPC client (async).
+ipfs = ["net", "legalis-net/ipfs"]
+# Test-only: runs the IPFS replication tests against legalis-net's
+# in-process mock Kubo node on a Tokio runtime. Not for use by dependents.
+ipfs-tests = ["ipfs", "legalis-net/test-util", "dep:tokio"]
+# `blockchain_verification::ethereum`: anchoring statute digests on an
+# Ethereum chain and verifying anchors, through legalis-net's JSON-RPC
+# client (EIP-1559 transactions signed with legalis-crypto's secp256k1).
+ethereum = ["net"]
+# Test-only: runs the anchoring tests against legalis-net's in-process mock
+# Ethereum node on a Tokio runtime. Not for use by dependents.
+ethereum-tests = ["ethereum", "legalis-net/test-util", "dep:tokio"]
+# `oracle::fetch`: fetching oracle values through legalis-net (JSON over
+# HTTP; Chainlink, API3 and Band Protocol feeds through an Ethereum node;
+# IPFS through a verifying gateway when `ipfs` is on too).
+oracle = ["net"]
+# Test-only: runs the fetch tests against legalis-net's in-process mock HTTP
+# server and Ethereum node on a Tokio runtime. Not for use by dependents.
+oracle-tests = ["oracle", "legalis-net/test-util", "dep:tokio"]
+# `llm_backends`: an OpenAI-compatible chat-completions back end for
+# `llm_interpretation::LlmBackend` and `finetuned_llm` through legalis-net
+# (blocking calls run on the back end's own Tokio runtime).
+llm-http = ["net", "dep:tokio"]
+# Test-only: runs the LLM back-end tests against legalis-net's in-process
+# mock HTTP server. Not for use by dependents.
+llm-http-tests = ["llm-http", "legalis-net/test-util"]
 
 [dependencies]
 serde = { workspace = true, optional = true }
-serde_json = { workspace = true, optional = true }
+serde_json.workspace = true
 serde_yaml = { workspace = true, optional = true }
 toml = { workspace = true, optional = true }
 schemars = { workspace = true, features = ["uuid1", "chrono04"], optional = true }
@@ -30,13 +81,40 @@ uuid.workspace = true
 thiserror.workspace = true
 chrono.workspace = true
 regex.workspace = true
-sha2.workspace = true
-hex.workspace = true
 quick-xml.workspace = true
+# Unicode normalisation, grapheme clusters and full case folding for the
+# `text` module (Pure Rust table crates).
+unicode-normalization.workspace = true
+unicode-segmentation.workspace = true
+caseless.workspace = true
+# Every hash, canonical JSON encoding, hex encoding and system random seed
+# of this crate (see `digest`).
+legalis-crypto.workspace = true
+legalis-net = { workspace = true, optional = true }
+# The async test features, and `llm-http` (the LLM back end's own runtime).
+tokio = { workspace = true, optional = true }
+# WebAssembly binary emission of `smart_contract` (Pure Rust, no deps).
+wasm-encoder.workspace = true
+# SIMD vectors of `simd_eval` (Pure Rust: core::arch intrinsics behind a
+# safe API, plain arrays on targets without SIMD).
+wide.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
+# Seeded key generation and signing in the tests of `quantum::signing`.
+legalis-crypto = { workspace = true, features = ["test-util"] }
 criterion.workspace = true
+# The formal_methods tests: SMT-LIB output is checked with the OxiZ solver
+# and Lean 4 output is elaborated and kernel-checked with OxiLean.
+oxiz-solver.workspace = true
+oxilean-elab.workspace = true
+# The smart_contract tests: emitted WebAssembly is validated with
+# wasmparser and executed with the Pure Rust interpreter wasmi; generated
+# Rust (ink!, Solana) and Solidity expressions are parsed with syn and
+# evaluated.
+wasmparser.workspace = true
+wasmi.workspace = true
+syn.workspace = true
 
 [[bench]]
 name = "core_benchmarks"

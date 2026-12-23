@@ -182,7 +182,18 @@ impl Gate {
     }
 
     /// Evaluates the gate against `facts`, charging gas as it descends.
-    fn evaluate(&self, facts: &PortingFacts, gas: &mut u64, limit: u64) -> ContractResult<bool> {
+    ///
+    /// The result is three-valued (strong Kleene): `Some(true)` / `Some(false)`
+    /// when the gate is decided, `None` when it depends on a
+    /// [`Gate::CoreCondition`] that cannot be decided from the facts (for
+    /// example a missing attribute). `Not` of an undecided gate stays
+    /// undecided, so negation can never turn missing facts into a pass.
+    fn evaluate(
+        &self,
+        facts: &PortingFacts,
+        gas: &mut u64,
+        limit: u64,
+    ) -> ContractResult<Option<bool>> {
         *gas = gas.saturating_add(GATE_GAS);
         if *gas > limit {
             return Err(PortingError::InvalidInput(format!(
@@ -190,12 +201,12 @@ impl Gate {
             )));
         }
         match self {
-            Gate::Always => Ok(true),
-            Gate::CompatibilityAtLeast(min) => Ok(facts.compatibility_score >= *min),
-            Gate::MaxChanges(max) => Ok(facts.change_count <= *max),
-            Gate::RequiresConsensus => Ok(facts.consensus_committed),
-            Gate::RequiresNotarization => Ok(facts.notarized),
-            Gate::JurisdictionApproved(j) => Ok(facts.approved_jurisdictions.contains(j)),
+            Gate::Always => Ok(Some(true)),
+            Gate::CompatibilityAtLeast(min) => Ok(Some(facts.compatibility_score >= *min)),
+            Gate::MaxChanges(max) => Ok(Some(facts.change_count <= *max)),
+            Gate::RequiresConsensus => Ok(Some(facts.consensus_committed)),
+            Gate::RequiresNotarization => Ok(Some(facts.notarized)),
+            Gate::JurisdictionApproved(j) => Ok(Some(facts.approved_jurisdictions.contains(j))),
             Gate::CoreCondition(condition) => {
                 let cost = (condition.count_conditions() as u64).saturating_mul(CONDITION_GAS);
                 *gas = gas.saturating_add(cost);
@@ -204,26 +215,36 @@ impl Gate {
                         "contract: gas budget {limit} exhausted evaluating core condition"
                     )));
                 }
-                // A condition that references missing/unparseable attributes is
-                // treated as not demonstrably satisfied (false) so a mandatory
-                // clause blocks the port rather than aborting enforcement.
-                Ok(condition
-                    .evaluate_simple(&facts.eval_context())
-                    .unwrap_or(false))
+                // `evaluate_simple` returns Err for a condition it cannot
+                // decide (missing or unparseable attributes, undecidable
+                // kinds). That is "undetermined", not "false".
+                Ok(condition.evaluate_simple(&facts.eval_context()).ok())
             }
             Gate::And(a, b) => {
-                if !a.evaluate(facts, gas, limit)? {
-                    return Ok(false);
+                let left = a.evaluate(facts, gas, limit)?;
+                if left == Some(false) {
+                    return Ok(Some(false));
                 }
-                b.evaluate(facts, gas, limit)
+                let right = b.evaluate(facts, gas, limit)?;
+                Ok(match (left, right) {
+                    (_, Some(false)) => Some(false),
+                    (Some(true), Some(true)) => Some(true),
+                    _ => None,
+                })
             }
             Gate::Or(a, b) => {
-                if a.evaluate(facts, gas, limit)? {
-                    return Ok(true);
+                let left = a.evaluate(facts, gas, limit)?;
+                if left == Some(true) {
+                    return Ok(Some(true));
                 }
-                b.evaluate(facts, gas, limit)
+                let right = b.evaluate(facts, gas, limit)?;
+                Ok(match (left, right) {
+                    (_, Some(true)) => Some(true),
+                    (Some(false), Some(false)) => Some(false),
+                    _ => None,
+                })
             }
-            Gate::Not(a) => Ok(!a.evaluate(facts, gas, limit)?),
+            Gate::Not(a) => Ok(a.evaluate(facts, gas, limit)?.map(|v| !v)),
         }
     }
 }
@@ -383,25 +404,31 @@ impl ContractEngine {
         let mut warnings = Vec::new();
 
         for clause in &covenant.clauses {
-            let ok = clause.gate.evaluate(facts, &mut gas, self.gas_limit)?;
-            if ok {
-                satisfied.push(clause.id.clone());
-            } else {
-                match clause.kind {
-                    ClauseKind::MustHold => violations.push(Violation {
-                        clause_id: clause.id.clone(),
-                        reason: format!(
-                            "{}: required {} was not satisfied",
-                            clause.description,
-                            clause.gate.describe()
-                        ),
-                    }),
-                    ClauseKind::ShouldHold => warnings.push(format!(
-                        "{}: advisory {} was not satisfied",
+            let outcome = clause.gate.evaluate(facts, &mut gas, self.gas_limit)?;
+            let verdict = match outcome {
+                Some(true) => {
+                    satisfied.push(clause.id.clone());
+                    continue;
+                }
+                Some(false) => "was not satisfied",
+                // An undecided gate is never counted as satisfied: a
+                // mandatory clause blocks, an advisory one warns.
+                None => "could not be decided from the facts",
+            };
+            match clause.kind {
+                ClauseKind::MustHold => violations.push(Violation {
+                    clause_id: clause.id.clone(),
+                    reason: format!(
+                        "{}: required {} {verdict}",
                         clause.description,
                         clause.gate.describe()
-                    )),
-                }
+                    ),
+                }),
+                ClauseKind::ShouldHold => warnings.push(format!(
+                    "{}: advisory {} {verdict}",
+                    clause.description,
+                    clause.gate.describe()
+                )),
             }
         }
 
@@ -537,10 +564,42 @@ mod tests {
         });
         let covenant =
             PortingCovenant::new("age").with_clause(Clause::must_hold("age", "Age", gate));
-        // No "age" attribute -> condition coerces to false -> mandatory clause blocks.
+        // No "age" attribute -> condition is undetermined -> mandatory clause blocks.
         let facts = PortingFacts::from_ported(&ported(1.0, 0), "JP", "US");
+        let receipt = ContractEngine::new().enforce(&covenant, &facts).expect("e");
+        assert!(!receipt.allowed);
         assert!(
-            !ContractEngine::new()
+            receipt.violations[0]
+                .reason
+                .contains("could not be decided")
+        );
+    }
+
+    #[test]
+    fn test_negated_undecidable_core_condition_does_not_pass() {
+        // NOT(age >= 18) with no age fact must not be read as "not an adult".
+        let gate = Gate::CoreCondition(Condition::Age {
+            operator: ComparisonOp::GreaterOrEqual,
+            value: 18,
+        })
+        .negate();
+        let covenant =
+            PortingCovenant::new("minor").with_clause(Clause::must_hold("minor", "Minor", gate));
+        let facts = PortingFacts::from_ported(&ported(1.0, 0), "JP", "US");
+        let receipt = ContractEngine::new().enforce(&covenant, &facts).expect("e");
+        assert!(!receipt.allowed);
+        assert!(receipt.satisfied.is_empty());
+
+        // An undecided operand does not decide OR when the other side is true.
+        let either = Gate::CoreCondition(Condition::Age {
+            operator: ComparisonOp::GreaterOrEqual,
+            value: 18,
+        })
+        .or(Gate::Always);
+        let covenant =
+            PortingCovenant::new("or").with_clause(Clause::must_hold("or", "Or", either));
+        assert!(
+            ContractEngine::new()
                 .enforce(&covenant, &facts)
                 .expect("e")
                 .allowed
