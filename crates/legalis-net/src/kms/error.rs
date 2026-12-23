@@ -2,9 +2,9 @@
 
 use std::fmt;
 
-use legalis_crypto::CryptoError;
+use legalis_crypto::{CryptoError, RemoteFailure};
 
-use crate::error::{NetError, TimeoutScope, TransportKind};
+use crate::error::{NetError, TransportKind};
 
 /// Which service produced a [`KmsError`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -188,14 +188,28 @@ impl From<KmsError> for NetError {
 }
 
 /// Maps a client error to the [`CryptoError`] the `KeyBackend` trait
-/// returns. Only the service's code and message travel (as a static
-/// context and an error kind); details are logged at `debug` without
-/// secrets.
-pub(crate) fn to_crypto(error: NetError, key: &str) -> CryptoError {
-    use std::io::ErrorKind;
-    tracing::debug!(error = %error, key, "key-management request failed");
-    let io = |context: &'static str, kind: ErrorKind| CryptoError::Io { context, kind };
-    match &error {
+/// returns. Only typed facts travel: the key id, a static context, and for
+/// failures of the service itself a [`CryptoError::Remote`] naming
+/// `service` (the backend's own name, never the service's text) with the
+/// [`RemoteFailure`] kind. Details are logged at `debug` without secrets.
+///
+/// * access refused: [`RemoteFailure::AccessDenied`];
+/// * throttling after every retry: [`RemoteFailure::Throttled`];
+/// * a connection that could not be made, or an HTTP 5xx answer to a
+///   request that is safe to repeat: [`RemoteFailure::Unavailable`];
+/// * a time-out, a connection lost after the request was sent, or the
+///   client's own [`KmsError::OutcomeUnknown`]:
+///   [`RemoteFailure::OutcomeUnknown`];
+/// * a refused request (HTTP 4xx other than the above):
+///   [`CryptoError::Malformed`] naming the service's error code.
+pub(crate) fn to_crypto(error: NetError, key: &str, service: &'static str) -> CryptoError {
+    tracing::debug!(error = %error, key, service, "key-management request failed");
+    classify(&error, key, service)
+}
+
+fn classify(error: &NetError, key: &str, service: &'static str) -> CryptoError {
+    let remote = |kind: RemoteFailure| CryptoError::remote(kind, service);
+    match error {
         NetError::Kms(kms) => match kms.as_ref() {
             KmsError::NotFound { .. } => CryptoError::KeyNotFound {
                 key_id: key.to_string(),
@@ -204,18 +218,9 @@ pub(crate) fn to_crypto(error: NetError, key: &str) -> CryptoError {
                 key_id: key.to_string(),
                 reason: reason.clone().into(),
             },
-            KmsError::AccessDenied { .. } => io(
-                "key-management service denied access",
-                ErrorKind::PermissionDenied,
-            ),
-            KmsError::Throttled { .. } => io(
-                "key-management service throttled the request",
-                ErrorKind::ResourceBusy,
-            ),
-            KmsError::OutcomeUnknown { .. } => io(
-                "outcome of the key-management request is unknown",
-                ErrorKind::Interrupted,
-            ),
+            KmsError::AccessDenied { .. } => remote(RemoteFailure::AccessDenied),
+            KmsError::Throttled { .. } => remote(RemoteFailure::Throttled),
+            KmsError::OutcomeUnknown { .. } => remote(RemoteFailure::OutcomeUnknown),
             KmsError::SignatureMismatch { .. } => CryptoError::VerificationFailed {
                 what: "signature returned by the key-management service",
             },
@@ -242,10 +247,13 @@ pub(crate) fn to_crypto(error: NetError, key: &str) -> CryptoError {
                     what: "ciphertext or signature checked by the key-management service",
                 }
             }
-            KmsError::Service { .. } => io(
-                "key-management service refused the request",
-                ErrorKind::Other,
-            ),
+            KmsError::Service { status, .. } if *status >= 500 => {
+                remote(RemoteFailure::Unavailable)
+            }
+            KmsError::Service { code, .. } => CryptoError::Malformed {
+                what: "key-management request refused by the service",
+                reason: crate::kms::error::bounded_code(code).into(),
+            },
         },
         NetError::NotConfigured { what, .. } => CryptoError::NotConfigured {
             what: what.clone().into(),
@@ -254,27 +262,114 @@ pub(crate) fn to_crypto(error: NetError, key: &str) -> CryptoError {
             what: "key-management operation",
             reason: reason.clone().into(),
         },
-        NetError::Timeout {
-            scope: TimeoutScope::Attempt | TimeoutScope::Total | TimeoutScope::Operation,
-            ..
-        } => io("key-management request timed out", ErrorKind::TimedOut),
+        NetError::Timeout { .. } => remote(RemoteFailure::OutcomeUnknown),
         NetError::Transport { kind, .. } => match kind {
-            TransportKind::Connect => io(
-                "cannot connect to the key-management service",
-                ErrorKind::ConnectionRefused,
-            ),
-            _ => io(
-                "connection to the key-management service failed",
-                ErrorKind::ConnectionAborted,
-            ),
+            TransportKind::Connect => remote(RemoteFailure::Unavailable),
+            _ => remote(RemoteFailure::OutcomeUnknown),
         },
-        NetError::RetryExhausted { last, .. } => {
-            let inner = match last.as_ref() {
-                NetError::Kms(k) => NetError::Kms(k.clone()),
-                other => NetError::protocol(other.to_string()),
-            };
-            to_crypto(inner, key)
+        NetError::Status { status, .. } if *status >= 500 => remote(RemoteFailure::Unavailable),
+        NetError::RetryExhausted { last, .. } => classify(last, key, service),
+        _ => CryptoError::Io {
+            context: "key-management request failed",
+            kind: std::io::ErrorKind::Other,
+        },
+    }
+}
+
+/// A service error code cut to 64 bytes at a character boundary (codes
+/// are short identifiers; a longer one is not one).
+pub(crate) fn bounded_code(code: &str) -> String {
+    let cut = (0..=code.len().min(64))
+        .rev()
+        .find(|&i| code.is_char_boundary(i))
+        .unwrap_or(0);
+    code.get(..cut).unwrap_or_default().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn kms(error: KmsError) -> NetError {
+        NetError::Kms(Box::new(error))
+    }
+
+    #[test]
+    fn service_failures_become_typed_remote_failures() {
+        let p = KmsProvider::AwsKms;
+        let cases = [
+            (
+                kms(KmsError::AccessDenied {
+                    provider: p,
+                    code: "AccessDeniedException".into(),
+                    message: "no".into(),
+                }),
+                RemoteFailure::AccessDenied,
+            ),
+            (
+                kms(KmsError::Throttled {
+                    provider: p,
+                    code: "ThrottlingException".into(),
+                    attempts: 3,
+                }),
+                RemoteFailure::Throttled,
+            ),
+            (
+                kms(KmsError::OutcomeUnknown {
+                    provider: p,
+                    operation: "CreateKey".into(),
+                    reason: "reset".into(),
+                }),
+                RemoteFailure::OutcomeUnknown,
+            ),
+            (
+                kms(KmsError::Service {
+                    provider: p,
+                    status: 503,
+                    code: "KMSInternalException".into(),
+                    message: "secret-looking text".into(),
+                }),
+                RemoteFailure::Unavailable,
+            ),
+            (
+                NetError::Transport {
+                    url: "https://kms.invalid/".into(),
+                    kind: TransportKind::Connect,
+                    source: "refused".into(),
+                },
+                RemoteFailure::Unavailable,
+            ),
+        ];
+        for (error, kind) in cases {
+            let mapped = to_crypto(error, "key-1", "aws-kms");
+            assert_eq!(mapped.remote_failure(), Some(kind), "{mapped:?}");
+            let text = mapped.to_string();
+            assert!(text.contains("aws-kms"), "{text}");
+            assert!(!text.contains("secret-looking"), "{text}");
         }
-        _ => io("key-management request failed", ErrorKind::Other),
+        let refused = to_crypto(
+            kms(KmsError::Service {
+                provider: p,
+                status: 400,
+                code: "ValidationException".into(),
+                message: "secret-looking text".into(),
+            }),
+            "key-1",
+            "aws-kms",
+        );
+        assert!(matches!(refused, CryptoError::Malformed { .. }));
+        assert!(!refused.to_string().contains("secret-looking"));
+        assert!(matches!(
+            to_crypto(
+                kms(KmsError::NotFound {
+                    provider: p,
+                    key: "k".into()
+                }),
+                "key-1",
+                "aws-kms"
+            ),
+            CryptoError::KeyNotFound { .. }
+        ));
+        assert_eq!(bounded_code(&"é".repeat(40)).len(), 64);
     }
 }

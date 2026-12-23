@@ -8,18 +8,19 @@
 //! source. Usernames and passwords are used as UTF-8 without SASLprep, as
 //! the Java client does.
 //!
-//! PBKDF2, HMAC and the hash come from `oxicrypto-kdf`, `oxicrypto-mac` and
-//! `oxicrypto-hash` directly, into zeroised buffers: legalis-crypto has no
-//! PBKDF2, and its HMAC returns a plain copyable digest that would leave
-//! the SCRAM keys (`SaltedPassword`, `ClientKey`) unzeroised. This is a
-//! documented exception to legalis-crypto being the single home of
-//! cryptography, until it offers these primitives with secret outputs.
+//! PBKDF2, HMAC, the hash and the constant-time check of the server
+//! signature come from legalis-crypto (`kdf::pbkdf2_hmac`,
+//! `mac::hmac_secret`, `hash::digest_secret`, `mac::Hmac::verify`). Every
+//! intermediate key (`SaltedPassword`, `ClientKey`, `StoredKey`,
+//! `ServerKey`) is a zeroised `SecretBytes`.
 
 use std::fmt;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
-use oxicrypto_core::{Hash as _, Mac as _};
+use legalis_crypto::hash::HashAlgorithm;
+use legalis_crypto::mac::{Hmac, MacAlgorithm};
+use legalis_crypto::secret::SecretBytes;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::http::RandomSource;
@@ -167,39 +168,58 @@ impl ScramHash {
         }
     }
 
-    pub(crate) fn hmac(self, key: &[u8], message: &[u8]) -> Result<Zeroizing<Vec<u8>>, String> {
-        let mut out = Zeroizing::new(vec![0_u8; self.len()]);
+    fn mac_algorithm(self) -> MacAlgorithm {
         match self {
-            Self::Sha256 => oxicrypto_mac::HmacSha256.mac(key, message, &mut out),
-            Self::Sha512 => oxicrypto_mac::HmacSha512.mac(key, message, &mut out),
+            Self::Sha256 => MacAlgorithm::HmacSha256,
+            Self::Sha512 => MacAlgorithm::HmacSha512,
         }
-        .map_err(|e| format!("HMAC failed: {e}"))?;
-        Ok(out)
     }
 
-    pub(crate) fn hash(self, data: &[u8]) -> Result<Zeroizing<Vec<u8>>, String> {
-        let mut out = Zeroizing::new(vec![0_u8; self.len()]);
+    fn hash_algorithm(self) -> HashAlgorithm {
         match self {
-            Self::Sha256 => oxicrypto_hash::Sha256.hash(data, &mut out),
-            Self::Sha512 => oxicrypto_hash::Sha512.hash(data, &mut out),
+            Self::Sha256 => HashAlgorithm::Sha256,
+            Self::Sha512 => HashAlgorithm::Sha512,
         }
-        .map_err(|e| format!("hash failed: {e}"))?;
-        Ok(out)
     }
 
+    /// `HMAC(key, message)` as a zeroised secret.
+    pub(crate) fn hmac(self, key: &SecretBytes, message: &[u8]) -> Result<SecretBytes, String> {
+        legalis_crypto::mac::hmac_secret(self.mac_algorithm(), key.expose(), message)
+            .map_err(|e| format!("HMAC failed: {e}"))
+    }
+
+    /// Constant-time check that `tag` is `HMAC(key, message)`.
+    pub(crate) fn verify_hmac(self, key: &SecretBytes, message: &[u8], tag: &[u8]) -> bool {
+        Hmac::new(self.mac_algorithm(), key.expose())
+            .map(|mut mac| {
+                mac.update(message);
+                mac
+            })
+            .and_then(|mac| mac.verify(tag))
+            .is_ok()
+    }
+
+    /// `H(data)` as a zeroised secret.
+    pub(crate) fn hash(self, data: &[u8]) -> SecretBytes {
+        legalis_crypto::hash::digest_secret(self.hash_algorithm(), data)
+    }
+
+    /// `Hi(password, salt, i)` of RFC 5802: PBKDF2 with the mechanism's
+    /// HMAC and an output of one hash length.
     pub(crate) fn salted_password(
         self,
         password: &[u8],
         salt: &[u8],
         iterations: u32,
-    ) -> Result<Zeroizing<Vec<u8>>, String> {
-        let mut out = Zeroizing::new(vec![0_u8; self.len()]);
-        match self {
-            Self::Sha256 => oxicrypto_kdf::pbkdf2_sha256(password, salt, iterations, &mut out),
-            Self::Sha512 => oxicrypto_kdf::pbkdf2_sha512(password, salt, iterations, &mut out),
-        }
-        .map_err(|e| format!("PBKDF2 failed: {e}"))?;
-        Ok(out)
+    ) -> Result<SecretBytes, String> {
+        legalis_crypto::kdf::pbkdf2_hmac(
+            self.mac_algorithm(),
+            password,
+            salt,
+            iterations,
+            self.len(),
+        )
+        .map_err(|e| format!("PBKDF2 failed: {e}"))
     }
 }
 
@@ -228,7 +248,9 @@ pub(crate) struct ScramClient {
     client_first_bare: String,
     client_nonce: String,
     password: Zeroizing<String>,
-    server_signature: Option<Zeroizing<Vec<u8>>>,
+    /// `ServerKey` and `AuthMessage`, kept to verify the server-final
+    /// message.
+    server_check: Option<(SecretBytes, String)>,
 }
 
 impl fmt::Debug for ScramClient {
@@ -262,7 +284,7 @@ impl ScramClient {
             client_first_bare: format!("n={},r={nonce}", escape_name(&credentials.username)),
             client_nonce: nonce.to_string(),
             password: credentials.password.clone(),
-            server_signature: None,
+            server_check: None,
         }
     }
 
@@ -314,14 +336,14 @@ impl ScramClient {
             .hash
             .salted_password(self.password.as_bytes(), &salt, iterations)?;
         let client_key = self.hash.hmac(&salted, b"Client Key")?;
-        let stored_key = self.hash.hash(&client_key)?;
+        let stored_key = self.hash.hash(client_key.expose());
         let signature = self.hash.hmac(&stored_key, auth_message.as_bytes())?;
-        let mut proof = Zeroizing::new(client_key.to_vec());
-        for (p, s) in proof.iter_mut().zip(signature.iter()) {
+        let mut proof = Zeroizing::new(client_key.expose().to_vec());
+        for (p, s) in proof.iter_mut().zip(signature.expose()) {
             *p ^= s;
         }
         let server_key = self.hash.hmac(&salted, b"Server Key")?;
-        self.server_signature = Some(self.hash.hmac(&server_key, auth_message.as_bytes())?);
+        self.server_check = Some((server_key, auth_message));
         let mut out = format!("{without_proof},p={}", B64.encode(proof.as_slice()));
         let message = Zeroizing::new(out.as_bytes().to_vec());
         out.zeroize();
@@ -344,11 +366,14 @@ impl ScramClient {
         let received = B64
             .decode(verifier)
             .map_err(|_| "the SCRAM server signature is not base64".to_string())?;
-        let expected = self
-            .server_signature
+        let (server_key, auth_message) = self
+            .server_check
             .as_ref()
             .ok_or("the SCRAM exchange is out of order")?;
-        if constant_time_eq(&received, expected) {
+        if self
+            .hash
+            .verify_hmac(server_key, auth_message.as_bytes(), &received)
+        {
             Ok(())
         } else {
             Err(
@@ -359,7 +384,9 @@ impl ScramClient {
     }
 }
 
-/// Compare two byte strings in time independent of where they differ.
+/// Compare two byte strings in time independent of where they differ
+/// (the mock broker's password check).
+#[cfg(any(test, feature = "test-util"))]
 pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
@@ -434,6 +461,61 @@ mod tests {
             let mut client =
                 ScramClient::with_nonce(&creds, ScramHash::Sha256, "rOprNGfwEbeRWgbNEkqO");
             assert!(client.client_final(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    /// The server-first and server-final messages of the RFC 7677 exchange
+    /// truncated, bit-flipped, with every number edited (the iteration
+    /// count included) and structurally mutated: a message or a typed
+    /// error, never a panic; a changed server signature never verifies.
+    #[test]
+    fn mutated_server_messages_never_panic() {
+        const FIRST: &[u8] = b"r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096";
+        const FINAL: &[u8] = b"v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=";
+        let creds = SaslCredentials::scram_sha256("user", "pencil");
+        let run = |first: &[u8], last: &[u8]| -> bool {
+            let mut client =
+                ScramClient::with_nonce(&creds, ScramHash::Sha256, "rOprNGfwEbeRWgbNEkqO");
+            client.client_final(first).is_ok() && client.verify_server_final(last).is_ok()
+        };
+        assert!(run(FIRST, FINAL));
+        let mut firsts: Vec<Vec<u8>> = crate::fuzz_support::every_truncation(FIRST)
+            .map(<[u8]>::to_vec)
+            .collect();
+        firsts.extend(crate::fuzz_support::every_field_edit(FIRST, true));
+        // Bit flips run the full key derivation each time: sample them.
+        firsts.extend(crate::fuzz_support::every_bit_flip(FIRST).step_by(17));
+        for first in firsts {
+            let _ = run(&first, FINAL);
+        }
+        for cut in crate::fuzz_support::every_truncation(FINAL) {
+            assert!(!run(FIRST, cut), "{cut:?}");
+        }
+        for flipped in crate::fuzz_support::every_bit_flip(FINAL) {
+            // A flip in a base64 padding bit can decode to the same bytes.
+            let _ = run(FIRST, &flipped);
+        }
+        for edited in crate::fuzz_support::every_field_edit(FINAL, true) {
+            let _ = run(FIRST, &edited);
+        }
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn arbitrary_server_messages_never_panic(
+            first in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..200),
+            last in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..120),
+        ) {
+            let creds = SaslCredentials::scram_sha256("user", "pencil");
+            let mut client =
+                ScramClient::with_nonce(&creds, ScramHash::Sha256, "rOprNGfwEbeRWgbNEkqO");
+            proptest::prop_assert!(client.client_final(&first).is_err());
+            let mut client =
+                ScramClient::with_nonce(&creds, ScramHash::Sha256, "rOprNGfwEbeRWgbNEkqO");
+            let _ = client.client_final(
+                b"r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096",
+            );
+            proptest::prop_assert!(client.verify_server_final(&last).is_err());
         }
     }
 

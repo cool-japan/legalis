@@ -121,7 +121,7 @@ impl WebhookSecret {
     ///
     /// [`NetError::Crypto`] if the random source fails.
     pub fn generate() -> Result<Self, NetError> {
-        let bytes = oxicrypto_rand::random_bytes(32).map_err(|e| NetError::Crypto {
+        let bytes = legalis_crypto::rand::random_bytes(32).map_err(|e| NetError::Crypto {
             reason: format!("random source: {e}"),
         })?;
         Ok(Self { bytes })

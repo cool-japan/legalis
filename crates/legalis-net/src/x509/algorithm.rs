@@ -3,6 +3,10 @@
 
 use std::fmt;
 
+use legalis_crypto::external::{
+    EcdsaEncoding, ExternalDigest, ExternalKeyPolicy, ExternalScheme, MlDsaParameterSet,
+};
+
 use crate::asn1::{Asn1Error, Reader, Rules, Tag, Writer};
 use crate::error::NetError;
 use crate::tsa::HashAlgorithm;
@@ -224,6 +228,50 @@ pub(crate) struct ParsedSignatureAlgorithm {
     pub(crate) pss_salt: Option<usize>,
 }
 
+impl ParsedSignatureAlgorithm {
+    /// The `legalis-crypto` scheme of the algorithm: the signature bytes
+    /// X.509 and CMS carry (DER for ECDSA, the empty context for ML-DSA)
+    /// and, for RSASSA-PSS, the salt length the parameters state (the
+    /// digest length when none was parsed).
+    pub(crate) fn external_scheme(self) -> Result<ExternalScheme, X509Error> {
+        use SignatureAlgorithm as S;
+        let unsupported = |_| X509Error::UnsupportedAlgorithm {
+            what: "signature",
+            oid: self.algorithm.to_string(),
+        };
+        Ok(match self.algorithm {
+            S::RsaPkcs1Sha256 => ExternalScheme::rsa_pkcs1v15(ExternalDigest::Sha256),
+            S::RsaPkcs1Sha384 => ExternalScheme::rsa_pkcs1v15(ExternalDigest::Sha384),
+            S::RsaPkcs1Sha512 => ExternalScheme::rsa_pkcs1v15(ExternalDigest::Sha512),
+            S::RsaPssSha256 | S::RsaPssSha384 | S::RsaPssSha512 => {
+                let digest = match self.algorithm {
+                    S::RsaPssSha384 => ExternalDigest::Sha384,
+                    S::RsaPssSha512 => ExternalDigest::Sha512,
+                    _ => ExternalDigest::Sha256,
+                };
+                let salt = self.pss_salt.unwrap_or(digest.output_len());
+                ExternalScheme::rsa_pss(digest, salt).map_err(unsupported)?
+            }
+            S::EcdsaSha256 => ExternalScheme::ecdsa(ExternalDigest::Sha256, EcdsaEncoding::Der),
+            S::EcdsaSha384 => ExternalScheme::ecdsa(ExternalDigest::Sha384, EcdsaEncoding::Der),
+            S::EcdsaSha512 => ExternalScheme::ecdsa(ExternalDigest::Sha512, EcdsaEncoding::Der),
+            S::Ed25519 => ExternalScheme::ed25519(),
+            S::Ed448 => ExternalScheme::ed448(),
+            S::MlDsa44 => {
+                ExternalScheme::ml_dsa(MlDsaParameterSet::MlDsa44, b"").map_err(unsupported)?
+            }
+            S::MlDsa65 => {
+                ExternalScheme::ml_dsa(MlDsaParameterSet::MlDsa65, b"").map_err(unsupported)?
+            }
+            S::MlDsa87 => {
+                ExternalScheme::ml_dsa(MlDsaParameterSet::MlDsa87, b"").map_err(unsupported)?
+            }
+            S::LegacyRsaPkcs1Sha1 => ExternalScheme::legacy_rsa_pkcs1v15_sha1(),
+            S::LegacyEcdsaSha1 => ExternalScheme::legacy_ecdsa_sha1(EcdsaEncoding::Der),
+        })
+    }
+}
+
 /// A signature `AlgorithmIdentifier` as it appears in a certificate, CRL or
 /// `SignerInfo` (DER), for verifying detached signatures whose algorithm
 /// is carried in that form.
@@ -441,34 +489,32 @@ pub(crate) fn parse_pss_parameters(der: &[u8]) -> Result<(DigestAlgorithm, usize
 /// the only way to accept SHA-1, for checking old documents; MD5 is never
 /// accepted.
 ///
+/// The key rules are those of `legalis_crypto::external::ExternalKeyPolicy`
+/// (the one acceptance policy of the workspace): this type holds one and
+/// hands it to every signature verification, so RSA moduli are 2048 to
+/// 8192 bits by default (1024 under the legacy policy), RSA exponents odd,
+/// at least 3 and at most 32 bits wide, ECDSA signatures canonical DER and
+/// Ed25519 keys canonical and not of small order.
+///
 /// ```
 /// use legalis_net::x509::AlgorithmPolicy;
 ///
 /// let strict = AlgorithmPolicy::default().with_min_rsa_bits(3072)?;
 /// assert_eq!(strict.min_rsa_bits(), 3072);
 /// assert!(AlgorithmPolicy::default().with_min_rsa_bits(1024).is_err());
+/// assert!(AlgorithmPolicy::default().with_min_rsa_bits(16384).is_err());
 /// assert!(AlgorithmPolicy::legacy_allow_sha1().allows_sha1());
 /// # Ok::<(), legalis_net::NetError>(())
 /// ```
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct AlgorithmPolicy {
-    min_rsa_bits: usize,
-    allow_sha1: bool,
+    keys: ExternalKeyPolicy,
 }
 
 /// Smallest RSA modulus the default policy accepts.
-pub const DEFAULT_MIN_RSA_BITS: usize = 2048;
-/// Smallest RSA modulus any policy accepts (legacy).
-const LEGACY_MIN_RSA_BITS: usize = 1024;
-
-impl Default for AlgorithmPolicy {
-    fn default() -> Self {
-        Self {
-            min_rsa_bits: DEFAULT_MIN_RSA_BITS,
-            allow_sha1: false,
-        }
-    }
-}
+pub const DEFAULT_MIN_RSA_BITS: usize = legalis_crypto::classical::MIN_RSA_BITS;
+/// Largest RSA modulus any policy accepts.
+pub(crate) const MAX_RSA_BITS: usize = legalis_crypto::classical::MAX_RSA_BITS;
 
 impl AlgorithmPolicy {
     /// A legacy policy that additionally accepts SHA-1 signatures and
@@ -478,8 +524,7 @@ impl AlgorithmPolicy {
     /// established (for example by a time stamp).
     pub fn legacy_allow_sha1() -> Self {
         Self {
-            min_rsa_bits: LEGACY_MIN_RSA_BITS,
-            allow_sha1: true,
+            keys: ExternalKeyPolicy::legacy(),
         }
     }
 
@@ -488,35 +533,46 @@ impl AlgorithmPolicy {
     /// # Errors
     ///
     /// [`NetError::InvalidRequest`] for less than 2048 bits under a
-    /// non-legacy policy (and less than 1024 under the legacy one).
+    /// non-legacy policy (and less than 1024 under the legacy one), and
+    /// for more than 8192 bits (the largest RSA key any policy accepts, so
+    /// such a minimum would refuse every RSA key).
     pub fn with_min_rsa_bits(mut self, bits: usize) -> Result<Self, NetError> {
-        let floor = if self.allow_sha1 {
-            LEGACY_MIN_RSA_BITS
+        if bits > MAX_RSA_BITS {
+            return Err(NetError::invalid_request(format!(
+                "RSA keys above {MAX_RSA_BITS} bits are never accepted, so a minimum of {bits} bits would refuse every RSA key"
+            )));
+        }
+        let floor = if self.keys.is_legacy() {
+            legalis_crypto::classical::LEGACY_MIN_RSA_BITS
         } else {
             DEFAULT_MIN_RSA_BITS
         };
-        if bits < floor {
-            return Err(NetError::invalid_request(format!(
+        self.keys = self.keys.with_min_rsa_bits(bits).map_err(|_| {
+            NetError::invalid_request(format!(
                 "RSA keys below {floor} bits cannot be allowed by this policy"
-            )));
-        }
-        self.min_rsa_bits = bits;
+            ))
+        })?;
         Ok(self)
     }
 
     /// The smallest RSA modulus accepted, in bits.
     pub fn min_rsa_bits(&self) -> usize {
-        self.min_rsa_bits
+        self.keys.min_rsa_bits()
     }
 
     /// Whether SHA-1 is accepted.
     pub fn allows_sha1(&self) -> bool {
-        self.allow_sha1
+        self.keys.allows_sha1()
+    }
+
+    /// The key policy handed to `legalis-crypto` for every verification.
+    pub(crate) fn key_policy(&self) -> &ExternalKeyPolicy {
+        &self.keys
     }
 
     /// Check a signature algorithm against the policy.
     pub(crate) fn check_signature(&self, algorithm: SignatureAlgorithm) -> Result<(), X509Error> {
-        if algorithm.is_legacy() && !self.allow_sha1 {
+        if algorithm.is_legacy() && !self.allows_sha1() {
             return Err(X509Error::refused(format!(
                 "{algorithm} requires the legacy SHA-1 policy"
             )));
@@ -526,7 +582,7 @@ impl AlgorithmPolicy {
 
     /// Check a digest against the policy.
     pub(crate) fn check_digest(&self, digest: DigestAlgorithm) -> Result<(), X509Error> {
-        if digest == DigestAlgorithm::Sha1 && !self.allow_sha1 {
+        if digest == DigestAlgorithm::Sha1 && !self.allows_sha1() {
             return Err(X509Error::refused(
                 "SHA-1 digests require the legacy SHA-1 policy",
             ));
@@ -536,10 +592,10 @@ impl AlgorithmPolicy {
 
     /// Check an RSA modulus size against the policy.
     pub(crate) fn check_rsa_bits(&self, bits: usize) -> Result<(), X509Error> {
-        if bits < self.min_rsa_bits {
+        if bits < self.min_rsa_bits() {
             return Err(X509Error::refused(format!(
                 "a {bits}-bit RSA key is below the minimum of {} bits",
-                self.min_rsa_bits
+                self.min_rsa_bits()
             )));
         }
         Ok(())

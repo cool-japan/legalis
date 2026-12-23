@@ -157,7 +157,9 @@ async fn command(
             write(conn, &encode_unsub(sid, None), limit, target).await?;
         }
         Cmd::Flush { done } => {
-            let errors_before = lock(&shared.errors).seq;
+            // Errors not reported by an earlier flush, including those
+            // that arrived before this one began.
+            let errors_before = lock(&shared.errors).flushed;
             if let Err(e) = write(conn, b"PING\r\n", limit, target).await {
                 let _ = done.send(Err(NatsError::disconnected("flush").into()));
                 return Err(e);
@@ -205,7 +207,7 @@ async fn operations(
                     errors_before,
                 }) = pongs.pop_front()
                 {
-                    let result = match lock(&shared.errors).since(errors_before) {
+                    let result = match lock(&shared.errors).complete_flush(errors_before) {
                         Some(error) => Err(error.into()),
                         None => Ok(()),
                     };

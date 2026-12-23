@@ -110,6 +110,51 @@ impl PublicKey {
         Self::from_material(SignatureAlgorithm::Ed25519, public.to_vec())
     }
 
+    /// A public key of `algorithm` from its raw material (the encoded form
+    /// without the `LGVK` header): for example the FIPS 204 encoding of an
+    /// ML-DSA key held by a remote key service. Hybrid material is the
+    /// Ed25519 key followed by the post-quantum key.
+    ///
+    /// # Errors
+    ///
+    /// [`CryptoError::Malformed`] for material of the wrong length or an
+    /// invalid component.
+    pub fn from_material_bytes(algorithm: SignatureAlgorithm, material: &[u8]) -> Result<Self> {
+        Self::from_material(algorithm, material.to_vec())
+    }
+
+    /// The FIPS 204 message representative μ of the **framed** signature
+    /// this ML-DSA key makes over `message` under `context` (the transcript
+    /// of [`SigningKey::sign`], with this crate's FIPS 204 context
+    /// `"legalis-crypto/sign/v1"`). A service that signs μ (AWS KMS
+    /// `EXTERNAL_MU`) with the matching private key produces the material
+    /// of a [`Signature`] that [`PublicKey::verify`] accepts; assemble it
+    /// with [`Signature::from_parts`].
+    ///
+    /// # Errors
+    ///
+    /// [`CryptoError::Unsupported`] unless the algorithm is ML-DSA-65 or
+    /// ML-DSA-87 (Ed25519 and SLH-DSA have no μ; a hybrid needs its
+    /// Ed25519 half as well); [`CryptoError::Malformed`] for an invalid
+    /// `context`.
+    pub fn framed_ml_dsa_mu(
+        &self,
+        context: &str,
+        message: &[u8],
+    ) -> Result<crate::external::MlDsaMu> {
+        if !matches!(
+            self.algorithm,
+            SignatureAlgorithm::MlDsa65 | SignatureAlgorithm::MlDsa87
+        ) {
+            return Err(CryptoError::unsupported(format!(
+                "mu of a framed {} signature",
+                self.algorithm
+            )));
+        }
+        let tbs = super::tbs::to_be_signed(self.algorithm, &self.id, context, message)?;
+        crate::external::ml_dsa_mu_unchecked(&self.material, MLDSA_CONTEXT, &tbs)
+    }
+
     /// Parses the encoded form.
     ///
     /// # Errors

@@ -1,23 +1,21 @@
-//! SHA-256 and HMAC-SHA256 on `oxicrypto-hash` / `oxicrypto-mac`, for the
-//! signing modules of this crate.
-
-use oxicrypto_core::{Hash, Mac};
+//! SHA-256 and HMAC-SHA256 for the signing modules of this crate, through
+//! `legalis_crypto::hash` / `legalis_crypto::mac` (the single home of
+//! cryptographic primitives in the workspace).
 
 use crate::error::NetError;
 
-fn crypto_error(what: &str, err: oxicrypto_core::CryptoError) -> NetError {
+fn crypto_error(what: &str, err: legalis_crypto::CryptoError) -> NetError {
     NetError::Crypto {
         reason: format!("{what}: {err}"),
     }
 }
 
 /// SHA-256 of `data`.
+///
+/// Infallible today; the `Result` is kept so that the signing modules do
+/// not change when a hash back end can fail.
 pub(crate) fn sha256(data: &[u8]) -> Result<[u8; 32], NetError> {
-    let mut out = [0_u8; 32];
-    oxicrypto_hash::Sha256
-        .hash(data, &mut out)
-        .map_err(|e| crypto_error("SHA-256", e))?;
-    Ok(out)
+    Ok(legalis_crypto::hash::sha256(data).into_bytes())
 }
 
 /// Lower-case hex SHA-256 of `data`.
@@ -26,18 +24,21 @@ pub(crate) fn sha256_hex(data: &[u8]) -> Result<String, NetError> {
 }
 
 /// HMAC-SHA256 of `message` under `key`.
+///
+/// # Errors
+///
+/// [`NetError::Crypto`] for an empty key (every caller refuses one when it
+/// is configured).
 pub(crate) fn hmac_sha256(key: &[u8], message: &[u8]) -> Result<[u8; 32], NetError> {
-    let mut out = [0_u8; 32];
-    oxicrypto_mac::HmacSha256
-        .mac(key, message, &mut out)
-        .map_err(|e| crypto_error("HMAC-SHA256", e))?;
-    Ok(out)
+    legalis_crypto::mac::hmac_sha256(key, message)
+        .map(legalis_crypto::hash::Digest::into_bytes)
+        .map_err(|e| crypto_error("HMAC-SHA256", e))
 }
 
 /// Constant-time check that `tag` is the HMAC-SHA256 of `message` under
 /// `key`.
 pub(crate) fn hmac_sha256_verify(key: &[u8], message: &[u8], tag: &[u8]) -> bool {
-    oxicrypto_mac::HmacSha256.verify(key, message, tag).is_ok()
+    legalis_crypto::mac::verify_hmac_sha256(key, message, tag).is_ok()
 }
 
 #[cfg(test)]

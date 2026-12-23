@@ -6,6 +6,8 @@
 //! a packet is refused before it is buffered when its remaining length
 //! exceeds the limit. The in-process mock broker uses the same codec.
 
+#[cfg(test)]
+mod fuzz;
 mod packets;
 mod properties;
 

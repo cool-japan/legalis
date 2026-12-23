@@ -1,4 +1,13 @@
 //! Client certificates for mutual TLS.
+//!
+//! The private key becomes a rustls `SigningKey` of
+//! `oxitls-rustcrypto-provider` (the provider this crate's TLS
+//! configurations run on), and `rustls-webpki` checks that the leaf
+//! certificate names that key. Both are part of the rustls
+//! `CryptoProvider` wiring and are the documented exception to
+//! legalis-crypto being the home of every primitive (see the crate's
+//! README): the TLS state machine calls the key through rustls's own
+//! `SigningKey` trait during the handshake.
 
 use std::fmt;
 use std::sync::Arc;

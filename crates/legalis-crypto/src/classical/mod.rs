@@ -94,11 +94,13 @@ mod public;
 mod rsa_policy;
 mod signature;
 
+pub(crate) use algorithm::ClassicalDigest;
 pub use algorithm::{ClassicalAlgorithm, ClassicalKeySpec, ClassicalKeyType};
 pub use private::ClassicalPrivateKey;
 pub use public::{ClassicalPublicKey, MAX_CLASSICAL_DER_LEN};
-pub use rsa_policy::{MAX_RSA_BITS, MIN_RSA_BITS};
+pub use rsa_policy::{LEGACY_MIN_RSA_BITS, MAX_RSA_BITS, MIN_RSA_BITS};
 pub use signature::ClassicalSignature;
+pub(crate) use signature::{ec_der_to_fixed, ecdsa_fixed_to_der};
 
 #[cfg(test)]
 mod tests;

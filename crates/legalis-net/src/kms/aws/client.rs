@@ -1143,7 +1143,7 @@ pub(crate) fn verify_locally(
             let (level, raw) = public.ml_dsa().ok_or_else(mismatch)?;
             let mu = match message {
                 AwsMessage::ExternalMu(mu) => *mu,
-                AwsMessage::Raw(m) => mldsa::mu(&raw, b"", m).map_err(|_| mismatch())?,
+                AwsMessage::Raw(m) => mldsa::raw_mu(level, &raw, m).map_err(|_| mismatch())?,
                 AwsMessage::Digest(_) => return Err(mismatch()),
             };
             if signature.len() != level.signature_len()
@@ -1298,6 +1298,114 @@ mod tests {
                 .map(|t| (t.tag_key, t.tag_value))
                 .collect();
             prop_assert_eq!(back, pairs);
+        }
+    }
+
+    const KEY_ARN: &str =
+        "arn:aws:kms:eu-west-1:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab";
+
+    /// Valid answers of every operation this client parses (AWS KMS API
+    /// reference examples, shortened).
+    fn answer_samples() -> Vec<Vec<u8>> {
+        let metadata = serde_json::json!({
+            "KeyId": "1234abcd-12ab-34cd-56ef-1234567890ab",
+            "Arn": KEY_ARN,
+            "KeySpec": "ECC_NIST_P256",
+            "KeyUsage": "SIGN_VERIFY",
+            "KeyState": "Enabled",
+            "Enabled": true,
+            "CreationDate": 1.7e9,
+            "SigningAlgorithms": ["ECDSA_SHA_256"],
+        });
+        [
+            serde_json::json!({ "KeyMetadata": metadata }),
+            serde_json::json!({
+                "KeyId": KEY_ARN,
+                "PublicKey": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE",
+                "KeySpec": "ECC_NIST_P256",
+                "KeyUsage": "SIGN_VERIFY",
+            }),
+            serde_json::json!({
+                "KeyId": KEY_ARN,
+                "Signature": "MEUCIQDf",
+                "SigningAlgorithm": "ECDSA_SHA_256",
+            }),
+            serde_json::json!({ "SignatureValid": true, "KeyId": KEY_ARN }),
+            serde_json::json!({ "CiphertextBlob": "AQIDBA==", "KeyId": KEY_ARN }),
+            serde_json::json!({
+                "CiphertextBlob": "AQIDBA==",
+                "Plaintext": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                "KeyId": KEY_ARN,
+            }),
+            serde_json::json!({
+                "Keys": [{ "KeyId": "1234abcd-12ab-34cd-56ef-1234567890ab", "KeyArn": KEY_ARN }],
+                "NextMarker": "eyJ0IjoxfQ",
+                "Truncated": true,
+            }),
+            serde_json::json!({ "Tags": [{ "TagKey": "status", "TagValue": "active" }] }),
+            serde_json::json!({ "KeyId": KEY_ARN, "DeletionDate": 1.8e9 }),
+        ]
+        .iter()
+        .map(|v| v.to_string().into_bytes())
+        .collect()
+    }
+
+    fn parse_every_answer(body: &[u8]) {
+        if let Ok(answer) = parse::<KeyMetadataEnvelope>(body) {
+            let _ = answer.key_metadata.into_metadata();
+        }
+        if let Ok(answer) = parse::<PublicKeyAnswer>(body) {
+            let _ = blob(&answer.public_key, "PublicKey");
+            let _ = answer_names_requested_key("alias/x", &answer.key_id, "eu-west-1");
+        }
+        if let Ok(answer) = parse::<SignAnswer>(body) {
+            let _ = blob(&answer.signature, "Signature");
+        }
+        if let Ok(answer) = parse::<DataKeyAnswer>(body) {
+            let _ = blob(&answer.plaintext, "Plaintext");
+            let _ = blob(&answer.ciphertext_blob, "CiphertextBlob");
+        }
+        let _ = parse::<VerifyAnswer>(body);
+        let _ = parse::<EncryptAnswer>(body);
+        let _ = parse::<DecryptAnswer>(body);
+        let _ = parse::<ListKeysAnswer>(body);
+        let _ = parse::<TagsAnswer>(body);
+        let _ = parse::<DeletionAnswer>(body);
+    }
+
+    #[test]
+    fn answer_samples_parse() {
+        let samples = answer_samples();
+        assert!(parse::<KeyMetadataEnvelope>(&samples[0]).is_ok());
+        assert!(parse::<PublicKeyAnswer>(&samples[1]).is_ok());
+        assert!(parse::<SignAnswer>(&samples[2]).is_ok());
+        assert!(parse::<VerifyAnswer>(&samples[3]).is_ok());
+        assert!(parse::<EncryptAnswer>(&samples[4]).is_ok());
+        assert!(parse::<DataKeyAnswer>(&samples[5]).is_ok());
+        assert!(parse::<ListKeysAnswer>(&samples[6]).is_ok());
+        assert!(parse::<TagsAnswer>(&samples[7]).is_ok());
+        assert!(parse::<DeletionAnswer>(&samples[8]).is_ok());
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(512))]
+
+        #[test]
+        fn mutated_answers_never_panic(body in crate::fuzz_support::one_mutated_text(answer_samples())) {
+            parse_every_answer(&body);
+        }
+
+        #[test]
+        fn mutated_arns_and_key_ids_never_panic(text in crate::fuzz_support::one_mutated_text(vec![
+            KEY_ARN.as_bytes().to_vec(),
+            b"alias/statutes".to_vec(),
+            b"1234abcd-12ab-34cd-56ef-1234567890ab".to_vec(),
+        ])) {
+            let text = String::from_utf8_lossy(&text);
+            let _ = check_key_id(&text);
+            let _ = answer_names_requested_key(&text, KEY_ARN, "eu-west-1");
+            let _ = answer_names_requested_key(KEY_ARN, &text, "eu-west-1");
+            let _ = answer_names_requested_key("alias/statutes", &text, "eu-west-1");
         }
     }
 }

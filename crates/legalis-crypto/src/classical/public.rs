@@ -5,12 +5,13 @@ use std::fmt;
 
 use p256::ecdsa::signature::hazmat::PrehashVerifier;
 use p256::pkcs8::{DecodePublicKey, EncodePublicKey};
+use rsa::pss::Pss;
 use rsa::traits::PublicKeyParts;
 use rsa::{BoxedUint, Pkcs1v15Sign};
 use spki::der::Decode;
 
 use super::algorithm::{ClassicalAlgorithm, ClassicalDigest, ClassicalKeyType};
-use super::rsa_policy::check_rsa_public;
+use super::rsa_policy::{LEGACY_MIN_RSA_BITS, MAX_RSA_BITS, MIN_RSA_BITS, check_rsa_public_with};
 use super::signature::ClassicalSignature;
 use crate::encoding::{pem_decode, pem_encode};
 use crate::error::{CryptoError, Result};
@@ -29,12 +30,40 @@ pub(crate) const OID_EC: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
 pub(crate) const OID_P256: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
 /// DER of OID 1.3.132.0.34 (secp384r1 / P-384).
 pub(crate) const OID_P384: &[u8] = &[0x2b, 0x81, 0x04, 0x00, 0x22];
+/// DER of OID 1.3.132.0.35 (secp521r1 / P-521).
+pub(crate) const OID_P521: &[u8] = &[0x2b, 0x81, 0x04, 0x00, 0x23];
 
 #[derive(Clone)]
 pub(crate) enum PublicInner {
     P256(p256::ecdsa::VerifyingKey),
     P384(p384::ecdsa::VerifyingKey),
+    P521(Box<p521::ecdsa::VerifyingKey>),
     Rsa(rsa::PublicKey),
+}
+
+/// Prepares a digest for the `ecdsa` crate's prehash interface.
+///
+/// FIPS 186-5 section 6.4.1 (and RFC 6979 `bits2int`) use the leftmost
+/// `min(N, hashlen)` bits of the digest as an integer. The `ecdsa` crate
+/// refuses prehashes shorter than half the field width, and applies
+/// `bits2int` to whatever it is given: a digest at least that long is
+/// passed unchanged (longer digests are truncated by the crate, as FIPS
+/// requires); a shorter one (SHA-1 on P-384 / P-521, SHA-256 on P-521) is
+/// left-padded with zero bytes to half the field width only, which keeps
+/// it shorter than the group order's bit length and so the same integer.
+/// Padding to the full width would shift the value on P-521, whose 521-bit
+/// order is not a whole number of bytes.
+pub(crate) fn ecdsa_prehash(field_len: usize, prehash: &[u8]) -> Result<Vec<u8>> {
+    if prehash.is_empty() || prehash.len() > 64 {
+        return Err(CryptoError::malformed(
+            "ECDSA prehash",
+            "must be 1 to 64 bytes",
+        ));
+    }
+    let min_len = field_len.div_ceil(2);
+    let mut out = vec![0u8; min_len.saturating_sub(prehash.len())];
+    out.extend_from_slice(prehash);
+    Ok(out)
 }
 
 /// A classical public key: ECDSA P-256, ECDSA P-384 or RSA. **Classical
@@ -86,25 +115,33 @@ impl PartialEq for ClassicalPublicKey {
 
 impl Eq for ClassicalPublicKey {}
 
-fn rsa_from_parts(n: &[u8], e: &[u8]) -> Result<rsa::PublicKey> {
-    check_rsa_public(n, e)?;
-    rsa::PublicKey::new(
+fn rsa_from_parts(n: &[u8], e: &[u8], min_bits: usize) -> Result<rsa::PublicKey> {
+    check_rsa_public_with(n, e, min_bits)?;
+    rsa::PublicKey::new_with_size_limits(
         BoxedUint::from_be_slice_vartime(n),
         BoxedUint::from_be_slice_vartime(e),
+        LEGACY_MIN_RSA_BITS..=MAX_RSA_BITS,
     )
     .map_err(|_| CryptoError::malformed("RSA public key", "rejected by the RSA backend"))
 }
 
 impl ClassicalPublicKey {
     pub(crate) fn from_inner(inner: PublicInner) -> Result<Self> {
+        Self::from_inner_with(inner, MIN_RSA_BITS)
+    }
+
+    /// As [`ClassicalPublicKey::from_inner`] with an RSA floor of
+    /// `min_rsa_bits` (at least [`LEGACY_MIN_RSA_BITS`]).
+    pub(crate) fn from_inner_with(inner: PublicInner, min_rsa_bits: usize) -> Result<Self> {
         let encode_err = |_| CryptoError::Internal {
             context: "SPKI encoding",
         };
         let spki = match &inner {
             PublicInner::P256(k) => k.to_public_key_der().map_err(encode_err)?.into_vec(),
             PublicInner::P384(k) => k.to_public_key_der().map_err(encode_err)?.into_vec(),
+            PublicInner::P521(k) => k.to_public_key_der().map_err(encode_err)?.into_vec(),
             PublicInner::Rsa(k) => {
-                check_rsa_public(&k.n_bytes(), &k.e_bytes())?;
+                check_rsa_public_with(&k.n_bytes(), &k.e_bytes(), min_rsa_bits)?;
                 k.to_public_key_der().map_err(encode_err)?.into_vec()
             }
         };
@@ -112,15 +149,8 @@ impl ClassicalPublicKey {
         Ok(Self { inner, spki, id })
     }
 
-    /// Parses an SPKI DER public key.
-    ///
-    /// # Errors
-    ///
-    /// [`CryptoError::Malformed`] for invalid or non-canonical DER, an
-    /// invalid point or an RSA key outside the policy;
-    /// [`CryptoError::Unsupported`] for another algorithm or curve;
-    /// [`CryptoError::LimitExceeded`] above [`MAX_CLASSICAL_DER_LEN`].
-    pub fn from_spki_der(der: &[u8]) -> Result<Self> {
+    /// Parses an SPKI DER key with an RSA floor of `min_rsa_bits`.
+    pub(crate) fn from_spki_der_with(der: &[u8], min_rsa_bits: usize) -> Result<Self> {
         if der.len() > MAX_CLASSICAL_DER_LEN {
             return Err(CryptoError::limit("SPKI DER too long"));
         }
@@ -128,7 +158,14 @@ impl ClassicalPublicKey {
             .map_err(|_| CryptoError::malformed("SPKI", "not a DER SubjectPublicKeyInfo"))?;
         let bad = |_| CryptoError::malformed("SPKI", "invalid public key");
         let inner = match info.algorithm.oid.as_bytes() {
-            OID_RSA => PublicInner::Rsa(rsa::PublicKey::from_public_key_der(der).map_err(bad)?),
+            OID_RSA => {
+                // The algorithm parameters must be NULL (RFC 3279); the
+                // canonical re-encoding below enforces it.
+                let pkcs1 = info.subject_public_key.as_bytes().ok_or_else(|| {
+                    CryptoError::malformed("SPKI", "public key BIT STRING with unused bits")
+                })?;
+                PublicInner::Rsa(rsa_from_pkcs1(pkcs1, min_rsa_bits)?)
+            }
             OID_EC => {
                 let curve = info
                     .algorithm
@@ -141,9 +178,12 @@ impl ClassicalPublicKey {
                     OID_P384 => PublicInner::P384(
                         p384::ecdsa::VerifyingKey::from_public_key_der(der).map_err(bad)?,
                     ),
+                    OID_P521 => PublicInner::P521(Box::new(
+                        p521::ecdsa::VerifyingKey::from_public_key_der(der).map_err(bad)?,
+                    )),
                     _ => {
                         return Err(CryptoError::unsupported(format!(
-                            "EC curve {curve} (only P-256 and P-384)"
+                            "EC curve {curve} (only P-256, P-384 and P-521)"
                         )));
                     }
                 }
@@ -155,7 +195,7 @@ impl ClassicalPublicKey {
                 )));
             }
         };
-        let key = Self::from_inner(inner)?;
+        let key = Self::from_inner_with(inner, min_rsa_bits)?;
         if key.spki != der {
             return Err(CryptoError::malformed(
                 "SPKI",
@@ -163,6 +203,40 @@ impl ClassicalPublicKey {
             ));
         }
         Ok(key)
+    }
+
+    /// An RSA key from a DER PKCS #1 `RSAPublicKey` with an RSA floor of
+    /// `min_rsa_bits`.
+    pub(crate) fn rsa_from_pkcs1_der_with(der: &[u8], min_rsa_bits: usize) -> Result<Self> {
+        Self::from_inner_with(
+            PublicInner::Rsa(rsa_from_pkcs1(der, min_rsa_bits)?),
+            min_rsa_bits,
+        )
+    }
+
+    /// An RSA key from minimal `n`, `e` with an RSA floor of
+    /// `min_rsa_bits`.
+    pub(crate) fn rsa_from_components_with(
+        n: &[u8],
+        e: &[u8],
+        min_rsa_bits: usize,
+    ) -> Result<Self> {
+        Self::from_inner_with(
+            PublicInner::Rsa(rsa_from_parts(n, e, min_rsa_bits)?),
+            min_rsa_bits,
+        )
+    }
+
+    /// Parses an SPKI DER public key.
+    ///
+    /// # Errors
+    ///
+    /// [`CryptoError::Malformed`] for invalid or non-canonical DER, an
+    /// invalid point or an RSA key outside the policy;
+    /// [`CryptoError::Unsupported`] for another algorithm or curve;
+    /// [`CryptoError::LimitExceeded`] above [`MAX_CLASSICAL_DER_LEN`].
+    pub fn from_spki_der(der: &[u8]) -> Result<Self> {
+        Self::from_spki_der_with(der, MIN_RSA_BITS)
     }
 
     /// Parses a PEM `PUBLIC KEY` document (RFC 7468).
@@ -205,6 +279,9 @@ impl ClassicalPublicKey {
             ClassicalKeyType::EcP384 => {
                 PublicInner::P384(p384::ecdsa::VerifyingKey::from_sec1_bytes(point).map_err(bad)?)
             }
+            ClassicalKeyType::EcP521 => PublicInner::P521(Box::new(
+                p521::ecdsa::VerifyingKey::from_sec1_bytes(point).map_err(bad)?,
+            )),
             ClassicalKeyType::Rsa => {
                 return Err(CryptoError::unsupported("SEC1 encoding of an RSA key"));
             }
@@ -220,7 +297,7 @@ impl ClassicalPublicKey {
     /// [`CryptoError::Malformed`] / [`CryptoError::LimitExceeded`] for a
     /// key outside the RSA policy.
     pub fn from_rsa_components(n: &[u8], e: &[u8]) -> Result<Self> {
-        Self::from_inner(PublicInner::Rsa(rsa_from_parts(n, e)?))
+        Self::rsa_from_components_with(n, e, MIN_RSA_BITS)
     }
 
     /// The key type.
@@ -229,6 +306,7 @@ impl ClassicalPublicKey {
         match self.inner {
             PublicInner::P256(_) => ClassicalKeyType::EcP256,
             PublicInner::P384(_) => ClassicalKeyType::EcP384,
+            PublicInner::P521(_) => ClassicalKeyType::EcP521,
             PublicInner::Rsa(_) => ClassicalKeyType::Rsa,
         }
     }
@@ -263,6 +341,7 @@ impl ClassicalPublicKey {
         match &self.inner {
             PublicInner::P256(k) => Some(k.to_sec1_point(compressed).as_bytes().to_vec()),
             PublicInner::P384(k) => Some(k.to_sec1_point(compressed).as_bytes().to_vec()),
+            PublicInner::P521(k) => Some(k.to_sec1_point(compressed).as_bytes().to_vec()),
             PublicInner::Rsa(_) => None,
         }
     }
@@ -325,46 +404,139 @@ impl ClassicalPublicKey {
                 "classical signature algorithm does not match",
             ));
         }
-        let fail = |_| CryptoError::verification("classical signature");
         let sig = signature.as_bytes();
+        if algorithm.is_rsa() {
+            if algorithm.is_pss() {
+                // Salt length = digest length, enforced (no auto-detect).
+                self.verify_rsa_pss_prehash(algorithm.digest(), algorithm.digest_len(), digest, sig)
+            } else {
+                self.verify_rsa_pkcs1v15_prehash(algorithm.digest(), digest, sig)
+            }
+        } else {
+            self.verify_ecdsa_prehash(digest, sig)
+        }
+    }
+
+    /// RSASSA-PKCS1-v1_5 verification of a caller digest of `hash`
+    /// (SHA-1 only through the legacy paths of [`crate::external`]).
+    pub(crate) fn verify_rsa_pkcs1v15_prehash(
+        &self,
+        hash: ClassicalDigest,
+        digest: &[u8],
+        sig: &[u8],
+    ) -> Result<()> {
+        let PublicInner::Rsa(k) = &self.inner else {
+            return Err(CryptoError::verification(
+                "classical signature algorithm does not match",
+            ));
+        };
+        if digest.len() != hash.len() {
+            return Err(CryptoError::malformed(
+                "digest",
+                "wrong length for the hash",
+            ));
+        }
+        if sig.len() != k.size() {
+            return Err(CryptoError::verification(
+                "RSA signature length differs from the modulus length",
+            ));
+        }
+        let result = match hash {
+            ClassicalDigest::Sha1 => k.verify(Pkcs1v15Sign::new::<sha1::Sha1>(), digest, sig),
+            ClassicalDigest::Sha256 => {
+                k.verify(Pkcs1v15Sign::new::<rsa::sha2::Sha256>(), digest, sig)
+            }
+            ClassicalDigest::Sha384 => {
+                k.verify(Pkcs1v15Sign::new::<rsa::sha2::Sha384>(), digest, sig)
+            }
+            ClassicalDigest::Sha512 => {
+                k.verify(Pkcs1v15Sign::new::<rsa::sha2::Sha512>(), digest, sig)
+            }
+        };
+        result.map_err(|_| CryptoError::verification("classical signature"))
+    }
+
+    /// RSASSA-PSS verification of a caller digest of `hash` with MGF1 over
+    /// the same hash and exactly `salt_len` bytes of salt.
+    pub(crate) fn verify_rsa_pss_prehash(
+        &self,
+        hash: ClassicalDigest,
+        salt_len: usize,
+        digest: &[u8],
+        sig: &[u8],
+    ) -> Result<()> {
+        let PublicInner::Rsa(k) = &self.inner else {
+            return Err(CryptoError::verification(
+                "classical signature algorithm does not match",
+            ));
+        };
+        if digest.len() != hash.len() {
+            return Err(CryptoError::malformed(
+                "digest",
+                "wrong length for the hash",
+            ));
+        }
+        if sig.len() != k.size() {
+            return Err(CryptoError::verification(
+                "RSA signature length differs from the modulus length",
+            ));
+        }
+        let result = match hash {
+            ClassicalDigest::Sha1 => {
+                return Err(CryptoError::unsupported("RSASSA-PSS with SHA-1"));
+            }
+            ClassicalDigest::Sha256 => k.verify(
+                Pss::<rsa::sha2::Sha256>::new_with_salt(salt_len),
+                digest,
+                sig,
+            ),
+            ClassicalDigest::Sha384 => k.verify(
+                Pss::<rsa::sha2::Sha384>::new_with_salt(salt_len),
+                digest,
+                sig,
+            ),
+            ClassicalDigest::Sha512 => k.verify(
+                Pss::<rsa::sha2::Sha512>::new_with_salt(salt_len),
+                digest,
+                sig,
+            ),
+        };
+        result.map_err(|_| CryptoError::verification("classical signature"))
+    }
+
+    /// ECDSA verification of a prehash of any length (see
+    /// [`ecdsa_prehash`]) against a fixed `r ‖ s` signature.
+    pub(crate) fn verify_ecdsa_prehash(&self, prehash: &[u8], sig: &[u8]) -> Result<()> {
+        let fail = |_| CryptoError::verification("classical signature");
+        let field_len = self.key_type().field_len().ok_or_else(|| {
+            CryptoError::verification("classical signature algorithm does not match")
+        })?;
+        let padded = ecdsa_prehash(field_len, prehash)?;
         match &self.inner {
             PublicInner::P256(k) => {
                 let s = p256::ecdsa::Signature::from_slice(sig).map_err(fail)?;
-                k.verify_prehash(digest, &s).map_err(fail)
+                k.verify_prehash(&padded, &s).map_err(fail)
             }
             PublicInner::P384(k) => {
                 let s = p384::ecdsa::Signature::from_slice(sig).map_err(fail)?;
-                k.verify_prehash(digest, &s).map_err(fail)
+                k.verify_prehash(&padded, &s).map_err(fail)
             }
-            PublicInner::Rsa(k) => {
-                if sig.len() != k.size() {
-                    return Err(CryptoError::verification(
-                        "RSA signature length differs from the modulus length",
-                    ));
-                }
-                let result = match (algorithm.is_pss(), algorithm.digest()) {
-                    (false, ClassicalDigest::Sha256) => {
-                        k.verify(Pkcs1v15Sign::new::<rsa::sha2::Sha256>(), digest, sig)
-                    }
-                    (false, ClassicalDigest::Sha384) => {
-                        k.verify(Pkcs1v15Sign::new::<rsa::sha2::Sha384>(), digest, sig)
-                    }
-                    (false, ClassicalDigest::Sha512) => {
-                        k.verify(Pkcs1v15Sign::new::<rsa::sha2::Sha512>(), digest, sig)
-                    }
-                    // Salt length = digest length, enforced (no auto-detect).
-                    (true, ClassicalDigest::Sha256) => {
-                        k.pss_verify_prehash::<rsa::sha2::Sha256>(digest, sig)
-                    }
-                    (true, ClassicalDigest::Sha384) => {
-                        k.pss_verify_prehash::<rsa::sha2::Sha384>(digest, sig)
-                    }
-                    (true, ClassicalDigest::Sha512) => {
-                        k.pss_verify_prehash::<rsa::sha2::Sha512>(digest, sig)
-                    }
-                };
-                result.map_err(|_| CryptoError::verification("classical signature"))
+            PublicInner::P521(k) => {
+                let s = p521::ecdsa::Signature::from_slice(sig).map_err(fail)?;
+                k.verify_prehash(&padded, &s).map_err(fail)
             }
+            PublicInner::Rsa(_) => Err(CryptoError::verification(
+                "classical signature algorithm does not match",
+            )),
+        }
+    }
+
+    /// The DER PKCS #1 `RSAPublicKey` of an RSA key.
+    pub(crate) fn rsa_pkcs1_der(&self) -> Option<Vec<u8>> {
+        use rsa::pkcs1::EncodeRsaPublicKey as _;
+        match &self.inner {
+            PublicInner::Rsa(k) => k.to_pkcs1_der().ok().map(|d| d.into_vec()),
+            _ => None,
         }
     }
 
@@ -406,6 +578,21 @@ impl ClassicalPublicKey {
                 context: "RSA-OAEP encryption",
             })
     }
+}
+
+/// Decodes a DER PKCS #1 `RSAPublicKey` and applies the RSA policy before
+/// the backend sees the values.
+fn rsa_from_pkcs1(der: &[u8], min_bits: usize) -> Result<rsa::PublicKey> {
+    if der.len() > MAX_CLASSICAL_DER_LEN {
+        return Err(CryptoError::limit("RSAPublicKey DER too long"));
+    }
+    let key = rsa::pkcs1::RsaPublicKey::<spki::der::asn1::UintRef<'_>>::from_der(der)
+        .map_err(|_| CryptoError::malformed("RSA public key", "not a DER RSAPublicKey"))?;
+    rsa_from_parts(
+        key.modulus.as_bytes(),
+        key.public_exponent.as_bytes(),
+        min_bits,
+    )
 }
 
 impl fmt::Debug for ClassicalPublicKey {

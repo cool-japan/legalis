@@ -72,6 +72,23 @@ impl Signature {
         })
     }
 
+    /// A signature from its parts: the algorithm, the id of the key that
+    /// made it and the raw signature material (for example ML-DSA bytes a
+    /// remote key service returned for a μ from
+    /// [`crate::sign::PublicKey::framed_ml_dsa_mu`]). Nothing is verified
+    /// here; [`crate::sign::PublicKey::verify`] does that.
+    ///
+    /// # Errors
+    ///
+    /// [`CryptoError::Malformed`] for material of the wrong length.
+    pub fn from_parts(
+        algorithm: SignatureAlgorithm,
+        key_id: PublicKeyId,
+        material: &[u8],
+    ) -> Result<Self> {
+        Self::new(algorithm, key_id, material.to_vec())
+    }
+
     /// Parses the encoded form.
     ///
     /// # Errors

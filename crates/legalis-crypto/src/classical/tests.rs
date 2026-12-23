@@ -42,11 +42,20 @@ fn rfc6979_deterministic_ecdsa() {
                 ClassicalKeyType::EcP256,
                 ClassicalAlgorithm::EcdsaP256Sha256,
             ),
-            _ => (
+            "P-384" => (
                 ClassicalKeyType::EcP384,
                 ClassicalAlgorithm::EcdsaP384Sha384,
             ),
+            _ => (
+                ClassicalKeyType::EcP521,
+                ClassicalAlgorithm::EcdsaP521Sha512,
+            ),
         };
+        if curve == ClassicalKeyType::EcP521 {
+            rfc6979_p521_row(&f);
+            n += 1;
+            continue;
+        }
         let key = ClassicalPrivateKey::from_ec_scalar(curve, &field(f[2])).unwrap();
         let mut point = vec![4u8];
         point.extend_from_slice(&field(f[3]));
@@ -59,7 +68,57 @@ fn rfc6979_deterministic_ecdsa() {
         key.public_key().verify(alg, f[5].as_bytes(), &sig).unwrap();
         n += 1;
     }
-    assert_eq!(n, 4);
+    assert_eq!(n, 12);
+}
+
+/// RFC 6979 A.2.7 (P-521) through [`crate::external`], which signs with any
+/// SHA-2 digest and verifies SHA-1 under the legacy policy. SHA-256 and
+/// SHA-1 exercise the short-digest path (shorter than half the 66-byte
+/// field), SHA-384 / SHA-512 the ordinary one; a digest padded to the full
+/// field width would give other `r`, `s` here (regression for the P-521
+/// padding defect).
+fn rfc6979_p521_row(f: &[&str]) {
+    use crate::external::{
+        EcdsaEncoding, ExternalDigest, ExternalKeyPolicy, ExternalPrivateKey, ExternalScheme,
+    };
+    let key = ClassicalPrivateKey::from_ec_scalar(ClassicalKeyType::EcP521, &field(f[2])).unwrap();
+    let mut point = vec![4u8];
+    point.extend_from_slice(&field(f[3]));
+    point.extend_from_slice(&field(f[4]));
+    assert_eq!(key.public_key().ec_point(false).unwrap(), point);
+    let key = ExternalPrivateKey::from_classical(key);
+    let mut rs = field(f[7]);
+    rs.extend_from_slice(&field(f[8]));
+    let digest = match f[1] {
+        "SHA-1" => None,
+        "SHA-256" => Some(ExternalDigest::Sha256),
+        "SHA-384" => Some(ExternalDigest::Sha384),
+        _ => Some(ExternalDigest::Sha512),
+    };
+    let message = f[5].as_bytes();
+    let public = key.public_key().unwrap();
+    match digest {
+        Some(d) => {
+            let scheme = ExternalScheme::ecdsa(d, EcdsaEncoding::Fixed);
+            assert_eq!(
+                key.sign(&scheme, message).unwrap(),
+                rs,
+                "P-521 {} {}",
+                f[1],
+                f[5]
+            );
+            public
+                .verify(&ExternalKeyPolicy::default(), &scheme, message, &rs)
+                .unwrap();
+        }
+        None => {
+            let scheme = ExternalScheme::legacy_ecdsa_sha1(EcdsaEncoding::Fixed);
+            public
+                .verify(&ExternalKeyPolicy::legacy(), &scheme, message, &rs)
+                .unwrap();
+            assert!(key.sign(&scheme, message).is_err());
+        }
+    }
 }
 
 // ---------------------------------------------------------- Wycheproof
@@ -344,10 +403,12 @@ fn openssl_verifies_our_signatures() {
 fn every_algorithm_round_trips_and_rejects_tampering() {
     let ec256 = test_key("ec_p256");
     let ec384 = test_key("ec_p384");
+    let ec521 = ClassicalPrivateKey::generate(ClassicalKeySpec::EcP521).unwrap();
     let rsa = test_key("rsa_2048");
     for &alg in ClassicalAlgorithm::ALL {
         let key = match alg.ec_curve() {
             Some(ClassicalKeyType::EcP256) => &ec256,
+            Some(ClassicalKeyType::EcP521) => &ec521,
             Some(_) => &ec384,
             None => &rsa,
         };

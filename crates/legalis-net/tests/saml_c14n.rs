@@ -233,40 +233,58 @@ fn subtree_canonicalization_carries_ancestor_namespaces() {
     );
 }
 
-/// Canonicalization is linear in the size of the document, however many
-/// namespace declarations are in scope: many declarations on a deep chain
-/// of ancestors above many leaves costs about as much as parsing it (the
-/// copy of the whole scope per element made it cost seconds).
-#[test]
-fn canonicalization_cost_does_not_grow_with_the_declarations_in_scope() {
+/// A document with `declarations` namespace declarations on each of 56
+/// nested ancestors above 19 000 leaves.
+fn deep_scope_document(declarations: usize) -> String {
     let mut text = String::from("<root>");
     for depth in 0..56 {
         text.push_str(&format!("<n{depth}"));
-        for k in 0..32 {
+        for k in 0..declarations {
             text.push_str(&format!(" xmlns:p{k}=\"urn:x:{depth}:{k}\""));
         }
         text.push('>');
     }
     for _ in 0..19_000 {
-        text.push_str("<p3:e/>");
+        text.push_str("<p0:e/>");
     }
     for depth in (0..56).rev() {
         text.push_str(&format!("</n{depth}>"));
     }
     text.push_str("</root>");
+    text
+}
+
+/// The fastest of five canonicalizations of `text` (the minimum is what
+/// the code costs; slower runs measure the load of the machine).
+fn fastest_canonicalization(text: &str) -> std::time::Duration {
     let limits = XmlLimits::default().max_depth(80);
-    let start = std::time::Instant::now();
-    let document = XmlDocument::parse(&text, &limits);
-    let parse_time = start.elapsed();
+    let document = XmlDocument::parse(text, &limits);
     let Ok(document) = document else {
         panic!("the document did not parse: {:?}", document.err());
     };
-    let start = std::time::Instant::now();
-    let canonical = document.canonicalize(&ExclusiveC14n::new().inclusive_prefixes("p0 p1 p2"));
-    let c14n_time = start.elapsed();
-    assert!(!canonical.is_empty());
+    let mut fastest = std::time::Duration::MAX;
+    for _ in 0..5 {
+        let start = std::time::Instant::now();
+        let canonical = document.canonicalize(&ExclusiveC14n::new().inclusive_prefixes("p0"));
+        fastest = fastest.min(start.elapsed());
+        assert!(!canonical.is_empty());
+    }
+    fastest
+}
+
+/// Canonicalization is linear in the size of the document, however many
+/// namespace declarations are in scope: 32 declarations on each ancestor
+/// of 19 000 leaves cost about as much as one (the copy of the whole scope
+/// per element made it about 32 times as much, seconds in a debug build).
+/// Both documents are measured the same way on the same machine and the
+/// fastest of five runs is compared, so that the ratio does not depend on
+/// the load of the machine.
+#[test]
+fn canonicalization_cost_does_not_grow_with_the_declarations_in_scope() {
+    let narrow = fastest_canonicalization(&deep_scope_document(1));
+    let wide = fastest_canonicalization(&deep_scope_document(32));
     assert!(
-        c14n_time < parse_time * 5 + std::time::Duration::from_millis(200),
-        "canonicalization took {c14n_time:?}, parsing {parse_time:?}"
+        wide < narrow * 6 + std::time::Duration::from_millis(100),
+        "canonicalization with 32 declarations per ancestor took {wide:?}, with one {narrow:?}"
     );
 }

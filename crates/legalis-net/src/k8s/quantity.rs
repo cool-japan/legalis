@@ -132,3 +132,56 @@ mod tests {
         assert!(mem("99999999999999999999").is_err(), "overflow");
     }
 }
+
+#[cfg(test)]
+mod mutation_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    const SAMPLES: [&str; 8] = [
+        "250m", "1.5Gi", "123456n", "1e3", "+0.5k", "4Ei", "100u", "-0",
+    ];
+
+    fn parse(data: &[u8]) {
+        let text = String::from_utf8_lossy(data);
+        for unit in [-9, 0] {
+            let _ = parse_scaled(&text, unit);
+        }
+    }
+
+    /// Every truncation, bit flip and digit-run edit of valid quantities
+    /// (exponents, fractions and digit counts at their limits) returns.
+    #[test]
+    fn every_mutation_of_valid_quantities_returns() {
+        for sample in SAMPLES {
+            let bytes = sample.as_bytes();
+            for cut in crate::fuzz_support::every_truncation(bytes) {
+                parse(cut);
+            }
+            for flipped in crate::fuzz_support::every_bit_flip(bytes) {
+                parse(&flipped);
+            }
+            for edited in crate::fuzz_support::every_field_edit(bytes, true) {
+                parse(&edited);
+            }
+        }
+        parse(format!("0.{}1", "0".repeat(100_000)).as_bytes());
+        parse(format!("{}e-100", "9".repeat(38)).as_bytes());
+    }
+
+    proptest! {
+
+        #[test]
+        fn arbitrary_bytes_never_panic(data in proptest::collection::vec(any::<u8>(), 0..512)) {
+            parse(&data);
+        }
+        #[test]
+        fn structurally_mutated_quantities_never_panic(
+            data in crate::fuzz_support::one_mutated_text(
+                SAMPLES.iter().map(|s| s.as_bytes().to_vec()).collect()
+            ),
+        ) {
+            parse(&data);
+        }
+    }
+}

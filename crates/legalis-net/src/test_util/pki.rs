@@ -58,7 +58,8 @@ fn key_id(key: &impl PublicKeyData) -> Result<Vec<u8>, NetError> {
 }
 
 fn random_serial() -> Result<SerialNumber, NetError> {
-    let mut bytes = oxicrypto_rand::random_bytes(16).map_err(|e| pki_error("serial number", e))?;
+    let mut bytes =
+        legalis_crypto::rand::random_bytes(16).map_err(|e| pki_error("serial number", e))?;
     // Positive and non-zero.
     if let Some(first) = bytes.first_mut() {
         *first = (*first & 0x7f) | 0x01;

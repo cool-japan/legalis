@@ -11,6 +11,8 @@ use crate::stream::{read_line, transport};
 pub const MAX_KEY_LENGTH: usize = 250;
 /// Longest reply line accepted (a `VALUE` line is at most ~320 bytes).
 const MAX_REPLY_LINE: usize = 8192;
+/// Most bytes reserved for a value before its bytes arrive.
+const PREALLOCATE: usize = 64 * 1024;
 
 /// Check a key: 1 to 250 bytes, no whitespace or control characters, so
 /// it can never end the command line or add arguments.
@@ -148,11 +150,28 @@ pub(crate) async fn read_values<R: AsyncBufRead + Unpin>(
                  {max_value} bytes"
             )));
         }
-        let mut data = vec![0_u8; len + 2];
-        reader
-            .read_exact(&mut data)
+        let block = len.checked_add(2).ok_or_else(|| {
+            NetError::protocol("the memcached server announced a value length that overflows")
+        })?;
+        // Grow with the bytes that arrive rather than allocating what the
+        // server announced up front.
+        let mut data = Vec::with_capacity(block.min(PREALLOCATE));
+        let wanted = u64::try_from(block).unwrap_or(u64::MAX);
+        (&mut *reader)
+            .take(wanted)
+            .read_to_end(&mut data)
             .await
             .map_err(|e| transport(target, TransportKind::Io, e))?;
+        if data.len() < block {
+            return Err(transport(
+                target,
+                TransportKind::Io,
+                std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "the memcached server closed the connection inside a value",
+                ),
+            ));
+        }
         if !data.ends_with(b"\r\n") {
             return Err(NetError::protocol(
                 "memcached data block is not terminated by CRLF",
@@ -201,6 +220,25 @@ mod tests {
             panic!("expected an error");
         };
         assert!(err.is_auth_failure());
+    }
+
+    /// With no value limit (`max_value_size(usize::MAX)`), a server that
+    /// announces a value of `usize::MAX` bytes must get a typed error, not
+    /// an arithmetic overflow while sizing the data block.
+    #[tokio::test]
+    async fn regression_an_announced_length_near_usize_max_is_refused() {
+        let line = format!("VALUE k 0 {}\r\nx\r\nEND\r\n", usize::MAX);
+        let joined = tokio::spawn(async move {
+            let mut input = line.as_bytes();
+            read_values(&mut input, "t", &["k"], usize::MAX, false)
+                .await
+                .map(|_| ())
+        })
+        .await;
+        assert!(
+            matches!(joined, Ok(Err(NetError::Protocol { .. }))),
+            "{joined:?}"
+        );
     }
 
     #[tokio::test]

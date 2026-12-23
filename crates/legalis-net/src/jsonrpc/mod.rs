@@ -543,3 +543,68 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod mutation_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn samples() -> Vec<Vec<u8>> {
+        [
+            &br#"{"jsonrpc":"2.0","id":1,"result":{"a":[1,2.5,-3e10,"x\u00e9"]}}"#[..],
+            br#"{"jsonrpc":"2.0","id":18446744073709551615,"error":{"code":-32601,"message":"no such method","data":{"x":1}}}"#,
+            br#"[{"jsonrpc":"2.0","id":1,"result":1},{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"bad"}}]"#,
+        ]
+        .iter()
+        .map(|s| s.to_vec())
+        .collect()
+    }
+
+    fn parse(data: &[u8]) {
+        let Ok(value) = serde_json::from_slice::<Value>(data) else {
+            return;
+        };
+        let objects = match value {
+            Value::Array(items) => items,
+            other => vec![other],
+        };
+        for object in objects {
+            if let Value::Object(object) = object
+                && let Ok((_, Ok(result))) = parse_reply(object)
+            {
+                let _ = decode::<Vec<u64>>(result);
+            }
+        }
+    }
+
+    /// Every truncation, bit flip and number edit (ids and codes at and
+    /// beyond their integer limits) of valid replies returns.
+    #[test]
+    fn every_mutation_of_valid_replies_returns() {
+        for sample in samples() {
+            for cut in crate::fuzz_support::every_truncation(&sample) {
+                parse(cut);
+            }
+            for flipped in crate::fuzz_support::every_bit_flip(&sample) {
+                parse(&flipped);
+            }
+            for edited in crate::fuzz_support::every_field_edit(&sample, true) {
+                parse(&edited);
+            }
+        }
+    }
+
+    proptest! {
+
+        #[test]
+        fn arbitrary_bytes_never_panic(data in proptest::collection::vec(any::<u8>(), 0..512)) {
+            parse(&data);
+        }
+        #[test]
+        fn structurally_mutated_replies_never_panic(
+            data in crate::fuzz_support::one_mutated_text(samples()),
+        ) {
+            parse(&data);
+        }
+    }
+}

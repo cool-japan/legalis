@@ -189,6 +189,32 @@ pub fn hmac_sha512(key: &[u8], message: &[u8]) -> Result<Digest<64>> {
     Digest::from_slice(&m.finalize()?)
 }
 
+/// HMAC of `message` under `key` as a zeroised secret, for protocols in
+/// which the tag is key material (SCRAM `ClientKey` / `ServerKey`, TLS-style
+/// key schedules). The ordinary [`hmac_sha256`] / [`hmac_sha512`] return a
+/// copyable, printable [`Digest`] and are for tags that are public.
+///
+/// # Errors
+///
+/// [`CryptoError::Malformed`] when `key` is empty.
+///
+/// ```
+/// use legalis_crypto::mac::{hmac_secret, hmac_sha256, MacAlgorithm};
+///
+/// let secret = hmac_secret(MacAlgorithm::HmacSha256, b"salted password", b"Client Key")?;
+/// assert_eq!(secret.expose(), hmac_sha256(b"salted password", b"Client Key")?.as_bytes());
+/// # Ok::<(), legalis_crypto::CryptoError>(())
+/// ```
+pub fn hmac_secret(
+    algorithm: MacAlgorithm,
+    key: &[u8],
+    message: &[u8],
+) -> Result<crate::secret::SecretBytes> {
+    let mut m = Hmac::new(algorithm, key)?;
+    m.update(message);
+    Ok(crate::secret::SecretBytes::from_vec(m.finalize()?))
+}
+
 /// Verifies an HMAC-SHA256 tag in constant time.
 ///
 /// # Errors

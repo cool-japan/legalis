@@ -3,7 +3,6 @@
 
 use std::fmt;
 
-use p256::ecdsa::signature::hazmat::PrehashSigner;
 use p256::pkcs8::{DecodePrivateKey, EncodePrivateKey};
 use rsa::{Generate as _, Pkcs1v15Sign};
 use spki::der::Decode;
@@ -12,8 +11,10 @@ use zeroize::{Zeroize as _, Zeroizing};
 
 use super::algorithm::{ClassicalAlgorithm, ClassicalDigest, ClassicalKeySpec, ClassicalKeyType};
 use super::public::{
-    ClassicalPublicKey, MAX_CLASSICAL_DER_LEN, OID_EC, OID_P256, OID_P384, OID_RSA, PublicInner,
+    ClassicalPublicKey, MAX_CLASSICAL_DER_LEN, OID_EC, OID_P256, OID_P384, OID_P521, OID_RSA,
+    PublicInner, ecdsa_prehash,
 };
+use super::rsa_policy::MIN_RSA_BITS;
 use super::signature::ClassicalSignature;
 use crate::encoding::{pem_decode, pem_encode};
 use crate::error::{CryptoError, Result};
@@ -24,10 +25,11 @@ use crate::sign::PublicKeyId;
 enum PrivateInner {
     P256(p256::ecdsa::SigningKey),
     P384(p384::ecdsa::SigningKey),
+    P521(Box<p521::ecdsa::SigningKey>),
     Rsa(Box<rsa::PrivateKey>),
 }
 
-/// A classical private key: ECDSA P-256, ECDSA P-384 or RSA. **Classical
+/// A classical private key: ECDSA P-256, P-384, P-521 or RSA. **Classical
 /// only** (see [`crate::classical`]).
 ///
 /// * Generation draws from an injected [`SecureRandom`] (RSA: 2048, 3072
@@ -62,11 +64,19 @@ pub struct ClassicalPrivateKey {
 
 impl ClassicalPrivateKey {
     fn from_inner(inner: PrivateInner) -> Result<Self> {
-        let public = ClassicalPublicKey::from_inner(match &inner {
-            PrivateInner::P256(k) => PublicInner::P256(*k.verifying_key()),
-            PrivateInner::P384(k) => PublicInner::P384(*k.verifying_key()),
-            PrivateInner::Rsa(k) => PublicInner::Rsa(k.to_public_key()),
-        })?;
+        Self::from_inner_with(inner, MIN_RSA_BITS)
+    }
+
+    fn from_inner_with(inner: PrivateInner, min_rsa_bits: usize) -> Result<Self> {
+        let public = ClassicalPublicKey::from_inner_with(
+            match &inner {
+                PrivateInner::P256(k) => PublicInner::P256(*k.verifying_key()),
+                PrivateInner::P384(k) => PublicInner::P384(*k.verifying_key()),
+                PrivateInner::P521(k) => PublicInner::P521(Box::new(*k.verifying_key())),
+                PrivateInner::Rsa(k) => PublicInner::Rsa(k.to_public_key()),
+            },
+            min_rsa_bits,
+        )?;
         Ok(Self { inner, public })
     }
 
@@ -94,6 +104,9 @@ impl ClassicalPrivateKey {
             (ClassicalKeyType::EcP384, _) => {
                 PrivateInner::P384(p384::ecdsa::SigningKey::generate_from_rng(&mut op_rng))
             }
+            (ClassicalKeyType::EcP521, _) => PrivateInner::P521(Box::new(
+                p521::ecdsa::SigningKey::generate_from_rng(&mut op_rng),
+            )),
             (_, Some(bits)) => PrivateInner::Rsa(Box::new(
                 rsa::PrivateKey::new(&mut op_rng, bits).map_err(|_| CryptoError::Internal {
                     context: "RSA key generation",
@@ -113,6 +126,12 @@ impl ClassicalPrivateKey {
     /// another algorithm or curve (and for encrypted PKCS#8);
     /// [`CryptoError::LimitExceeded`] above [`MAX_CLASSICAL_DER_LEN`].
     pub fn from_pkcs8_der(der: &[u8]) -> Result<Self> {
+        Self::from_pkcs8_der_with(der, MIN_RSA_BITS)
+    }
+
+    /// As [`ClassicalPrivateKey::from_pkcs8_der`] with an RSA floor of
+    /// `min_rsa_bits` (at least the legacy 1024).
+    pub(crate) fn from_pkcs8_der_with(der: &[u8], min_rsa_bits: usize) -> Result<Self> {
         if der.len() > MAX_CLASSICAL_DER_LEN {
             return Err(CryptoError::limit("PKCS#8 DER too long"));
         }
@@ -137,9 +156,12 @@ impl ClassicalPrivateKey {
                     OID_P384 => PrivateInner::P384(
                         p384::ecdsa::SigningKey::from_pkcs8_der(der).map_err(bad)?,
                     ),
+                    OID_P521 => PrivateInner::P521(Box::new(
+                        p521::ecdsa::SigningKey::from_pkcs8_der(der).map_err(bad)?,
+                    )),
                     _ => {
                         return Err(CryptoError::unsupported(format!(
-                            "EC curve {curve} (only P-256 and P-384)"
+                            "EC curve {curve} (only P-256, P-384 and P-521)"
                         )));
                     }
                 }
@@ -151,7 +173,7 @@ impl ClassicalPrivateKey {
                 )));
             }
         };
-        Self::from_inner(inner)
+        Self::from_inner_with(inner, min_rsa_bits)
     }
 
     /// Parses a PEM `PRIVATE KEY` document.
@@ -163,6 +185,43 @@ impl ClassicalPrivateKey {
     pub fn from_pkcs8_pem(pem: &str) -> Result<Self> {
         let der = Zeroizing::new(pem_decode(pem, "PRIVATE KEY")?);
         Self::from_pkcs8_der(&der)
+    }
+
+    /// Parses a DER PKCS #1 `RSAPrivateKey` (RFC 8017 appendix A.1.2; two
+    /// primes), the form of `-----BEGIN RSA PRIVATE KEY-----` files and of
+    /// some service-account keys. The key must pass the RSA policy and be
+    /// consistent.
+    ///
+    /// # Errors
+    ///
+    /// [`CryptoError::Malformed`] for invalid DER, an inconsistent key or
+    /// one outside the RSA policy; [`CryptoError::LimitExceeded`] above
+    /// [`MAX_CLASSICAL_DER_LEN`].
+    pub fn rsa_from_pkcs1_der(der: &[u8]) -> Result<Self> {
+        Self::rsa_from_pkcs1_der_with(der, MIN_RSA_BITS)
+    }
+
+    /// Parses a PEM `RSA PRIVATE KEY` document (PKCS #1).
+    ///
+    /// # Errors
+    ///
+    /// As for [`ClassicalPrivateKey::rsa_from_pkcs1_der`], plus PEM errors.
+    pub fn rsa_from_pkcs1_pem(pem: &str) -> Result<Self> {
+        let der = Zeroizing::new(pem_decode(pem, "RSA PRIVATE KEY")?);
+        Self::rsa_from_pkcs1_der(&der)
+    }
+
+    /// As [`ClassicalPrivateKey::rsa_from_pkcs1_der`] with an RSA floor.
+    pub(crate) fn rsa_from_pkcs1_der_with(der: &[u8], min_rsa_bits: usize) -> Result<Self> {
+        use rsa::pkcs1::DecodeRsaPrivateKey as _;
+        if der.len() > MAX_CLASSICAL_DER_LEN {
+            return Err(CryptoError::limit("RSAPrivateKey DER too long"));
+        }
+        let key = rsa::PrivateKey::from_pkcs1_der(der)
+            .map_err(|_| CryptoError::malformed("RSA private key", "not a valid RSAPrivateKey"))?;
+        key.validate()
+            .map_err(|_| CryptoError::malformed("RSA private key", "inconsistent RSA key"))?;
+        Self::from_inner_with(PrivateInner::Rsa(Box::new(key)), min_rsa_bits)
     }
 
     /// The unencrypted PKCS#8 DER encoding. Handle with care.
@@ -177,6 +236,7 @@ impl ClassicalPrivateKey {
         let doc = match &self.inner {
             PrivateInner::P256(k) => k.to_pkcs8_der().map_err(err)?,
             PrivateInner::P384(k) => k.to_pkcs8_der().map_err(err)?,
+            PrivateInner::P521(k) => k.to_pkcs8_der().map_err(err)?,
             PrivateInner::Rsa(k) => k.to_pkcs8_der().map_err(err)?,
         };
         Ok(SecretBytes::from_slice(doc.as_bytes()))
@@ -226,6 +286,7 @@ impl ClassicalPrivateKey {
         match &self.inner {
             PrivateInner::P256(k) => Some(take(k.to_bytes().as_mut_slice())),
             PrivateInner::P384(k) => Some(take(k.to_bytes().as_mut_slice())),
+            PrivateInner::P521(k) => Some(take(k.to_bytes().as_mut_slice())),
             PrivateInner::Rsa(_) => None,
         }
     }
@@ -302,6 +363,9 @@ impl ClassicalPrivateKey {
             ClassicalKeyType::EcP384 => {
                 PrivateInner::P384(p384::ecdsa::SigningKey::from_slice(scalar).map_err(bad)?)
             }
+            ClassicalKeyType::EcP521 => PrivateInner::P521(Box::new(
+                p521::ecdsa::SigningKey::from_slice(scalar).map_err(bad)?,
+            )),
             ClassicalKeyType::Rsa => {
                 return Err(CryptoError::unsupported("RSA private key from a scalar"));
             }
@@ -377,52 +441,124 @@ impl ClassicalPrivateKey {
                 self.key_type()
             )));
         }
-        let fail = |_| CryptoError::Internal {
-            context: "classical signing",
-        };
-        let bytes = match &self.inner {
-            PrivateInner::P256(k) => {
-                let s: p256::ecdsa::Signature = k.sign_prehash(digest).map_err(fail)?;
-                s.to_vec()
+        let bytes = if algorithm.is_rsa() {
+            if algorithm.is_pss() {
+                self.sign_rsa_pss_prehash(rng, algorithm.digest(), digest)?
+            } else {
+                self.sign_rsa_pkcs1v15_prehash(rng, algorithm.digest(), digest)?
             }
-            PrivateInner::P384(k) => {
-                let s: p384::ecdsa::Signature = k.sign_prehash(digest).map_err(fail)?;
-                s.to_vec()
-            }
-            PrivateInner::Rsa(k) => {
-                let mut op_rng = crate::rng_bridge::operation_rng(rng)?;
-                match (algorithm.is_pss(), algorithm.digest()) {
-                    (false, ClassicalDigest::Sha256) => k.sign_with_rng(
-                        &mut op_rng,
-                        Pkcs1v15Sign::new::<rsa::sha2::Sha256>(),
-                        digest,
-                    ),
-                    (false, ClassicalDigest::Sha384) => k.sign_with_rng(
-                        &mut op_rng,
-                        Pkcs1v15Sign::new::<rsa::sha2::Sha384>(),
-                        digest,
-                    ),
-                    (false, ClassicalDigest::Sha512) => k.sign_with_rng(
-                        &mut op_rng,
-                        Pkcs1v15Sign::new::<rsa::sha2::Sha512>(),
-                        digest,
-                    ),
-                    (true, ClassicalDigest::Sha256) => {
-                        k.pss_sign_prehash_with_rng::<rsa::sha2::Sha256, _>(&mut op_rng, digest)
-                    }
-                    (true, ClassicalDigest::Sha384) => {
-                        k.pss_sign_prehash_with_rng::<rsa::sha2::Sha384, _>(&mut op_rng, digest)
-                    }
-                    (true, ClassicalDigest::Sha512) => {
-                        k.pss_sign_prehash_with_rng::<rsa::sha2::Sha512, _>(&mut op_rng, digest)
-                    }
-                }
-                .map_err(|_| CryptoError::Internal {
-                    context: "RSA signing",
-                })?
-            }
+        } else {
+            self.sign_ecdsa_prehash(algorithm.digest(), digest)?
         };
         Ok(ClassicalSignature::new_unchecked(algorithm, bytes))
+    }
+
+    /// ECDSA (RFC 6979) over a prehash of any length (see
+    /// [`ecdsa_prehash`]); returns the fixed `r ‖ s` form.
+    pub(crate) fn sign_ecdsa_prehash(
+        &self,
+        hash: ClassicalDigest,
+        prehash: &[u8],
+    ) -> Result<Vec<u8>> {
+        let field_len = self
+            .key_type()
+            .field_len()
+            .ok_or_else(|| CryptoError::unsupported("ECDSA with an RSA key"))?;
+        if prehash.len() != hash.len() {
+            return Err(CryptoError::malformed(
+                "ECDSA prehash",
+                "wrong length for the hash",
+            ));
+        }
+        let padded = ecdsa_prehash(field_len, prehash)?;
+        Ok(match &self.inner {
+            PrivateInner::P256(k) => rfc6979(k, hash, &padded)?.to_vec(),
+            PrivateInner::P384(k) => rfc6979(k, hash, &padded)?.to_vec(),
+            PrivateInner::P521(k) => rfc6979(k, hash, &padded)?.to_vec(),
+            PrivateInner::Rsa(_) => {
+                return Err(CryptoError::unsupported("ECDSA with an RSA key"));
+            }
+        })
+    }
+
+    /// RSASSA-PKCS1-v1_5 over a caller digest (never SHA-1), blinded.
+    pub(crate) fn sign_rsa_pkcs1v15_prehash(
+        &self,
+        rng: &mut dyn SecureRandom,
+        hash: ClassicalDigest,
+        digest: &[u8],
+    ) -> Result<Vec<u8>> {
+        let PrivateInner::Rsa(k) = &self.inner else {
+            return Err(CryptoError::unsupported("RSA signing with an EC key"));
+        };
+        if digest.len() != hash.len() {
+            return Err(CryptoError::malformed(
+                "digest",
+                "wrong length for the hash",
+            ));
+        }
+        let mut op_rng = crate::rng_bridge::operation_rng(rng)?;
+        match hash {
+            ClassicalDigest::Sha1 => {
+                return Err(CryptoError::unsupported("signing with SHA-1"));
+            }
+            ClassicalDigest::Sha256 => k.sign_with_rng(
+                &mut op_rng,
+                Pkcs1v15Sign::new::<rsa::sha2::Sha256>(),
+                digest,
+            ),
+            ClassicalDigest::Sha384 => k.sign_with_rng(
+                &mut op_rng,
+                Pkcs1v15Sign::new::<rsa::sha2::Sha384>(),
+                digest,
+            ),
+            ClassicalDigest::Sha512 => k.sign_with_rng(
+                &mut op_rng,
+                Pkcs1v15Sign::new::<rsa::sha2::Sha512>(),
+                digest,
+            ),
+        }
+        .map_err(|_| CryptoError::Internal {
+            context: "RSA signing",
+        })
+    }
+
+    /// RSASSA-PSS over a caller digest with MGF1 over the same hash and a
+    /// salt as long as the digest (never SHA-1), blinded; the salt comes
+    /// from `rng`.
+    pub(crate) fn sign_rsa_pss_prehash(
+        &self,
+        rng: &mut dyn SecureRandom,
+        hash: ClassicalDigest,
+        digest: &[u8],
+    ) -> Result<Vec<u8>> {
+        let PrivateInner::Rsa(k) = &self.inner else {
+            return Err(CryptoError::unsupported("RSA signing with an EC key"));
+        };
+        if digest.len() != hash.len() {
+            return Err(CryptoError::malformed(
+                "digest",
+                "wrong length for the hash",
+            ));
+        }
+        let mut op_rng = crate::rng_bridge::operation_rng(rng)?;
+        match hash {
+            ClassicalDigest::Sha1 => {
+                return Err(CryptoError::unsupported("signing with SHA-1"));
+            }
+            ClassicalDigest::Sha256 => {
+                k.pss_sign_prehash_with_rng::<rsa::sha2::Sha256, _>(&mut op_rng, digest)
+            }
+            ClassicalDigest::Sha384 => {
+                k.pss_sign_prehash_with_rng::<rsa::sha2::Sha384, _>(&mut op_rng, digest)
+            }
+            ClassicalDigest::Sha512 => {
+                k.pss_sign_prehash_with_rng::<rsa::sha2::Sha512, _>(&mut op_rng, digest)
+            }
+        }
+        .map_err(|_| CryptoError::Internal {
+            context: "RSA signing",
+        })
     }
 
     /// RSA-OAEP decryption (SHA-256, MGF1-SHA-256, empty label), blinded
@@ -517,4 +653,29 @@ fn minimal(bytes: &[u8]) -> SecretBytes {
         .position(|&b| b != 0)
         .unwrap_or(bytes.len().saturating_sub(1));
     SecretBytes::from_slice(&bytes[start..])
+}
+
+/// Deterministic ECDSA (RFC 6979 section 3.2) whose HMAC-DRBG uses the
+/// same hash as the message digest, as the RFC specifies (its test vectors
+/// pair every curve with every hash). SHA-1 is never used to sign.
+fn rfc6979<C>(
+    key: &ecdsa::SigningKey<C>,
+    hash: ClassicalDigest,
+    prehash: &[u8],
+) -> Result<ecdsa::Signature<C>>
+where
+    C: ecdsa::EcdsaCurve + ecdsa::elliptic_curve::CurveArithmetic,
+{
+    use ecdsa::hazmat::sign_prehashed_rfc6979;
+    let d = key.as_nonzero_scalar();
+    Ok(match hash {
+        ClassicalDigest::Sha256 => sign_prehashed_rfc6979::<C, sha2::Sha256>(d, prehash, &[]).0,
+        ClassicalDigest::Sha384 => sign_prehashed_rfc6979::<C, sha2::Sha384>(d, prehash, &[]).0,
+        ClassicalDigest::Sha512 => sign_prehashed_rfc6979::<C, sha2::Sha512>(d, prehash, &[]).0,
+        ClassicalDigest::Sha1 => {
+            return Err(CryptoError::unsupported(
+                "ECDSA signing with SHA-1 (verification only)",
+            ));
+        }
+    })
 }

@@ -469,6 +469,20 @@ fn key_store_envelope_encryption_retirement_and_rotation() -> Result<(), Box<dyn
         dek.expose_secret()
     );
     assert!(store.decrypt_data_key(&id, &wrapped, b"other").is_err());
+    // KeyBackend::generate_data_key returns the same LGKD wrapped key.
+    let generated = store.generate_data_key(&id, b"ctx")?;
+    assert_eq!(&generated.wrapped()[..4], b"LGKD");
+    assert_eq!(
+        store
+            .decrypt_data_key(&id, generated.wrapped(), b"ctx")?
+            .expose_secret(),
+        generated.key().expose_secret()
+    );
+    assert!(
+        store
+            .decrypt_data_key(&id, generated.wrapped(), b"other")
+            .is_err()
+    );
 
     // Rotation: a new version naming its predecessor; the old version is
     // retired in the service (no wrapKey) but still opens.

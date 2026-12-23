@@ -10,6 +10,8 @@
 //! booleans, which is what a signature verifier needs: the bytes that were
 //! signed are exactly the bytes that were parsed.
 
+#[cfg(test)]
+mod fuzz_tests;
 mod oid;
 mod reader;
 mod time;

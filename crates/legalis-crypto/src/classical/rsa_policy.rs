@@ -9,11 +9,16 @@ pub const MIN_RSA_BITS: usize = 2048;
 /// Largest accepted modulus; bounds the cost an attacker-supplied key (a
 /// JWKS, a certificate) can impose.
 pub const MAX_RSA_BITS: usize = 8192;
+/// Smallest modulus any policy accepts: only
+/// [`crate::external::ExternalKeyPolicy::legacy`] goes below
+/// [`MIN_RSA_BITS`], for verifying signatures made before 2048-bit keys
+/// were required (NIST PKITS, old archives).
+pub const LEGACY_MIN_RSA_BITS: usize = 1024;
 
 pub(crate) fn bit_len(bytes: &[u8]) -> usize {
-    match bytes.iter().position(|&b| b != 0) {
+    match bytes.iter().enumerate().find(|&(_, &b)| b != 0) {
         None => 0,
-        Some(i) => (bytes.len() - i - 1) * 8 + (8 - bytes[i].leading_zeros() as usize),
+        Some((i, &top)) => (bytes.len() - i - 1) * 8 + (8 - top.leading_zeros() as usize),
     }
 }
 
@@ -30,7 +35,15 @@ pub(crate) fn bit_len(bytes: &[u8]) -> usize {
 /// [`CryptoError::Malformed`] for a key outside the policy (including a
 /// modulus under 2048 bits); [`CryptoError::LimitExceeded`] for a modulus
 /// over 8192 bits.
+#[cfg(test)]
 pub(crate) fn check_rsa_public(n: &[u8], e: &[u8]) -> Result<usize> {
+    check_rsa_public_with(n, e, MIN_RSA_BITS)
+}
+
+/// As `check_rsa_public` with a floor of `min_bits` instead of
+/// [`MIN_RSA_BITS`]; a floor below [`LEGACY_MIN_RSA_BITS`] is raised to it.
+pub(crate) fn check_rsa_public_with(n: &[u8], e: &[u8], min_bits: usize) -> Result<usize> {
+    let min_bits = min_bits.max(LEGACY_MIN_RSA_BITS);
     if n.first().is_none_or(|&b| b == 0) || e.first().is_none_or(|&b| b == 0) {
         return Err(CryptoError::malformed(
             "RSA public key",
@@ -38,10 +51,10 @@ pub(crate) fn check_rsa_public(n: &[u8], e: &[u8]) -> Result<usize> {
         ));
     }
     let bits = bit_len(n);
-    if bits < MIN_RSA_BITS {
+    if bits < min_bits {
         return Err(CryptoError::malformed(
             "RSA public key",
-            format!("modulus of {bits} bits is below the {MIN_RSA_BITS}-bit minimum"),
+            format!("modulus of {bits} bits is below the {min_bits}-bit minimum"),
         ));
     }
     if bits > MAX_RSA_BITS {

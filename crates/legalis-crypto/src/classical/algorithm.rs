@@ -14,6 +14,7 @@ use crate::error::{CryptoError, Result};
 /// |---|---|---|---|
 /// | `ecdsa-p256-sha256` | P-256 | SHA-256 | `r ‖ s` (64 bytes) or DER |
 /// | `ecdsa-p384-sha384` | P-384 | SHA-384 | `r ‖ s` (96 bytes) or DER |
+/// | `ecdsa-p521-sha512` | P-521 | SHA-512 | `r ‖ s` (132 bytes) or DER |
 /// | `rsa-pkcs1v15-sha256` / `-sha384` / `-sha512` | RSA | SHA-2 | RSASSA-PKCS1-v1_5, modulus length |
 /// | `rsa-pss-sha256` / `-sha384` / `-sha512` | RSA | SHA-2 | RSASSA-PSS, MGF1 with the same hash, salt length = digest length, trailer `0xbc` |
 ///
@@ -38,6 +39,9 @@ pub enum ClassicalAlgorithm {
     EcdsaP256Sha256,
     /// ECDSA over P-384 with SHA-384 (JWS `ES384`). Classical only.
     EcdsaP384Sha384,
+    /// ECDSA over P-521 with SHA-512 (JWS `ES512`; [`crate::jwt`] does not
+    /// accept it). Classical only.
+    EcdsaP521Sha512,
     /// RSASSA-PKCS1-v1_5 with SHA-256 (JWS `RS256`). Classical only.
     RsaPkcs1v15Sha256,
     /// RSASSA-PKCS1-v1_5 with SHA-384 (JWS `RS384`). Classical only.
@@ -55,9 +59,11 @@ pub enum ClassicalAlgorithm {
     RsaPssSha512,
 }
 
-/// The digest a classical scheme hashes with.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The digest a classical scheme hashes with. `Sha1` exists only for the
+/// legacy verification paths of [`crate::external`] (never for signing).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum ClassicalDigest {
+    Sha1,
     Sha256,
     Sha384,
     Sha512,
@@ -66,6 +72,7 @@ pub(crate) enum ClassicalDigest {
 impl ClassicalDigest {
     pub(crate) fn len(self) -> usize {
         match self {
+            ClassicalDigest::Sha1 => 20,
             ClassicalDigest::Sha256 => 32,
             ClassicalDigest::Sha384 => 48,
             ClassicalDigest::Sha512 => 64,
@@ -75,6 +82,7 @@ impl ClassicalDigest {
     pub(crate) fn digest(self, message: &[u8]) -> Vec<u8> {
         use rsa::sha2::Digest as _;
         match self {
+            ClassicalDigest::Sha1 => sha1::Sha1::digest(message).to_vec(),
             ClassicalDigest::Sha256 => rsa::sha2::Sha256::digest(message).to_vec(),
             ClassicalDigest::Sha384 => rsa::sha2::Sha384::digest(message).to_vec(),
             ClassicalDigest::Sha512 => rsa::sha2::Sha512::digest(message).to_vec(),
@@ -87,6 +95,7 @@ impl ClassicalAlgorithm {
     pub const ALL: &'static [ClassicalAlgorithm] = &[
         ClassicalAlgorithm::EcdsaP256Sha256,
         ClassicalAlgorithm::EcdsaP384Sha384,
+        ClassicalAlgorithm::EcdsaP521Sha512,
         ClassicalAlgorithm::RsaPkcs1v15Sha256,
         ClassicalAlgorithm::RsaPkcs1v15Sha384,
         ClassicalAlgorithm::RsaPkcs1v15Sha512,
@@ -101,6 +110,7 @@ impl ClassicalAlgorithm {
         match self {
             ClassicalAlgorithm::EcdsaP256Sha256 => "ecdsa-p256-sha256",
             ClassicalAlgorithm::EcdsaP384Sha384 => "ecdsa-p384-sha384",
+            ClassicalAlgorithm::EcdsaP521Sha512 => "ecdsa-p521-sha512",
             ClassicalAlgorithm::RsaPkcs1v15Sha256 => "rsa-pkcs1v15-sha256",
             ClassicalAlgorithm::RsaPkcs1v15Sha384 => "rsa-pkcs1v15-sha384",
             ClassicalAlgorithm::RsaPkcs1v15Sha512 => "rsa-pkcs1v15-sha512",
@@ -116,6 +126,7 @@ impl ClassicalAlgorithm {
         match self {
             ClassicalAlgorithm::EcdsaP256Sha256 => "ES256",
             ClassicalAlgorithm::EcdsaP384Sha384 => "ES384",
+            ClassicalAlgorithm::EcdsaP521Sha512 => "ES512",
             ClassicalAlgorithm::RsaPkcs1v15Sha256 => "RS256",
             ClassicalAlgorithm::RsaPkcs1v15Sha384 => "RS384",
             ClassicalAlgorithm::RsaPkcs1v15Sha512 => "RS512",
@@ -138,12 +149,29 @@ impl ClassicalAlgorithm {
         self.digest().len()
     }
 
+    /// The digest of `message` that the scheme signs (SHA-256, SHA-384 or
+    /// SHA-512), for signing services that take a digest
+    /// ([`super::ClassicalPrivateKey::sign_digest`], cloud key services).
+    ///
+    /// ```
+    /// use legalis_crypto::classical::ClassicalAlgorithm;
+    ///
+    /// let d = ClassicalAlgorithm::EcdsaP384Sha384.digest_message(b"abc");
+    /// assert_eq!(d.len(), 48);
+    /// assert_eq!(d, legalis_crypto::hash::sha384(b"abc").as_bytes());
+    /// ```
+    #[must_use]
+    pub fn digest_message(self, message: &[u8]) -> Vec<u8> {
+        self.digest().digest(message)
+    }
+
     /// The key type the scheme needs (`None` for RSA: any accepted size).
     #[must_use]
     pub const fn ec_curve(self) -> Option<ClassicalKeyType> {
         match self {
             ClassicalAlgorithm::EcdsaP256Sha256 => Some(ClassicalKeyType::EcP256),
             ClassicalAlgorithm::EcdsaP384Sha384 => Some(ClassicalKeyType::EcP384),
+            ClassicalAlgorithm::EcdsaP521Sha512 => Some(ClassicalKeyType::EcP521),
             _ => None,
         }
     }
@@ -162,9 +190,9 @@ impl ClassicalAlgorithm {
             ClassicalAlgorithm::EcdsaP384Sha384
             | ClassicalAlgorithm::RsaPkcs1v15Sha384
             | ClassicalAlgorithm::RsaPssSha384 => ClassicalDigest::Sha384,
-            ClassicalAlgorithm::RsaPkcs1v15Sha512 | ClassicalAlgorithm::RsaPssSha512 => {
-                ClassicalDigest::Sha512
-            }
+            ClassicalAlgorithm::EcdsaP521Sha512
+            | ClassicalAlgorithm::RsaPkcs1v15Sha512
+            | ClassicalAlgorithm::RsaPssSha512 => ClassicalDigest::Sha512,
         }
     }
 
@@ -221,8 +249,11 @@ pub enum ClassicalKeyType {
     EcP256,
     /// NIST P-384 (secp384r1) elliptic-curve key.
     EcP384,
-    /// RSA key (2048 to 8192 bits).
+    /// RSA key (2048 to 8192 bits; from 1024 bits only under
+    /// [`crate::external::ExternalKeyPolicy::legacy`]).
     Rsa,
+    /// NIST P-521 (secp521r1) elliptic-curve key.
+    EcP521,
 }
 
 impl ClassicalKeyType {
@@ -233,6 +264,25 @@ impl ClassicalKeyType {
             ClassicalKeyType::EcP256 => "ec-p256",
             ClassicalKeyType::EcP384 => "ec-p384",
             ClassicalKeyType::Rsa => "rsa",
+            ClassicalKeyType::EcP521 => "ec-p521",
+        }
+    }
+
+    /// `true` for the elliptic-curve key types.
+    #[must_use]
+    pub const fn is_ec(self) -> bool {
+        !matches!(self, ClassicalKeyType::Rsa)
+    }
+
+    /// The width of a field element (and of `r` and `s`) in bytes for an
+    /// elliptic-curve key type, `None` for RSA.
+    #[must_use]
+    pub const fn field_len(self) -> Option<usize> {
+        match self {
+            ClassicalKeyType::EcP256 => Some(32),
+            ClassicalKeyType::EcP384 => Some(48),
+            ClassicalKeyType::EcP521 => Some(66),
+            ClassicalKeyType::Rsa => None,
         }
     }
 }
@@ -257,6 +307,8 @@ pub enum ClassicalKeySpec {
     Rsa3072,
     /// A 4096-bit RSA key, public exponent 65537.
     Rsa4096,
+    /// A P-521 key.
+    EcP521,
 }
 
 impl ClassicalKeySpec {
@@ -266,6 +318,7 @@ impl ClassicalKeySpec {
         match self {
             ClassicalKeySpec::EcP256 => ClassicalKeyType::EcP256,
             ClassicalKeySpec::EcP384 => ClassicalKeyType::EcP384,
+            ClassicalKeySpec::EcP521 => ClassicalKeyType::EcP521,
             _ => ClassicalKeyType::Rsa,
         }
     }
@@ -279,6 +332,7 @@ impl ClassicalKeySpec {
             ClassicalKeySpec::Rsa2048 => "rsa-2048",
             ClassicalKeySpec::Rsa3072 => "rsa-3072",
             ClassicalKeySpec::Rsa4096 => "rsa-4096",
+            ClassicalKeySpec::EcP521 => "ec-p521",
         }
     }
 
@@ -308,6 +362,7 @@ impl FromStr for ClassicalKeySpec {
             ClassicalKeySpec::Rsa2048,
             ClassicalKeySpec::Rsa3072,
             ClassicalKeySpec::Rsa4096,
+            ClassicalKeySpec::EcP521,
         ]
         .into_iter()
         .find(|k| k.name() == s)

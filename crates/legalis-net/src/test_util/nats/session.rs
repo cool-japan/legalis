@@ -8,7 +8,7 @@ use std::sync::mpsc::{self, Sender};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
-use oxicrypto_core::Verifier as _;
+use legalis_crypto::external::{ExternalKeyPolicy, ExternalPublicKey, ExternalScheme};
 use serde_json::{Value, json};
 
 use super::{AuthMode, ConnEntry, IDLE_LIMIT, Shared, SubEntry, jetstream, lock, subject_matches};
@@ -156,8 +156,15 @@ fn verify_signature(public_key: &str, nonce: &str, signature: &str) -> bool {
     else {
         return false;
     };
-    oxicrypto_sig::Ed25519Verifier
-        .verify(&key, nonce.as_bytes(), &signature)
+    ExternalPublicKey::ed25519(&key)
+        .and_then(|k| {
+            k.verify(
+                &ExternalKeyPolicy::default(),
+                &ExternalScheme::ed25519(),
+                nonce.as_bytes(),
+                &signature,
+            )
+        })
         .is_ok()
 }
 

@@ -530,7 +530,7 @@ impl KuboClient {
             Cid::compute_v1(codec, hash, data).map_err(|e| super::dagpb::cid_error("block", e))?;
         let query = [
             ("cid-codec", codec.name().to_string()),
-            ("mhtype", kubo_hash_name(hash)?.to_string()),
+            ("mhtype", kubo_hash_name(hash).to_string()),
             ("pin", "false".to_string()),
         ];
         let json: KeySizeJson = self.upload_json("block/put", &query, data).await?;
@@ -607,7 +607,7 @@ impl KuboClient {
         let query = [
             ("store-codec", codec.name().to_string()),
             ("input-codec", codec.name().to_string()),
-            ("hash", kubo_hash_name(hash)?.to_string()),
+            ("hash", kubo_hash_name(hash).to_string()),
             ("pin", "false".to_string()),
         ];
         let json: DagPutJson = self.upload_json("dag/put", &query, data).await?;
@@ -707,12 +707,12 @@ impl KuboClient {
                 Source::Rpc(Box::new(self.clone())),
                 cid,
                 self.limits.clone(),
-                Instant::now() + self.limits.total_timeout_value(),
+                super::body::deadline_after(self.limits.total_timeout_value()),
             )),
             Verification::Verify => {
                 // One deadline for the export, the walk and every block
                 // fetched again.
-                let deadline = Instant::now() + self.limits.total_timeout_value();
+                let deadline = super::body::deadline_after(self.limits.total_timeout_value());
                 let body = self
                     .call_until(
                         "dag/export",
@@ -766,7 +766,7 @@ impl KuboClient {
             Source::Rpc(Box::new(self.clone())),
             cid,
             self.limits.clone(),
-            Instant::now() + self.limits.total_timeout_value(),
+            super::body::deadline_after(self.limits.total_timeout_value()),
         )
     }
 
@@ -865,4 +865,88 @@ pub(crate) async fn api_error(status: u16, body: &mut Body) -> NetError {
         code,
     }
     .into()
+}
+
+#[cfg(test)]
+mod answer_tests {
+    //! Mutated valid Kubo answers through this module's answer types and
+    //! the checks applied to them (CIDs, pin types).
+
+    use proptest::prelude::*;
+
+    use super::*;
+    use crate::fuzz_support::one_mutated_text;
+
+    const CID: &str = "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
+
+    fn samples() -> Vec<Vec<u8>> {
+        [
+            serde_json::json!({ "Message": "merkledag: not found", "Code": 0, "Type": "error" }),
+            serde_json::json!({ "Version": "0.38.1", "Commit": "", "Repo": "16", "System": "arm64/linux", "Golang": "go1.25" }),
+            serde_json::json!({ "ID": "12D3KooWAbc", "PublicKey": "CAESIA==", "Addresses": ["/ip4/127.0.0.1/tcp/4001"], "AgentVersion": "kubo/0.38.1" }),
+            serde_json::json!({ "Key": CID, "Size": 11 }),
+            serde_json::json!({ "Pins": [CID] }),
+            serde_json::json!({ "Keys": { CID: { "Type": "indirect through QmPZ9gcCEpqKTo6aq61g2nXGUhM4iCL3ewB6LDXZCtioEB" } } }),
+            serde_json::json!({ "Cid": { "/": CID } }),
+        ]
+        .iter()
+        .map(|v| v.to_string().into_bytes())
+        .collect()
+    }
+
+    fn parse_all(body: &[u8]) {
+        let _ = parse_json::<KuboErrorJson>(body, "t");
+        let _ = parse_json::<VersionJson>(body, "t");
+        let _ = parse_json::<IdJson>(body, "t");
+        if let Ok(answer) = parse_json::<KeySizeJson>(body, "t") {
+            let _ = parse_cid(&answer.key, "t");
+        }
+        if let Ok(answer) = parse_json::<PinsJson>(body, "t") {
+            for pin in answer.pins.unwrap_or_default() {
+                let _ = parse_cid(&pin, "t");
+            }
+        }
+        if let Ok(answer) = parse_json::<PinLsJson>(body, "t") {
+            for (key, value) in answer.keys.unwrap_or_default() {
+                let _ = parse_cid(&key, "t");
+                let _ = PinKind::parse(&value.kind);
+            }
+        }
+        if let Ok(answer) = parse_json::<DagPutJson>(body, "t") {
+            let _ = parse_cid(&answer.cid.link, "t");
+        }
+        let _ = super::super::add::reported_root(body);
+    }
+
+    #[test]
+    fn samples_parse() {
+        let samples = samples();
+        assert!(parse_json::<KuboErrorJson>(&samples[0], "t").is_ok());
+        assert!(parse_json::<VersionJson>(&samples[1], "t").is_ok());
+        assert!(parse_json::<IdJson>(&samples[2], "t").is_ok());
+        assert!(parse_json::<KeySizeJson>(&samples[3], "t").is_ok());
+        assert!(parse_json::<PinsJson>(&samples[4], "t").is_ok());
+        assert!(parse_json::<PinLsJson>(&samples[5], "t").is_ok());
+        assert!(parse_json::<DagPutJson>(&samples[6], "t").is_ok());
+        let add = format!(
+            "{{\"Name\":\"f\",\"Bytes\":3}}\n{{\"Name\":\"f\",\"Hash\":\"{CID}\",\"Size\":\"3\"}}\n"
+        );
+        assert!(super::super::add::reported_root(add.as_bytes()).is_ok());
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(512))]
+
+        #[test]
+        fn mutated_answers_never_panic(body in one_mutated_text(samples())) {
+            parse_all(&body);
+        }
+
+        #[test]
+        fn mutated_add_answers_never_panic(body in one_mutated_text(vec![
+            format!("{{\"Name\":\"f\",\"Bytes\":3}}\n{{\"Name\":\"f\",\"Hash\":\"{CID}\",\"Size\":\"3\"}}\n").into_bytes(),
+        ])) {
+            let _ = super::super::add::reported_root(&body);
+        }
+    }
 }

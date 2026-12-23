@@ -76,7 +76,10 @@ impl KmsStoreOptions {
         self
     }
 
-    /// The deadline of one synchronous call (retries included).
+    /// The deadline of one synchronous call (retries included). A call that
+    /// passes it ends in `CryptoError::Remote` with
+    /// `RemoteFailure::OutcomeUnknown` (the request may have reached the
+    /// service).
     pub fn call_timeout(mut self, timeout: Duration) -> Self {
         self.call_timeout = timeout.max(Duration::from_millis(1));
         self

@@ -137,6 +137,8 @@ mod calendar;
 mod codec;
 mod error;
 mod file;
+#[cfg(test)]
+mod fuzz_tests;
 mod op;
 mod source;
 mod timestamp;

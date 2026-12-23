@@ -701,4 +701,65 @@ mod tests {
             let _ = parse_key_bundle(VAULT, &body);
         }
     }
+
+    /// A key bundle with the RFC 7517 appendix A.1 P-256 key, and a listing
+    /// item.
+    fn bundle_samples() -> Vec<Vec<u8>> {
+        [
+            serde_json::json!({
+                "key": {
+                    "kid": format!("{VAULT}/keys/statutes/0123456789abcdef0123456789abcdef"),
+                    "kty": "EC",
+                    "crv": "P-256",
+                    "key_ops": ["sign", "verify"],
+                    "x": "f83OJ3D2xF1Bg8vub9tLe1gHMzV76e8Tus9uPHvRVEU",
+                    "y": "x_FEzRu9m36HLN_tue659LNpXW6pCyStikYjKIWI5a0",
+                },
+                "attributes": { "enabled": true, "created": 1_700_000_000, "updated": 1_700_000_000 },
+                "tags": { "status": "active" },
+            }),
+            serde_json::json!({
+                "kid": format!("{VAULT}/keys/statutes"),
+                "attributes": { "enabled": false, "created": 1 },
+                "tags": {},
+            }),
+        ]
+        .iter()
+        .map(|v| v.to_string().into_bytes())
+        .collect()
+    }
+
+    #[test]
+    fn bundle_samples_parse() {
+        let samples = bundle_samples();
+        let bundle = serde_json::from_slice::<serde_json::Value>(&samples[0]);
+        assert!(bundle.is_ok_and(|b| parse_key_bundle(VAULT, &b).is_ok()));
+        let item = serde_json::from_slice::<serde_json::Value>(&samples[1]);
+        assert!(item.is_ok_and(|i| parse_key_item(VAULT, &i).is_ok()));
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(512))]
+
+        #[test]
+        fn mutated_bundles_never_panic(bytes in crate::fuzz_support::one_mutated_text(bundle_samples())) {
+            if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                let _ = parse_key_bundle(VAULT, &value);
+                let _ = parse_key_item(VAULT, &value);
+                if let Some(jwk) = value.get("key") {
+                    for kty in ["EC", "EC-HSM", "RSA", "RSA-HSM", "oct"] {
+                        let _ = parse_public_jwk(jwk, &KeyVaultKeyType::parse(kty));
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn mutated_kids_never_panic(bytes in crate::fuzz_support::one_mutated_text(vec![
+            format!("{VAULT}/keys/statutes/0123456789abcdef0123456789abcdef").into_bytes(),
+            format!("{VAULT}/keys/statutes").into_bytes(),
+        ])) {
+            let _ = parse_kid(VAULT, &String::from_utf8_lossy(&bytes));
+        }
+    }
 }

@@ -55,7 +55,10 @@ struct Outgoing {
 }
 
 enum Waiter {
-    Subscribe(Option<oneshot::Sender<Result<Vec<u8>, NetError>>>),
+    /// A `SUBSCRIBE`: the caller to answer (none for a resubscription) and
+    /// the local subscriptions it subscribes for the first time, in filter
+    /// order, to mark confirmed when the broker grants them.
+    Subscribe(Option<oneshot::Sender<Result<Vec<u8>, NetError>>>, Vec<u64>),
     Unsubscribe(Option<oneshot::Sender<Result<(), NetError>>>),
 }
 
@@ -337,7 +340,8 @@ async fn incoming(
             }
         }
         Packet::SubAck(s) => {
-            if let Some(Waiter::Subscribe(done)) = session.waiters.remove(&s.packet_id) {
+            if let Some(Waiter::Subscribe(done, ids)) = session.waiters.remove(&s.packet_id) {
+                confirm(conn.shared, &ids, &s.codes);
                 match done {
                     Some(done) => {
                         let _ = done.send(Ok(s.codes));
@@ -422,12 +426,14 @@ async fn command(
                 fill(conn, session).await?;
             }
         }
-        Cmd::Subscribe { filters, done } => {
+        Cmd::Subscribe { ids, filters, done } => {
             let Some(id) = session.allocate() else {
                 let _ = done.send(Err(MqttError::invalid("no free packet identifier").into()));
                 return Ok(None);
             };
-            session.waiters.insert(id, Waiter::Subscribe(Some(done)));
+            session
+                .waiters
+                .insert(id, Waiter::Subscribe(Some(done), ids));
             conn.write(&Packet::Subscribe(Subscribe {
                 packet_id: id,
                 properties: Properties::default(),
@@ -461,6 +467,22 @@ async fn command(
         }
     }
     Ok(None)
+}
+
+/// Mark the subscriptions `ids` that the broker granted (`codes` in the
+/// same order; a code of 0x80 or more is a refusal).
+fn confirm(shared: &Shared, ids: &[u64], codes: &[u8]) {
+    if ids.is_empty() {
+        return;
+    }
+    let mut subs = lock(&shared.subs);
+    for (id, code) in ids.iter().zip(codes) {
+        if *code < 0x80
+            && let Some(sub) = subs.iter_mut().find(|s| s.id == *id)
+        {
+            sub.confirmed = true;
+        }
+    }
 }
 
 /// Bring a new connection up to date with the session.
@@ -511,18 +533,23 @@ async fn resume(
         }
         session.inbound_qos2.clear();
         {
+            // Only granted subscriptions: one whose first `SUBSCRIBE` is
+            // still pending (held while reconnecting, or not yet sent on
+            // the first connection) goes out with its own command.
             let filters: Vec<(String, u8)> = {
                 let subs = lock(&shared.subs);
                 let mut seen = HashSet::new();
                 subs.iter()
-                    .filter(|s| seen.insert(s.filter.clone()))
+                    .filter(|s| s.confirmed && seen.insert(s.filter.clone()))
                     .map(|s| (s.filter.clone(), s.options))
                     .collect()
             };
             if !filters.is_empty()
                 && let Some(id) = session.allocate()
             {
-                session.waiters.insert(id, Waiter::Subscribe(None));
+                session
+                    .waiters
+                    .insert(id, Waiter::Subscribe(None, Vec::new()));
                 conn.write(&Packet::Subscribe(Subscribe {
                     packet_id: id,
                     properties: Properties::default(),
@@ -653,7 +680,7 @@ async fn serve(
     // Subscribe / unsubscribe waiters cannot be answered any more.
     for (_, waiter) in session.waiters.drain() {
         match waiter {
-            Waiter::Subscribe(Some(done)) => {
+            Waiter::Subscribe(Some(done), _) => {
                 let _ = done.send(Err(MqttError::Disconnected {
                     operation: "subscribe".into(),
                 }

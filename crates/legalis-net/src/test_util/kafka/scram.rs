@@ -117,7 +117,7 @@ impl ScramServer {
             self.iterations,
         )?;
         let client_key = self.hash.hmac(&salted, b"Client Key")?;
-        let stored_key = self.hash.hash(&client_key)?;
+        let stored_key = self.hash.hash(client_key.expose());
         let auth_message = format!(
             "{},{},{without_proof}",
             self.client_first_bare, self.server_first
@@ -128,16 +128,16 @@ impl ScramServer {
         }
         let recovered: Vec<u8> = proof
             .iter()
-            .zip(client_signature.iter())
+            .zip(client_signature.expose())
             .map(|(a, b)| a ^ b)
             .collect();
-        if !constant_time_eq(&self.hash.hash(&recovered)?, &stored_key) {
+        if self.hash.hash(&recovered) != stored_key {
             return Err("Authentication failed during authentication due to invalid credentials with SASL mechanism".to_string());
         }
         let server_key = self.hash.hmac(&salted, b"Server Key")?;
         let signature = self.hash.hmac(&server_key, auth_message.as_bytes())?;
         Ok((
-            format!("v={}", B64.encode(signature.as_slice())).into_bytes(),
+            format!("v={}", B64.encode(signature.expose())).into_bytes(),
             self.user.name.clone(),
         ))
     }

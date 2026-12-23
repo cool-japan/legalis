@@ -107,6 +107,8 @@ mod car;
 mod dagjson;
 mod dagpb;
 mod error;
+#[cfg(test)]
+mod fuzz_tests;
 mod gateway;
 mod importer;
 mod options;

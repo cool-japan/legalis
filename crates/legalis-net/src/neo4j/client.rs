@@ -637,3 +637,60 @@ impl Transaction<'_> {
             .map(|_| ())
     }
 }
+
+#[cfg(test)]
+mod mutation_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn samples() -> Vec<Vec<u8>> {
+        [
+            &br#"{"data":{"fields":["n","m"],"values":[[1,"a"],[2.5,null]]},"bookmarks":["FB:kcwQ"]}"#[..],
+            br#"{"results":[{"columns":["n"],"data":[{"row":[1],"meta":[null]},{"row":["\u00e9"]}]}],"errors":[]}"#,
+            br#"{"results":[],"errors":[{"code":"Neo.ClientError.Security.Unauthorized","message":"no"}]}"#,
+        ]
+        .iter()
+        .map(|s| s.to_vec())
+        .collect()
+    }
+
+    fn parse(data: &[u8]) {
+        let Ok(value) = serde_json::from_slice::<Value>(data) else {
+            return;
+        };
+        let _ = first_error(&value);
+        let _ = parse_result(Neo4jApi::Query, &value);
+        let _ = parse_result(Neo4jApi::LegacyHttp, &value);
+    }
+
+    /// Every truncation, bit flip and number edit of valid answers of both
+    /// APIs (and error documents) returns.
+    #[test]
+    fn every_mutation_of_valid_answers_returns() {
+        for sample in samples() {
+            for cut in crate::fuzz_support::every_truncation(&sample) {
+                parse(cut);
+            }
+            for flipped in crate::fuzz_support::every_bit_flip(&sample) {
+                parse(&flipped);
+            }
+            for edited in crate::fuzz_support::every_field_edit(&sample, true) {
+                parse(&edited);
+            }
+        }
+    }
+
+    proptest! {
+
+        #[test]
+        fn arbitrary_bytes_never_panic(data in proptest::collection::vec(any::<u8>(), 0..512)) {
+            parse(&data);
+        }
+        #[test]
+        fn structurally_mutated_answers_never_panic(
+            data in crate::fuzz_support::one_mutated_text(samples()),
+        ) {
+            parse(&data);
+        }
+    }
+}

@@ -348,6 +348,117 @@ mod tests {
         }
     }
 
+    /// A real sealed envelope and a real wrapped data key, from the same
+    /// encoders the AWS and Azure stores use (built once, so the strategy
+    /// and the property see the same bytes and key).
+    struct Samples {
+        store: PublicKeyId,
+        dek: SymmetricKey,
+        sealed: Vec<u8>,
+        wrapped_key: Vec<u8>,
+    }
+
+    static SAMPLES: std::sync::LazyLock<Result<Samples, String>> = std::sync::LazyLock::new(|| {
+        let build = || -> Result<Samples, CryptoError> {
+            let store = PublicKeyId::from_bytes([5; 32]);
+            let dek = SymmetricKey::generate(AeadAlgorithm::default())?;
+            let wrapped = vec![0xa5_u8; 300];
+            let sealed = seal_with_dek(
+                WrapService::Aws,
+                &store,
+                &wrapped,
+                &dek,
+                b"statute text",
+                b"ad",
+            )?;
+            let wrapped_key =
+                encode_wrapped_data_key(WrapService::Azure, AeadAlgorithm::default(), &wrapped)?;
+            Ok(Samples {
+                store,
+                dek,
+                sealed,
+                wrapped_key,
+            })
+        };
+        build().map_err(|e| e.to_string())
+    });
+
+    fn samples() -> Result<&'static Samples, String> {
+        SAMPLES.as_ref().map_err(Clone::clone)
+    }
+
+    /// The properties for one mutated input: no panic; a sealed envelope
+    /// that differs from the original never opens; a wrapped data key that
+    /// parses re-encodes to exactly the same bytes.
+    fn check_mutated(s: &Samples, bytes: &[u8]) -> Result<(), String> {
+        if let Ok(parsed) = parse_sealed(bytes) {
+            let opened = open_with_dek(&parsed, &s.store, &s.dek, b"ad");
+            if bytes != s.sealed.as_slice() && opened.is_ok() {
+                return Err(format!("a changed envelope opened: {bytes:02x?}"));
+            }
+        }
+        if let Ok(parsed) = parse_wrapped_data_key(bytes) {
+            let again = encode_wrapped_data_key(parsed.service, parsed.aead, parsed.wrapped)
+                .map_err(|e| e.to_string())?;
+            if again != bytes {
+                return Err(format!(
+                    "a wrapped data key re-encoded differently: {bytes:02x?}"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// `sample` with `edit` applied to its first `head` bytes.
+    fn with_head(sample: &[u8], head: usize, edit: Vec<u8>) -> Vec<u8> {
+        let mut whole = edit;
+        whole.extend_from_slice(sample.get(head..).unwrap_or_default());
+        whole
+    }
+
+    /// Every truncation of both samples, every single-bit flip of their
+    /// first 64 bytes (the header, the length and the start of the wrapped
+    /// key) and every length-field edit of their first 16 bytes
+    /// (exhaustive and deterministic).
+    #[test]
+    fn every_edit_of_real_envelopes_is_refused_or_exact() -> Result<(), String> {
+        let s = samples()?;
+        let original_opens = parse_sealed(&s.sealed)
+            .and_then(|p| open_with_dek(&p, &s.store, &s.dek, b"ad"))
+            .is_ok();
+        assert!(original_opens);
+        for sample in [&s.sealed, &s.wrapped_key] {
+            for cut in crate::fuzz_support::every_truncation(sample) {
+                check_mutated(s, cut)?;
+            }
+            let head = sample.len().min(64);
+            for flipped in crate::fuzz_support::every_bit_flip(&sample[..head]) {
+                check_mutated(s, &with_head(sample, head, flipped))?;
+            }
+            let head = sample.len().min(16);
+            for edited in crate::fuzz_support::every_field_edit(&sample[..head], false) {
+                check_mutated(s, &with_head(sample, head, edited))?;
+            }
+        }
+        Ok(())
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(512))]
+
+        /// Mutations of real encodings (as `kms::azure::types` does for key
+        /// bundles): the stores parse stored, possibly tampered blobs.
+        #[test]
+        fn mutated_real_envelopes_never_panic_and_never_open(
+            bytes in crate::fuzz_support::one_mutated_binary(
+                samples().map(|s| vec![s.sealed.clone(), s.wrapped_key.clone()]).unwrap_or_default()
+            ),
+        ) {
+            let s = samples().map_err(proptest::test_runner::TestCaseError::fail)?;
+            check_mutated(s, &bytes).map_err(proptest::test_runner::TestCaseError::fail)?;
+        }
+    }
+
     #[test]
     fn bound_key_checks_the_context() -> Result<(), CryptoError> {
         let b = binding(DATA_KEY_DOMAIN, b"ctx")?;

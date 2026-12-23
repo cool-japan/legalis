@@ -421,7 +421,8 @@ impl Verifier {
         for (source, tip) in self.sources.iter().zip(tips) {
             let confirmations = tip
                 .checked_sub(u64::from(height))
-                .map(|d| d + 1)
+                // A tip of u64::MAX at the genesis block: saturate.
+                .map(|d| d.saturating_add(1))
                 .ok_or_else(|| {
                     header_source(
                         source.name(),

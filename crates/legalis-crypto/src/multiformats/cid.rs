@@ -291,7 +291,8 @@ impl Cid {
             CidVersion::V0 if base == Multibase::Base58Btc => {
                 Ok(base58btc_encode(&self.to_bytes()))
             }
-            CidVersion::V0 => Err(CryptoError::unsupported(
+            CidVersion::V0 => Err(CryptoError::unsupported_of(
+                crate::error::UnsupportedKind::CidVersion,
                 "a CIDv0 has only the base58btc text form",
             )),
             CidVersion::V1 => Ok(base.encode(&self.to_bytes())),

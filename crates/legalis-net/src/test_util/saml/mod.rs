@@ -418,7 +418,7 @@ impl MockIdentityProvider {
         let n = self
             .counter
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let random = oxicrypto_rand::random_u64().unwrap_or(n);
+        let random = legalis_crypto::rand::random_u64().unwrap_or(n);
         format!("_{prefix}{n:04}{random:016x}")
     }
 

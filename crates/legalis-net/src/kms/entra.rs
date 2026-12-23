@@ -657,4 +657,20 @@ mod tests {
             }
         }
     }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(512))]
+
+        #[test]
+        fn mutated_token_answers_never_panic(bytes in crate::fuzz_support::one_mutated_text(vec![
+            br#"{"token_type":"Bearer","expires_in":3599,"ext_expires_in":3599,"access_token":"eyJ0.abc"}"#.to_vec(),
+            br#"{"token_type":"bearer","expires_in":"60","access_token":"t"}"#.to_vec(),
+            br#"{"error":"invalid_client","error_description":"AADSTS7000215","error_codes":[7000215]}"#.to_vec(),
+        ])) {
+            if let Ok(answer) = parse_token_answer(&bytes) {
+                prop_assert!(answer.lifetime <= MAX_LIFETIME);
+                prop_assert!(!answer.token.is_empty());
+            }
+        }
+    }
 }

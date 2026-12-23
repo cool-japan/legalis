@@ -180,12 +180,12 @@ impl GatewayClient {
                 Source::Gateway(Box::new(self.clone())),
                 cid,
                 self.limits.clone(),
-                Instant::now() + self.limits.total_timeout_value(),
+                super::body::deadline_after(self.limits.total_timeout_value()),
             )),
             Verification::Verify => {
                 // One deadline for the CAR, the walk and every block
                 // fetched again.
-                let deadline = Instant::now() + self.limits.total_timeout_value();
+                let deadline = super::body::deadline_after(self.limits.total_timeout_value());
                 let body = self
                     .get(cid, Some("car"), CAR_ACCEPT, u64::MAX, Some(deadline))
                     .await?;
@@ -226,7 +226,7 @@ impl GatewayClient {
             Source::Gateway(Box::new(self.clone())),
             cid,
             self.limits.clone(),
-            Instant::now() + self.limits.total_timeout_value(),
+            super::body::deadline_after(self.limits.total_timeout_value()),
         )
     }
 

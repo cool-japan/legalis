@@ -70,7 +70,10 @@ fn is_invalid_share<T>(result: &Result<T, Error>) -> bool {
 }
 
 fn client(v: &Vectors) -> ActiveX25519MlKem768 {
-    match X25519MlKem768::start_with(&v.seed, Zeroizing::new(v.client_scalar)) {
+    match X25519MlKem768::start_with(
+        MlKem768DecapsulationKey::from_seed(&v.seed),
+        X25519Secret::from_bytes(&v.client_scalar),
+    ) {
         Ok(active) => active,
         Err(e) => panic!("client start: {e}"),
     }
@@ -101,15 +104,11 @@ fn code_point_and_versions() {
 #[test]
 fn x25519_matches_rfc7748() {
     let v = vectors();
-    assert_eq!(
-        x25519_public(&v.client_scalar).ok().map(Vec::from),
-        Some(v.client_public.clone())
-    );
-    assert_eq!(
-        x25519_public(&v.server_scalar).ok().map(Vec::from),
-        Some(v.server_public.clone())
-    );
-    let shared = x25519(&v.client_scalar, &v.server_public).map(|s| s.to_vec());
+    let client = X25519Secret::from_bytes(&v.client_scalar);
+    let server = X25519Secret::from_bytes(&v.server_scalar);
+    assert_eq!(client.public_key().to_vec(), v.client_public);
+    assert_eq!(server.public_key().to_vec(), v.server_public);
+    let shared = x25519(&client, &v.server_public).map(|s| s.expose().to_vec());
     assert_eq!(shared.ok(), Some(v.x25519_secret.clone()));
 }
 
@@ -141,11 +140,16 @@ fn client_decapsulates_the_openssl_ciphertext() {
 fn server_response_is_known() {
     let v = vectors();
     let client_share = concat(&v.ek, &v.client_public);
-    let (share, secret) =
-        match X25519MlKem768::respond_with(&client_share, &v.message, &v.server_scalar) {
-            Ok(out) => out,
-            Err(e) => panic!("server: {e}"),
-        };
+    let encapsulate =
+        |ek: &[u8]| legalis_crypto::kem::raw::ml_kem_768_encapsulate_deterministic(ek, &v.message);
+    let (share, secret) = match X25519MlKem768::respond_with(
+        &client_share,
+        encapsulate,
+        &X25519Secret::from_bytes(&v.server_scalar),
+    ) {
+        Ok(out) => out,
+        Err(e) => panic!("server: {e}"),
+    };
     assert_eq!(share.len(), X25519MLKEM768_SERVER_SHARE_LEN);
     assert_eq!(share, concat(&v.ct_for_message, &v.server_public));
     let expected = concat(&v.ss_for_message, &v.x25519_secret);
@@ -270,4 +274,65 @@ fn tampered_ciphertext_gives_an_unrelated_mlkem_secret() {
     assert_eq!(secret.len(), X25519MLKEM768_SECRET_LEN);
     assert_ne!(&secret[..32], v.ss_openssl.as_slice());
     assert_eq!(&secret[32..], v.x25519_secret.as_slice());
+}
+
+mod mutated_shares {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(256))]
+
+        /// A client share (the peer's bytes on the server side) with any
+        /// one byte changed, or cut, or extended: a share or a typed
+        /// error, never a panic.
+        #[test]
+        fn mutated_client_shares_never_panic(
+            at in any::<prop::sample::Index>(),
+            value in any::<u8>(),
+            cut in any::<prop::sample::Index>(),
+            extend in any::<bool>(),
+        ) {
+            let v = vectors();
+            let mut share = concat(&v.ek, &v.client_public);
+            let at = at.index(share.len());
+            share[at] = value;
+            let _ = X25519MLKEM768.start_and_complete(&share);
+            let mut cut_share = share[..cut.index(share.len() + 1)].to_vec();
+            if extend {
+                cut_share.extend_from_slice(&share);
+            }
+            let _ = X25519MLKEM768.start_and_complete(&cut_share);
+        }
+
+        /// Arbitrary bytes as either share: a typed error, never a panic.
+        #[test]
+        fn arbitrary_shares_never_panic(
+            data in proptest::collection::vec(any::<u8>(), 0..1300),
+        ) {
+            let v = vectors();
+            prop_assert!(X25519MLKEM768.start_and_complete(&data).is_err() || data.len() == 1216);
+            let _ = Box::new(client(&v)).complete(&data);
+            let _ = Box::new(client(&v)).complete_hybrid_component(&data);
+        }
+
+        /// A server share (the peer's bytes on the client side) with any
+        /// one byte changed, or cut: a secret or a typed error, never a
+        /// panic.
+        #[test]
+        fn mutated_server_shares_never_panic(
+            at in any::<prop::sample::Index>(),
+            value in any::<u8>(),
+            cut in any::<prop::sample::Index>(),
+        ) {
+            let v = vectors();
+            let mut share = concat(&v.ct_openssl, &v.server_public);
+            let at = at.index(share.len());
+            share[at] = value;
+            let _ = Box::new(client(&v)).complete(&share);
+            let cut = cut.index(share.len() + 1);
+            let _ = Box::new(client(&v)).complete(&share[..cut]);
+            let _ = Box::new(client(&v)).complete_hybrid_component(&share[..cut.min(40)]);
+        }
+    }
 }

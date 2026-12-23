@@ -119,6 +119,7 @@ impl PublicKeyMaterial {
                 KeySpec::Classical(match (k.key_type(), k.rsa_bits()) {
                     (ClassicalKeyType::EcP256, _) => ClassicalKeySpec::EcP256,
                     (ClassicalKeyType::EcP384, _) => ClassicalKeySpec::EcP384,
+                    (ClassicalKeyType::EcP521, _) => ClassicalKeySpec::EcP521,
                     (_, Some(2048)) => ClassicalKeySpec::Rsa2048,
                     (_, Some(3072)) => ClassicalKeySpec::Rsa3072,
                     (_, Some(4096)) => ClassicalKeySpec::Rsa4096,
@@ -265,8 +266,11 @@ pub trait KeyBackend: Send + Sync {
     ///
     /// # Errors
     ///
-    /// Backend-specific; a backend that cannot import returns
-    /// [`CryptoError::NotConfigured`].
+    /// Backend-specific; a backend that cannot import (a remote service
+    /// whose keys are created inside it) returns
+    /// [`CryptoError::Unsupported`], as every optional method's default
+    /// does. [`CryptoError::NotConfigured`] is for a backend that could
+    /// import but lacks its configuration.
     fn import_signing_key(&self, key: SigningKey) -> Result<KeyInfo>;
 
     /// Stores an existing decryption key.
@@ -376,10 +380,14 @@ pub trait KeyBackend: Send + Sync {
         Err(unsupported(self, "RSA-OAEP unwrap"))
     }
 
-    /// Encrypts `plaintext` under a stored data key. The result is an
-    /// [`crate::aead::Envelope`] (`LGAE…`) naming the data key's id; its
-    /// associated data is `F("legalis-crypto/keystore/seal/v1") ||
-    /// F(associated_data)`.
+    /// Encrypts `plaintext` under a stored data key, binding
+    /// `associated_data`. The format of the result is the backend's own;
+    /// only [`KeyBackend::open`] of the same backend reads it. This
+    /// crate's stores return an [`crate::aead::Envelope`] (`LGAE…`) naming
+    /// the data key's id, with associated data
+    /// `F("legalis-crypto/keystore/seal/v1") || F(associated_data)`; a
+    /// remote key service returns its own envelope (for example the
+    /// service's ciphertext blob).
     ///
     /// # Errors
     ///
@@ -404,11 +412,16 @@ pub trait KeyBackend: Send + Sync {
         Err(unsupported(self, "data keys"))
     }
 
-    /// Envelope encryption: a fresh data-encryption key of the stored data
-    /// key's algorithm, returned in plaintext and wrapped under the stored
-    /// key (associated data `F("legalis-crypto/keystore/data-key/v1") ||
-    /// F(context)`). Encrypt locally with the plaintext key, drop it, and
-    /// keep the wrapped key next to the data.
+    /// Envelope encryption: a fresh data-encryption key, returned in
+    /// plaintext and wrapped under the stored key, bound to `context`.
+    /// Encrypt locally with the plaintext key, drop it, and keep the
+    /// wrapped key next to the data. The wrapped form is the backend's own
+    /// (only [`KeyBackend::decrypt_data_key`] of the same backend reads
+    /// it): this crate's stores make a key of the stored data key's
+    /// algorithm and wrap it as an `LGAE` envelope with associated data
+    /// `F("legalis-crypto/keystore/data-key/v1") || F(context)`; a remote
+    /// key service returns its own ciphertext. Backends outside this crate
+    /// build the result with [`GeneratedDataKey::new`].
     ///
     /// # Errors
     ///

@@ -15,7 +15,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use oxicrypto_sig::RsaPkcs1v15Sha256Signer;
+use legalis_crypto::classical::{ClassicalAlgorithm, ClassicalKeyType, ClassicalPrivateKey};
 use tokio::sync::Mutex;
 
 use super::client::ObjectInfo;
@@ -94,7 +94,8 @@ fn backend_error(reason: impl Into<String>) -> NetError {
 
 pub(crate) struct GcsBackend {
     client_email: String,
-    key: RsaPkcs1v15Sha256Signer,
+    /// The service account's RSA key (RS256 assertions only).
+    key: ClassicalPrivateKey,
     token_uri: String,
     bucket_url: String,
     upload_url: String,
@@ -128,10 +129,17 @@ impl GcsBackend {
         }
         // Key files pasted through environment variables often carry
         // literal "\n" sequences instead of line breaks.
-        let pem = file.private_key.replace("\\n", "\n");
-        let key = RsaPkcs1v15Sha256Signer::from_pkcs8_pem(&pem)
-            .or_else(|_| RsaPkcs1v15Sha256Signer::from_pkcs1_pem(&pem))
-            .map_err(|_| backend_error("service account file: private_key is not an RSA key"))?;
+        let pem = zeroize::Zeroizing::new(file.private_key.replace("\\n", "\n"));
+        let key = ClassicalPrivateKey::from_pkcs8_pem(&pem)
+            .or_else(|_| ClassicalPrivateKey::rsa_from_pkcs1_pem(&pem))
+            .ok()
+            .filter(|key| key.key_type() == ClassicalKeyType::Rsa)
+            .ok_or_else(|| {
+                backend_error(
+                    "service account file: private_key is not an RSA key of 2048 to 8192 bits \
+                     (PKCS #8 or PKCS #1)",
+                )
+            })?;
         let token_uri = settings
             .oauth_endpoint
             .clone()
@@ -176,11 +184,14 @@ impl GcsBackend {
         let input = format!("{header}.{claims}");
         let signature = self
             .key
-            .sign(input.as_bytes())
+            .sign(ClassicalAlgorithm::RsaPkcs1v15Sha256, input.as_bytes())
             .map_err(|_| NetError::Crypto {
                 reason: "signing the service-account assertion failed".to_string(),
             })?;
-        Ok(format!("{input}.{}", URL_SAFE_NO_PAD.encode(signature)))
+        Ok(format!(
+            "{input}.{}",
+            URL_SAFE_NO_PAD.encode(signature.as_bytes())
+        ))
     }
 
     /// A bearer token: the cached one while it is valid, otherwise a new
@@ -556,6 +567,10 @@ fn same_origin(a: &str, b: &str) -> bool {
     }
 }
 
+/// 10000-01-01T00:00:00Z in unix seconds: the first instant an HTTP date
+/// cannot express.
+const FIRST_SECOND_OF_10000: u64 = 253_402_300_800;
+
 /// `YYYY-MM-DDTHH:MM:SS[.fraction](Z|+00:00)` as an HTTP date; other
 /// offsets are converted.
 fn rfc3339_to_http_date(text: &str) -> Option<String> {
@@ -614,8 +629,14 @@ fn rfc3339_to_http_date(text: &str) -> Option<String> {
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let days = era * 146_097 + doe - 719_468;
     let seconds = days * 86_400 + hour * 3600 + minute * 60 + second - offset;
-    let time = UNIX_EPOCH + Duration::from_secs(u64::try_from(seconds).ok()?);
-    Some(httpdate::fmt_http_date(time))
+    let seconds = u64::try_from(seconds).ok()?;
+    // HTTP dates end with the year 9999 (`httpdate` panics beyond it).
+    if seconds >= FIRST_SECOND_OF_10000 {
+        return None;
+    }
+    Some(httpdate::fmt_http_date(
+        UNIX_EPOCH + Duration::from_secs(seconds),
+    ))
 }
 
 /// GCS error documents: `{"error": {"code": 403, "message": "...",
@@ -660,11 +681,103 @@ mod tests {
         }
     }
 
+    /// An `updated` time at or after the year 10000 (a leap second at
+    /// the last second of 9999, or an offset that carries past it) is
+    /// refused as invalid: formatting it as an HTTP date would panic.
+    #[test]
+    fn regression_times_past_the_year_9999_are_refused_not_formatted() {
+        for text in [
+            "9999-12-31T23:59:60Z",
+            "9999-12-31T23:59:59-23:59",
+            "9999-12-31T12:00:00.5-12:00",
+        ] {
+            let outcome = std::panic::catch_unwind(|| rfc3339_to_http_date(text));
+            assert!(matches!(outcome, Ok(None)), "{text:?}");
+        }
+        assert_eq!(
+            rfc3339_to_http_date("9999-12-31T23:59:59Z").as_deref(),
+            Some("Fri, 31 Dec 9999 23:59:59 GMT")
+        );
+        assert_eq!(rfc3339_to_http_date("1969-12-31T23:59:59Z"), None);
+    }
+
     #[test]
     fn error_documents_yield_their_reason() {
         let body = r#"{"error":{"code":403,"message":"m","errors":[{"reason":"forbidden"}]}}"#;
         assert_eq!(error_reason(body).as_deref(), Some("forbidden"));
         assert_eq!(error_reason("<html>"), None);
+    }
+
+    /// A service-account file around `pem`, the key's line breaks written
+    /// either as JSON escapes (real line breaks after decoding) or as the
+    /// literal two characters `\n` (keys pasted through environment
+    /// variables).
+    fn account(pem: &str, literal_backslash_n: bool) -> GcsSettings {
+        let pem = if literal_backslash_n {
+            pem.replace('\n', "\\n")
+        } else {
+            pem.to_string()
+        };
+        let json = serde_json::json!({
+            "client_email": "svc@project.iam.gserviceaccount.com",
+            "private_key": pem,
+            "token_uri": "https://oauth2.googleapis.com/token",
+        });
+        GcsSettings::new("bucket", &json.to_string())
+    }
+
+    /// Real key files (OpenSSL 4.1 `genpkey`, `tests/data/gcs`) in the forms
+    /// service-account files carry: PKCS #8 and PKCS #1, line breaks as JSON
+    /// escapes or as literal `\n`, with and without a trailing newline.
+    /// The RS256 assertion verifies under the key's public half.
+    #[test]
+    fn service_account_keys_load_in_every_written_form() -> Result<(), NetError> {
+        use legalis_crypto::external::{
+            ExternalDigest, ExternalKeyPolicy, ExternalPublicKey, ExternalScheme,
+        };
+        let pkcs8 = include_str!("../../tests/data/gcs/rsa2048-pkcs8.pem");
+        let pkcs1 = include_str!("../../tests/data/gcs/rsa2048-pkcs1.pem");
+        for pem in [pkcs8, pkcs1, pkcs8.trim_end(), pkcs1.trim_end()] {
+            for literal in [false, true] {
+                let backend = GcsBackend::new(&account(pem, literal))?;
+                let token = backend.assertion(SystemTime::now())?;
+                let (input, signature) = token
+                    .rsplit_once('.')
+                    .ok_or_else(|| NetError::protocol("an assertion without a signature part"))?;
+                let signature = URL_SAFE_NO_PAD
+                    .decode(signature)
+                    .map_err(|_| NetError::protocol("signature not base64url"))?;
+                let public = ExternalPublicKey::from_classical(backend.key.public_key().clone());
+                public
+                    .verify(
+                        &ExternalKeyPolicy::default(),
+                        &ExternalScheme::rsa_pkcs1v15(ExternalDigest::Sha256),
+                        input.as_bytes(),
+                        &signature,
+                    )
+                    .map_err(|e| NetError::Crypto {
+                        reason: e.to_string(),
+                    })?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Regression (behaviour change): the RSA key policy is now
+    /// legalis-crypto's (2048 to 8192 bits). A 1024-bit service-account key
+    /// was accepted by the former `oxicrypto-sig` signer, which applied no
+    /// size floor, and signed RS256 assertions with it. An EC key stays
+    /// refused, as before.
+    #[test]
+    fn regression_weak_and_non_rsa_service_account_keys_are_refused() {
+        for pem in [
+            include_str!("../../tests/data/gcs/rsa1024-pkcs8.pem"),
+            include_str!("../../tests/data/gcs/ec-p256-pkcs8.pem"),
+        ] {
+            let err = GcsBackend::new(&account(pem, false)).err();
+            assert!(matches!(err, Some(NetError::Blob(_))), "{err:?}");
+            assert!(format!("{err:?}").contains("not an RSA key"), "{err:?}");
+        }
     }
 
     #[test]
@@ -680,5 +793,73 @@ mod tests {
         let err = GcsBackend::new(&bad_key).err();
         assert!(matches!(err, Some(NetError::Blob(_))), "{err:?}");
         assert!(!format!("{err:?}").contains("AQID"));
+    }
+}
+
+#[cfg(test)]
+mod mutation_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn samples() -> Vec<Vec<u8>> {
+        [
+            &b"2015-06-26T23:39:12.123456789+02:00"[..],
+            b"9999-12-31T23:59:59Z",
+            br#"{"error":{"code":403,"message":"denied","errors":[{"reason":"forbidden","message":"x"}]}}"#,
+            br#"{"name":"k","size":"18446744073709551615","contentType":"text/plain","updated":"2015-06-26T23:39:12Z","etag":"CJ"}"#,
+        ]
+        .iter()
+        .map(|s| s.to_vec())
+        .collect()
+    }
+
+    fn parse(data: &[u8]) {
+        let text = String::from_utf8_lossy(data);
+        let _ = rfc3339_to_http_date(&text);
+        let _ = error_reason(&text);
+        if let Ok(resource) = serde_json::from_slice::<ObjectResource>(data) {
+            let _ = match resource.size {
+                Some(serde_json::Value::String(text)) => text.parse::<u64>().ok(),
+                Some(serde_json::Value::Number(number)) => number.as_u64(),
+                _ => None,
+            };
+            if let Some(updated) = resource.updated {
+                let _ = rfc3339_to_http_date(&updated);
+            }
+        }
+    }
+
+    /// Every truncation, bit flip and number edit (years, offsets,
+    /// fractions and sizes at and beyond their limits) of valid times,
+    /// error documents and object resources returns.
+    #[test]
+    fn every_mutation_of_valid_answers_returns() {
+        for sample in samples() {
+            for cut in crate::fuzz_support::every_truncation(&sample) {
+                parse(cut);
+            }
+            for flipped in crate::fuzz_support::every_bit_flip(&sample) {
+                parse(&flipped);
+            }
+            for edited in crate::fuzz_support::every_field_edit(&sample, true) {
+                parse(&edited);
+            }
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(1024))]
+
+        #[test]
+        fn structurally_mutated_answers_never_panic(
+            data in crate::fuzz_support::one_mutated_text(samples()),
+        ) {
+            parse(&data);
+        }
+
+        #[test]
+        fn arbitrary_bytes_never_panic(data in proptest::collection::vec(any::<u8>(), 0..300)) {
+            parse(&data);
+        }
     }
 }

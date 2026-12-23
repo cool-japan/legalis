@@ -41,6 +41,7 @@
 mod algorithm;
 mod keys;
 pub(crate) mod primitives;
+pub mod raw;
 mod sealed;
 
 pub use crate::sign::PublicKeyId;

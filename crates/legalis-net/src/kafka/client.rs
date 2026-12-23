@@ -18,7 +18,10 @@ use super::protocol::group::{
     CommitPartition, FindCoordinatorRequest, OffsetCommitRequest, OffsetFetchRequest,
 };
 use super::protocol::metadata::{MetadataRequest, MetadataResponse};
-use crate::error::NetError;
+use crate::error::{NetError, TimeoutScope};
+
+/// The shortest pause between two attempts to reach a group coordinator.
+const MIN_COORDINATOR_PAUSE: Duration = Duration::from_millis(10);
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -763,15 +766,19 @@ impl KafkaClient {
         }
     }
 
-    /// The coordinator of `group`.
-    pub(crate) async fn coordinator(&self, group: &str) -> Result<BrokerAddress, NetError> {
+    /// The coordinator of `group`, waiting for it until the coordinator
+    /// deadline counted from `started`.
+    async fn coordinator_since(
+        &self,
+        group: &str,
+        started: Instant,
+    ) -> Result<BrokerAddress, NetError> {
         if let Some(address) = lock(&self.inner.cluster).coordinators.get(group).cloned() {
             return Ok(address);
         }
-        let started = self.now();
-        let mut attempt = 0;
+        let mut attempt = 0_u32;
         loop {
-            attempt += 1;
+            attempt = attempt.saturating_add(1);
             let response = self
                 .send_any(&FindCoordinatorRequest {
                     key_type: 0,
@@ -791,6 +798,12 @@ impl KafkaClient {
                     .insert(group.to_string(), address.clone());
                 return Ok(address);
             }
+            if code.coordinator_moved() {
+                // A starting broker: wait for the coordinator until the
+                // deadline, whatever the attempt count.
+                self.pause_for_coordinator(group, attempt, started).await?;
+                continue;
+            }
             if !code.is_retriable() || !self.may_retry(attempt, started) {
                 return Err(KafkaError::Broker {
                     code,
@@ -803,13 +816,46 @@ impl KafkaClient {
         }
     }
 
+    /// Sleep before the next coordinator attempt, or the typed timeout
+    /// when the coordinator deadline (counted from `started`) has passed.
+    /// The pause is the policy's backoff, at least
+    /// [`MIN_COORDINATOR_PAUSE`] (so that a zero backoff on a manual clock
+    /// still advances time) and never past the deadline.
+    async fn pause_for_coordinator(
+        &self,
+        group: &str,
+        attempt: u32,
+        started: Instant,
+    ) -> Result<(), NetError> {
+        let limit = self.inner.settings.timeouts.coordinator_timeout();
+        let elapsed = self.now().saturating_duration_since(started);
+        let left = limit.saturating_sub(elapsed);
+        if left.is_zero() {
+            return Err(NetError::Timeout {
+                target: format!("the coordinator of Kafka group {group}"),
+                scope: TimeoutScope::Operation,
+                after: limit,
+            });
+        }
+        let settings = &self.inner.settings;
+        let delay = settings
+            .retry
+            .backoff_delay(attempt, settings.random.as_ref())
+            .max(MIN_COORDINATOR_PAUSE)
+            .min(left);
+        settings.clock.sleep(delay).await;
+        Ok(())
+    }
+
     pub(crate) fn forget_coordinator(&self, group: &str) {
         lock(&self.inner.cluster).coordinators.remove(group);
     }
 
     /// Send a group request to the coordinator, finding it again (and
     /// retrying) when it moved. `code_of` extracts the top-level error code
-    /// of the response.
+    /// of the response. `COORDINATOR_LOAD_IN_PROGRESS`,
+    /// `COORDINATOR_NOT_AVAILABLE` and `NOT_COORDINATOR` are retried until
+    /// the coordinator deadline; lost connections within the retry policy.
     pub(crate) async fn send_to_coordinator<R: Request>(
         &self,
         group: &str,
@@ -818,10 +864,11 @@ impl KafkaClient {
         code_of: impl Fn(&R::Response) -> ErrorCode,
     ) -> Result<R::Response, NetError> {
         let started = self.now();
-        let mut attempt = 0;
+        let mut attempt = 0_u32;
+        let mut failures = 0_u32;
         loop {
-            attempt += 1;
-            let address = self.coordinator(group).await?;
+            attempt = attempt.saturating_add(1);
+            let address = self.coordinator_since(group, started).await?;
             let error = match self.send_to(&address, request, timeout).await {
                 Ok(response) => {
                     let code = code_of(&response);
@@ -829,17 +876,19 @@ impl KafkaClient {
                         return Ok(response);
                     }
                     self.forget_coordinator(group);
-                    KafkaError::broker(code, format!("{} for group {group}", R::NAME)).into()
+                    self.pause_for_coordinator(group, attempt, started).await?;
+                    continue;
                 }
                 Err(failure) => {
                     self.forget_coordinator(group);
                     failure.error
                 }
             };
-            if !self.may_retry(attempt, started) {
+            failures = failures.saturating_add(1);
+            if !self.may_retry(failures, started) {
                 return Err(error);
             }
-            self.pause(attempt).await;
+            self.pause(failures).await;
         }
     }
 
@@ -849,7 +898,9 @@ impl KafkaClient {
     /// # Errors
     ///
     /// [`KafkaError::Broker`] (`GROUP_AUTHORIZATION_FAILED`,
-    /// `INVALID_GROUP_ID`, ...).
+    /// `INVALID_GROUP_ID`, ...);
+    /// [`NetError::Timeout`] (scope `Operation`) when no group coordinator
+    /// is ready within [`super::KafkaTimeouts::coordinator`].
     pub async fn committed_offsets(
         &self,
         group: &str,
@@ -941,7 +992,9 @@ impl KafkaClient {
     /// # Errors
     ///
     /// [`KafkaError::Broker`] per partition (`UNKNOWN_MEMBER_ID` or
-    /// `ILLEGAL_GENERATION` when the group has active members, ...).
+    /// `ILLEGAL_GENERATION` when the group has active members, ...);
+    /// [`NetError::Timeout`] (scope `Operation`) when no group coordinator
+    /// is ready within [`super::KafkaTimeouts::coordinator`].
     pub async fn commit_offsets(
         &self,
         group: &str,

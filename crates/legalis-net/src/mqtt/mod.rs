@@ -80,7 +80,9 @@
 //! [`MqttClientBuilder::client_id`] and, for MQTT 5, a
 //! [`MqttClientBuilder::session_expiry`] above zero (for 3.1.1,
 //! [`MqttClientBuilder::clean_start`] `false`). When the broker did not
-//! keep the session, the client subscribes again and reports
+//! keep the session, the client subscribes again to every filter the
+//! broker had granted (once each; one whose `SUBACK` is still pending goes
+//! out only with its own `SUBSCRIBE`) and reports
 //! [`MqttEvent::Reconnected`] with `session_present: false`. Messages the
 //! broker queued for the session arrive right after `CONNACK`; create the
 //! subscriptions with [`MqttClientBuilder::connect_with_subscriptions`] so

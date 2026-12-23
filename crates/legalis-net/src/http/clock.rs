@@ -63,13 +63,14 @@ pub trait RandomSource: Send + Sync + fmt::Debug {
     fn next_u64(&self) -> Option<u64>;
 }
 
-/// Random numbers from the operating system's CSPRNG (`oxicrypto-rand`).
+/// Random numbers from the operating system's CSPRNG, through
+/// `legalis_crypto::rand`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct OsRandom;
 
 impl RandomSource for OsRandom {
     fn next_u64(&self) -> Option<u64> {
-        match oxicrypto_rand::random_u64() {
+        match legalis_crypto::rand::random_u64() {
             Ok(value) => Some(value),
             Err(err) => {
                 tracing::warn!(error = %err, "random source failed; using the full backoff delay");

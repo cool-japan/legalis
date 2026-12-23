@@ -17,7 +17,7 @@ use crate::http::{HttpClient, Request, RequestSigner, SigningRequest};
 ///
 /// [`NetError::Crypto`] if the random source fails.
 pub fn generate_event_id() -> Result<String, NetError> {
-    let bytes = oxicrypto_rand::random_bytes(16).map_err(|e| NetError::Crypto {
+    let bytes = legalis_crypto::rand::random_bytes(16).map_err(|e| NetError::Crypto {
         reason: format!("random source: {e}"),
     })?;
     Ok(format!("evt_{}", hex::encode(bytes)))

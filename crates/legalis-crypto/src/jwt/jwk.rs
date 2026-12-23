@@ -182,8 +182,8 @@ impl Jwk {
     ///
     /// # Errors
     ///
-    /// Never for keys this crate accepts; the `Result` guards the
-    /// conversion.
+    /// [`CryptoError::Unsupported`] for a P-521 key (JOSE `ES512` is not
+    /// offered by [`crate::jwt`]).
     pub fn classical(
         key: &crate::classical::ClassicalPublicKey,
         kid: Option<String>,
@@ -203,6 +203,11 @@ impl Jwk {
             ClassicalKeyType::Rsa => {
                 let (n, e) = key.rsa_components().ok_or_else(internal)?;
                 JwkMaterial::Rsa { n, e }
+            }
+            other => {
+                return Err(CryptoError::unsupported(format!(
+                    "JWK of a {other} key (only EC P-256 / P-384 and RSA)"
+                )));
             }
         };
         Ok(Self {

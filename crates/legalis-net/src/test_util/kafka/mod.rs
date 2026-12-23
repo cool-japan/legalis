@@ -152,6 +152,7 @@ struct Shared {
     users: Vec<MockUser>,
     mechanisms: Vec<SaslMechanism>,
     scram_iterations: u32,
+    session_lifetime_ms: i64,
     auto_create: bool,
     disabled: Vec<i16>,
     topics: Mutex<BTreeMap<String, Topic>>,
@@ -162,6 +163,10 @@ struct Shared {
     injected: Mutex<Vec<(i16, ErrorCode, usize)>>,
     lost_answers: Mutex<VecDeque<LostAnswer>>,
     requests: Mutex<Vec<(i16, i16)>>,
+    /// Every answered request frame and its response frame (the parser
+    /// property tests of this crate mutate them).
+    #[cfg(test)]
+    exchanges: Mutex<Vec<(Vec<u8>, Vec<u8>)>>,
     last_acks: Mutex<Option<i16>>,
     authenticated: Mutex<Vec<(String, String)>>,
     connections: AtomicUsize,
@@ -198,6 +203,7 @@ pub struct MockKafkaBrokerBuilder {
     users: Vec<MockUser>,
     mechanisms: Option<Vec<SaslMechanism>>,
     scram_iterations: Option<u32>,
+    session_lifetime_ms: i64,
     auto_create: bool,
     disabled: Vec<i16>,
 }
@@ -252,6 +258,14 @@ impl MockKafkaBrokerBuilder {
         self
     }
 
+    /// The `session_lifetime_ms` of a successful SaslAuthenticate answer
+    /// (default 0: the session never expires). Any value is sent as
+    /// given, so a test can play a server that announces an absurd one.
+    pub fn sasl_session_lifetime_ms(mut self, lifetime_ms: i64) -> Self {
+        self.session_lifetime_ms = lifetime_ms;
+        self
+    }
+
     /// Create unknown topics (with one partition) when a client asks for
     /// them in a metadata request that allows it.
     pub fn auto_create_topics(mut self, enabled: bool) -> Self {
@@ -295,6 +309,7 @@ impl MockKafkaBrokerBuilder {
                 ]
             }),
             scram_iterations: self.scram_iterations.unwrap_or(DEFAULT_SCRAM_ITERATIONS),
+            session_lifetime_ms: self.session_lifetime_ms,
             auto_create: self.auto_create,
             disabled: self.disabled,
             topics: Mutex::new(topics),
@@ -305,6 +320,8 @@ impl MockKafkaBrokerBuilder {
             injected: Mutex::new(Vec::new()),
             lost_answers: Mutex::new(VecDeque::new()),
             requests: Mutex::new(Vec::new()),
+            #[cfg(test)]
+            exchanges: Mutex::new(Vec::new()),
             last_acks: Mutex::new(None),
             authenticated: Mutex::new(Vec::new()),
             connections: AtomicUsize::new(0),
@@ -476,6 +493,13 @@ impl MockKafkaBroker {
                 .push((producer_id, first_offset));
             Ok(())
         })
+    }
+
+    /// Every request frame answered so far and its response frame (both
+    /// without the size prefix).
+    #[cfg(test)]
+    pub(crate) fn exchanges(&self) -> Vec<(Vec<u8>, Vec<u8>)> {
+        lock(&self.shared.exchanges).clone()
     }
 
     /// Answer the next `times` requests of `api` with `code` (for Produce,

@@ -553,6 +553,49 @@ impl OidcClient {
         subject: Option<&str>,
         id_token_required: bool,
     ) -> Result<TokenSet, NetError> {
+        let fields = TokenFields::parse(&body)?;
+        let id_token_claims = match &fields.id_token {
+            Some(token) => {
+                let expect = Expectations {
+                    issuer: self.metadata.issuer(),
+                    client_id: &self.client_id,
+                    trusted_audiences: &self.trusted_audiences,
+                    allowed: &self.allowed,
+                    leeway: self.leeway,
+                    nonce,
+                    access_token: Some(&fields.access_token),
+                    subject,
+                };
+                Some(verify_id_token(&self.jwks, &self.http, token, &expect).await?)
+            }
+            None if id_token_required => return Err(OidcError::MissingIdToken.into()),
+            None => None,
+        };
+        Ok(TokenSet {
+            access_token: fields.access_token,
+            token_type: fields.token_type,
+            expires_in: fields.expires_in,
+            refresh_token: fields.refresh_token,
+            id_token: fields.id_token,
+            id_token_claims,
+            scope: fields.scope,
+        })
+    }
+}
+
+/// The members of a token response, checked for type before the ID
+/// token (if any) is verified.
+struct TokenFields {
+    access_token: String,
+    token_type: String,
+    expires_in: Option<Duration>,
+    refresh_token: Option<String>,
+    id_token: Option<String>,
+    scope: Option<String>,
+}
+
+impl TokenFields {
+    fn parse(body: &Value) -> Result<Self, NetError> {
         let text = |name: &str| -> Result<Option<String>, NetError> {
             match body.get(name) {
                 None | Some(Value::Null) => Ok(None),
@@ -576,30 +619,12 @@ impl OidcClient {
             })?)),
         };
         let id_token = text("id_token")?;
-        let id_token_claims = match &id_token {
-            Some(token) => {
-                let expect = Expectations {
-                    issuer: self.metadata.issuer(),
-                    client_id: &self.client_id,
-                    trusted_audiences: &self.trusted_audiences,
-                    allowed: &self.allowed,
-                    leeway: self.leeway,
-                    nonce,
-                    access_token: Some(&access_token),
-                    subject,
-                };
-                Some(verify_id_token(&self.jwks, &self.http, token, &expect).await?)
-            }
-            None if id_token_required => return Err(OidcError::MissingIdToken.into()),
-            None => None,
-        };
-        Ok(TokenSet {
+        Ok(Self {
             access_token,
             token_type,
             expires_in,
             refresh_token: text("refresh_token")?,
             id_token,
-            id_token_claims,
             scope: text("scope")?,
         })
     }
@@ -631,4 +656,71 @@ fn token_endpoint_error(response: &Response) -> NetError {
         description: field("error_description"),
     }
     .into()
+}
+
+#[cfg(test)]
+mod mutation_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn samples() -> Vec<Vec<u8>> {
+        [
+            &br#"{"access_token":"SlAV32hkKG","token_type":"Bearer","refresh_token":"8xLOxBtZp8","expires_in":3600,"id_token":"eyJhbGciOiJFUzI1NiJ9.eyJzdWIiOiJhIn0.c2ln","scope":"openid email"}"#[..],
+            br#"{"access_token":"a","token_type":"bearer","expires_in":18446744073709551615,"id_token":null}"#,
+        ]
+        .iter()
+        .map(|s| s.to_vec())
+        .collect()
+    }
+
+    fn parse(data: &[u8]) {
+        if let Ok(value) = serde_json::from_slice::<Value>(data)
+            && let Ok(fields) = TokenFields::parse(&value)
+        {
+            assert!(fields.token_type.eq_ignore_ascii_case("bearer"));
+        }
+    }
+
+    #[test]
+    fn valid_token_responses_parse() -> Result<(), NetError> {
+        for sample in samples() {
+            let value: Value =
+                serde_json::from_slice(&sample).map_err(|e| NetError::protocol(e.to_string()))?;
+            TokenFields::parse(&value)?;
+        }
+        Ok(())
+    }
+
+    /// Every truncation, bit flip and number edit (`expires_in` at and
+    /// beyond `u64`) of valid token responses returns.
+    #[test]
+    fn every_mutation_of_valid_token_responses_returns() {
+        for sample in samples() {
+            for cut in crate::fuzz_support::every_truncation(&sample) {
+                parse(cut);
+            }
+            for flipped in crate::fuzz_support::every_bit_flip(&sample) {
+                parse(&flipped);
+            }
+            for edited in crate::fuzz_support::every_field_edit(&sample, true) {
+                parse(&edited);
+            }
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(1024))]
+
+        #[test]
+        fn structurally_mutated_token_responses_never_panic(
+            data in crate::fuzz_support::one_mutated_text(samples()),
+        ) {
+            parse(&data);
+        }
+
+        #[test]
+        fn arbitrary_bytes_never_panic(data in proptest::collection::vec(any::<u8>(), 0..300)) {
+            parse(&data);
+        }
+    }
 }

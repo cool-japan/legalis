@@ -18,22 +18,23 @@ implemented.
 
 | Module | Contents |
 |---|---|
-| `hash` | SHA-256, SHA-512, SHA3-256, Keccak-256 (Ethereum variant), BLAKE3; `Digest<N>` (hex, serde, constant-time `==`); streaming `Hasher` and digests of any `Read` for every algorithm; `PrefixedDigest` (`"sha256:<hex>"`); `Transcript`, the domain-separated, length-prefixed hasher; `hash::legacy`: SHA-1, MD5, RIPEMD-160 (and Bitcoin HASH160), one-shot and streaming, behind separate `Legacy*` types so nothing that expects a secure digest accepts them (for checking recorded legacy digests only) |
+| `hash` | SHA-256, SHA-384, SHA-512, SHA3-256, Keccak-256 (Ethereum variant), BLAKE3; `Digest<N>` (hex, serde, constant-time `==`); streaming `Hasher` and digests of any `Read` for every algorithm; `PrefixedDigest` (`"sha256:<hex>"`); `Transcript`, the domain-separated, length-prefixed hasher; SHAKE256 with a caller-chosen output length (bounded); digests of secret input returned zeroised; multihash names of `HashAlgorithm` from the multicodec table; `hash::legacy`: SHA-1, MD5, RIPEMD-160 (and Bitcoin HASH160), one-shot and streaming, behind separate `Legacy*` types so nothing that expects a secure digest accepts them (for checking recorded legacy digests only) |
 | `canonical` | RFC 8785 JSON Canonicalization Scheme for `serde_json::Value` and any `Serialize`, and `canonical_digest(domain, value)`; `parse_strict` reads JSON text rejecting duplicate members and integers a double cannot hold, so no two texts share a digest |
 | `encoding` | strict hex, base64 / base64url, PEM, base32 (RFC 4648, padded and unpadded, upper or lower case), base58btc and Base58Check, bech32 / bech32m (BIP-173 / BIP-350, with segwit addresses) |
 | `multiformats` | unsigned varint, multibase (base16, base32, base58btc, base64 and base64url, upper and lower case, with and without padding where defined), the multicodec table, multihash (SHA-2, SHA-3, Keccak, BLAKE3, identity), CIDv0 / CIDv1, `did:key` for Ed25519, P-256, P-384 and secp256k1 |
-| `classical` | **classical-only** signatures and encryption for interoperability, never a default: ECDSA P-256 / SHA-256 and P-384 / SHA-384 (RFC 6979, DER and fixed `r ‖ s`, strictly parsed), RSA PKCS#1 v1.5 and PSS with SHA-256 / 384 / 512 (sign and verify; moduli 2048 to 8192 bits, odd exponents ≥ 3 and up to 32 bits), RSA key generation at 2048 / 3072 / 4096 bits, RSA-OAEP-SHA256 encryption and decryption; SPKI and PKCS#8 keys as DER and PEM, public and private JWK, RFC 7638 thumbprints. ECDSA verification accepts both `s` halves (as X.509 and JWS need), so ECDSA signatures are malleable and must never serve as identifiers or de-duplication keys. `jwt` uses this module for ES* / RS* / PS* |
-| `mac` | HMAC-SHA256 / HMAC-SHA512 with constant-time verification returning `Result` |
-| `kdf` | HKDF-SHA256 (extract / expand); Argon2id password hashes (PHC strings) and password-derived key-wrapping keys, with parameter bounds |
+| `classical` | **classical-only** signatures and encryption for interoperability, never a default: ECDSA P-256 / SHA-256, P-384 / SHA-384 and P-521 / SHA-512 (RFC 6979 with the HMAC hash of the message digest, DER and fixed `r ‖ s`, strictly parsed), RSA PKCS#1 v1.5 and PSS with SHA-256 / 384 / 512 (sign and verify; moduli 2048 to 8192 bits, odd exponents ≥ 3 and up to 32 bits), RSA key generation at 2048 / 3072 / 4096 bits, RSA-OAEP-SHA256 encryption and decryption; SPKI, PKCS#8 and PKCS#1 RSA keys as DER and PEM, public and private JWK, RFC 7638 thumbprints. ECDSA verification accepts both `s` halves (as X.509 and JWS need), so ECDSA signatures are malleable and must never serve as identifiers or de-duplication keys. `jwt` uses this module for ES* / RS* / PS* |
+| `mac` | HMAC-SHA256 / HMAC-SHA512 with constant-time verification returning `Result`; `hmac_secret` for a tag that is itself a secret (zeroised) |
+| `kdf` | HKDF-SHA256 (extract / expand); PBKDF2-HMAC-SHA256 / SHA512 (RFC 8018, bounded iterations and output, for protocols such as SCRAM that fix it); Argon2id password hashes (PHC strings) and password-derived key-wrapping keys, with parameter bounds |
 | `rand` | the workspace's only CSPRNG entry point: bytes, arrays, tokens; a seeded generator for tests behind the `test-util` feature |
-| `aead` | versioned, self-describing AEAD envelopes (XChaCha20-Poly1305 by default, AES-256-GCM for interoperability), zeroising keys, key rings with rotation and re-encryption |
+| `aead` | versioned, self-describing AEAD envelopes (XChaCha20-Poly1305 by default, AES-256-GCM for interoperability), zeroising keys, key rings with rotation and re-encryption; `aead::raw`: unframed AES-128-GCM / AES-256-GCM with a 12-byte nonce for external formats (XML Encryption), never a default |
 | `merkle` | RFC 6962 Merkle trees with inclusion and consistency proofs (RFC 9162 verification) |
 | `chain` | versioned hash chains for append-only logs, first-broken-index reporting, read-only legacy link verification |
 | `secret` | zeroising secret byte containers |
 | `sign` | Ed25519, ML-DSA-65 and ML-DSA-87 (FIPS 204), SLH-DSA (FIPS 205: SHA2 and SHAKE, 128 / 192 / 256, `s` and `f` sets, with this crate's mandatory context passed as the FIPS 205 context), and the hybrids Ed25519+ML-DSA-65 (the default) and Ed25519+ML-DSA-87, in which both halves must verify; Ed25519 public keys must be canonical encodings (RFC 8032 section 5.1.3) of points not of small order; versioned, algorithm-tagged key and signature encodings; a mandatory domain-separation context on every call; key id = digest of the encoded public key; object-safe `Signer` / `Verifier`; `TrustStore` with validity windows and revocation (re-inserting a present key is refused, so a revocation cannot be undone by reloading) that reports which key verified; `sign::quorum`: k-of-n policies and certificates of signatures by distinct registered keys, with an explicit policy for invalid entries, reporting who signed (post-quantum by default, classical members only by opt-in); `sign::frost` (feature `frost-ed25519`): FROST(Ed25519, SHA-512) threshold signatures (RFC 9591) whose result is an ordinary Ed25519 signature, classical only |
-| `kem` | X25519, ML-KEM-768 and ML-KEM-1024 (FIPS 203), and the hybrids X25519+ML-KEM-768 (the default) and X25519+ML-KEM-1024, whose combiner binds both shared secrets, both ciphertexts and both public keys; versioned sealed boxes with associated data, anonymous or sender-authenticated (sign-then-encrypt with the recipient bound into the signature) |
-| `keystore` | `KeyBackend` trait (generate, import, sign, decapsulate, export public key, list, retire, rotate with old versions kept for verification and decryption; classical keys with raw signatures and RSA-OAEP unwrap; raw (unframed) Ed25519 / ML-DSA / SLH-DSA signatures for external protocols, where raw Ed25519 refuses any message that begins with this crate's signing-transcript prefix so that it can never mint a framed signature; symmetric data keys that never leave the store, for sealing and envelope encryption; never returns private keys); `SoftwareKeyStore` (one Argon2id + XChaCha20-Poly1305 wrapped file per key, mode 0600 in a directory kept at 0700, atomic replace, writer lock, documented versioned format, version 1 stores still open; a passphrase check record written atomically with the first key, so a wrong passphrase is a typed error before anything is written; key metadata authenticated before it is reported); `MemoryKeyStore` for tests |
-| `jwt` | compact JWS / JWT: HS256 and EdDSA signing; HS256, EdDSA, ES256, ES384, RS256 / RS384 / RS512, PS256 / PS384 / PS512 verification (through `classical`; RSA ≥ 2048 bits) against explicit (key, algorithm) pairs; `none` and algorithm confusion rejected by construction; `exp` / `nbf` / `iat` with leeway and an injected clock, `iss`, `aud`, required claims, size limit, strict base64url and duplicate-member-rejecting JSON; JWK / JWKS (OKP Ed25519, EC P-256 / P-384, RSA, oct) |
+| `kem` | X25519, ML-KEM-768 and ML-KEM-1024 (FIPS 203), and the hybrids X25519+ML-KEM-768 (the default) and X25519+ML-KEM-1024, whose combiner binds both shared secrets, both ciphertexts and both public keys; `kem::raw`: unframed X25519 and ML-KEM-768 for external protocols (the TLS hybrid key exchange), never a default; versioned sealed boxes with associated data, anonymous or sender-authenticated (sign-then-encrypt with the recipient bound into the signature) |
+| `keystore` | `KeyBackend` trait (generate, import, sign, decapsulate, export public key, list, retire, rotate with old versions kept for verification and decryption; classical keys with raw signatures and RSA-OAEP unwrap; raw (unframed) Ed25519 / ML-DSA / SLH-DSA signatures for external protocols, where raw Ed25519 refuses any message that begins with this crate's signing-transcript prefix so that it can never mint a framed signature; symmetric data keys that never leave the store, for sealing and envelope encryption, and `GeneratedDataKey::new` for back ends whose wrapped format is their own; typed `Remote` errors for a remote key service (unavailable, access denied, throttled, outcome unknown); never returns private keys); `SoftwareKeyStore` (one Argon2id + XChaCha20-Poly1305 wrapped file per key, mode 0600 in a directory kept at 0700, atomic replace, writer lock, documented versioned format, version 1 stores still open; a passphrase check record written atomically with the first key, so a wrong passphrase is a typed error before anything is written; key metadata authenticated before it is reported); `MemoryKeyStore` for tests |
+| `external` | **raw, unframed** signatures for formats this crate does not define (X.509, CMS, SAML, NATS, cloud key services), never a default: RSA PKCS#1 v1.5 and PSS (any salt length when verifying) over SHA-256 / 384 / 512, ECDSA on P-256 / P-384 / P-521 with any SHA-2 digest in DER or fixed form, Ed25519 (a caller-held seed, zeroised; refuses messages that begin with this crate's signing prefix), Ed448 (verification only), ML-DSA-44 / 65 / 87 with a caller context (contexts that begin with `legalis-crypto/` are refused) and the FIPS 204 external mu; SHA-1 schemes only under `ExternalKeyPolicy::legacy()`; key import from SPKI, PKCS#8 (RFC 9881 ML-DSA seed and both forms), PKCS#1, SEC1 and raw encodings, with one acceptance policy per key type |
+| `jwt` | compact JWS / JWT: HS256 and EdDSA signing; HS256, EdDSA, ES256, ES384, RS256 / RS384 / RS512, PS256 / PS384 / PS512 verification (through `classical`; RSA ≥ 2048 bits) against explicit (key, algorithm) pairs; `none` and algorithm confusion rejected by construction; `exp` / `nbf` / `iat` with leeway and an injected clock, `iss`, `aud`, required claims, size limit, strict base64url and duplicate-member-rejecting JSON; OpenID Connect `at_hash` / `c_hash` for every accepted algorithm (EdDSA with SHA-512); JWK / JWKS (OKP Ed25519, EC P-256 / P-384, RSA, oct) |
 | `secp256k1` | ECDSA with RFC 6979 nonces and low-S, verification, public-key recovery, Ethereum addresses with the EIP-55 checksum, EIP-191 `personal_sign` digests, EIP-155 `v` values, EIP-712 typed structured data (strictly parsed, bounded) and its signing digest (for Ethereum / Bitcoin interoperability only) |
 | `zk` | zero-knowledge proofs for statute predicates over committed attributes: Pedersen commitments in ristretto255 with hashed generators; attributes as unsigned / signed 64-bit integers, fixed-scale amounts, booleans, dates and text; `Predicate` (comparisons with a constant or between two attributes, intervals, set membership and non-membership, equality, AND / OR / NOT) bound to a `ProofContext` (purpose, statute or record, verifier nonce) in a `Statement`; `prove` / `verify`; sigma protocols with AND / OR composition (`zk::sigma`) and aggregated Bulletproofs range proofs with an independent bit-decomposition cross-check (`zk::range`); the issuer flow (`Credential`, `SignedCommitments`, `Presentation`) on the hybrid signatures of `sign` and a `TrustStore`, with expiry. Sound under the discrete-logarithm assumption in the random-oracle model, so **not** post-quantum sound; hiding is unconditional. No general-purpose proof system (Groth16, PLONK, STARK): what cannot be proven is a typed `Unsupported` error |
 | `commit` | salted hash commitments (256-bit salt, domain-separated); selective disclosure: one commitment per named field, an RFC 6962 Merkle root signed with `sign` together with the field count, and disclosures of chosen fields with salts and inclusion proofs; names, positions and the record context are bound. Post-quantum safe; disclosures of one record are linkable |
@@ -143,9 +144,10 @@ presentations of one credential are linkable) and what is not provided.
 
 * **No fabricated success.** Every function does the real operation or
   returns a typed `CryptoError` (malformed input, verification failed,
-  unsupported algorithm or version, key not found, not configured, limit
-  exceeded, chain broken, privacy budget exhausted, quorum not reached,
-  randomness unavailable, internal). Errors never
+  unsupported algorithm or version, with a machine-readable
+  `UnsupportedKind`, key not found, not configured, limit exceeded, chain
+  broken, privacy budget exhausted, quorum not reached, remote key service
+  failure, randomness unavailable, internal). Errors never
   contain secret material.
 * **Domain separation.** Purpose-specific hashes go through
   `hash::Transcript` with a tag `legalis/<crate-or-area>/<purpose>/v<N>`.
@@ -173,9 +175,15 @@ nothing.
 * **JWS signing with ES\* / RS\* / PS\*.** `jwt` verifies them; sign the
   JWS signing input with `classical::ClassicalPrivateKey::sign` or
   `keystore::KeyBackend::sign_raw` instead.
+* **JWS `ES512` and P-521 JWKs.** P-521 keys are available in `classical`
+  and `external`, not in `jwt`.
 * **Multi-prime RSA keys** (private JWK `oth`, more than two primes).
 * **PKCS#1 v1.5 encryption, RSA-OAEP with other hashes or a label, ECDH on
-  P-256 / P-384, and other curves (P-521, brainpool).**
+  P-256 / P-384 / P-521, and other curves (brainpool).**
+* **In `external`:** Ed448 signing, RSA-PSS signing with a salt other than
+  the digest length, ML-DSA private keys in the expanded-key-only PKCS#8
+  form, and raw SLH-DSA (use `keystore::KeyBackend::sign_raw`): typed
+  `Unsupported`.
 * **Multibase alphabets other than those listed above** (base2, base8,
   base10, base32hex, base32z, base36, base256emoji, proquint) and `did:key` for other key
   types (X25519, BLS12-381, RSA): typed `Unsupported`.
@@ -212,11 +220,13 @@ extraction script are in `tests/data/`.
 Interoperability layer: NIST ACVP-Server SLH-DSA keyGen, sigGen
 (deterministic and hedged, external/pure interface) and sigVer vectors for
 all twelve parameter sets (ACVP-Server commit `3adf0837`); RFC 6979
-Appendix A.2.5 / A.2.6 (P-256, P-384); Wycheproof (C2SP commit `cb2308fa`)
+Appendix A.2.5 / A.2.6 / A.2.7 (P-256, P-384, P-521); Wycheproof (C2SP commit `cb2308fa`)
 ECDSA P-256 / P-384 in DER and P1363 form, RSA PKCS#1 v1.5 and PSS
 signatures and RSA-OAEP-SHA256 decryption; RFC 7638 (JWK thumbprint);
-keys, signatures and ciphertexts made with OpenSSL 4.1.0 (and an ignored
-test in which OpenSSL checks ours); RFC 3174 / RFC 1321 / the RIPEMD-160
+keys, signatures and ciphertexts made with OpenSSL 4.1.0, including ECDSA
+on P-256 / P-384 / P-521 over SHA-1 and SHA-2 (and ignored tests in which
+OpenSSL checks ours, ML-DSA included); RFC 7914 and RFC 7677 (PBKDF2,
+SCRAM-SHA-256); the OpenID Connect Core A.3 `at_hash` / `c_hash`; RFC 3174 / RFC 1321 / the RIPEMD-160
 authors' vectors; RFC 4648 (base16/32/64), the draft-msporny-base58 examples
 and the Bitcoin genesis address (Base58Check), BIP-173 / BIP-350; the multiformats specification
 vectors (varint, multibase, multihash), the `did:key` specification

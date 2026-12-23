@@ -9,7 +9,8 @@ use crate::error::{CryptoError, Result};
 /// A classical signature: the scheme it claims and its bytes.
 ///
 /// The bytes are the scheme's native encoding: for ECDSA the fixed-width
-/// `r ‖ s` (IEEE P1363, JWS; 64 bytes for P-256, 96 for P-384), for RSA the
+/// `r ‖ s` (IEEE P1363, JWS; 64 bytes for P-256, 96 for P-384, 132 for
+/// P-521), for RSA the
 /// signature integer as long as the modulus. ECDSA signatures also convert
 /// to and from ASN.1 DER (`ECDSA-Sig-Value`, X.509 / CMS / TLS).
 ///
@@ -38,10 +39,11 @@ pub struct ClassicalSignature {
     bytes: Vec<u8>,
 }
 
-fn ec_parse_fixed(curve: ClassicalKeyType, bytes: &[u8]) -> Result<()> {
+pub(crate) fn ec_parse_fixed(curve: ClassicalKeyType, bytes: &[u8]) -> Result<()> {
     let ok = match curve {
         ClassicalKeyType::EcP256 => p256::ecdsa::Signature::from_slice(bytes).is_ok(),
         ClassicalKeyType::EcP384 => p384::ecdsa::Signature::from_slice(bytes).is_ok(),
+        ClassicalKeyType::EcP521 => p521::ecdsa::Signature::from_slice(bytes).is_ok(),
         ClassicalKeyType::Rsa => false,
     };
     if ok {
@@ -54,7 +56,7 @@ fn ec_parse_fixed(curve: ClassicalKeyType, bytes: &[u8]) -> Result<()> {
     }
 }
 
-fn ec_der_to_fixed(curve: ClassicalKeyType, der: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+pub(crate) fn ec_der_to_fixed(curve: ClassicalKeyType, der: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
     match curve {
         ClassicalKeyType::EcP256 => {
             let sig = p256::ecdsa::Signature::from_der(der).ok()?;
@@ -64,6 +66,38 @@ fn ec_der_to_fixed(curve: ClassicalKeyType, der: &[u8]) -> Option<(Vec<u8>, Vec<
             let sig = p384::ecdsa::Signature::from_der(der).ok()?;
             Some((sig.to_vec(), sig.to_der().as_bytes().to_vec()))
         }
+        ClassicalKeyType::EcP521 => {
+            let sig = p521::ecdsa::Signature::from_der(der).ok()?;
+            Some((sig.to_vec(), sig.to_der().as_bytes().to_vec()))
+        }
+        ClassicalKeyType::Rsa => None,
+    }
+}
+
+/// The canonical DER `ECDSA-Sig-Value` of a fixed `r ‖ s` signature.
+pub(crate) fn ecdsa_fixed_to_der(curve: ClassicalKeyType, fixed: &[u8]) -> Option<Vec<u8>> {
+    match curve {
+        ClassicalKeyType::EcP256 => Some(
+            p256::ecdsa::Signature::from_slice(fixed)
+                .ok()?
+                .to_der()
+                .as_bytes()
+                .to_vec(),
+        ),
+        ClassicalKeyType::EcP384 => Some(
+            p384::ecdsa::Signature::from_slice(fixed)
+                .ok()?
+                .to_der()
+                .as_bytes()
+                .to_vec(),
+        ),
+        ClassicalKeyType::EcP521 => Some(
+            p521::ecdsa::Signature::from_slice(fixed)
+                .ok()?
+                .to_der()
+                .as_bytes()
+                .to_vec(),
+        ),
         ClassicalKeyType::Rsa => None,
     }
 }
@@ -185,6 +219,7 @@ impl ClassicalSignature {
                 .to_der()
                 .as_bytes()
                 .to_vec()),
+            Some(curve) => ecdsa_fixed_to_der(curve, &self.bytes).ok_or_else(bad),
             _ => Err(CryptoError::unsupported("DER encoding of an RSA signature")),
         }
     }

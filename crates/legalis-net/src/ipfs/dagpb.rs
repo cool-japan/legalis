@@ -1,7 +1,7 @@
 //! dag-pb: the block format of UnixFS (the IPLD `dag-pb` specification).
 
-use legalis_crypto::CryptoError;
 use legalis_crypto::multiformats::Cid;
+use legalis_crypto::{CryptoError, UnsupportedKind};
 
 use super::error::{malformed, unverifiable};
 use super::pb::{
@@ -37,11 +37,10 @@ pub struct PbNode {
 /// verified; everything else (including an unsupported multibase or CID
 /// version) means the CID is malformed.
 pub(crate) fn cid_error(what: &str, error: CryptoError) -> NetError {
-    match &error {
-        CryptoError::Unsupported { what: construct } if construct.contains("multihash") => {
-            unverifiable(what, error.to_string())
-        }
-        _ => malformed(what, error.to_string()),
+    if error.unsupported_kind() == Some(UnsupportedKind::Multihash) {
+        unverifiable(what, error.to_string())
+    } else {
+        malformed(what, error.to_string())
     }
 }
 
@@ -179,5 +178,35 @@ mod tests {
         // Link without hash.
         assert!(PbNode::decode(&[0x12, 0x02, 0x18, 0x01]).is_err());
         Ok(())
+    }
+
+    /// CID errors are told apart by the kind legalis-crypto gives them,
+    /// not by their text: an unknown multihash function cannot be
+    /// verified, every other problem (an unknown multibase prefix, CID
+    /// version or codec) is a malformed CID.
+    #[test]
+    fn cid_errors_are_classified_by_kind() {
+        use crate::ipfs::IpfsError;
+        let kind = |text: &str| {
+            let error = Cid::parse(text).err().map(|e| cid_error("link", e));
+            match error {
+                Some(NetError::Ipfs(e)) => Some(match *e {
+                    IpfsError::Unverifiable { .. } => "unverifiable",
+                    IpfsError::Malformed { .. } => "malformed",
+                    _ => "other",
+                }),
+                _ => None,
+            }
+        };
+        // CIDv1, raw codec, multihash function 0xb220 (blake2b-256, which
+        // this crate does not implement), 32 bytes.
+        let mut unknown_hash = vec![0x01, 0x55, 0xa0, 0xe4, 0x02, 0x20];
+        unknown_hash.extend_from_slice(&[7; 32]);
+        let text = legalis_crypto::multiformats::Multibase::Base32Lower.encode(&unknown_hash);
+        assert_eq!(kind(&text), Some("unverifiable"));
+        // An unknown multibase prefix ('!' is not a multibase).
+        assert_eq!(kind("!bafy"), Some("malformed"));
+        // Not a CID at all.
+        assert_eq!(kind("b"), Some("malformed"));
     }
 }

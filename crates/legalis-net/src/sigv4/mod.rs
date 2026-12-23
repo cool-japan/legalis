@@ -39,7 +39,7 @@
 //! # Ok::<(), legalis_net::NetError>(())
 //! ```
 
-mod canonical;
+pub(crate) mod canonical;
 
 use std::fmt;
 use std::time::{Duration, SystemTime};

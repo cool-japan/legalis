@@ -5,7 +5,6 @@ use std::time::Duration;
 use legalis_crypto::HashAlgorithm;
 use legalis_crypto::multiformats::CidVersion;
 
-use super::error::unsupported;
 use crate::error::NetError;
 
 /// Default UnixFS chunk size (256 KiB, Kubo's `size-262144`).
@@ -30,19 +29,14 @@ pub enum Verification {
     TrustNode,
 }
 
-/// The multihash function for new blocks.
+/// The multihash function for new blocks, by its multicodec table name
+/// (Kubo's `--hash` / `mhtype` value), from `legalis-crypto`.
 ///
-/// Only the functions this crate can verify are offered; Kubo's
-/// `blake2b-256` and others are not.
-pub(crate) fn kubo_hash_name(algorithm: HashAlgorithm) -> Result<&'static str, NetError> {
-    Ok(match algorithm {
-        HashAlgorithm::Sha256 => "sha2-256",
-        HashAlgorithm::Sha512 => "sha2-512",
-        HashAlgorithm::Sha3_256 => "sha3-256",
-        HashAlgorithm::Keccak256 => "keccak-256",
-        HashAlgorithm::Blake3 => "blake3",
-        _ => return Err(unsupported(format!("hash function {algorithm}"))),
-    })
+/// Only the functions this crate can verify are offered (every
+/// `legalis_crypto::hash::HashAlgorithm`); Kubo's `blake2b-256` and others
+/// are not.
+pub(crate) fn kubo_hash_name(algorithm: HashAlgorithm) -> &'static str {
+    algorithm.multihash_name()
 }
 
 /// Parameters of `add` (and of the local UnixFS importer that recomputes

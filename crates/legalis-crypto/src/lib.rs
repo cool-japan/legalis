@@ -32,7 +32,8 @@
 //! | [`sign`] | Ed25519, ML-DSA-65 / ML-DSA-87, SLH-DSA (FIPS 205, twelve sets) and the Ed25519 hybrids (default Ed25519+ML-DSA-65); versioned keys and signatures; mandatory context; [`sign::TrustStore`] with validity and revocation; [`sign::quorum`] k-of-n certificates; FROST threshold Ed25519 behind the `frost-ed25519` feature |
 //! | [`kem`] | X25519, ML-KEM-768 / ML-KEM-1024 and the X25519 hybrids (default X25519+ML-KEM-768); anonymous and sender-authenticated sealed boxes |
 //! | [`keystore`] | [`keystore::KeyBackend`] (no private key ever leaves it): rotation, classical keys, raw signatures, RSA-OAEP unwrap, data keys and envelope encryption; passphrase-wrapped directory store with a passphrase check record and authenticated metadata; in-memory store |
-//! | [`classical`] | **classical only**, for interoperability: ECDSA P-256 / P-384, RSA PKCS#1 v1.5 / PSS, RSA-OAEP-SHA256; SPKI / PKCS#8 / JWK keys |
+//! | [`classical`] | **classical only**, for interoperability: ECDSA P-256 / P-384 / P-521, RSA PKCS#1 v1.5 / PSS, RSA-OAEP-SHA256; SPKI / PKCS#8 / PKCS#1 / JWK keys |
+//! | [`external`] | signatures in the exact bytes an external standard dictates (X.509 / CMS, XML-DSig, JOSE, cloud KMS, NATS): RSA PKCS#1 v1.5 / PSS, ECDSA on any curve × SHA-2, Ed25519, Ed448 (verify), ML-DSA-44 / 65 / 87 with a context and over an external μ; the one RSA acceptance policy; raw-path guards |
 //! | [`jwt`] | JWS / JWT: HS256 and EdDSA signing; HS256, EdDSA, ES256 / ES384, RS256 / RS384 / RS512, PS256 / PS384 / PS512 verification; JWK / JWKS |
 //! | [`secp256k1`] | ECDSA with RFC 6979 and low-S, recovery, Ethereum addresses (EIP-55), EIP-191, EIP-155 `v`, EIP-712 typed data |
 //!
@@ -106,6 +107,7 @@ pub mod commit;
 pub mod dp;
 pub mod encoding;
 pub mod error;
+pub mod external;
 pub mod hash;
 mod json_strict;
 pub mod jwt;
@@ -125,5 +127,8 @@ pub mod sharing;
 pub mod sign;
 pub mod zk;
 
-pub use error::{CryptoError, Result};
+#[cfg(test)]
+mod fuzz;
+
+pub use error::{CryptoError, RemoteFailure, Result, UnsupportedDetail, UnsupportedKind};
 pub use hash::{Digest, HashAlgorithm, PrefixedDigest};

@@ -10,7 +10,7 @@
 
 use std::fmt;
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -153,13 +153,27 @@ pub(crate) fn canonical_resource(account: &str, url: &str) -> Result<String, Net
     Ok(out)
 }
 
+/// `now` as an HTTP date; a clock before 1970 or at or after the year
+/// 10000 cannot be expressed (and `httpdate` would panic).
+fn http_date(now: SystemTime) -> Result<String, NetError> {
+    let in_range = now
+        .duration_since(UNIX_EPOCH)
+        .is_ok_and(|since| since.as_secs() < 253_402_300_800);
+    if !in_range {
+        return Err(NetError::invalid_request(
+            "the clock is outside the range of HTTP dates (1970 to 9999)",
+        ));
+    }
+    Ok(httpdate::fmt_http_date(now))
+}
+
 impl RequestSigner for SharedKeySigner {
     fn sign(&self, request: &mut SigningRequest<'_>, now: SystemTime) -> Result<(), NetError> {
         let method = request.method();
         let url = request.url().to_string();
         let body_len = request.body().len();
         let headers = request.headers_mut();
-        headers.insert("x-ms-date", &httpdate::fmt_http_date(now))?;
+        headers.insert("x-ms-date", &http_date(now)?)?;
         headers.insert("x-ms-version", API_VERSION)?;
         let snapshot: Vec<(String, String)> = headers
             .iter()
@@ -527,6 +541,33 @@ mod tests {
         );
         assert!(!format!("{:?}", signer()).contains("0123456789abcdef"));
         Ok(())
+    }
+
+    /// A clock before 1970 or after the year 9999 (an HTTP date cannot
+    /// express either) is a typed error from the signer, not a panic in
+    /// the date formatter.
+    #[test]
+    fn regression_a_clock_outside_http_dates_is_a_typed_error() {
+        for now in [
+            UNIX_EPOCH - Duration::from_secs(1),
+            UNIX_EPOCH + Duration::from_secs(253_402_300_800),
+        ] {
+            let mut headers = Headers::new();
+            let mut request = SigningRequest::new(
+                Method::Get,
+                "https://myaccount.blob.core.windows.net/c/k",
+                &mut headers,
+                b"",
+                1,
+            );
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                signer().sign(&mut request, now)
+            }));
+            assert!(
+                matches!(outcome, Ok(Err(NetError::InvalidRequest { .. }))),
+                "{now:?}"
+            );
+        }
     }
 
     #[test]

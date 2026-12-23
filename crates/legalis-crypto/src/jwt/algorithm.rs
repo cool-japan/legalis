@@ -89,6 +89,57 @@ impl JwsAlgorithm {
         }
     }
 
+    /// The OpenID Connect `at_hash` / `c_hash` / `s_hash` value of `token`
+    /// for an ID Token signed with this algorithm (OpenID Connect Core 1.0
+    /// incorporating errata set 2, §3.1.3.6, §3.3.2.11; FAPI 1.0 Part 2
+    /// §5.1 for `s_hash`): the base64url (unpadded) encoding of the
+    /// left-most half of the hash of the token's ASCII octets, where the
+    /// hash is the one the `alg` uses.
+    ///
+    /// | `alg` | Hash | Bytes kept |
+    /// |---|---|---|
+    /// | `HS256`, `RS256`, `PS256`, `ES256` | SHA-256 | 16 |
+    /// | `RS384`, `PS384`, `ES384` | SHA-384 | 24 |
+    /// | `RS512`, `PS512` | SHA-512 | 32 |
+    /// | `EdDSA` | SHA-512 | 32 |
+    ///
+    /// **EdDSA.** Core (errata set 2, 2023-12-15) names "the hash
+    /// algorithm used in the `alg` Header Parameter" and gives no rule for
+    /// `EdDSA`, which (RFC 8037) names no hash. This function uses
+    /// SHA-512, the hash inside Ed25519 (RFC 8032 §5.1; Ed25519 is the only
+    /// curve this module accepts for `EdDSA`), as the OpenID Connect
+    /// working group's issue 1125 on the Core specification resolved for
+    /// Ed25519, and as `legalis-net`'s ID Token validation already did.
+    ///
+    /// ```
+    /// use legalis_crypto::jwt::JwsAlgorithm;
+    ///
+    /// // OpenID Connect Core 1.0, Appendix A.3.
+    /// assert_eq!(
+    ///     JwsAlgorithm::Rs256.oidc_token_hash(b"jHkWEdUXMU1BwAsC4vtUsZwnNvTIxEl0z9K3vx5KF0Y"),
+    ///     "77QmUPtjPfzWtF2AnpK9RQ",
+    /// );
+    /// ```
+    #[must_use]
+    pub fn oidc_token_hash(self, token: &[u8]) -> String {
+        let encode = |digest: &[u8]| {
+            let half = digest.get(..digest.len() / 2).unwrap_or(digest);
+            crate::encoding::base64url_encode(half)
+        };
+        match self {
+            JwsAlgorithm::Hs256
+            | JwsAlgorithm::Rs256
+            | JwsAlgorithm::Ps256
+            | JwsAlgorithm::Es256 => encode(crate::hash::sha256(token).as_bytes()),
+            JwsAlgorithm::Rs384 | JwsAlgorithm::Ps384 | JwsAlgorithm::Es384 => {
+                encode(crate::hash::sha384(token).as_bytes())
+            }
+            JwsAlgorithm::Rs512 | JwsAlgorithm::Ps512 | JwsAlgorithm::EdDsa => {
+                encode(crate::hash::sha512(token).as_bytes())
+            }
+        }
+    }
+
     /// The [`crate::classical`] scheme behind an `ES*`, `RS*` or `PS*`
     /// algorithm (`None` for HS256 and EdDSA).
     #[must_use]
@@ -114,5 +165,37 @@ impl FromStr for JwsAlgorithm {
             .ok_or_else(|| CryptoError::UnsupportedAlgorithm {
                 algorithm: format!("JWS alg {s:?}").into(),
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Lengths of every rule, and agreement with an independent
+    /// computation for one value per hash.
+    #[test]
+    fn oidc_token_hash_lengths_and_values() {
+        for &alg in JwsAlgorithm::ALL {
+            let value = alg.oidc_token_hash(b"token");
+            let bytes = crate::encoding::base64url_decode(&value).unwrap();
+            let expected = match alg {
+                JwsAlgorithm::Hs256
+                | JwsAlgorithm::Rs256
+                | JwsAlgorithm::Ps256
+                | JwsAlgorithm::Es256 => crate::hash::sha256(b"token").as_bytes()[..16].to_vec(),
+                JwsAlgorithm::Rs384 | JwsAlgorithm::Ps384 | JwsAlgorithm::Es384 => {
+                    crate::hash::sha384(b"token").as_bytes()[..24].to_vec()
+                }
+                _ => crate::hash::sha512(b"token").as_bytes()[..32].to_vec(),
+            };
+            assert_eq!(bytes, expected, "{alg}");
+        }
+        // c_hash of Core 1.0 Appendix A.4 / A.6 (RS256).
+        assert_eq!(
+            JwsAlgorithm::Rs256
+                .oidc_token_hash(b"Qcb0Orv1zh30vL1MPRsbm-diHiMwcLyZvn1arpZv-Jxf_11jnpEX3Tgfvk"),
+            "LDktKdoQak3Pk0cnXxCltA"
+        );
     }
 }

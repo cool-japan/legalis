@@ -442,7 +442,7 @@ fn default_methods_are_typed_unsupported() {
             })
         }
         fn import_signing_key(&self, _: crate::sign::SigningKey) -> crate::Result<KeyInfo> {
-            Err(crate::CryptoError::NotConfigured {
+            Err(crate::CryptoError::Unsupported {
                 what: "minimal".into(),
             })
         }
@@ -450,7 +450,7 @@ fn default_methods_are_typed_unsupported() {
             &self,
             _: crate::kem::RecipientSecretKey,
         ) -> crate::Result<KeyInfo> {
-            Err(crate::CryptoError::NotConfigured {
+            Err(crate::CryptoError::Unsupported {
                 what: "minimal".into(),
             })
         }

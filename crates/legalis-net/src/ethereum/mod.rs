@@ -47,6 +47,8 @@
 mod anchor;
 mod client;
 mod error;
+#[cfg(test)]
+mod fuzz_tests;
 mod quantity;
 pub mod rlp;
 mod transaction;

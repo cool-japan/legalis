@@ -36,6 +36,12 @@ pub(crate) struct LocalSub {
     pub(crate) options: u8,
     pub(crate) sender: mpsc::Sender<Item>,
     pub(crate) dropped: Arc<AtomicU64>,
+    /// The broker granted this subscription (its `SUBACK` arrived), so a
+    /// new connection without a session subscribes it again. A
+    /// subscription whose first `SUBSCRIBE` is still pending is sent by
+    /// its own command instead (sending it from both places made the
+    /// broker deliver retained messages twice).
+    pub(crate) confirmed: bool,
 }
 
 /// A command for the driver.
@@ -45,6 +51,8 @@ pub(crate) enum Cmd {
         done: oneshot::Sender<Result<(), NetError>>,
     },
     Subscribe {
+        /// The local subscriptions, one per filter, in the same order.
+        ids: Vec<u64>,
         filters: Vec<(String, u8)>,
         done: oneshot::Sender<Result<Vec<u8>, NetError>>,
     },
@@ -247,8 +255,10 @@ impl MqttClient {
         // resumed session sends right after CONNACK find them.
         let mut subscriptions = Vec::with_capacity(initial.len());
         let mut filters = Vec::with_capacity(initial.len());
+        let mut ids = Vec::with_capacity(initial.len());
         for (filter, options) in initial {
             let (subscription, entry) = client.register(filter, *options);
+            ids.push(subscription.id);
             subscriptions.push(subscription);
             filters.push(entry);
         }
@@ -260,7 +270,7 @@ impl MqttClient {
         if !filters.is_empty() {
             let (done, wait) = oneshot::channel();
             let codes = client
-                .wait("subscribe", Cmd::Subscribe { filters, done }, wait)
+                .wait("subscribe", Cmd::Subscribe { ids, filters, done }, wait)
                 .await;
             let codes = match codes {
                 Ok(codes) => codes,
@@ -316,6 +326,7 @@ impl MqttClient {
             options: byte,
             sender,
             dropped: Arc::clone(&dropped),
+            confirmed: false,
         });
         let subscription = MqttSubscription {
             id,
@@ -516,10 +527,12 @@ impl MqttClient {
         Self::check_subscription(self.shared.settings.version, filter)?;
         let (mut subscription, entry) = self.register(filter, options);
         let (done, wait) = oneshot::channel();
-        let filters = vec![entry];
-        let codes = self
-            .wait("subscribe", Cmd::Subscribe { filters, done }, wait)
-            .await?;
+        let command = Cmd::Subscribe {
+            ids: vec![subscription.id],
+            filters: vec![entry],
+            done,
+        };
+        let codes = self.wait("subscribe", command, wait).await?;
         let code = codes.first().copied().unwrap_or(0x80);
         let Some(granted) = QoS::from_bits(code) else {
             return Err(MqttError::SubscriptionRefused {

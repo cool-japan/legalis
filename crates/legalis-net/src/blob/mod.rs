@@ -60,6 +60,11 @@ mod client;
 mod common;
 mod config;
 mod error;
+#[cfg(all(
+    test,
+    any(feature = "blob-s3", feature = "blob-azure", feature = "blob-gcs")
+))]
+mod fuzz;
 #[cfg(feature = "blob-gcs")]
 mod gcs;
 #[cfg(feature = "blob-s3")]

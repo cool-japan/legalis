@@ -67,11 +67,15 @@ fn algorithm_of(code: u64) -> Result<HashAlgorithm> {
         .find(|a| code_of(*a).code() == code)
         .ok_or_else(|| match Multicodec::from_code(code) {
             Ok(Multicodec::Sha1 | Multicodec::Md5 | Multicodec::Ripemd160) => {
-                CryptoError::unsupported(format!(
-                    "legacy multihash 0x{code:x} (not accepted as an integrity check)"
-                ))
+                CryptoError::unsupported_of(
+                    crate::error::UnsupportedKind::Multihash,
+                    format!("legacy multihash 0x{code:x} (not accepted as an integrity check)"),
+                )
             }
-            _ => CryptoError::unsupported(format!("multihash code 0x{code:x}")),
+            _ => CryptoError::unsupported_of(
+                crate::error::UnsupportedKind::Multihash,
+                format!("multihash code 0x{code:x}"),
+            ),
         })
 }
 
@@ -151,7 +155,8 @@ impl Multihash {
         let len = read_varint(bytes, pos)?;
         let algorithm = if code == Multicodec::Identity.code() {
             if !allow_identity {
-                return Err(CryptoError::unsupported(
+                return Err(CryptoError::unsupported_of(
+                    crate::error::UnsupportedKind::Multihash,
                     "identity multihash (it carries data, not a digest)",
                 ));
             }
@@ -164,10 +169,13 @@ impl Multihash {
         } else {
             let alg = algorithm_of(code)?;
             if len != alg.output_len() as u64 {
-                return Err(CryptoError::unsupported(format!(
-                    "{alg} multihash of {len} bytes (only the full {} bytes are accepted)",
-                    alg.output_len()
-                )));
+                return Err(CryptoError::unsupported_of(
+                    crate::error::UnsupportedKind::Multihash,
+                    format!(
+                        "{alg} multihash of {len} bytes (only the full {} bytes are accepted)",
+                        alg.output_len()
+                    ),
+                ));
             }
             Some(alg)
         };
@@ -233,7 +241,8 @@ impl Multihash {
     pub fn to_prefixed_digest(&self) -> Result<PrefixedDigest> {
         match self.algorithm {
             Some(alg) => PrefixedDigest::new(alg, self.digest.clone()),
-            None => Err(CryptoError::unsupported(
+            None => Err(CryptoError::unsupported_of(
+                crate::error::UnsupportedKind::Multihash,
                 "an identity multihash has no digest",
             )),
         }

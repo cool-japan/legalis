@@ -12,8 +12,8 @@
 
 use std::fmt;
 
-use oxicrypto_core::Aead as _;
-use zeroize::Zeroizing;
+use legalis_crypto::aead::raw::{RawAeadAlgorithm, raw_open_nonce_prefixed};
+use legalis_crypto::secret::SecretBytes;
 
 use crate::NetError;
 use crate::saml::codec::decode_base64;
@@ -32,8 +32,6 @@ const RSA_OAEP_11: &str = "http://www.w3.org/2009/xmlenc11#rsa-oaep";
 const MGF1_SHA256: &str = "http://www.w3.org/2009/xmlenc11#mgf1sha256";
 const SHA256: &str = "http://www.w3.org/2001/04/xmlenc#sha256";
 const TYPE_ELEMENT: &str = "http://www.w3.org/2001/04/xmlenc#Element";
-const IV_LEN: usize = 12;
-const TAG_LEN: usize = 16;
 /// Most `EncryptedKey` elements tried.
 const MAX_ENCRYPTED_KEYS: usize = 4;
 
@@ -54,7 +52,7 @@ pub trait DecryptionKey: Send + Sync + fmt::Debug {
     /// # Errors
     ///
     /// Any error; the caller reports [`SamlError::DecryptionFailed`].
-    fn unwrap_key(&self, ciphertext: &[u8]) -> Result<Zeroizing<Vec<u8>>, NetError>;
+    fn unwrap_key(&self, ciphertext: &[u8]) -> Result<SecretBytes, NetError>;
 }
 
 /// An in-memory RSA private key for [`DecryptionKey`] (2048 bits or more;
@@ -120,10 +118,9 @@ impl DecryptionKey for RsaOaepDecryptionKey {
         &self.certificate
     }
 
-    fn unwrap_key(&self, ciphertext: &[u8]) -> Result<Zeroizing<Vec<u8>>, NetError> {
+    fn unwrap_key(&self, ciphertext: &[u8]) -> Result<SecretBytes, NetError> {
         self.key
             .rsa_oaep_decrypt(ciphertext)
-            .map(|secret| Zeroizing::new(secret.expose().to_vec()))
             .map_err(|_| SamlError::DecryptionFailed.into())
     }
 }
@@ -230,9 +227,9 @@ pub(crate) fn decrypt_assertion(
         xenc_child(document, data_id, XENC_NS, "EncryptionMethod"),
         "EncryptionMethod",
     )?;
-    let key_len = match method.attribute("Algorithm").unwrap_or_default() {
-        AES128_GCM => 16,
-        AES256_GCM => 32,
+    let algorithm = match method.attribute("Algorithm").unwrap_or_default() {
+        AES128_GCM => RawAeadAlgorithm::Aes128Gcm,
+        AES256_GCM => RawAeadAlgorithm::Aes256Gcm,
         other => {
             return Err(SamlError::unsupported(format!(
                 "content encryption {} (only AES-128-GCM and AES-256-GCM)",
@@ -264,23 +261,19 @@ pub(crate) fn decrypt_assertion(
     let ciphertext = cipher_value(document, data_id, limits.max_bytes.saturating_mul(2))?;
 
     // From here on every failure is the same error.
+    let key_len = algorithm.key_len();
     let content_key = wrapped
         .iter()
-        .find_map(|value| key.unwrap_key(value).ok().filter(|k| k.len() == key_len))
+        .find_map(|value| {
+            key.unwrap_key(value)
+                .ok()
+                .filter(|k| k.expose().len() == key_len)
+        })
         .ok_or(SamlError::DecryptionFailed)?;
-    if ciphertext.len() < IV_LEN + TAG_LEN {
-        return Err(SamlError::DecryptionFailed);
-    }
-    let (iv, sealed) = ciphertext.split_at(IV_LEN);
-    let mut plaintext = Zeroizing::new(vec![0u8; sealed.len() - TAG_LEN]);
-    let opened = if key_len == 16 {
-        oxicrypto_aead::Aes128Gcm.open(&content_key, iv, &[], sealed, &mut plaintext)
-    } else {
-        oxicrypto_aead::Aes256Gcm.open(&content_key, iv, &[], sealed, &mut plaintext)
-    };
-    let length = opened.map_err(|_| SamlError::DecryptionFailed)?;
-    let text = std::str::from_utf8(plaintext.get(..length).ok_or(SamlError::DecryptionFailed)?)
+    // `CipherValue` is IV (12 bytes) || ciphertext || tag (16 bytes).
+    let plaintext = raw_open_nonce_prefixed(algorithm, content_key.expose(), &[], &ciphertext)
         .map_err(|_| SamlError::DecryptionFailed)?;
+    let text = std::str::from_utf8(plaintext.expose()).map_err(|_| SamlError::DecryptionFailed)?;
     let context = document.in_scope(encrypted);
     let assertion = parse(text, limits, &context).map_err(|_| SamlError::DecryptionFailed)?;
     if !assertion
@@ -309,31 +302,22 @@ pub(crate) fn encrypt_assertion(
         reason: format!("recipient key: {e}"),
     })?;
     let content_key =
-        Zeroizing::new(
-            oxicrypto_rand::random_bytes(32).map_err(|e| NetError::Crypto {
+        SecretBytes::from_vec(legalis_crypto::rand::random_bytes(32).map_err(|e| {
+            NetError::Crypto {
                 reason: format!("random: {e}"),
-            })?,
-        );
-    let iv = oxicrypto_rand::random_bytes(IV_LEN).map_err(|e| NetError::Crypto {
-        reason: format!("random: {e}"),
+            }
+        })?);
+    let cipher = legalis_crypto::aead::raw::raw_seal_nonce_prefixed(
+        RawAeadAlgorithm::Aes256Gcm,
+        content_key.expose(),
+        &[],
+        assertion_xml.as_bytes(),
+    )
+    .map_err(|e| NetError::Crypto {
+        reason: format!("AES-GCM: {e}"),
     })?;
-    let mut sealed = vec![0u8; assertion_xml.len() + TAG_LEN];
-    let length = oxicrypto_aead::Aes256Gcm
-        .seal(
-            &content_key,
-            &iv,
-            &[],
-            assertion_xml.as_bytes(),
-            &mut sealed,
-        )
-        .map_err(|e| NetError::Crypto {
-            reason: format!("AES-GCM: {e}"),
-        })?;
-    sealed.truncate(length);
-    let mut cipher = iv;
-    cipher.extend_from_slice(&sealed);
     let wrapped = public
-        .rsa_oaep_encrypt(&content_key)
+        .rsa_oaep_encrypt(content_key.expose())
         .map_err(|e| NetError::Crypto {
             reason: format!("RSA-OAEP: {e}"),
         })?;

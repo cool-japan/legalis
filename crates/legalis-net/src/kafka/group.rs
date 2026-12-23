@@ -178,7 +178,9 @@ impl KafkaClient {
     /// [`KafkaError::InvalidRequest`] for an invalid group or topic name;
     /// [`KafkaError::Broker`] when the coordinator refuses the member
     /// (`INVALID_SESSION_TIMEOUT`, `GROUP_AUTHORIZATION_FAILED`,
-    /// `INCONSISTENT_GROUP_PROTOCOL`, ...).
+    /// `INCONSISTENT_GROUP_PROTOCOL`, ...);
+    /// [`NetError::Timeout`] (scope `Operation`) when no group coordinator
+    /// is ready within [`super::KafkaTimeouts::coordinator`].
     pub async fn group_consumer(
         &self,
         options: GroupOptions,
@@ -628,7 +630,9 @@ impl GroupConsumer {
     ///
     /// [`KafkaError::Rebalance`] when the generation ended (the next poll
     /// rejoins; the records since the last commit will be delivered
-    /// again); other broker errors.
+    /// again); other broker errors;
+    /// [`NetError::Timeout`] (scope `Operation`) when no group coordinator
+    /// is ready within [`super::KafkaTimeouts::coordinator`].
     pub async fn commit(&self) -> Result<(), NetError> {
         let offsets: Vec<(TopicPartition, i64)> = self
             .positions

@@ -4,36 +4,28 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as B64;
-use legalis_crypto::aead::{AeadAlgorithm, Envelope, KeyId, SymmetricKey, open, seal};
-use legalis_crypto::classical::{ClassicalAlgorithm, ClassicalKeySpec, ClassicalPrivateKey};
-use ml_dsa::common::array::Array;
-use ml_dsa::{MlDsa44, MlDsa65, MlDsa87, MlDsaParams, Seed};
-use zeroize::Zeroizing;
-
-use super::der::ml_dsa_spki;
 use super::sigv4_check::{Identity, json_error, verify};
 use crate::error::NetError;
 use crate::http::HttpClient;
 use crate::test_util::http_server::{MockHttpServer, MockResponse, RecordedRequest};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as B64;
+use legalis_crypto::aead::{AeadAlgorithm, Envelope, KeyId, SymmetricKey, open, seal};
+use legalis_crypto::classical::{ClassicalAlgorithm, ClassicalKeySpec, ClassicalPrivateKey};
+use legalis_crypto::external::{
+    ExternalKeyPolicy, ExternalPrivateKey, ExternalPublicKey, ExternalScheme, MlDsaMu,
+    MlDsaParameterSet,
+};
+use legalis_crypto::rand::SystemRandom;
+use zeroize::Zeroizing;
 
 const ACCOUNT: &str = "111122223333";
 const BLOB_MAGIC: &[u8; 4] = b"MKMS";
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Level {
-    L44,
-    L65,
-    L87,
-}
-
 enum Material {
     Classical(Box<ClassicalPrivateKey>),
-    MlDsa {
-        level: Level,
-        seed: Zeroizing<[u8; 32]>,
-    },
+    /// An ML-DSA key held by legalis-crypto (seed form, zeroised on drop).
+    MlDsa(Box<ExternalPrivateKey>),
     Symmetric(Vec<SymmetricKey>),
 }
 
@@ -447,10 +439,10 @@ fn create_key(state: &mut State, region: &str, body: &serde_json::Value) -> Answ
             ClassicalPrivateKey::generate(s).map_err(internal)?,
         )))
     };
-    let ml_dsa = |level: Level| -> Result<Material, MockResponse> {
-        let mut seed = Zeroizing::new([0_u8; 32]);
-        legalis_crypto::rand::fill_random(seed.as_mut()).map_err(internal)?;
-        Ok(Material::MlDsa { level, seed })
+    let ml_dsa = |set: MlDsaParameterSet| -> Result<Material, MockResponse> {
+        Ok(Material::MlDsa(Box::new(
+            ExternalPrivateKey::generate_ml_dsa(set).map_err(internal)?,
+        )))
     };
     let material = match (spec.as_str(), usage.as_str()) {
         ("SYMMETRIC_DEFAULT", "ENCRYPT_DECRYPT") => Material::Symmetric(vec![
@@ -461,9 +453,9 @@ fn create_key(state: &mut State, region: &str, body: &serde_json::Value) -> Answ
         ("RSA_2048", "SIGN_VERIFY" | "ENCRYPT_DECRYPT") => classical(ClassicalKeySpec::Rsa2048)?,
         ("RSA_3072", "SIGN_VERIFY" | "ENCRYPT_DECRYPT") => classical(ClassicalKeySpec::Rsa3072)?,
         ("RSA_4096", "SIGN_VERIFY" | "ENCRYPT_DECRYPT") => classical(ClassicalKeySpec::Rsa4096)?,
-        ("ML_DSA_44", "SIGN_VERIFY") => ml_dsa(Level::L44)?,
-        ("ML_DSA_65", "SIGN_VERIFY") => ml_dsa(Level::L65)?,
-        ("ML_DSA_87", "SIGN_VERIFY") => ml_dsa(Level::L87)?,
+        ("ML_DSA_44", "SIGN_VERIFY") => ml_dsa(MlDsaParameterSet::MlDsa44)?,
+        ("ML_DSA_65", "SIGN_VERIFY") => ml_dsa(MlDsaParameterSet::MlDsa65)?,
+        ("ML_DSA_87", "SIGN_VERIFY") => ml_dsa(MlDsaParameterSet::MlDsa87)?,
         _ => {
             return Err(bad(
                 "ValidationException",
@@ -505,31 +497,13 @@ fn create_key(state: &mut State, region: &str, body: &serde_json::Value) -> Answ
     Ok(value)
 }
 
-fn ml_dsa_public<P: MlDsaParams>(seed: &[u8; 32]) -> Vec<u8> {
-    let seed: Seed = Array::from(*seed);
-    let key = ml_dsa::SigningKey::<P>::from_seed(&seed);
-    key.expanded_key().verifying_key().encode().to_vec()
-}
-
-fn ml_dsa_public_key(level: Level, seed: &[u8; 32]) -> Vec<u8> {
-    match level {
-        Level::L44 => ml_dsa_public::<MlDsa44>(seed),
-        Level::L65 => ml_dsa_public::<MlDsa65>(seed),
-        Level::L87 => ml_dsa_public::<MlDsa87>(seed),
-    }
-}
-
 fn spki(k: &MockKey) -> Result<Vec<u8>, MockResponse> {
     match &k.material {
         Material::Classical(key) => Ok(key.public_key().to_spki_der().to_vec()),
-        Material::MlDsa { level, seed } => {
-            let oid_last = match level {
-                Level::L44 => 17,
-                Level::L65 => 18,
-                Level::L87 => 19,
-            };
-            Ok(ml_dsa_spki(oid_last, &ml_dsa_public_key(*level, seed)))
-        }
+        Material::MlDsa(key) => key
+            .public_key()
+            .and_then(|public| public.to_spki_der())
+            .map_err(internal),
         Material::Symmetric(_) => Err(bad(
             "UnsupportedOperationException",
             "a symmetric key has no public key",
@@ -662,35 +636,42 @@ fn sign_input(body: &serde_json::Value) -> Result<SignInput, MockResponse> {
     })
 }
 
-fn ml_dsa_sign_with<P: MlDsaParams>(
-    seed: &[u8; 32],
-    input: &SignInput,
-) -> Result<Vec<u8>, MockResponse> {
-    let seed: Seed = Array::from(*seed);
-    let key = ml_dsa::SigningKey::<P>::from_seed(&seed);
-    let expanded = key.expanded_key();
-    let signature = match input.message_type.as_str() {
-        // The service's RAW: pure ML-DSA, empty context (μ computed by the
-        // ml-dsa crate, independently of the client's μ code).
-        "RAW" => expanded
-            .sign_deterministic(&input.message, b"")
-            .map_err(internal)?,
-        "EXTERNAL_MU" => {
-            let mu: [u8; 64] = input
-                .message
-                .as_slice()
-                .try_into()
-                .map_err(|_| bad("ValidationException", "EXTERNAL_MU must be 64 bytes"))?;
-            expanded.sign_mu_deterministic(&Array::from(mu))
+/// The ML-DSA parameter set of a key.
+fn parameter_set(key: &ExternalPrivateKey) -> Result<MlDsaParameterSet, MockResponse> {
+    match key.key_type() {
+        legalis_crypto::external::ExternalKeyType::MlDsa(set) => Ok(set),
+        _ => Err(internal("not an ML-DSA key")),
+    }
+}
+
+/// The μ of an `EXTERNAL_MU` request.
+fn external_mu(input: &SignInput) -> Result<MlDsaMu, MockResponse> {
+    let mu: [u8; 64] = input
+        .message
+        .as_slice()
+        .try_into()
+        .map_err(|_| bad("ValidationException", "EXTERNAL_MU must be 64 bytes"))?;
+    Ok(MlDsaMu::from_bytes(mu))
+}
+
+/// Signs as the service does: `RAW` is pure ML-DSA with the empty context,
+/// `EXTERNAL_MU` signs the given μ. Both are hedged (FIPS 204 section 3.4)
+/// with operating-system randomness, as the service's signatures are.
+fn ml_dsa_sign_with(key: &ExternalPrivateKey, input: &SignInput) -> Result<Vec<u8>, MockResponse> {
+    match input.message_type.as_str() {
+        "RAW" => {
+            let scheme = ExternalScheme::ml_dsa(parameter_set(key)?, b"").map_err(internal)?;
+            key.sign_with(&mut SystemRandom, &scheme, &input.message)
+                .map_err(internal)
         }
-        _ => {
-            return Err(bad(
-                "ValidationException",
-                "ML_DSA_SHAKE_256 takes RAW or EXTERNAL_MU",
-            ));
-        }
-    };
-    Ok(signature.encode().to_vec())
+        "EXTERNAL_MU" => key
+            .sign_ml_dsa_external_mu_for_mock(&mut SystemRandom, &external_mu(input)?)
+            .map_err(internal),
+        _ => Err(bad(
+            "ValidationException",
+            "ML_DSA_SHAKE_256 takes RAW or EXTERNAL_MU",
+        )),
+    }
 }
 
 fn sign_with(k: &MockKey, input: &SignInput) -> Result<Vec<u8>, MockResponse> {
@@ -702,18 +683,14 @@ fn sign_with(k: &MockKey, input: &SignInput) -> Result<Vec<u8>, MockResponse> {
         ));
     }
     match &k.material {
-        Material::MlDsa { level, seed } => {
+        Material::MlDsa(key) => {
             if input.algorithm != "ML_DSA_SHAKE_256" {
                 return Err(bad(
                     "InvalidKeyUsageException",
                     "wrong algorithm for ML-DSA",
                 ));
             }
-            match level {
-                Level::L44 => ml_dsa_sign_with::<MlDsa44>(seed, input),
-                Level::L65 => ml_dsa_sign_with::<MlDsa65>(seed, input),
-                Level::L87 => ml_dsa_sign_with::<MlDsa87>(seed, input),
-            }
+            ml_dsa_sign_with(key, input)
         }
         Material::Classical(key) => {
             let algorithm = classical_algorithm(&input.algorithm)
@@ -791,13 +768,7 @@ fn verify_signature(k: &MockKey, body: &serde_json::Value) -> Answer {
                     .is_ok(),
             })
         }
-        Material::MlDsa { .. } => {
-            // Re-sign deterministically is not a verification; verify μ.
-            let pk_der = spki(k)?;
-            let spki = crate::x509::SubjectPublicKeyInfo::from_der(&pk_der).map_err(internal)?;
-            let pk = spki.key_bytes().to_vec();
-            ml_dsa_verify(k, &pk, &input, &signature)?
-        }
+        Material::MlDsa(key) => ml_dsa_verify(key, &input, &signature)?,
         Material::Symmetric(_) => {
             return Err(bad(
                 "InvalidKeyUsageException",
@@ -817,37 +788,30 @@ fn verify_signature(k: &MockKey, body: &serde_json::Value) -> Answer {
     }
 }
 
-fn ml_dsa_verify_with<P: MlDsaParams>(pk: &[u8], input: &SignInput, signature: &[u8]) -> bool {
-    let Ok(encoded) = ml_dsa::EncodedVerifyingKey::<P>::try_from(pk) else {
-        return false;
-    };
-    let key = ml_dsa::VerifyingKey::<P>::decode(&encoded);
-    let Ok(encoded) = ml_dsa::EncodedSignature::<P>::try_from(signature) else {
-        return false;
-    };
-    let Some(sig) = ml_dsa::Signature::<P>::decode(&encoded) else {
-        return false;
-    };
-    match input.message_type.as_str() {
-        "EXTERNAL_MU" => <[u8; 64]>::try_from(input.message.as_slice())
-            .is_ok_and(|mu| key.verify_mu(&Array::from(mu), &sig)),
-        _ => key.verify_with_context(&input.message, b"", &sig),
-    }
-}
-
 fn ml_dsa_verify(
-    k: &MockKey,
-    pk: &[u8],
+    key: &ExternalPrivateKey,
     input: &SignInput,
     signature: &[u8],
 ) -> Result<bool, MockResponse> {
-    let Material::MlDsa { level, .. } = &k.material else {
-        return Err(internal("not ML-DSA"));
-    };
-    Ok(match level {
-        Level::L44 => ml_dsa_verify_with::<MlDsa44>(pk, input, signature),
-        Level::L65 => ml_dsa_verify_with::<MlDsa65>(pk, input, signature),
-        Level::L87 => ml_dsa_verify_with::<MlDsa87>(pk, input, signature),
+    let public: ExternalPublicKey = key.public_key().map_err(internal)?;
+    Ok(match input.message_type.as_str() {
+        "EXTERNAL_MU" => {
+            let Ok(mu) = external_mu(input) else {
+                return Ok(false);
+            };
+            public.verify_ml_dsa_mu(&mu, signature).is_ok()
+        }
+        _ => {
+            let scheme = ExternalScheme::ml_dsa(parameter_set(key)?, b"").map_err(internal)?;
+            public
+                .verify(
+                    &ExternalKeyPolicy::default(),
+                    &scheme,
+                    &input.message,
+                    signature,
+                )
+                .is_ok()
+        }
     })
 }
 

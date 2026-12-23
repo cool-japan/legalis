@@ -78,6 +78,7 @@ fn kind_and_alg(public: &PublicKeyMaterial) -> (u8, u8) {
             match k.key_type() {
                 ClassicalKeyType::EcP256 => 0x01,
                 ClassicalKeyType::EcP384 => 0x02,
+                ClassicalKeyType::EcP521 => 0x04,
                 _ => 0x03,
             },
         ),

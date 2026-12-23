@@ -370,6 +370,102 @@ proptest! {
     }
 }
 
+// ------------------------------------------------- mutated valid encodings
+
+/// A 2048-bit key (the smallest the parsers accept), its encodings and a
+/// real ciphertext, built once.
+struct Encodings {
+    secret: PaillierSecretKey,
+    public_bytes: Vec<u8>,
+    secret_bytes: Vec<u8>,
+    ciphertext: Vec<u8>,
+}
+
+static ENCODINGS: std::sync::LazyLock<Encodings> = std::sync::LazyLock::new(|| {
+    let mut rng = DeterministicRng::from_seed([8; 32]);
+    let secret = PaillierSecretKey::generate_with(&mut rng, MIN_MODULUS_BITS).unwrap();
+    let public_bytes = secret.public_key().to_bytes();
+    let secret_bytes = secret.to_secret_bytes().unwrap().expose().to_vec();
+    let ciphertext = secret
+        .public_key()
+        .encrypt_fixed_with(&mut rng, -1_234_567, 2)
+        .unwrap()
+        .to_bytes();
+    Encodings {
+        secret,
+        public_bytes,
+        secret_bytes,
+        ciphertext,
+    }
+});
+
+#[test]
+fn real_encodings_round_trip_exactly() {
+    let e = &*ENCODINGS;
+    let pk = e.secret.public_key();
+    assert_eq!(
+        PaillierPublicKey::from_bytes(&e.public_bytes)
+            .unwrap()
+            .to_bytes(),
+        e.public_bytes
+    );
+    assert_eq!(
+        PaillierSecretKey::from_secret_bytes(&e.secret_bytes)
+            .unwrap()
+            .to_secret_bytes()
+            .unwrap()
+            .expose(),
+        e.secret_bytes.as_slice()
+    );
+    let c = Ciphertext::from_bytes(pk, &e.ciphertext).unwrap();
+    assert_eq!(c.to_bytes(), e.ciphertext);
+    assert_eq!(e.secret.decrypt(&c).unwrap().to_string(), "-12345.67");
+}
+
+proptest! {
+    // The sweep's configuration (256 cases; PROPTEST_CASES raises it).
+    #![proptest_config(crate::fuzz::config())]
+
+    /// Truncations, bit flips, edited length fields, duplicated, dropped
+    /// and inserted bytes of a real public key, secret key and ciphertext:
+    /// never a panic; what parses re-encodes to exactly the same bytes; a
+    /// ciphertext that parses has `0 < c < n²` and decrypts or fails with a
+    /// typed error.
+    #[test]
+    fn mutated_real_encodings_never_panic(which in 0usize..3, muts in crate::fuzz::mutations()) {
+        let e = &*ENCODINGS;
+        let pk = e.secret.public_key();
+        match which {
+            0 => {
+                let m = crate::fuzz::mutate(&e.public_bytes, &muts);
+                if let Ok(k) = PaillierPublicKey::from_bytes(&m) {
+                    prop_assert_eq!(k.to_bytes(), m);
+                }
+            }
+            1 => {
+                let m = crate::fuzz::mutate(&e.secret_bytes, &muts);
+                if let Ok(k) = PaillierSecretKey::from_secret_bytes(&m) {
+                    let again = k.to_secret_bytes().unwrap();
+                    prop_assert_eq!(again.expose(), m.as_slice());
+                }
+            }
+            _ => {
+                let m = crate::fuzz::mutate(&e.ciphertext, &muts);
+                if let Ok(c) = Ciphertext::from_bytes(pk, &m) {
+                    let value = c.value_for_tests();
+                    prop_assert!(value.bits() > 0 && value < &pk.n2);
+                    prop_assert_eq!(c.to_bytes(), m.clone());
+                    // Paillier is malleable: a changed `c` in range may
+                    // decrypt to another value; it must not panic.
+                    if let Err(err) = e.secret.decrypt(&c) {
+                        prop_assert!(!err.to_string().is_empty());
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn plaintext_debug_does_not_disclose_the_value() {
     // Regression: `Debug` printed the decrypted value (`Plaintext(41)`).

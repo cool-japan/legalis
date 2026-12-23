@@ -63,6 +63,10 @@ pub(crate) struct SubEntry {
 pub(crate) struct ErrorLog {
     pub(crate) seq: u64,
     pub(crate) recent: VecDeque<(u64, NatsError)>,
+    /// The sequence number up to which a completed flush has reported (or
+    /// had the chance to report) errors; the next flush reports anything
+    /// after it, even if it arrived before that flush began.
+    pub(crate) flushed: u64,
 }
 
 impl ErrorLog {
@@ -80,6 +84,15 @@ impl ErrorLog {
             .iter()
             .find(|(s, _)| *s > seq)
             .map(|(_, e)| e.clone())
+    }
+
+    /// The outcome of a flush that started when the log had reached
+    /// `start`: the first error not yet reported by an earlier flush, and
+    /// everything up to now counts as reported from here on.
+    pub(crate) fn complete_flush(&mut self, start: u64) -> Option<NatsError> {
+        let error = self.since(start);
+        self.flushed = self.flushed.max(self.seq);
+        error
     }
 }
 
@@ -479,7 +492,8 @@ impl NatsClient {
     /// # Errors
     ///
     /// A [`NatsError::PermissionViolation`] or other non-fatal server
-    /// error that arrived meanwhile; [`NatsError::Disconnected`] if the
+    /// error that arrived since the previous flush completed (also one
+    /// read before this flush began); [`NatsError::Disconnected`] if the
     /// connection was lost first; [`NetError::Timeout`].
     pub async fn flush(&self) -> Result<(), NetError> {
         let limit = self.handle.shared.settings.timeouts.request_timeout();

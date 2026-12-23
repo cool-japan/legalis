@@ -401,6 +401,8 @@ ml-dsa = { version = "0.1.3", default-features = false, features = ["zeroize"] }
 # uses the `sha1` entry above). No `asm` features.
 p256 = { version = "0.14.0", default-features = false, features = ["ecdsa", "pkcs8", "alloc", "arithmetic"] }
 p384 = { version = "0.14.0", default-features = false, features = ["ecdsa", "pkcs8", "alloc", "arithmetic"] }
+ecdsa = { version = "0.17.1", default-features = false, features = ["algorithm"] }
+p521 = { version = "0.14.1", default-features = false, features = ["ecdsa", "pkcs8", "alloc", "arithmetic"] }
 spki = { version = "0.8.1", default-features = false, features = ["alloc"] }
 pkcs8 = { version = "0.11.0", default-features = false, features = ["alloc"] }
 slh-dsa = { version = "0.2.0", default-features = false, features = ["alloc", "zeroize"] }

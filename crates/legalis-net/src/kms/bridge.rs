@@ -19,6 +19,8 @@ pub(crate) const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(120);
 pub(crate) struct Bridge {
     runtime: Option<tokio::runtime::Runtime>,
     timeout: Duration,
+    /// The backend name reported in [`CryptoError::Remote`].
+    service: &'static str,
 }
 
 impl std::fmt::Debug for Bridge {
@@ -30,7 +32,7 @@ impl std::fmt::Debug for Bridge {
 }
 
 impl Bridge {
-    pub(crate) fn new(timeout: Duration) -> Result<Self, CryptoError> {
+    pub(crate) fn new(timeout: Duration, service: &'static str) -> Result<Self, CryptoError> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .thread_name("legalis-net-kms")
@@ -43,11 +45,14 @@ impl Bridge {
         Ok(Self {
             runtime: Some(runtime),
             timeout,
+            service,
         })
     }
 
     /// Runs `future` on the store's runtime and waits for it, at most the
-    /// call timeout.
+    /// call timeout. A call that times out is abandoned (its request may
+    /// already have reached the service): a [`CryptoError::Remote`] with
+    /// [`legalis_crypto::RemoteFailure::OutcomeUnknown`].
     pub(crate) fn run<F, T>(&self, future: F) -> Result<T, CryptoError>
     where
         F: Future<Output = T> + Send + 'static,
@@ -66,10 +71,10 @@ impl Bridge {
             Ok(value) => Ok(value),
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 handle.abort();
-                Err(CryptoError::Io {
-                    context: "key-management call timed out",
-                    kind: std::io::ErrorKind::TimedOut,
-                })
+                Err(CryptoError::remote(
+                    legalis_crypto::RemoteFailure::OutcomeUnknown,
+                    self.service,
+                ))
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => Err(CryptoError::Internal {
                 context: "key-management task ended without a result",

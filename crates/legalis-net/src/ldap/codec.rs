@@ -629,3 +629,92 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod mutation_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    /// One encoding of every operation the client reads or writes.
+    fn samples() -> Vec<Vec<u8>> {
+        let referral = LdapResult {
+            code: 10,
+            matched_dn: "dc=x".into(),
+            message: "elsewhere \u{e9}".into(),
+            referral: vec!["ldap://other/dc=x".into()],
+        };
+        [
+            ProtocolOp::BindResponse(LdapResult::success()),
+            ProtocolOp::BindResponse(LdapResult::error(49, "invalid credentials")),
+            ProtocolOp::SearchResultEntry {
+                dn: "uid=a,dc=x".into(),
+                attributes: vec![
+                    (
+                        "cn".into(),
+                        vec![b"A".to_vec(), vec![0, 0xff, b'\r', b'\n']],
+                    ),
+                    ("memberOf".into(), Vec::new()),
+                ],
+            },
+            ProtocolOp::SearchResultDone(referral.clone()),
+            ProtocolOp::SearchResultReference(vec!["ldap://a/".into(), "ldap://b/".into()]),
+            ProtocolOp::ExtendedResponse {
+                result: LdapResult::success(),
+                name: Some("1.3.6.1.4.1.1466.20037".into()),
+                value: Some(vec![1, 2, 3]),
+            },
+            ProtocolOp::Other(6),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, op)| LdapMessage::new(i32::try_from(i).unwrap_or(0) + 1, op).encode())
+        .collect()
+    }
+
+    fn check(data: &[u8]) -> Result<(), TestCaseError> {
+        if let Ok(message) = LdapMessage::decode(data) {
+            // What decodes re-encodes to something that decodes the same.
+            prop_assert_eq!(LdapMessage::decode(&message.encode()), Ok(message));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn valid_samples_round_trip() -> Result<(), TestCaseError> {
+        for sample in samples() {
+            let decoded = LdapMessage::decode(&sample);
+            assert!(decoded.is_ok(), "{sample:?}: {decoded:?}");
+            check(&sample)?;
+        }
+        Ok(())
+    }
+
+    /// Every truncation, bit flip and length / integer edit of every
+    /// sample returns, and what still decodes round-trips.
+    #[test]
+    fn every_mutation_of_valid_messages_returns() -> Result<(), TestCaseError> {
+        for sample in samples() {
+            for cut in crate::fuzz_support::every_truncation(&sample) {
+                assert!(LdapMessage::decode(cut).is_err(), "a prefix decoded");
+            }
+            for flipped in crate::fuzz_support::every_bit_flip(&sample) {
+                check(&flipped)?;
+            }
+            for edited in crate::fuzz_support::every_field_edit(&sample, false) {
+                check(&edited)?;
+            }
+        }
+        Ok(())
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(1024))]
+
+        #[test]
+        fn structurally_mutated_messages_never_panic(
+            data in crate::fuzz_support::one_mutated_binary(samples()),
+        ) {
+            check(&data)?;
+        }
+    }
+}

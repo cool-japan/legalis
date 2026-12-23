@@ -23,7 +23,8 @@ pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 pub const DEFAULT_METADATA_MAX_AGE: Duration = Duration::from_secs(300);
 
 /// Limits for connecting, the TLS handshake, the connection handshake
-/// (ApiVersions and SASL) and each request.
+/// (ApiVersions and SASL), each request, and the wait for a group
+/// coordinator.
 ///
 /// ```
 /// use std::time::Duration;
@@ -39,7 +40,12 @@ pub struct KafkaTimeouts {
     tls_handshake: Duration,
     handshake: Duration,
     request: Duration,
+    coordinator: Duration,
 }
+
+/// Default for how long a group operation waits for its coordinator: the
+/// Java client's `default.api.timeout.ms` (60 s).
+pub const DEFAULT_COORDINATOR_TIMEOUT: Duration = Duration::from_secs(60);
 
 impl Default for KafkaTimeouts {
     fn default() -> Self {
@@ -49,13 +55,15 @@ impl Default for KafkaTimeouts {
 
 impl KafkaTimeouts {
     /// 10 s to connect, 10 s for TLS, 10 s for ApiVersions and SASL, 30 s
-    /// per request (a fetch adds its `max_wait`).
+    /// per request (a fetch adds its `max_wait`), and
+    /// [`DEFAULT_COORDINATOR_TIMEOUT`] for a group coordinator.
     pub fn new() -> Self {
         Self {
             connect: Duration::from_secs(10),
             tls_handshake: Duration::from_secs(10),
             handshake: Duration::from_secs(10),
             request: Duration::from_secs(30),
+            coordinator: DEFAULT_COORDINATOR_TIMEOUT,
         }
     }
 
@@ -83,6 +91,19 @@ impl KafkaTimeouts {
         self
     }
 
+    /// How long a group operation waits for its coordinator, measured on
+    /// the injected clock from the operation's start. Until then
+    /// `FindCoordinator` and group requests answered with
+    /// `COORDINATOR_LOAD_IN_PROGRESS`, `COORDINATOR_NOT_AVAILABLE` or
+    /// `NOT_COORDINATOR` (a broker that is starting, or a coordinator that
+    /// moved) are retried with the retry policy's backoff, regardless of
+    /// its attempt count; afterwards the operation fails with
+    /// [`NetError::Timeout`] (scope [`crate::TimeoutScope::Operation`]).
+    pub fn coordinator(mut self, limit: Duration) -> Self {
+        self.coordinator = limit;
+        self
+    }
+
     /// The connect limit.
     pub fn connect_timeout(&self) -> Duration {
         self.connect
@@ -101,6 +122,11 @@ impl KafkaTimeouts {
     /// The request limit.
     pub fn request_timeout(&self) -> Duration {
         self.request
+    }
+
+    /// The coordinator wait limit.
+    pub fn coordinator_timeout(&self) -> Duration {
+        self.coordinator
     }
 }
 

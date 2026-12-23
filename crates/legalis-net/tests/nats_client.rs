@@ -563,8 +563,16 @@ async fn hostile_servers_are_bounded() -> TestResult {
         .reconnect_policy(RetryPolicy::no_retries())
         .connect()
         .await?;
-    let mut sub = nats.subscribe("x").await?;
-    assert!(tokio::time::timeout(WAIT, sub.next()).await?.is_none());
+    // The server sends the oversized message right after the PONG, so the
+    // connection may already be gone when `subscribe` runs (it then reports
+    // `Closed`); either way no message is delivered.
+    match nats.subscribe("x").await {
+        Ok(mut sub) => assert!(tokio::time::timeout(WAIT, sub.next()).await?.is_none()),
+        Err(err) => assert!(
+            matches!(nats_error(&err), Some(NatsError::Closed)),
+            "{err:?}"
+        ),
+    }
     let _ = handle.join();
 
     // A first operation that is not INFO, or a malformed INFO, is refused.

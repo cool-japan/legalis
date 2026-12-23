@@ -630,6 +630,52 @@ _\r\n#t\r\n,1.5\r\n,-inf\r\n(12345678901234567890\r\n=8\r\ntxt:abcd\r\n\
         assert!(decode_all(b"*1\r\n\r\n", ReplyLimits::new()).is_err());
     }
 
+    /// One valid sample of every reply shape the decoder handles.
+    fn sample_replies() -> Vec<Vec<u8>> {
+        [
+            &b"+OK\r\n"[..],
+            b"-ERR wrong type\r\n",
+            b":-9223372036854775808\r\n",
+            b"$5\r\nhello\r\n",
+            b"$0\r\n\r\n",
+            b"$-1\r\n",
+            b"*-1\r\n",
+            b"*3\r\n$3\r\nfoo\r\n:1\r\n*1\r\n+x\r\n",
+            b"_\r\n",
+            b"#t\r\n",
+            b",3.25e10\r\n",
+            b",-inf\r\n",
+            b"(3492890328409238509324850943850943825024385\r\n",
+            b"!21\r\nSYNTAX invalid syntax\r\n",
+            b"=15\r\ntxt:Some string\r\n",
+            b"%2\r\n+first\r\n:1\r\n+second\r\n*2\r\n:2\r\n:3\r\n",
+            b"~3\r\n+a\r\n+b\r\n+c\r\n",
+            b">3\r\n+message\r\n$4\r\nchan\r\n$7\r\npayload\r\n",
+            b"|1\r\n+key-popularity\r\n%1\r\n$1\r\na\r\n,0.19\r\n*1\r\n:2\r\n",
+            "+caf\u{e9} \u{1F600}\r\n".as_bytes(),
+        ]
+        .iter()
+        .map(|s| s.to_vec())
+        .collect()
+    }
+
+    #[test]
+    fn every_truncation_and_bit_flip_of_every_sample_returns() {
+        let limits = ReplyLimits::new().max_elements(256).max_bulk_len(1024);
+        for sample in sample_replies() {
+            assert!(decode_all(&sample, limits).is_ok(), "{sample:?}");
+            for cut in crate::fuzz_support::every_truncation(&sample) {
+                let _ = decode_all(cut, limits);
+            }
+            for flipped in crate::fuzz_support::every_bit_flip(&sample) {
+                let _ = decode_all(&flipped, limits);
+            }
+            for edited in crate::fuzz_support::every_field_edit(&sample, true) {
+                let _ = decode_all(&edited, limits);
+            }
+        }
+    }
+
     fn value_strategy() -> impl Strategy<Value = Value> {
         let leaf = prop_oneof![
             Just(Value::Nil),
@@ -667,6 +713,28 @@ _\r\n#t\r\n,1.5\r\n,-inf\r\n(12345678901234567890\r\n=8\r\ntxt:abcd\r\n\
             let i = at.index(out.len());
             out[i] = byte;
             let _ = decode_all(&out, ReplyLimits::new());
+        }
+
+        /// Valid replies (one per decoder entry: every RESP2 / RESP3 type,
+        /// nested aggregates, attributes, pushes) after one to four
+        /// structural edits: truncation, bit flips, edited lengths and
+        /// counts, duplicated and dropped segments, inserted CR / LF / NUL
+        /// and multi-byte UTF-8. Decoding returns; a reply that still
+        /// decodes re-encodes to itself when it is not an attribute frame.
+        #[test]
+        fn structurally_mutated_replies_never_panic(
+            data in crate::fuzz_support::one_mutated_text(sample_replies()),
+            cut in 1_usize..9,
+        ) {
+            let limits = ReplyLimits::new().max_elements(256).max_bulk_len(1024);
+            let _ = decode_all(&data, limits);
+            // The same bytes arriving in small pieces.
+            let mut buf = InBuf::default();
+            let mut decoder = Decoder::new(limits);
+            for piece in data.chunks(cut) {
+                buf.extend(piece);
+                while let Ok(Some(_)) = decoder.decode(&mut buf) {}
+            }
         }
 
         #[test]

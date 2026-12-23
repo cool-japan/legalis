@@ -210,7 +210,8 @@ with `version` and sends the credentials only to a server that asks for them.
 Credentials without TLS are refused when the client is built
 (`MemcachedError::AuthRequiresTls`) unless `allow_auth_without_tls(true)` is
 set. A reply that repeats a key is a protocol error, so a retrieval holds at
-most one value per requested key.
+most one value per requested key, and a value block is read as its bytes
+arrive rather than allocated at the size the server announced.
 
 ## LDAP (`ldap`)
 
@@ -365,7 +366,8 @@ Every request of every backend is sent by `HttpClient`: signed with `sigv4`
 (S3), Shared Key (Azure, HMAC-SHA256 over the full canonical request,
 conditional and range headers included) or a bearer token from the OAuth 2.0
 service-account flow (GCS, RS256 assertion dated by the injected clock, token
-cached and replaced once on `401`). So every answer has a size limit (object
+cached and replaced once on `401`; the account's `private_key` must be an RSA
+key of 2048 to 8192 bits in PKCS #8 or PKCS #1 PEM). So every answer has a size limit (object
 bytes: `max_object_bytes`; metadata, listings and acknowledgements: 8 MiB),
 retries pause on the injected clock, redirects are not followed (unless
 `BlobClientBuilder::follow_redirects(true)`), and nothing
@@ -456,7 +458,9 @@ maximum QoS, retain availability, receive maximum and server keep-alive are
 honoured). After a lost connection the client reconnects under the crate's
 `RetryPolicy`, resumes the session and re-sends unacknowledged publishes
 with the DUP flag (or `PUBREL` for QoS 2 messages already received by the
-broker). When the broker lost the session it subscribes again, re-sends
+broker). When the broker lost the session it subscribes again (each
+granted filter once; a subscription whose `SUBACK` is still pending is sent
+only by its own `SUBSCRIBE`, so a retained message arrives once), re-sends
 QoS 1 messages, and fails QoS 2 messages that may already have been
 delivered with `MqttError::SessionLost`. A timed-out publish stays in the
 session and is still sent. Consecutive connection losses while a publish
@@ -494,7 +498,11 @@ every CRC; `list_offset` covers earliest, latest and timestamps.
 `KafkaConsumer` reads assigned partitions with positions and commits under
 a group id; `GroupConsumer` is a consumer-group member (JoinGroup /
 SyncGroup / Heartbeat / LeaveGroup, the `range` assignor, background
-heartbeats, rejoining on rebalance, commits within its generation). SASL
+heartbeats, rejoining on rebalance, commits within its generation). A
+coordinator that is still loading or has moved (`COORDINATOR_LOAD_IN_PROGRESS`,
+`COORDINATOR_NOT_AVAILABLE`, `NOT_COORDINATOR`, also from `FindCoordinator`)
+is waited for with backoff until `KafkaTimeouts::coordinator` (60 s by
+default) has passed, which then ends in `NetError::Timeout`. SASL
 PLAIN and SCRAM-SHA-256 / 512 are sent only over TLS unless allowed.
 Frames are size-limited both ways and correlation ids are checked.
 Transactions, the KIP-848 group protocol, other assignors, static
@@ -565,7 +573,11 @@ clients alone (fetching the public key from the same service) cannot do
 against an impersonated one. Responses are bounded and parsed
 strictly; service errors are typed (`KmsError`); throttling is retried
 under the retry policy, access denied is not, and a non-idempotent call
-whose answer is lost is reported as `OutcomeUnknown`. Plaintext key
+whose answer is lost is reported as `OutcomeUnknown`. Through the key
+stores (`KeyBackend`), unavailability, access denied, throttling and lost
+answers reach the caller as `CryptoError::Remote` with the matching
+`RemoteFailure`, and `generate_data_key` returns a fresh data key with its
+wrapped form (`GeneratedDataKey`). Plaintext key
 material is held in zeroising buffers and never logged, cached or shown
 in `Debug`. Key Vault has no post-quantum keys; its key store therefore
 offers only classical algorithms and says so.
@@ -627,8 +639,9 @@ Security model:
   certificate only selects among them. X.509 path validation of the signing
   certificate is optional (`validate_certificates`).
 - Algorithms:
-  - RSA PKCS #1 v1.5, RSASSA-PSS and ECDSA P-256 / P-384 signatures with
-    SHA-256 / 384 / 512;
+  - RSA PKCS #1 v1.5 and RSASSA-PSS signatures with SHA-256 / 384 / 512,
+    and ECDSA (`ecdsa-sha256`, `ecdsa-sha384`) with P-256, P-384 or P-521
+    keys; `ecdsa-sha512` is not offered;
   - SHA-1 only under `XmlSignaturePolicy::legacy_allow_sha1()`;
   - XML Signature has no standardized post-quantum method, so these
     signatures are classical.
@@ -895,13 +908,27 @@ scripts.
 Servers bind `127.0.0.1:0`, run on background threads (usable from `#[test]`
 and `#[tokio::test]`), stop when dropped, and every wait takes a deadline.
 
+Every parser that reads what a peer sent (Redis RESP, NATS operations and
+headers, MQTT packets and properties, Kafka responses and record batches,
+SMTP replies, LDAP BER, memcached replies, SCRAM server messages,
+X25519MLKEM768 key shares, JSON and XML answers including OIDC token
+responses, object-store `Content-Range` and listings, URL, form,
+`Retry-After` and signature-header text) is property-tested with arbitrary
+bytes and with valid encodings from the crate's own encoders or mocks that
+are then truncated, bit-flipped, given edited length and number fields,
+and spliced (CR, LF, NUL and multi-byte UTF-8 inserted, segments
+duplicated or dropped). The stateful clients (Redis, NATS, MQTT, Kafka,
+memcached, SMTP, LDAP, syslog) are also run against scripted hostile peers
+on their own tasks, joined so a panic is caught, with deadlines, checking
+that a connection left in an unknown state is not reused.
+
 ## Post-quantum key exchange
 
 Every TLS client of this crate offers the hybrid group X25519MLKEM768
 (`draft-ietf-tls-ecdhe-mlkem`, code point `0x11EC`) first, then X25519, P-256
 and P-384; the test servers accept it the same way. The group is implemented
-here in Pure Rust (`ml-kem` for ML-KEM-768, `oxicrypto-kex` for X25519) and
-plugged into the provider; it is not part of `oxitls-rustcrypto-provider`.
+here on `legalis_crypto::kem::raw` (ML-KEM-768 and X25519, with randomness
+from legalis-crypto's CSPRNG) and plugged into the provider; it is not part of `oxitls-rustcrypto-provider`.
 The wire format is that of rustls's `aws-lc-rs` provider, ML-KEM part first:
 
 | field | content | bytes |
@@ -958,14 +985,15 @@ A redirect answer is then an error carrying the `3xx` status.
 - `redis`, `nats`, `mqtt`: the messaging clients above, implemented in this
   crate on its TLS configuration (no extra dependency). Off by default.
 - `kafka`: the Kafka client above (adds `oxiarc-deflate`, `oxiarc-snappy`,
-  `oxiarc-lz4`, `oxiarc-zstd` and `oxicrypto-kdf`, all Pure Rust). Off by
-  default.
+  `oxiarc-lz4` and `oxiarc-zstd`, all Pure Rust; SCRAM's PBKDF2 and HMAC
+  come from legalis-crypto). Off by default.
 - `kinesis`: the Kinesis producer above (no extra dependency). Off by
   default.
 - `saml`: the SAML 2.0 service provider above (adds `oxixml-xml`,
-  `oxiarc-deflate` and `oxicrypto-aead`, all Pure Rust). Off by default.
-- `kms-aws`, `kms-azure`: the remote key stores above (`kms-aws` adds the
-  Pure Rust `ml-dsa` crate). Off by default.
+  `oxiarc-deflate`, all Pure Rust; the AES-GCM of encrypted assertions
+  comes from legalis-crypto). Off by default.
+- `kms-aws`, `kms-azure`: the remote key stores above (no extra dependency;
+  the local ML-DSA checks over μ use legalis-crypto). Off by default.
 - `consul`: the Consul client above (no extra dependency). Off by default.
 - `opentimestamps`: the OpenTimestamps client above (no extra dependency).
   Off by default.
@@ -977,19 +1005,67 @@ A redirect answer is then an error carrying the `3xx` status.
 contains no `ring`, `aws-lc-*` or OpenSSL bindings (`openssl-probe`, which
 only locates certificate files and is Pure Rust, arrives through
 `rustls-platform-verifier` → `rustls-native-certs`). The only `cc` in the tree is a
-build dependency of `blake3` (pulled in by `oxicrypto-hash` / `oxicrypto-mac`),
-which this crate builds with blake3's `pure` feature: its build script then
+build dependency of `blake3` (pulled in by legalis-crypto), which is built
+with blake3's `pure` feature: its build script then
 compiles nothing. reqwest 0.13's rustls backend always depends
 on `rustls-platform-verifier`, which brings `security-framework-sys` and
 `core-foundation-sys` (Apple targets) and `jni-sys` (Android); these link
 system libraries but compile no C, and `legalis-net` does not use the platform
 verifier.
 
-Cryptography comes from legalis-crypto where it offers the operation.
-Where a protocol needs a raw primitive that legalis-crypto does not offer,
-this crate calls the same Pure Rust `oxicrypto-*` crates directly: the raw
-Ed25519 signature of a NATS NKey, and PBKDF2 / HMAC for Kafka SCRAM (kept
-in zeroised buffers), besides the hashes and HMACs of SigV4, webhooks and
-X.509 verification.
+## Cryptography
+
+Every cryptographic operation of this crate goes through legalis-crypto's
+public API; `legalis-net` depends on no hash, MAC, cipher, signature, KEM or
+random-number crate of its own. The hashes and HMACs of SigV4, Azure Shared
+Key and webhooks (`hash`, `mac`), every random number (`rand`: webhook
+secrets and event ids, backoff jitter, nonces, test serial numbers), Kafka
+SCRAM (`kdf::pbkdf2_hmac`, `mac::hmac_secret`, `hash::digest_secret`, with
+every intermediate key a zeroised `SecretBytes`), the raw Ed25519 signature
+of a NATS NKey (`external::RawEd25519Signer`), the RS256 service-account
+assertion of Google Cloud Storage (`classical::ClassicalPrivateKey`), the
+OpenID Connect ID-token checks (`jwt`) and the hybrid TLS key exchange
+(`kem::raw`) use it, and so do the document formats:
+
+- `x509`, `tsa`: certificate, CRL, CMS and time-stamp-token signatures are
+  checked with `external::ExternalPublicKey::verify` (RSA PKCS #1 v1.5 and
+  PSS, ECDSA P-256 / P-384 / P-521, Ed25519, Ed448, ML-DSA-44 / 65 / 87)
+  under an `external::ExternalKeyPolicy` (RSA of at least 2048 bits, SHA-1
+  only with `AlgorithmPolicy::legacy_allow_sha1`); `SoftwareSigner` signs
+  with `external::ExternalPrivateKey` read from PKCS #8 (at most 16 KiB),
+  and its `public_key_der` is the canonical SubjectPublicKeyInfo
+  (uncompressed EC points, the bytes `openssl pkey -pubout` writes) that
+  `external::ExternalPublicKey::from_spki_der` reads; digests
+  come from `hash` (SHA-1 only as `hash::legacy::legacy_sha1`). The ASN.1,
+  certificate, CRL, CMS and path-validation code is this crate's own.
+- `saml`: XML signatures through the `x509` certificate keys above; the AES-GCM
+  content encryption of an `EncryptedAssertion` through
+  `aead::raw::raw_open_nonce_prefixed`; the content key unwrapped by a
+  `DecryptionKey` is a `SecretBytes`.
+- `kms`: local checks of the signatures a key-management service returns
+  (`classical` for RSA and ECDSA keys, `external` for ML-DSA), the ML-DSA
+  external μ (`external::ExternalPublicKey::
+  ml_dsa_external_mu` for raw signatures, `sign::PublicKey::
+  framed_ml_dsa_mu` for legalis-crypto's framed ones), data keys
+  (`keystore::GeneratedDataKey`), and service failures reported as
+  `CryptoError::Remote` (unavailable, access denied, throttled, outcome
+  unknown).
+- `ipfs`, `opentimestamps`, `ethereum`: CIDs and multihashes
+  (`multiformats`, `HashAlgorithm::multihash_name`), the OpenTimestamps
+  operations, and Keccak-256 / secp256k1 (`hash::keccak256`, `secp256k1`).
+
+Exceptions, each kept on purpose:
+
+- the rustls `CryptoProvider` wiring: `oxitls-rustcrypto-provider` supplies
+  the TLS cipher suites, the handshake signature algorithms and the signing
+  key of a client certificate (`tls::ClientIdentity`), and `rustls` /
+  `rustls-webpki` authenticate TLS servers and check that a client
+  certificate matches its key. These run inside the TLS state machine, which
+  calls them through rustls's own traits; legalis-crypto does not implement
+  those traits, and a second implementation would be a second set of TLS
+  rules.
+- the `test-util` feature (tests only, off by default) builds its test
+  certificates with `oxitls-rcgen` / `rcgen`, which carry their own key
+  generation; legalis-crypto has no X.509 certificate builder.
 
 License: Apache-2.0. Part of [Legalis-RS](https://github.com/cool-japan/legalis).

@@ -90,6 +90,8 @@ mod client;
 mod connection;
 mod driver;
 mod error;
+#[cfg(test)]
+mod fuzz;
 mod headers;
 pub mod jetstream;
 mod message;

@@ -149,16 +149,17 @@
 //! - `redis`, `nats`, `mqtt`: the messaging clients of the same names,
 //!   implemented in this crate without extra dependencies. Off by default.
 //! - `kafka`: the `kafka` module (adds the Pure Rust oxiarc-deflate /
-//!   -snappy / -lz4 / -zstd codecs and oxicrypto-kdf for SCRAM). Off by
-//!   default.
+//!   -snappy / -lz4 / -zstd codecs; SCRAM's PBKDF2 and HMAC come from
+//!   legalis-crypto). Off by default.
 //! - `kinesis`: the `kinesis` module (no extra dependency). Off by default.
-//! - `kms-aws`: the `kms::aws` module (adds the `ml-dsa` crate to verify
-//!   ML-DSA signatures over an externally computed μ). Off by default.
+//! - `kms-aws`: the `kms::aws` module (no extra dependency; ML-DSA
+//!   signatures over an externally computed μ are verified with
+//!   legalis-crypto). Off by default.
 //! - `kms-azure`: the `kms::azure` and `kms::entra` modules (no extra
 //!   dependency). Off by default.
 //! - `consul`: the `consul` module (no extra dependency). Off by default.
-//! - `saml`: the `saml` module (adds the oxixml-xml parser, oxiarc-deflate
-//!   and oxicrypto-aead). Off by default.
+//! - `saml`: the `saml` module (adds the oxixml-xml parser and
+//!   oxiarc-deflate; AES-GCM comes from legalis-crypto). Off by default.
 //! - `opentimestamps`: the `opentimestamps` module (no extra dependency).
 //!   Off by default.
 //! - `ipfs`: the `ipfs` module (adds `tokio-stream` for streamed uploads).
@@ -171,6 +172,10 @@ mod asn1;
 mod civil_time;
 mod digest;
 mod error;
+#[cfg(test)]
+mod fuzz_support;
+#[cfg(test)]
+mod fuzz_text;
 pub mod http;
 mod provider;
 pub mod redact;

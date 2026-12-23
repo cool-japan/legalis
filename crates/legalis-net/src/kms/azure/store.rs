@@ -160,7 +160,7 @@ impl KeyVaultKeyStore {
         options: KmsStoreOptions,
     ) -> Result<Self, CryptoError> {
         Ok(Self {
-            bridge: Bridge::new(options.call_timeout)?,
+            bridge: Bridge::new(options.call_timeout, BACKEND_NAME)?,
             client,
             options,
             index: Index::new(),
@@ -189,7 +189,7 @@ impl KeyVaultKeyStore {
     /// # Errors
     ///
     /// [`CryptoError::KeyNotFound`]; [`CryptoError::Unsupported`] for keys
-    /// legalis-crypto cannot represent (P-521, secp256k1, symmetric keys);
+    /// this store does not offer (P-521, secp256k1, symmetric keys);
     /// service errors.
     pub fn register(&self, key: &str) -> Result<KeyInfo, CryptoError> {
         let (name, version) = split_native(key);
@@ -207,9 +207,8 @@ impl KeyVaultKeyStore {
 
     /// Envelope encryption: a fresh local data key, wrapped by the
     /// service together with a binding to `context` (an `LGKD` wrapped
-    /// key, see [`crate::kms::envelope`]). What
-    /// [`KeyBackend::generate_data_key`] would return if legalis-crypto
-    /// let other crates build a `GeneratedDataKey`; unwrap with
+    /// key, see [`crate::kms::envelope`]). The parts of
+    /// what [`KeyBackend::generate_data_key`] returns; unwrap with
     /// [`KeyBackend::decrypt_data_key`].
     ///
     /// # Errors
@@ -232,7 +231,9 @@ impl KeyVaultKeyStore {
         native: &str,
         future: impl std::future::Future<Output = Result<T, NetError>> + Send + 'static,
     ) -> Result<T, CryptoError> {
-        self.bridge.run(future)?.map_err(|e| to_crypto(e, native))
+        self.bridge
+            .run(future)?
+            .map_err(|e| to_crypto(e, native, BACKEND_NAME))
     }
 
     fn active(&self, id: &PublicKeyId) -> Result<Entry<Kind>, CryptoError> {
@@ -352,7 +353,7 @@ fn unwrap_error(error: NetError, native: &str) -> CryptoError {
             what: "wrapped key",
         };
     }
-    to_crypto(error, native)
+    to_crypto(error, native, BACKEND_NAME)
 }
 
 fn not_importable() -> CryptoError {
@@ -465,7 +466,7 @@ impl KeyBackend for KeyVaultKeyStore {
         }
         let digest = match input {
             RawSignInput::Message(m) => {
-                classical_digest(alg, m).map_err(|e| to_crypto(e, &entry.native))?
+                classical_digest(alg, m).map_err(|e| to_crypto(e, &entry.native, BACKEND_NAME))?
             }
             RawSignInput::Digest(d) if d.len() == alg.digest_len() => d.to_vec(),
             RawSignInput::Digest(_) => {
@@ -613,17 +614,16 @@ impl KeyBackend for KeyVaultKeyStore {
         open_with_dek(&parsed, id, &dek, associated_data)
     }
 
-    /// Not available: legalis-crypto's `GeneratedDataKey` has no public
-    /// constructor. Use [`KeyVaultKeyStore::generate_wrapped_data_key`].
+    /// Envelope encryption: [`KeyVaultKeyStore::generate_wrapped_data_key`] as a
+    /// `GeneratedDataKey` (the plaintext data key and its `LGKD` wrapped
+    /// form, which [`KeyBackend::decrypt_data_key`] unwraps).
     fn generate_data_key(
         &self,
         id: &PublicKeyId,
         context: &[u8],
     ) -> Result<GeneratedDataKey, CryptoError> {
-        let _ = (id, context);
-        Err(CryptoError::Unsupported {
-            what: "KeyBackend::generate_data_key in the azure-key-vault key backend (use KeyVaultKeyStore::generate_wrapped_data_key)".into(),
-        })
+        let (key, wrapped) = self.generate_wrapped_data_key(id, context)?;
+        GeneratedDataKey::new(key, wrapped)
     }
 
     fn decrypt_data_key(

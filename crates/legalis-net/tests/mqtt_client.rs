@@ -14,8 +14,8 @@ use legalis_net::mqtt::{
     MessageProperties, MqttClient, MqttClientBuilder, MqttError, MqttEvent, MqttTimeouts,
     ProtocolVersion, PublishOptions, QoS, ReasonCode, RetainHandling, SubscribeOptions, Will,
 };
-use legalis_net::test_util::TestPki;
 use legalis_net::test_util::mqtt::{AckKind, MockMqttBroker};
+use legalis_net::test_util::{ScriptedRandom, TestPki};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -899,6 +899,125 @@ async fn hostile_brokers_are_bounded() -> TestResult {
             "{err:?}"
         );
         let _ = handle.join();
+    }
+    Ok(())
+}
+
+/// Retained copies of `topic` that reach `sub` before a marker the
+/// subscriber publishes itself. The broker handles one connection's
+/// packets in order, so every `SUBSCRIBE` the client wrote before the
+/// marker has been answered (with its retained copy) before the marker.
+async fn retained_copies_before_marker(
+    client: &MqttClient,
+    sub: &mut legalis_net::mqtt::MqttSubscription,
+    topic: &str,
+) -> Result<usize, Box<dyn std::error::Error>> {
+    client.publish(topic, b"marker", QoS::AtLeastOnce).await?;
+    let mut copies = 0;
+    loop {
+        let m = next(sub).await?;
+        if m.payload() == b"marker" {
+            return Ok(copies);
+        }
+        assert_eq!(m.payload(), b"retained");
+        copies += 1;
+    }
+}
+
+/// Regression: `subscribe()` right after `connect()` registered the filter
+/// before the connection task had run its start-up `resume`, which sent a
+/// `SUBSCRIBE` for every registered filter; the command then sent a second
+/// one. The broker answered each with the retained message, so one
+/// retained message reached the caller twice, even at QoS 0 ("at most
+/// once"). A current-thread runtime makes the race deterministic.
+#[tokio::test]
+async fn regression_an_immediate_subscribe_delivers_a_retained_message_once() -> TestResult {
+    for version in VERSIONS {
+        for qos in [QoS::AtMostOnce, QoS::AtLeastOnce] {
+            let broker = MockMqttBroker::start()?;
+            broker.publish("r/t", b"retained", QoS::AtLeastOnce, true);
+            let client = builder(&broker, version).connect().await?;
+            let mut sub = client.subscribe("r/t", qos).await?;
+            let copies = retained_copies_before_marker(&client, &mut sub, "r/t").await?;
+            assert_eq!(copies, 1, "{version:?} {qos:?}");
+            client.disconnect().await;
+        }
+    }
+    Ok(())
+}
+
+/// Regression: `connect_with_subscriptions` registered its filters before
+/// the connection task started, so the start-up `resume` and the initial
+/// `SUBSCRIBE` both subscribed them.
+#[tokio::test]
+async fn regression_initial_subscriptions_deliver_a_retained_message_once() -> TestResult {
+    for version in VERSIONS {
+        for qos in [QoS::AtMostOnce, QoS::AtLeastOnce] {
+            let broker = MockMqttBroker::start()?;
+            broker.publish("r/t", b"retained", QoS::AtLeastOnce, true);
+            let (client, mut subs) = builder(&broker, version)
+                .connect_with_subscriptions(&[("r/t", SubscribeOptions::new(qos))])
+                .await?;
+            let sub = subs.first_mut().ok_or("no subscription")?;
+            let copies = retained_copies_before_marker(&client, sub, "r/t").await?;
+            assert_eq!(copies, 1, "{version:?} {qos:?}");
+            client.disconnect().await;
+        }
+    }
+    Ok(())
+}
+
+/// Regression, same defect on reconnection: a `subscribe()` made while the
+/// client waits to reconnect is held and sent after the new connection's
+/// `resume`, which had already resubscribed it (it was registered), so the
+/// broker answered two `SUBSCRIBE`s with the retained message.
+#[tokio::test]
+async fn regression_a_subscribe_during_reconnection_delivers_a_retained_message_once() -> TestResult
+{
+    for version in VERSIONS {
+        let broker = MockMqttBroker::start()?;
+        broker.publish("r/t", b"retained", QoS::AtLeastOnce, true);
+        // A fixed 500 ms pause before reconnecting (the jitter draw is
+        // `value % (ceiling + 1)`, so the ceiling itself), so the
+        // subscription below is made while the client waits.
+        let client = builder(&broker, version)
+            .reconnect_policy(
+                RetryPolicy::new()
+                    .max_attempts(50)
+                    .initial_backoff(Duration::from_millis(500))
+                    .max_backoff(Duration::from_millis(500))
+                    .no_max_elapsed(),
+            )
+            .random(std::sync::Arc::new(ScriptedRandom::constant(500_000_000)))
+            .connect()
+            .await?;
+        let mut other = client.subscribe("other/x", QoS::AtMostOnce).await?;
+        broker.kill_connections();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // Normally held until the reconnection; if the loss was not seen
+        // yet (a loaded machine), it fails with `Disconnected`: try again.
+        let mut sub = None;
+        for _ in 0..20 {
+            match client.subscribe("r/t", QoS::AtMostOnce).await {
+                Ok(s) => {
+                    sub = Some(s);
+                    break;
+                }
+                Err(e) if matches!(mqtt_error(&e), Some(MqttError::Disconnected { .. })) => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let mut sub = sub.ok_or("subscribe never succeeded")?;
+        // The subscription was made across a reconnection.
+        match tokio::time::timeout(WAIT, other.next_event()).await? {
+            Some(MqttEvent::Reconnected { .. }) => {}
+            event => return Err(format!("{version:?}: {event:?}").into()),
+        }
+        let copies = retained_copies_before_marker(&client, &mut sub, "r/t").await?;
+        assert_eq!(copies, 1, "{version:?}");
+        client.disconnect().await;
     }
     Ok(())
 }

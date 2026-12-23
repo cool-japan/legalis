@@ -174,7 +174,12 @@ impl Multicodec {
             .iter()
             .copied()
             .find(|c| c.code() == code)
-            .ok_or_else(|| CryptoError::unsupported(format!("multicodec 0x{code:x}")))
+            .ok_or_else(|| {
+                CryptoError::unsupported_of(
+                    crate::error::UnsupportedKind::Multicodec,
+                    format!("multicodec 0x{code:x}"),
+                )
+            })
     }
 
     /// Looks an entry up by its table name.
@@ -187,7 +192,12 @@ impl Multicodec {
             .iter()
             .copied()
             .find(|c| c.name() == name)
-            .ok_or_else(|| CryptoError::unsupported(format!("multicodec {name:?}")))
+            .ok_or_else(|| {
+                CryptoError::unsupported_of(
+                    crate::error::UnsupportedKind::Multicodec,
+                    format!("multicodec {name:?}"),
+                )
+            })
     }
 }
 

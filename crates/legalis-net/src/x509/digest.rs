@@ -1,10 +1,9 @@
 //! Digest algorithms of CMS and X.509: SHA-256 / 384 / 512 and SHAKE256
 //! (512-bit output, RFC 8702 section 3; RFC 9882 allows it for every
-//! ML-DSA parameter set) from `oxicrypto-hash`, SHA-1 (`sha1`) for ESS signing-certificate v1 hashes and
-//! the opt-in legacy policy.
+//! ML-DSA parameter set), and SHA-1 for ESS signing-certificate v1 hashes
+//! and the opt-in legacy policy, all computed by `legalis_crypto::hash`.
 
-use oxicrypto_core::Hash as _;
-use sha1::Digest as _;
+use legalis_crypto::hash;
 
 use crate::asn1::{Asn1Error, Reader, Writer};
 use crate::error::NetError;
@@ -29,12 +28,6 @@ impl From<HashAlgorithm> for DigestAlgorithm {
             HashAlgorithm::Sha384 => Self::Sha384,
             HashAlgorithm::Sha512 => Self::Sha512,
         }
-    }
-}
-
-fn crypto(what: &str, err: oxicrypto_core::CryptoError) -> NetError {
-    NetError::Crypto {
-        reason: format!("{what}: {err}"),
     }
 }
 
@@ -80,35 +73,15 @@ impl DigestAlgorithm {
     }
 
     pub(crate) fn digest(self, data: &[u8]) -> Result<Vec<u8>, NetError> {
-        match self {
-            Self::Sha1 => Ok(sha1::Sha1::digest(data).to_vec()),
-            Self::Sha256 => {
-                let mut out = vec![0_u8; 32];
-                oxicrypto_hash::Sha256
-                    .hash(data, &mut out)
-                    .map_err(|e| crypto("SHA-256", e))?;
-                Ok(out)
-            }
-            Self::Sha384 => {
-                let mut out = vec![0_u8; 48];
-                oxicrypto_hash::Sha384
-                    .hash(data, &mut out)
-                    .map_err(|e| crypto("SHA-384", e))?;
-                Ok(out)
-            }
-            Self::Sha512 => {
-                let mut out = vec![0_u8; 64];
-                oxicrypto_hash::Sha512
-                    .hash(data, &mut out)
-                    .map_err(|e| crypto("SHA-512", e))?;
-                Ok(out)
-            }
-            Self::Shake256 => {
-                let mut out = vec![0_u8; 64];
-                oxicrypto_hash::shake256(data, &mut out);
-                Ok(out)
-            }
-        }
+        Ok(match self {
+            Self::Sha1 => hash::legacy::legacy_sha1(data).as_bytes().to_vec(),
+            Self::Sha256 => hash::sha256(data).as_bytes().to_vec(),
+            Self::Sha384 => hash::sha384(data).as_bytes().to_vec(),
+            Self::Sha512 => hash::sha512(data).as_bytes().to_vec(),
+            Self::Shake256 => hash::shake256(data, 64).map_err(|e| NetError::Crypto {
+                reason: format!("SHAKE256: {e}"),
+            })?,
+        })
     }
 
     pub(crate) fn hash_algorithm(self) -> Option<HashAlgorithm> {

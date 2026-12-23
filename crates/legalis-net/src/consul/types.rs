@@ -1103,3 +1103,64 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod mutation_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn samples() -> Vec<Vec<u8>> {
+        [
+            &br#"[{"Node":{"Node":"node-a","Address":"10.0.0.1","Datacenter":"dc1","Meta":{"rack":"r2"}},"Service":{"ID":"web-1","Service":"web","Tags":["v1"],"Address":"192.168.0.1","Port":80,"Meta":{"k":"v"}},"Checks":[{"Node":"node-a","CheckID":"serfHealth","Name":"Serf","Status":"passing","Output":"ok","ServiceID":""}]}]"#[..],
+            br#"[{"Node":"node-a","Address":"10.0.0.1","Datacenter":"dc1","ServiceID":"web-1","ServiceName":"web","ServiceTags":["v1"],"ServiceAddress":"","ServicePort":8080,"ServiceMeta":{}}]"#,
+            br#"{"consul":[],"web":["v1","v2"]}"#,
+            br#"[{"LockIndex":0,"Key":"a/b","Flags":7,"Value":"aGVsbG8=","CreateIndex":3,"ModifyIndex":9,"Session":"s"}]"#,
+            br#"["a/","a/b","a/\u00e9"]"#,
+            b"true",
+        ]
+        .iter()
+        .map(|s| s.to_vec())
+        .collect()
+    }
+
+    fn parse(data: &[u8]) {
+        let _ = parse_health(data);
+        let _ = parse_catalog_services(data);
+        let _ = parse_catalog_service(data);
+        let _ = parse_kv(data);
+        let _ = parse_keys(data);
+        let _ = parse_bool(data);
+        let text = String::from_utf8_lossy(data);
+        let _ = parse_meta(Some(&text), Some(&text), Some(&text));
+    }
+
+    /// Every truncation, bit flip and number edit (ports, flags and
+    /// indexes at and beyond their limits, base64 lengths) of valid
+    /// answers returns.
+    #[test]
+    fn every_mutation_of_valid_answers_returns() {
+        for sample in samples() {
+            for cut in crate::fuzz_support::every_truncation(&sample) {
+                parse(cut);
+            }
+            for flipped in crate::fuzz_support::every_bit_flip(&sample) {
+                parse(&flipped);
+            }
+            for edited in crate::fuzz_support::every_field_edit(&sample, true) {
+                parse(&edited);
+            }
+        }
+        // The largest possible last-contact value is a duration, not a
+        // panic.
+        let _ = parse_meta(Some("1"), Some("true"), Some(&u64::MAX.to_string()));
+    }
+
+    proptest! {
+        #[test]
+        fn structurally_mutated_answers_never_panic(
+            data in crate::fuzz_support::one_mutated_text(samples()),
+        ) {
+            parse(&data);
+        }
+    }
+}

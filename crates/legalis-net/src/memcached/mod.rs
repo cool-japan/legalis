@@ -38,6 +38,8 @@
 
 mod client;
 mod error;
+#[cfg(test)]
+mod fuzz;
 mod protocol;
 mod types;
 

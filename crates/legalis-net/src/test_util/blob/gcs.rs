@@ -14,7 +14,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
-use oxicrypto_sig::RsaPkcs1v15Sha256Verifier;
+use legalis_crypto::external::{
+    ExternalDigest, ExternalKeyPolicy, ExternalPublicKey, ExternalScheme,
+};
 use rcgen::PublicKeyData as _;
 use serde_json::json;
 
@@ -59,7 +61,7 @@ struct GcsState {
 struct Identity {
     bucket: String,
     token_uri: String,
-    verifier: RsaPkcs1v15Sha256Verifier,
+    verifier: ExternalPublicKey,
     base_url: String,
 }
 
@@ -127,8 +129,8 @@ impl MockGcs {
             reason: format!("mock GCS service account key: {e}"),
         };
         let key = oxitls_rcgen::OxiRsa2048Key::generate().map_err(|e| key_error(&e))?;
-        let verifier = RsaPkcs1v15Sha256Verifier::from_pkcs1_der(key.der_bytes())
-            .map_err(|e| key_error(&e))?;
+        let verifier =
+            ExternalPublicKey::rsa_from_pkcs1_der(key.der_bytes()).map_err(|e| key_error(&e))?;
         let pem = pem_wrap("PRIVATE KEY", key.pkcs8_der());
         let server = MockHttpServer::start()?;
         let base_url = server.base_url();
@@ -306,7 +308,12 @@ fn token(state: &Mutex<GcsState>, identity: &Identity, request: &RecordedRequest
     let verified = decode(signature).is_some_and(|sig| {
         identity
             .verifier
-            .verify(signing_input.as_bytes(), &sig)
+            .verify(
+                &ExternalKeyPolicy::default(),
+                &ExternalScheme::rsa_pkcs1v15(ExternalDigest::Sha256),
+                signing_input.as_bytes(),
+                &sig,
+            )
             .is_ok()
     });
     if !verified {

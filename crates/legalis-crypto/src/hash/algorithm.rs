@@ -69,6 +69,54 @@ impl HashAlgorithm {
         }
     }
 
+    /// The algorithm's name in the published multicodec table
+    /// (<https://github.com/multiformats/multicodec/blob/master/table.csv>,
+    /// tag `multihash`): `sha2-256`, `sha2-512`, `sha3-256`, `keccak-256`,
+    /// `blake3`. It differs from [`HashAlgorithm::name`] (the crate's
+    /// stable name) for SHA-2 and Keccak.
+    ///
+    /// ```
+    /// use legalis_crypto::hash::HashAlgorithm;
+    ///
+    /// assert_eq!(HashAlgorithm::Sha256.multihash_name(), "sha2-256");
+    /// assert_eq!(HashAlgorithm::from_multihash_name("keccak-256")?, HashAlgorithm::Keccak256);
+    /// assert!(HashAlgorithm::from_multihash_name("sha256").is_err());
+    /// # Ok::<(), legalis_crypto::CryptoError>(())
+    /// ```
+    #[must_use]
+    pub const fn multihash_name(self) -> &'static str {
+        match self {
+            HashAlgorithm::Sha256 => "sha2-256",
+            HashAlgorithm::Sha512 => "sha2-512",
+            HashAlgorithm::Sha3_256 => "sha3-256",
+            HashAlgorithm::Keccak256 => "keccak-256",
+            HashAlgorithm::Blake3 => "blake3",
+        }
+    }
+
+    /// The algorithm of a multicodec table name (exact, case-sensitive).
+    ///
+    /// # Errors
+    ///
+    /// [`CryptoError::Unsupported`] of kind
+    /// [`crate::UnsupportedKind::Multihash`] for any other name (including
+    /// multihash functions this crate does not implement, such as `sha1`
+    /// or `sha2-384`).
+    pub fn from_multihash_name(name: &str) -> Result<Self> {
+        HashAlgorithm::ALL
+            .into_iter()
+            .find(|a| a.multihash_name() == name)
+            .ok_or_else(|| {
+                CryptoError::unsupported_of(
+                    crate::error::UnsupportedKind::Multihash,
+                    format!(
+                        "multihash function {:?}",
+                        name.chars().take(64).collect::<String>()
+                    ),
+                )
+            })
+    }
+
     /// Digest length in bytes.
     #[must_use]
     pub const fn output_len(self) -> usize {
@@ -162,5 +210,38 @@ mod tests {
                 .unwrap_err()
                 .is_unsupported()
         );
+    }
+
+    /// Every multihash name is the published table's, with the tag
+    /// `multihash`, and agrees with the multicodec code the crate uses.
+    #[test]
+    fn multihash_names_are_the_published_tables() {
+        let table = include_str!("../../tests/data/multicodec_table.csv");
+        for alg in HashAlgorithm::ALL {
+            let row: Vec<&str> = table
+                .lines()
+                .map(|l| l.splitn(5, ',').map(str::trim).collect::<Vec<_>>())
+                .find(|r| r.first() == Some(&alg.multihash_name()))
+                .unwrap_or_else(|| panic!("{} not in the table", alg.multihash_name()));
+            assert_eq!(row[1], "multihash");
+            let mc = crate::multiformats::Multicodec::from_name(alg.multihash_name()).unwrap();
+            assert_eq!(
+                crate::multiformats::Multihash::compute(alg, b"x")
+                    .unwrap()
+                    .code(),
+                mc.code()
+            );
+            assert_eq!(
+                HashAlgorithm::from_multihash_name(alg.multihash_name()).unwrap(),
+                alg
+            );
+        }
+        for other in ["sha256", "sha1", "sha2-384", "SHA2-256", ""] {
+            let err = HashAlgorithm::from_multihash_name(other).unwrap_err();
+            assert_eq!(
+                err.unsupported_kind(),
+                Some(crate::UnsupportedKind::Multihash)
+            );
+        }
     }
 }

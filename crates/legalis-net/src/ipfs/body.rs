@@ -50,6 +50,20 @@ impl Timing {
     }
 }
 
+/// About thirty years: a deadline this far away never passes (tokio uses
+/// the same horizon for "no deadline").
+const FAR_FUTURE: Duration = Duration::from_secs(86_400 * 365 * 30);
+
+/// The instant `total` from now; a `total` beyond what [`Instant`] can
+/// represent (such as `Duration::MAX`, meaning "no deadline") becomes a
+/// deadline [`FAR_FUTURE`] away instead of overflowing.
+pub(crate) fn deadline_after(total: Duration) -> Instant {
+    let now = Instant::now();
+    now.checked_add(total)
+        .or_else(|| now.checked_add(FAR_FUTURE))
+        .unwrap_or(now)
+}
+
 /// The error for a read whose deadline (`total` after it started) passed.
 pub(crate) fn deadline_passed(target: &str, total: Duration) -> NetError {
     NetError::Timeout {
@@ -131,7 +145,7 @@ impl Body {
             start: 0,
             eof: false,
             idle: timing.idle,
-            deadline: Instant::now() + timing.total,
+            deadline: deadline_after(timing.total),
             total: timing.total,
             received: 0,
             limit,

@@ -58,6 +58,8 @@
 //! ```
 
 mod consumer;
+#[cfg(test)]
+mod fuzz;
 mod message;
 mod types;
 

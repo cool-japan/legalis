@@ -220,6 +220,36 @@ fn depth_limit() {
     ));
 }
 
+/// Regression (parser sweep): JSON *text* nested exactly `MAX_DEPTH` deep
+/// was refused (serde_json's own recursion limit stops at 127), and deeper
+/// text was reported as `Malformed` instead of the documented
+/// `LimitExceeded`. Text and values now share one limit and one error.
+#[test]
+fn regression_json_text_nesting_matches_the_value_limit() {
+    let nested = |depth: usize| format!("{}0{}", "[".repeat(depth), "]".repeat(depth));
+    let at_limit = nested(MAX_DEPTH);
+    assert!(parse_strict(&at_limit).is_ok());
+    assert!(canonicalize_str(&at_limit).is_ok());
+    let object = format!("{}0{}", "{\"a\":".repeat(MAX_DEPTH), "}".repeat(MAX_DEPTH));
+    assert!(canonicalize_str(&object).is_ok());
+    for depth in [MAX_DEPTH + 1, 100_000] {
+        let deeper = nested(depth);
+        assert!(
+            parse_strict(&deeper).unwrap_err().is_limit_exceeded(),
+            "{depth}"
+        );
+        assert!(
+            canonicalize_str(&deeper).unwrap_err().is_limit_exceeded(),
+            "{depth}"
+        );
+    }
+    // Brackets inside strings do not count.
+    let in_string = format!("[\"{}\"]", "[".repeat(1000));
+    assert!(parse_strict(&in_string).is_ok());
+    let escaped = format!("[\"\\\"{}\"]", "[".repeat(1000));
+    assert!(parse_strict(&escaped).is_ok());
+}
+
 #[test]
 fn canonical_digest_is_order_independent_and_domain_separated() {
     let a = json!({"x": 1, "y": [true, null]});

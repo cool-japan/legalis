@@ -38,6 +38,7 @@
 
 mod algorithm;
 mod digest;
+mod interop;
 pub mod legacy;
 mod prefixed;
 mod streaming;
@@ -45,6 +46,7 @@ mod transcript;
 
 pub use algorithm::{HashAlgorithm, blake3, keccak256, sha3_256, sha256, sha512};
 pub use digest::Digest;
+pub use interop::{MAX_SHAKE_OUTPUT, digest_secret, sha384, shake256};
 pub use prefixed::{PrefixedDigest, digest};
 pub use streaming::{Hasher, digest_reader};
 pub use transcript::{MAX_DOMAIN_LEN, Transcript};

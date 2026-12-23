@@ -123,7 +123,7 @@ impl AwsKmsKeyStore {
         options: KmsStoreOptions,
     ) -> Result<Self, CryptoError> {
         Ok(Self {
-            bridge: Bridge::new(options.call_timeout)?,
+            bridge: Bridge::new(options.call_timeout, BACKEND_NAME)?,
             client,
             options,
             index: Index::new(),
@@ -150,7 +150,7 @@ impl AwsKmsKeyStore {
     /// # Errors
     ///
     /// [`CryptoError::KeyNotFound`]; [`CryptoError::Unsupported`] for a key
-    /// spec legalis-crypto cannot represent (ML-DSA-44, P-521, HMAC, ...);
+    /// spec this store does not offer (ML-DSA-44, P-521, HMAC, ...);
     /// service errors.
     pub fn register(&self, key: &str) -> Result<KeyInfo, CryptoError> {
         let client = self.client.clone();
@@ -159,7 +159,7 @@ impl AwsKmsKeyStore {
         let entry = self
             .bridge
             .run(async move { load_entry(&client, &key_owned, default_aead).await })?
-            .map_err(|e| to_crypto(e, key))?;
+            .map_err(|e| to_crypto(e, key, BACKEND_NAME))?;
         let info = entry.info.clone();
         self.index.insert(entry);
         Ok(info)
@@ -167,9 +167,8 @@ impl AwsKmsKeyStore {
 
     /// Envelope encryption through KMS `GenerateDataKey`: the plaintext
     /// data key and an `LGKD` wrapped key (see [`crate::kms::envelope`])
-    /// bound to `context`. This is what
-    /// [`KeyBackend::generate_data_key`] would return if legalis-crypto let
-    /// other crates build a `GeneratedDataKey`; unwrap with
+    /// bound to `context`. These are the
+    /// parts of what [`KeyBackend::generate_data_key`] returns; unwrap with
     /// [`KeyBackend::decrypt_data_key`].
     ///
     /// # Errors
@@ -187,7 +186,7 @@ impl AwsKmsKeyStore {
         let key = self
             .bridge
             .run(async move { client.generate_data_key(&arn2, aead, &ctx).await })?
-            .map_err(|e| to_crypto(e, &arn))?;
+            .map_err(|e| to_crypto(e, &arn, BACKEND_NAME))?;
         let (plaintext, blob) = key.into_parts();
         let wrapped = encode_wrapped_data_key(WrapService::Aws, aead, &blob)?;
         Ok((plaintext, wrapped))
@@ -198,7 +197,9 @@ impl AwsKmsKeyStore {
         native: &str,
         future: impl std::future::Future<Output = Result<T, NetError>> + Send + 'static,
     ) -> Result<T, CryptoError> {
-        self.bridge.run(future)?.map_err(|e| to_crypto(e, native))
+        self.bridge
+            .run(future)?
+            .map_err(|e| to_crypto(e, native, BACKEND_NAME))
     }
 
     fn active(&self, id: &PublicKeyId) -> Result<Entry<Kind>, CryptoError> {
@@ -484,7 +485,7 @@ impl KeyBackend for AwsKmsKeyStore {
         message: &[u8],
     ) -> Result<Signature, CryptoError> {
         let entry = self.active(id)?;
-        let Kind::MlDsa { level, raw } = &entry.kind else {
+        let Kind::MlDsa { level, .. } = &entry.kind else {
             return Err(match entry.kind {
                 Kind::Classical { .. } => {
                     unusable(id, "a classical key makes only raw signatures (sign_raw)")
@@ -501,8 +502,7 @@ impl KeyBackend for AwsKmsKeyStore {
         let algorithm = level
             .signature_algorithm()
             .ok_or_else(|| unusable(id, "ML-DSA-44"))?;
-        let tbs = mldsa::legalis_transcript(algorithm, id, context, message)?;
-        let mu = mldsa::mu(raw, mldsa::LEGALIS_SIGN_TAG, &tbs)?;
+        let mu = mldsa::framed_mu(&public, context, message)?;
         let material = self.sign_message(
             &entry,
             AwsSigningAlgorithm::MlDsaShake256,
@@ -542,9 +542,8 @@ impl KeyBackend for AwsKmsKeyStore {
                     });
                 }
                 let digest = match input {
-                    RawSignInput::Message(m) => {
-                        classical_digest(alg, m).map_err(|e| to_crypto(e, &entry.native))?
-                    }
+                    RawSignInput::Message(m) => classical_digest(alg, m)
+                        .map_err(|e| to_crypto(e, &entry.native, BACKEND_NAME))?,
                     RawSignInput::Digest(d) if d.len() == alg.digest_len() => d.to_vec(),
                     RawSignInput::Digest(_) => {
                         return Err(CryptoError::Malformed {
@@ -575,7 +574,7 @@ impl KeyBackend for AwsKmsKeyStore {
                 Ok(signature.as_bytes().to_vec())
             }
             (Kind::MlDsa { raw, level }, RawSignatureScheme::MlDsa, RawSignInput::Message(m)) => {
-                let mu = mldsa::mu(raw, b"", m)?;
+                let mu = mldsa::raw_mu(*level, raw, m)?;
                 let signature = self.sign_message(
                     &entry,
                     AwsSigningAlgorithm::MlDsaShake256,
@@ -652,7 +651,9 @@ impl KeyBackend for AwsKmsKeyStore {
                 .await
         })
         .map_err(|e| match e {
-            CryptoError::Io { .. } | CryptoError::KeyNotFound { .. } => e,
+            CryptoError::Io { .. }
+            | CryptoError::Remote { .. }
+            | CryptoError::KeyNotFound { .. } => e,
             _ => CryptoError::VerificationFailed {
                 what: "RSA-OAEP ciphertext",
             },
@@ -706,18 +707,16 @@ impl KeyBackend for AwsKmsKeyStore {
         open_with_dek(&parsed, id, &dek, associated_data)
     }
 
-    /// Not available: legalis-crypto's `GeneratedDataKey` has no public
-    /// constructor. Use [`AwsKmsKeyStore::generate_wrapped_data_key`],
-    /// whose output [`KeyBackend::decrypt_data_key`] unwraps.
+    /// Envelope encryption: [`AwsKmsKeyStore::generate_wrapped_data_key`] as a
+    /// `GeneratedDataKey` (the plaintext data key and its `LGKD` wrapped
+    /// form, which [`KeyBackend::decrypt_data_key`] unwraps).
     fn generate_data_key(
         &self,
         id: &PublicKeyId,
         context: &[u8],
     ) -> Result<GeneratedDataKey, CryptoError> {
-        let _ = (id, context);
-        Err(CryptoError::Unsupported {
-            what: "KeyBackend::generate_data_key in the aws-kms key backend (use AwsKmsKeyStore::generate_wrapped_data_key)".into(),
-        })
+        let (key, wrapped) = self.generate_wrapped_data_key(id, context)?;
+        GeneratedDataKey::new(key, wrapped)
     }
 
     fn decrypt_data_key(
@@ -801,7 +800,9 @@ impl AwsKmsKeyStore {
                     .await
             })
             .map_err(|e| match e {
-                CryptoError::Io { .. } | CryptoError::KeyNotFound { .. } => e,
+                CryptoError::Io { .. }
+                | CryptoError::Remote { .. }
+                | CryptoError::KeyNotFound { .. } => e,
                 _ => CryptoError::VerificationFailed {
                     what: "wrapped data key",
                 },

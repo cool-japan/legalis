@@ -37,6 +37,24 @@ struct AddLine {
 
 type Chunk = Result<Vec<u8>, std::io::Error>;
 
+/// The root CID of a Kubo `add` answer: newline-delimited JSON objects,
+/// the last one with a `Hash` naming the root.
+pub(super) fn reported_root(answer: &[u8]) -> Result<Cid, NetError> {
+    let mut reported = None;
+    for line in answer
+        .split(|b| *b == b'\n')
+        .filter(|l| !l.iter().all(u8::is_ascii_whitespace))
+    {
+        let parsed: AddLine =
+            serde_json::from_slice(line).map_err(|e| malformed("add answer", e.to_string()))?;
+        if let Some(hash) = parsed.hash {
+            reported = Some(hash);
+        }
+    }
+    let reported = reported.ok_or_else(|| malformed("add answer", "no Hash line"))?;
+    parse_cid(&reported, "add answer")
+}
+
 /// A streamed `add` in progress: write the file with [`Self::write`], then
 /// [`Self::finish`]. The body goes to the node as it is written (multipart,
 /// chunked) while the root CID is computed locally from the same bytes.
@@ -80,7 +98,7 @@ impl KuboClient {
                 .to_string(),
             ),
             ("raw-leaves", options.uses_raw_leaves().to_string()),
-            ("hash", kubo_hash_name(options.hash_value())?.to_string()),
+            ("hash", kubo_hash_name(options.hash_value()).to_string()),
             ("chunker", format!("size-{}", options.chunk_size_value())),
             ("trickle", "false".to_string()),
             ("pin", options.pins().to_string()),
@@ -205,19 +223,7 @@ impl AddUpload {
             Ok(result) => result?,
             Err(_) => return Err(NetError::protocol("the upload task failed")),
         };
-        let mut reported = None;
-        for line in answer
-            .split(|b| *b == b'\n')
-            .filter(|l| !l.iter().all(u8::is_ascii_whitespace))
-        {
-            let parsed: AddLine =
-                serde_json::from_slice(line).map_err(|e| malformed("add answer", e.to_string()))?;
-            if let Some(hash) = parsed.hash {
-                reported = Some(hash);
-            }
-        }
-        let reported = reported.ok_or_else(|| malformed("add answer", "no Hash line"))?;
-        let reported = parse_cid(&reported, "add answer")?;
+        let reported = reported_root(&answer)?;
         let imported = self
             .importer
             .take()

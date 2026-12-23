@@ -2,18 +2,18 @@
 //! without padding, a type prefix and a CRC-16/XMODEM checksum), nonce
 //! signing for `CONNECT`, and `.creds` files (a user JWT and its seed).
 //!
-//! The NATS protocol requires a raw Ed25519 signature of the server's
-//! nonce. legalis-crypto derives the public key from the seed, but its
-//! signing API only signs its own domain-separated, framed messages, so
-//! the raw signature is made with `oxicrypto-sig` (the same Pure Rust
-//! implementation legalis-crypto uses) on a zeroised seed. This is a
-//! documented exception to legalis-crypto being the single home of
-//! cryptography, until it offers a raw Ed25519 signer.
+//! The NATS protocol requires a raw (unframed) Ed25519 signature of the
+//! server's nonce. It is made by `legalis_crypto::external::RawEd25519Signer`,
+//! which also derives the public key from the seed and keeps its own copy
+//! of the seed zeroised. That signer refuses a message that begins with
+//! legalis-crypto's framed-transcript prefix, so a NATS server cannot make
+//! the client sign something that reads as a legalis-crypto signature; a
+//! nonce of that form is refused with [`NetError::Crypto`].
 
 use std::fmt;
 
 use base64::Engine as _;
-use oxicrypto_core::Signer as _;
+use legalis_crypto::external::RawEd25519Signer;
 use zeroize::Zeroizing;
 
 use super::error::NatsError;
@@ -170,18 +170,7 @@ impl NkeySeed {
     }
 
     fn from_parts(prefix: u8, seed: Zeroizing<[u8; 32]>) -> Result<Self, NetError> {
-        let key = legalis_crypto::sign::SigningKey::from_ed25519_seed(&seed).map_err(|e| {
-            NetError::Crypto {
-                reason: format!("NKey public key: {e}"),
-            }
-        })?;
-        let public: [u8; 32] =
-            key.public_key()
-                .material()
-                .try_into()
-                .map_err(|_| NetError::Crypto {
-                    reason: "NKey public key has an unexpected length".into(),
-                })?;
+        let public = RawEd25519Signer::from_seed(&seed).public_key();
         Ok(Self {
             prefix,
             seed,
@@ -213,15 +202,15 @@ impl NkeySeed {
     ///
     /// # Errors
     ///
-    /// [`NetError::Crypto`] if signing fails.
+    /// [`NetError::Crypto`] if signing fails, which includes a message
+    /// that begins with legalis-crypto's framed-transcript prefix (never a
+    /// NATS nonce).
     pub fn sign(&self, message: &[u8]) -> Result<[u8; 64], NetError> {
-        let mut signature = [0_u8; 64];
-        oxicrypto_sig::Ed25519
-            .sign(self.seed.as_ref(), message, &mut signature)
+        RawEd25519Signer::from_seed(&self.seed)
+            .sign(message)
             .map_err(|e| NetError::Crypto {
-                reason: format!("NKey signature: {e:?}"),
-            })?;
-        Ok(signature)
+                reason: format!("NKey signature: {e}"),
+            })
     }
 
     /// The `sig` field of `CONNECT`: the signature of the nonce, base64url
@@ -414,22 +403,47 @@ mod tests {
 
     #[test]
     fn signatures_verify_with_the_public_key() -> Result<(), NetError> {
-        use oxicrypto_core::Verifier as _;
+        use legalis_crypto::external::{ExternalKeyPolicy, ExternalPublicKey, ExternalScheme};
+        let verify = |key: &[u8; 32], message: &[u8], signature: &[u8]| {
+            ExternalPublicKey::ed25519(key)
+                .and_then(|k| {
+                    k.verify(
+                        &ExternalKeyPolicy::default(),
+                        &ExternalScheme::ed25519(),
+                        message,
+                        signature,
+                    )
+                })
+                .is_ok()
+        };
         let seed = NkeySeed::user_from_bytes(&[7; 32])?;
         assert!(seed.public_key().starts_with('U'));
         let signature = seed.sign(b"nonce")?;
         let (_, key) =
             decode_public_key(&seed.public_key()).ok_or(NetError::not_configured("pk"))?;
-        assert!(
-            oxicrypto_sig::Ed25519Verifier
-                .verify(&key, b"nonce", &signature)
-                .is_ok()
-        );
-        assert!(
-            oxicrypto_sig::Ed25519Verifier
-                .verify(&key, b"other", &signature)
-                .is_err()
-        );
+        assert!(verify(&key, b"nonce", &signature));
+        assert!(!verify(&key, b"other", &signature));
+        Ok(())
+    }
+
+    /// The raw Ed25519 signer of legalis-crypto refuses a message that
+    /// begins with its framed-transcript prefix, so a hostile server's
+    /// nonce of that form cannot obtain a signature that reads as a
+    /// legalis-crypto signature; the client gets a typed error.
+    #[test]
+    fn a_nonce_that_looks_like_a_framed_transcript_is_refused() -> Result<(), NetError> {
+        let seed = NkeySeed::user_from_bytes(&[7; 32])?;
+        let mut framed = vec![0_u8, 0, 0, 0, 0, 0, 0, 22];
+        framed.extend_from_slice(b"legalis-crypto/sign/v1");
+        framed.extend_from_slice(b"rest of a transcript");
+        assert!(matches!(seed.sign(&framed), Err(NetError::Crypto { .. })));
+        let nonce = String::from_utf8(framed).map_err(|_| NetError::protocol("utf-8"))?;
+        assert!(matches!(
+            seed.sign_nonce(&nonce),
+            Err(NetError::Crypto { .. })
+        ));
+        // Any ordinary nonce is signed.
+        assert!(seed.sign_nonce("aGVsbG8gbm9uY2U").is_ok());
         Ok(())
     }
 

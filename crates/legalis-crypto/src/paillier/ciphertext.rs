@@ -137,6 +137,12 @@ impl Ciphertext {
         })
     }
 
+    /// The residue `c` (tests only).
+    #[cfg(test)]
+    pub(crate) fn value_for_tests(&self) -> &BigUint {
+        &self.c
+    }
+
     /// A copy with another bound (tests only).
     #[cfg(test)]
     pub(crate) fn with_bound_for_tests(&self, bound: &BigUint) -> Self {

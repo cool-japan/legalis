@@ -8,7 +8,6 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use legalis_crypto::CryptoError;
-use legalis_crypto::hash::{sha256, sha512};
 use legalis_crypto::jwt::{
     Clock as JwtClock, JwkSet, JwsAlgorithm, JwtVerifier, MAX_JWKS_LEN, Validation,
 };
@@ -247,7 +246,7 @@ fn check_claims(
         }
     }
     if let (Some(access_token), Some(at_hash)) = (expect.access_token, claims.get("at_hash")) {
-        let expected = token_hash(verified.algorithm(), access_token)?;
+        let expected = token_hash(verified.algorithm(), access_token);
         let matches = at_hash
             .as_str()
             .is_some_and(|h| constant_time_eq(h.as_bytes(), expected.as_bytes()));
@@ -270,19 +269,14 @@ fn check_claims(
 }
 
 /// `at_hash` / `c_hash`: the left half of the hash the signature algorithm
-/// uses, base64url-encoded (Core §3.1.3.6). For EdDSA (Ed25519) the hash
-/// is SHA-512, following the OpenID Connect working group's resolution
-/// (bitbucket.org/openid/connect issue 1125).
-pub(crate) fn token_hash(alg: JwsAlgorithm, token: &str) -> Result<String, NetError> {
-    match alg {
-        JwsAlgorithm::EdDsa => {
-            Ok(URL_SAFE_NO_PAD.encode(&sha512(token.as_bytes()).as_bytes()[..32]))
-        }
-        JwsAlgorithm::Rs256 | JwsAlgorithm::Ps256 | JwsAlgorithm::Es256 | JwsAlgorithm::Hs256 => {
-            Ok(URL_SAFE_NO_PAD.encode(&sha256(token.as_bytes()).as_bytes()[..16]))
-        }
-        other => Err(rejected(format!("no token hash rule for {other}"))),
-    }
+/// uses, base64url-encoded (Core §3.1.3.6), by the rule of
+/// `legalis_crypto::jwt::JwsAlgorithm::oidc_token_hash`: SHA-256 for the
+/// `*256` algorithms, SHA-384 for `RS384` / `PS384` / `ES384`, SHA-512 for
+/// `RS512` / `PS512`, and SHA-512 for EdDSA (Ed25519), following the OpenID
+/// Connect working group's resolution (bitbucket.org/openid/connect issue
+/// 1125). Every algorithm the ID-token verifier accepts has a rule.
+pub(crate) fn token_hash(alg: JwsAlgorithm, token: &str) -> String {
+    alg.oidc_token_hash(token.as_bytes())
 }
 
 #[cfg(test)]
@@ -298,9 +292,33 @@ mod tests {
             JwsAlgorithm::Rs256,
             "jHkWEdUXMU1BwAsC4vtUsZwnNvTIxEl0z9K3vx5KF0Y",
         );
-        assert!(
-            matches!(hash.as_deref(), Ok("77QmUPtjPfzWtF2AnpK9RQ")),
-            "{hash:?}"
-        );
+        assert_eq!(hash, "77QmUPtjPfzWtF2AnpK9RQ");
+    }
+
+    /// Regression: `ES384`, `RS384`, `PS384`, `RS512` and `PS512` ID tokens
+    /// were refused with "no token hash rule" although the verifier
+    /// accepts those algorithms. The expected values are computed known
+    /// answers, independent of this crate (Python `hashlib`):
+    /// `base64url(H(token)[..len/2])` for the Core A.3 access token.
+    #[test]
+    fn regression_token_hash_covers_every_accepted_algorithm() {
+        let token = "jHkWEdUXMU1BwAsC4vtUsZwnNvTIxEl0z9K3vx5KF0Y";
+        let sha256 = "77QmUPtjPfzWtF2AnpK9RQ";
+        let sha384 = "jtAeDp945y1dDqU3nkIVGNZP1HjH_MFs";
+        let sha512 = "q7nS86GgvvFaZkzALLWqJYaJIKw2wCDAVfCAsm5CrBM";
+        for (alg, expected) in [
+            (JwsAlgorithm::Hs256, sha256),
+            (JwsAlgorithm::Rs256, sha256),
+            (JwsAlgorithm::Ps256, sha256),
+            (JwsAlgorithm::Es256, sha256),
+            (JwsAlgorithm::Rs384, sha384),
+            (JwsAlgorithm::Ps384, sha384),
+            (JwsAlgorithm::Es384, sha384),
+            (JwsAlgorithm::Rs512, sha512),
+            (JwsAlgorithm::Ps512, sha512),
+            (JwsAlgorithm::EdDsa, sha512),
+        ] {
+            assert_eq!(token_hash(alg, token), expected, "{alg}");
+        }
     }
 }

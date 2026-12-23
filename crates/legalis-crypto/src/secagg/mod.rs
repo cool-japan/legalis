@@ -186,4 +186,6 @@ pub use server::{
 };
 
 #[cfg(test)]
+mod fuzz_tests;
+#[cfg(test)]
 mod tests;

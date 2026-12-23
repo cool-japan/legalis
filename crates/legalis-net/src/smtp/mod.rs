@@ -47,6 +47,8 @@ mod client;
 mod data;
 mod encoding;
 mod error;
+#[cfg(test)]
+mod fuzz;
 mod message;
 mod reply;
 mod session;

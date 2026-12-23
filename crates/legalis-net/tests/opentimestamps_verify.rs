@@ -400,3 +400,36 @@ async fn header_lookups_are_cached_and_capped_per_verification() -> Result<(), N
     assert_eq!(esplora.requests().len(), before, "no request was sent");
     Ok(())
 }
+
+/// Regression: a header source that reports the largest possible tip
+/// height (`u64::MAX`) for an attestation in the genesis block made the
+/// confirmation count `tip - 0 + 1` overflow (a panic with overflow checks,
+/// zero confirmations without). It is now saturated.
+#[tokio::test]
+async fn regression_tip_height_u64_max_does_not_overflow_confirmations() -> Result<(), NetError> {
+    let genesis = BlockHeader::from_hex(concat!(
+        "0100000000000000000000000000000000000000000000000000000000000000",
+        "000000003ba3edfd7a7b12b27ac72c3e67768f617fc81bc3888a51323a9fb8aa",
+        "4b1e5e4a29ab5f49ffff001d1dac2b7c",
+    ))?;
+    let mut timestamp = Timestamp::new(genesis.merkle_root().to_vec())?;
+    timestamp.add_attestation(Attestation::Bitcoin { height: 0 });
+    for (tip, expected) in [(u64::MAX, u64::MAX), (u64::MAX - 1, u64::MAX), (9, 10)] {
+        let esplora = MockEsplora::start()?;
+        esplora.add_header(0, genesis.clone());
+        esplora.set_tip(tip);
+        let http = HttpClient::new(&esplora.client_options())?;
+        let verification = Verifier::new()
+            .source(HeaderSource::esplora(http, &esplora.base_url())?)
+            .min_confirmations(6)
+            .verify_timestamp(&timestamp)
+            .await?;
+        assert_eq!(
+            verification.confirmation().and_then(|c| c.confirmations),
+            Some(expected),
+            "tip {tip}: {:?}",
+            verification.outcomes()
+        );
+    }
+    Ok(())
+}

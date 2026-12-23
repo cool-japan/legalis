@@ -22,13 +22,18 @@
 //!
 //! # Secrets
 //!
-//! The X25519 scalars, the ML-KEM seed `d ‖ z` and message `m`, and both
-//! component secrets live in zeroising buffers; the ML-KEM decapsulation
-//! key zeroises itself (ml-kem's `zeroize` feature); the combined secret is
-//! handed to rustls as a [`SharedSecret`], which zeroises on drop. X25519
-//! (`x25519-dalek` through oxicrypto-kex) and ML-KEM decapsulation (with
-//! implicit rejection) run in constant time; the all-zero check is a
-//! constant-time comparison.
+//! Every primitive comes from `legalis_crypto::kem::raw`
+//! ([`X25519Secret`], [`MlKem768DecapsulationKey`],
+//! [`ml_kem_768_encapsulate`]), the workspace's single home of
+//! cryptography, with randomness from its CSPRNG. The X25519 scalars, the
+//! ML-KEM seed `d ‖ z` and both component secrets live in zeroising
+//! containers there; the combined secret is built in a zeroising buffer
+//! and handed to rustls as a [`SharedSecret`], which zeroises on drop.
+//! X25519 and ML-KEM decapsulation (with implicit rejection) run in
+//! constant time; the all-zero check is a constant-time comparison.
+//! Only the rustls `CryptoProvider` wiring (this module's
+//! [`SupportedKxGroup`] / [`ActiveKeyExchange`] implementations) stays in
+//! this crate.
 //!
 //! # Client optimisation
 //!
@@ -38,13 +43,13 @@
 //! classical server picks X25519, completes only that half
 //! ([`ActiveKeyExchange::complete_hybrid_component`]).
 
-use ml_kem::kem::{Decapsulate, KeyExport};
-use ml_kem::{B32, MlKem768, Seed};
-use oxicrypto_core::{KeyAgreement, Rng};
+use legalis_crypto::CryptoError;
+use legalis_crypto::kem::raw::{MlKem768DecapsulationKey, X25519Secret, ml_kem_768_encapsulate};
+use legalis_crypto::secret::SecretBytes;
 use rustls::crypto::{ActiveKeyExchange, CompletedKeyExchange, SharedSecret, SupportedKxGroup};
 use rustls::ffdhe_groups::FfdheGroup;
 use rustls::{Error, NamedGroup, PeerMisbehaved, ProtocolVersion};
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 /// Length of an X25519 public key or shared secret.
 pub const X25519_LEN: usize = 32;
@@ -71,50 +76,34 @@ pub static X25519MLKEM768: &dyn SupportedKxGroup = &X25519MlKem768;
 /// provider this crate builds.
 pub static X25519: &dyn SupportedKxGroup = &X25519Group;
 
-/// The X25519 base point `u = 9` (RFC 7748 §4.1).
-const X25519_BASE_POINT: [u8; X25519_LEN] = {
-    let mut point = [0_u8; X25519_LEN];
-    point[0] = 9;
-    point
-};
-
 fn invalid_share() -> Error {
     Error::PeerMisbehaved(PeerMisbehaved::InvalidKeyShare)
 }
 
-/// Fill `buf` from the CSPRNG.
-fn fill_random(buf: &mut [u8]) -> Result<(), Error> {
-    oxicrypto_rand::with_thread_rng(|rng| rng.fill(buf)).map_err(|_| Error::FailedToGetRandomBytes)
+/// rustls's error for a failed key-exchange primitive: a missing random
+/// source is [`Error::FailedToGetRandomBytes`], anything else (a share of
+/// the wrong length, a low-order X25519 point, an encapsulation key that
+/// fails the FIPS 203 §7.2 modulus check) an invalid key share.
+fn kx_error(err: &CryptoError) -> Error {
+    match err {
+        CryptoError::RandomnessUnavailable => Error::FailedToGetRandomBytes,
+        _ => invalid_share(),
+    }
 }
 
-/// A fresh X25519 scalar.
-fn random_scalar() -> Result<Zeroizing<[u8; X25519_LEN]>, Error> {
-    let mut scalar = Zeroizing::new([0_u8; X25519_LEN]);
-    fill_random(scalar.as_mut_slice())?;
-    Ok(scalar)
+/// A fresh X25519 scalar from legalis-crypto's CSPRNG.
+fn random_scalar() -> Result<X25519Secret, Error> {
+    X25519Secret::generate().map_err(|e| kx_error(&e))
 }
 
-/// `X25519(scalar, u)`. An all-zero result (a low-order peer point) is
-/// rejected in constant time by oxicrypto-kex; any failure is reported as
-/// an invalid key share.
-fn x25519(scalar: &[u8; X25519_LEN], u: &[u8]) -> Result<Zeroizing<[u8; X25519_LEN]>, Error> {
+/// `X25519(scalar, u)`. An all-zero result (a low-order peer point) and a
+/// point of the wrong length are rejected (in constant time, by
+/// legalis-crypto) as an invalid key share.
+fn x25519(scalar: &X25519Secret, u: &[u8]) -> Result<SecretBytes, Error> {
     if u.len() != X25519_LEN {
         return Err(invalid_share());
     }
-    let mut out = Zeroizing::new([0_u8; X25519_LEN]);
-    oxicrypto_kex::X25519
-        .agree(scalar, u, out.as_mut_slice())
-        .map_err(|_| invalid_share())?;
-    Ok(out)
-}
-
-/// The public key `X25519(scalar, 9)`.
-fn x25519_public(scalar: &[u8; X25519_LEN]) -> Result<[u8; X25519_LEN], Error> {
-    // The base point has prime order, so the result is never all-zero; a
-    // failure here would be an internal error, reported as such.
-    x25519(scalar, &X25519_BASE_POINT)
-        .map(|public| *public)
-        .map_err(|_| Error::General("X25519 public key derivation failed".to_string()))
+    scalar.diffie_hellman(u).map_err(|_| invalid_share())
 }
 
 // ---------------------------------------------------------------------------
@@ -127,7 +116,7 @@ struct X25519Group;
 impl SupportedKxGroup for X25519Group {
     fn start(&self) -> Result<Box<dyn ActiveKeyExchange>, Error> {
         let scalar = random_scalar()?;
-        let public = x25519_public(&scalar)?;
+        let public = scalar.public_key();
         Ok(Box::new(ActiveX25519 { scalar, public }))
     }
 
@@ -141,14 +130,14 @@ impl SupportedKxGroup for X25519Group {
 }
 
 struct ActiveX25519 {
-    scalar: Zeroizing<[u8; X25519_LEN]>,
+    scalar: X25519Secret,
     public: [u8; X25519_LEN],
 }
 
 impl ActiveKeyExchange for ActiveX25519 {
     fn complete(self: Box<Self>, peer_pub_key: &[u8]) -> Result<SharedSecret, Error> {
         let shared = x25519(&self.scalar, peer_pub_key)?;
-        Ok(SharedSecret::from(&shared[..]))
+        Ok(SharedSecret::from(shared.expose()))
     }
 
     fn pub_key(&self) -> &[u8] {
@@ -168,55 +157,20 @@ impl ActiveKeyExchange for ActiveX25519 {
 // ML-KEM-768
 // ---------------------------------------------------------------------------
 
-type DecapsulationKey768 = ml_kem::DecapsulationKey<MlKem768>;
-type EncapsulationKey768 = ml_kem::EncapsulationKey<MlKem768>;
-
-/// ML-KEM-768 decapsulation key of the 64-byte seed `d ‖ z`
-/// (`ML-KEM.KeyGen_internal`, FIPS 203 §6.1). The key zeroises itself.
-fn mlkem_key_from_seed(seed: &[u8; 64]) -> DecapsulationKey768 {
-    let mut array = Seed::from(*seed);
-    let key = DecapsulationKey768::from_seed(array);
-    array.as_mut_slice().zeroize();
-    key
-}
-
-/// `ML-KEM.Decaps` of `ct` (implicit rejection: a tampered ciphertext of the
-/// right length yields an unrelated key, never an error).
-fn mlkem_decapsulate(
-    key: &DecapsulationKey768,
-    ct: &[u8],
-) -> Result<Zeroizing<[u8; MLKEM768_SHARED_KEY_LEN]>, Error> {
-    let mut shared = key.decapsulate_slice(ct).map_err(|_| invalid_share())?;
-    let mut out = Zeroizing::new([0_u8; MLKEM768_SHARED_KEY_LEN]);
-    out.copy_from_slice(shared.as_slice());
-    shared.as_mut_slice().zeroize();
-    Ok(out)
-}
-
-/// `ML-KEM.Encaps_internal(ek, m)` (FIPS 203 §6.2) after the §7.2 input
-/// checks on `ek`: `(ciphertext, shared key)`.
-fn mlkem_encapsulate(
-    ek: &[u8],
-    m: &[u8; 32],
-) -> Result<(Vec<u8>, Zeroizing<[u8; MLKEM768_SHARED_KEY_LEN]>), Error> {
-    let encoded =
-        ml_kem::kem::Key::<EncapsulationKey768>::try_from(ek).map_err(|_| invalid_share())?;
-    let ek = EncapsulationKey768::new(&encoded).map_err(|_| invalid_share())?;
-    let mut message = B32::from(*m);
-    let (ct, mut shared) = ek.encapsulate_deterministic(&message);
-    message.as_mut_slice().zeroize();
-    let mut out = Zeroizing::new([0_u8; MLKEM768_SHARED_KEY_LEN]);
-    out.copy_from_slice(shared.as_slice());
-    shared.as_mut_slice().zeroize();
-    Ok((ct.as_slice().to_vec(), out))
-}
+/// The result of one encapsulation: `(ciphertext, ML-KEM shared key)`.
+type Encapsulated = Result<(Vec<u8>, SecretBytes), CryptoError>;
 
 /// `ml-kem ‖ x25519`, the combined secret in the draft's order.
-fn combine(mlkem: &[u8; MLKEM768_SHARED_KEY_LEN], x25519: &[u8; X25519_LEN]) -> Zeroizing<Vec<u8>> {
+fn combine(mlkem: &SecretBytes, x25519: &SecretBytes) -> Result<Zeroizing<Vec<u8>>, Error> {
+    if mlkem.len() != MLKEM768_SHARED_KEY_LEN || x25519.len() != X25519_LEN {
+        return Err(Error::General(
+            "a key-exchange component secret has the wrong length".to_string(),
+        ));
+    }
     let mut secret = Zeroizing::new(Vec::with_capacity(X25519MLKEM768_SECRET_LEN));
-    secret.extend_from_slice(mlkem);
-    secret.extend_from_slice(x25519);
-    secret
+    secret.extend_from_slice(mlkem.expose());
+    secret.extend_from_slice(x25519.expose());
+    Ok(secret)
 }
 
 // ---------------------------------------------------------------------------
@@ -227,16 +181,20 @@ fn combine(mlkem: &[u8; MLKEM768_SHARED_KEY_LEN], x25519: &[u8; X25519_LEN]) -> 
 struct X25519MlKem768;
 
 impl X25519MlKem768 {
-    /// The client side from explicit randomness (tests use known values).
+    /// The client side from its two keys (tests use known values).
     fn start_with(
-        seed: &[u8; 64],
-        scalar: Zeroizing<[u8; X25519_LEN]>,
+        decapsulation_key: MlKem768DecapsulationKey,
+        scalar: X25519Secret,
     ) -> Result<ActiveX25519MlKem768, Error> {
-        let decapsulation_key = mlkem_key_from_seed(seed);
-        let public = x25519_public(&scalar)?;
+        let ek = decapsulation_key.encapsulation_key();
+        if ek.len() != MLKEM768_ENCAPSULATION_KEY_LEN {
+            return Err(Error::General(
+                "the ML-KEM-768 encapsulation key has the wrong length".to_string(),
+            ));
+        }
         let mut share = Vec::with_capacity(X25519MLKEM768_CLIENT_SHARE_LEN);
-        share.extend_from_slice(decapsulation_key.encapsulation_key().to_bytes().as_slice());
-        share.extend_from_slice(&public);
+        share.extend_from_slice(ek);
+        share.extend_from_slice(&scalar.public_key());
         Ok(ActiveX25519MlKem768 {
             decapsulation_key,
             scalar,
@@ -244,32 +202,37 @@ impl X25519MlKem768 {
         })
     }
 
-    /// The server side from explicit randomness: `(server share, secret)`.
+    /// The server side with the given encapsulation (production: the
+    /// randomised [`ml_kem_768_encapsulate`]; known-answer tests: the
+    /// deterministic one) and X25519 scalar: `(server share, secret)`.
     fn respond_with(
         client_share: &[u8],
-        m: &[u8; 32],
-        scalar: &[u8; X25519_LEN],
+        encapsulate: impl FnOnce(&[u8]) -> Encapsulated,
+        scalar: &X25519Secret,
     ) -> Result<(Vec<u8>, Zeroizing<Vec<u8>>), Error> {
         if client_share.len() != X25519MLKEM768_CLIENT_SHARE_LEN {
             return Err(invalid_share());
         }
         let (ek, peer_x25519) = client_share.split_at(MLKEM768_ENCAPSULATION_KEY_LEN);
-        let (ct, mlkem_secret) = mlkem_encapsulate(ek, m)?;
+        let (ct, mlkem_secret) = encapsulate(ek).map_err(|e| kx_error(&e))?;
+        if ct.len() != MLKEM768_CIPHERTEXT_LEN {
+            return Err(Error::General(
+                "the ML-KEM-768 ciphertext has the wrong length".to_string(),
+            ));
+        }
         let x25519_secret = x25519(scalar, peer_x25519)?;
-        let public = x25519_public(scalar)?;
         let mut share = Vec::with_capacity(X25519MLKEM768_SERVER_SHARE_LEN);
         share.extend_from_slice(&ct);
-        share.extend_from_slice(&public);
-        Ok((share, combine(&mlkem_secret, &x25519_secret)))
+        share.extend_from_slice(&scalar.public_key());
+        Ok((share, combine(&mlkem_secret, &x25519_secret)?))
     }
 }
 
 impl SupportedKxGroup for X25519MlKem768 {
     fn start(&self) -> Result<Box<dyn ActiveKeyExchange>, Error> {
-        let mut seed = Zeroizing::new([0_u8; 64]);
-        fill_random(seed.as_mut_slice())?;
+        let decapsulation_key = MlKem768DecapsulationKey::generate().map_err(|e| kx_error(&e))?;
         let scalar = random_scalar()?;
-        Ok(Box::new(Self::start_with(&seed, scalar)?))
+        Ok(Box::new(Self::start_with(decapsulation_key, scalar)?))
     }
 
     fn start_and_complete(&self, client_share: &[u8]) -> Result<CompletedKeyExchange, Error> {
@@ -277,10 +240,9 @@ impl SupportedKxGroup for X25519MlKem768 {
         if client_share.len() != X25519MLKEM768_CLIENT_SHARE_LEN {
             return Err(invalid_share());
         }
-        let mut m = Zeroizing::new([0_u8; 32]);
-        fill_random(m.as_mut_slice())?;
         let scalar = random_scalar()?;
-        let (pub_key, mut secret) = Self::respond_with(client_share, &m, &scalar)?;
+        let (pub_key, mut secret) =
+            Self::respond_with(client_share, ml_kem_768_encapsulate, &scalar)?;
         Ok(CompletedKeyExchange {
             group: NamedGroup::X25519MLKEM768,
             pub_key,
@@ -303,8 +265,8 @@ impl SupportedKxGroup for X25519MlKem768 {
 }
 
 struct ActiveX25519MlKem768 {
-    decapsulation_key: DecapsulationKey768,
-    scalar: Zeroizing<[u8; X25519_LEN]>,
+    decapsulation_key: MlKem768DecapsulationKey,
+    scalar: X25519Secret,
     /// `ek ‖ X25519 public key`.
     share: Vec<u8>,
 }
@@ -315,9 +277,12 @@ impl ActiveX25519MlKem768 {
             return Err(invalid_share());
         }
         let (ct, peer_x25519) = server_share.split_at(MLKEM768_CIPHERTEXT_LEN);
-        let mlkem_secret = mlkem_decapsulate(&self.decapsulation_key, ct)?;
+        let mlkem_secret = self
+            .decapsulation_key
+            .decapsulate(ct)
+            .map_err(|_| invalid_share())?;
         let x25519_secret = x25519(&self.scalar, peer_x25519)?;
-        Ok(combine(&mlkem_secret, &x25519_secret))
+        combine(&mlkem_secret, &x25519_secret)
     }
 }
 
@@ -338,7 +303,7 @@ impl ActiveKeyExchange for ActiveX25519MlKem768 {
         peer_pub_key: &[u8],
     ) -> Result<SharedSecret, Error> {
         let shared = x25519(&self.scalar, peer_pub_key)?;
-        Ok(SharedSecret::from(&shared[..]))
+        Ok(SharedSecret::from(shared.expose()))
     }
 
     fn pub_key(&self) -> &[u8] {

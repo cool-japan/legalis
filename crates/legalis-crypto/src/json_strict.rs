@@ -21,6 +21,7 @@ use serde::Deserialize;
 use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value};
 
+use crate::canonical::MAX_DEPTH;
 use crate::error::{CryptoError, Result};
 
 struct Strict(Value);
@@ -97,9 +98,49 @@ impl<'de> Visitor<'de> for StrictVisitor {
 
 /// Parses `bytes` as one JSON value, rejecting duplicate members anywhere.
 pub(crate) fn parse_value(what: &'static str, bytes: &[u8]) -> Result<Value> {
-    let Strict(value) = serde_json::from_slice(bytes)
-        .map_err(|e| CryptoError::malformed(what, format!("invalid JSON: {e}")))?;
+    check_depth(bytes)?;
+    let invalid = |e: serde_json::Error| CryptoError::malformed(what, format!("invalid JSON: {e}"));
+    let mut de = serde_json::Deserializer::from_slice(bytes);
+    // The depth is bounded by `check_depth` above (`MAX_DEPTH` levels, the
+    // same limit as for values), so serde_json's own, lower limit is off.
+    de.disable_recursion_limit();
+    let Strict(value) = Strict::deserialize(&mut de).map_err(invalid)?;
+    de.end().map_err(invalid)?;
     Ok(value)
+}
+
+/// Refuses JSON text nested deeper than [`MAX_DEPTH`], counting `[` and `{`
+/// outside strings, before any recursive parsing.
+fn check_depth(bytes: &[u8]) -> Result<()> {
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for &b in bytes {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'[' | b'{' => {
+                depth += 1;
+                if depth > MAX_DEPTH {
+                    return Err(CryptoError::limit(format!(
+                        "JSON nesting deeper than {MAX_DEPTH}"
+                    )));
+                }
+            }
+            b']' | b'}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// Parses `bytes` as one JSON object, rejecting duplicate members anywhere.

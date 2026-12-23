@@ -88,8 +88,8 @@
 //!   key ARN or key version), which is safe because they are public.
 //! * **Signatures are checked before they are handed out.** Every signature
 //!   the service returns is verified locally against the key's public half
-//!   (classical: legalis-crypto; ML-DSA: the `ml-dsa` crate over μ, and for
-//!   framed signatures additionally legalis-crypto's verifier). A faulty
+//!   (classical and ML-DSA over μ: legalis-crypto's `external` keys, and
+//!   for framed signatures additionally legalis-crypto's verifier). A faulty
 //!   service cannot make the caller publish a bad signature: the result is
 //!   [`KmsError::SignatureMismatch`], and an answer naming another key
 //!   than the one asked for is refused. Against an impersonated service
@@ -126,11 +126,9 @@
 //!
 //! Importing private keys (`import_*` return
 //! [`legalis_crypto::CryptoError::Unsupported`]), legalis-crypto KEM
-//! keys (`KeySpec::Encryption`), hybrid and SLH-DSA signing keys (no cloud
-//! service offers them), and `KeyBackend::generate_data_key` (legalis-crypto's
-//! `GeneratedDataKey` cannot be built outside that crate; each store has
-//! `generate_wrapped_data_key` instead). Google Cloud KMS and PKCS #11
-//! modules are not implemented.
+//! keys (`KeySpec::Encryption`), and hybrid and SLH-DSA signing keys (no
+//! cloud service offers them). Google Cloud KMS and PKCS #11 modules are
+//! not implemented.
 
 mod bridge;
 mod digest;

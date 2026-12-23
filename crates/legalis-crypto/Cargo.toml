@@ -34,7 +34,10 @@ serde.workspace = true
 # `float_roundtrip`: without it serde_json's fast float parser can land one
 # ULP away from the correctly rounded double (it parses 333333333.33333329
 # as ...325), which would make canonical digests of parsed JSON wrong.
-serde_json = { workspace = true, features = ["float_roundtrip"] }
+# `unbounded_depth`: serde_json's built-in limit stops JSON text at 127
+# levels; `json_strict` bounds the depth itself (one scan, before parsing)
+# so that text and values share `canonical::MAX_DEPTH` and its error.
+serde_json = { workspace = true, features = ["float_roundtrip", "unbounded_depth"] }
 ryu-js.workspace = true
 thiserror.workspace = true
 oxicrypto-sig = { workspace = true, features = ["std"] }
@@ -52,11 +55,22 @@ ml-kem.workspace = true
 # skip RSA blinding on decryption and offer no prehash signing.
 rsa = { workspace = true, features = ["hazmat"] }
 sha2.workspace = true
-sha1.workspace = true
+# `oid`: RSASSA-PKCS1-v1_5 with SHA-1, for the legacy verification paths
+# of `external` only (never for signing).
+sha1 = { workspace = true, features = ["oid"] }
 md-5.workspace = true
 ripemd.workspace = true
 p256.workspace = true
 p384.workspace = true
+# ECDSA P-521 (`classical`, `external`: X.509 / CMS interoperability).
+p521.workspace = true
+# RFC 6979 signing with the HMAC hash that matches the message digest (the
+# curve crates' prehash signer always uses the curve's default hash).
+ecdsa.workspace = true
+# ML-DSA over an externally computed mu (FIPS 204 section 6.2, the AWS KMS
+# `EXTERNAL_MU` message type) for `external`; oxicrypto-pq, which wraps the
+# same crate, has no mu interface.
+ml-dsa = { workspace = true, features = ["rand_core"] }
 spki.workspace = true
 pkcs8.workspace = true
 slh-dsa.workspace = true

@@ -64,7 +64,10 @@ impl DidKeyType {
         .find(|t| t.multicodec().code() == code)
         .ok_or_else(|| {
             let name = Multicodec::from_code(code).map_or("unknown", Multicodec::name);
-            CryptoError::unsupported(format!("did:key with key type 0x{code:x} ({name})"))
+            CryptoError::unsupported_of(
+                crate::error::UnsupportedKind::DidKeyType,
+                format!("did:key with key type 0x{code:x} ({name})"),
+            )
         })
     }
 }

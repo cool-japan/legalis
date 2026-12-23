@@ -160,6 +160,8 @@ mod codec;
 mod dsig;
 mod encryption;
 mod error;
+#[cfg(all(test, feature = "test-util"))]
+mod fuzz_tests;
 mod metadata;
 mod model;
 pub(crate) mod response;

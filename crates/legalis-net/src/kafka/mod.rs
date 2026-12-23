@@ -120,6 +120,8 @@ mod consumer;
 mod error;
 #[cfg(test)]
 mod fuzz;
+#[cfg(test)]
+mod fuzz_session;
 mod group;
 mod options;
 mod producer;
@@ -136,8 +138,8 @@ pub use consumer::{ConsumerOptions, FetchOptions, FetchedPartition, KafkaConsume
 pub use error::{ErrorCode, KafkaError};
 pub use group::{GroupConsumer, GroupOptions};
 pub use options::{
-    DEFAULT_MAX_REQUEST_BYTES, DEFAULT_MAX_RESPONSE_BYTES, DEFAULT_METADATA_MAX_AGE, DEFAULT_PORT,
-    KafkaClientBuilder, KafkaTimeouts,
+    DEFAULT_COORDINATOR_TIMEOUT, DEFAULT_MAX_REQUEST_BYTES, DEFAULT_MAX_RESPONSE_BYTES,
+    DEFAULT_METADATA_MAX_AGE, DEFAULT_PORT, KafkaClientBuilder, KafkaTimeouts,
 };
 pub use producer::{Acks, DEFAULT_MAX_BATCH_BYTES, KafkaProducer, ProducerOptions, RecordMetadata};
 pub use record::{ConsumerRecord, Header, Record, TimestampType};

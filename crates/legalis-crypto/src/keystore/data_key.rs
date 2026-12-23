@@ -5,7 +5,7 @@ use std::fmt;
 
 use crate::aead::{AeadAlgorithm, Envelope, KeyId, SymmetricKey, open, seal};
 use crate::codec::Reader;
-use crate::error::Result;
+use crate::error::{CryptoError, Result};
 use crate::hash::frame;
 use crate::secret::SecretBytes;
 use crate::sign::PublicKeyId;
@@ -14,6 +14,10 @@ use crate::sign::PublicKeyId;
 pub const DATA_KEY_MAGIC: [u8; 4] = *b"LGDI";
 /// Format version of data-key descriptors.
 const DATA_KEY_VERSION: u8 = 1;
+
+/// The longest wrapped data key [`GeneratedDataKey::new`] accepts (64 KiB;
+/// cloud key services return a few hundred bytes).
+pub const MAX_WRAPPED_DATA_KEY_LEN: usize = 64 * 1024;
 /// Domain of [`crate::keystore::KeyBackend::seal`] associated data.
 const SEAL_TAG: &[u8] = b"legalis-crypto/keystore/seal/v1";
 /// Domain of wrapped data keys ([`crate::keystore::KeyBackend::generate_data_key`]).
@@ -129,13 +133,33 @@ pub struct GeneratedDataKey {
 }
 
 impl GeneratedDataKey {
+    /// A data key and its wrapped form, for a [`super::KeyBackend`]
+    /// implemented outside this crate (a remote key service returns its
+    /// own wrapped format, which only that backend's
+    /// [`super::KeyBackend::decrypt_data_key`] reads).
+    ///
+    /// # Errors
+    ///
+    /// [`CryptoError::Malformed`] for an empty wrapped form;
+    /// [`CryptoError::LimitExceeded`] above [`MAX_WRAPPED_DATA_KEY_LEN`].
+    pub fn new(key: SymmetricKey, wrapped: Vec<u8>) -> Result<Self> {
+        if wrapped.is_empty() {
+            return Err(CryptoError::malformed("wrapped data key", "empty"));
+        }
+        if wrapped.len() > MAX_WRAPPED_DATA_KEY_LEN {
+            return Err(CryptoError::limit("wrapped data key too long"));
+        }
+        Ok(Self { key, wrapped })
+    }
+
     /// The plaintext data key (zeroised on drop).
     #[must_use]
     pub fn key(&self) -> &SymmetricKey {
         &self.key
     }
 
-    /// The wrapped data key: an [`Envelope`] (`LGAE…`) under the store key.
+    /// The wrapped data key, in the backend's format: an [`Envelope`]
+    /// (`LGAE…`) under the store key for this crate's stores.
     #[must_use]
     pub fn wrapped(&self) -> &[u8] {
         &self.wrapped

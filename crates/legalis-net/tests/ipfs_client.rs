@@ -493,3 +493,33 @@ fn base_urls_are_checked() -> TestResult {
     assert!(KuboClient::new(&options, "http://127.0.0.1:5001/").is_ok());
     Ok(())
 }
+
+/// Regression: `ReadLimits::total_timeout(Duration::MAX)` (no deadline)
+/// made every read compute `Instant::now() + Duration::MAX`, which panics.
+/// A deadline beyond what `Instant` can hold now means "no deadline".
+#[tokio::test]
+async fn regression_unbounded_total_timeout_does_not_overflow_the_deadline() -> TestResult {
+    let node = MockIpfsNode::start()?;
+    let limits = ReadLimits::new().total_timeout(std::time::Duration::MAX);
+    let kubo = client(&node)?.limits(limits.clone());
+    let data = pattern(3000);
+    let added = kubo.add(&data, &AddOptions::new()).await?;
+    for verification in [Verification::Verify, Verification::TrustNode] {
+        let reader = kubo.cat(&added.cid, verification).await?;
+        assert_eq!(reader.read_to_end().await?, data);
+    }
+    assert_eq!(kubo.cat_blocks(&added.cid).read_to_end().await?, data);
+    let identity = parse_cid("bafkqaddimvwgy3zao5xxe3debi")?;
+    let reader = kubo.cat(&identity, Verification::Verify).await?;
+    assert_eq!(reader.read_to_end().await?, b"hello world\n");
+    let gateway =
+        legalis_net::ipfs::GatewayClient::new(&node.client_options(), &node.gateway_url())?
+            .limits(limits);
+    assert_eq!(gateway.cat_bytes(&added.cid).await?, data);
+    assert_eq!(gateway.cat_blocks(&added.cid).read_to_end().await?, data);
+    for verification in [Verification::Verify, Verification::TrustNode] {
+        let reader = gateway.cat(&added.cid, verification).await?;
+        assert_eq!(reader.read_to_end().await?, data);
+    }
+    Ok(())
+}

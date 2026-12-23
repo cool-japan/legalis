@@ -123,7 +123,12 @@ impl Multibase {
             .iter()
             .copied()
             .find(|b| b.prefix() == prefix)
-            .ok_or_else(|| CryptoError::unsupported(format!("multibase prefix {prefix:?}")))
+            .ok_or_else(|| {
+                CryptoError::unsupported_of(
+                    crate::error::UnsupportedKind::MultibasePrefix,
+                    format!("multibase prefix {prefix:?}"),
+                )
+            })
     }
 
     /// Encodes `bytes` with the prefix.

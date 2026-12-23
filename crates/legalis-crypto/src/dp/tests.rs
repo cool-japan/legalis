@@ -260,6 +260,48 @@ fn state_survives_a_restart_and_parsing_is_strict() {
     );
 }
 
+/// Real accountant states of the three simple budget kinds, after one
+/// charge each.
+fn accountant_samples() -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    let budgets = [
+        (PrivacyBudget::pure(eps("2")), PrivacyCost::pure(eps("0.5"))),
+        (
+            PrivacyBudget::approximate(eps("1"), delta("0.001")),
+            PrivacyCost::approximate(eps("0.25"), delta("0.0005")),
+        ),
+        (
+            PrivacyBudget::zcdp(rho("1")),
+            PrivacyCost::zcdp(rho("0.125")),
+        ),
+    ];
+    for (budget, cost) in budgets {
+        let mut acc = PrivacyAccountant::new(budget).unwrap();
+        acc.charge(cost).unwrap();
+        out.push(acc.to_bytes());
+    }
+    out
+}
+
+proptest! {
+    #![proptest_config(crate::fuzz::config())]
+
+    /// Truncations, bit flips, edited length fields and moved bytes of
+    /// real accountant states: never a panic, and a state that still
+    /// parses re-encodes to exactly the same bytes.
+    #[test]
+    fn mutated_real_accountants_never_panic_and_round_trip(
+        which in 0usize..3,
+        muts in crate::fuzz::mutations(),
+    ) {
+        let samples = accountant_samples();
+        let mutated = crate::fuzz::mutate(&samples[which], &muts);
+        if let Ok(acc) = PrivacyAccountant::from_bytes(&mutated) {
+            prop_assert_eq!(acc.to_bytes(), mutated);
+        }
+    }
+}
+
 proptest! {
     #[test]
     fn accountant_parsing_never_panics(bytes in proptest::collection::vec(any::<u8>(), 0..200)) {

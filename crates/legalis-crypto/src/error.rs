@@ -16,6 +16,8 @@
 //! ```
 
 use std::borrow::Cow;
+use std::fmt;
+use std::ops::Deref;
 
 /// Errors returned by `legalis-crypto`.
 ///
@@ -125,10 +127,27 @@ pub enum CryptoError {
     /// The operation is well-formed but outside what this crate implements
     /// (for example a zero-knowledge predicate that needs a general
     /// circuit). Returned instead of an approximation.
+    ///
+    /// `what` reads as text (it dereferences to `str`) and carries a
+    /// machine-readable [`UnsupportedKind`] ([`CryptoError::unsupported_kind`]):
+    /// tell an unsupported multihash (the data cannot be verified) from an
+    /// unsupported multibase prefix (the text is malformed) by the kind,
+    /// never by the wording.
     #[error("unsupported: {what}")]
     Unsupported {
-        /// The construct that is not supported, in words.
-        what: Cow<'static, str>,
+        /// The construct that is not supported: text and kind.
+        what: UnsupportedDetail,
+    },
+
+    /// A remote key service (cloud KMS, HSM over the network) failed. The
+    /// text a service sends back never appears here (it is not trusted and
+    /// may be long); log it where the transport is handled.
+    #[error("remote key service {service}: {kind}")]
+    Remote {
+        /// The backend name (for example `"aws-kms"`), at most 64 bytes.
+        service: Cow<'static, str>,
+        /// What happened.
+        kind: RemoteFailure,
     },
 
     /// A proof was requested for a statement that the supplied secret
@@ -178,7 +197,196 @@ pub enum CryptoError {
     },
 }
 
+/// What kind of construct a [`CryptoError::Unsupported`] refers to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum UnsupportedKind {
+    /// Anything not listed below.
+    Other,
+    /// A multibase prefix (the text cannot be decoded: malformed for the
+    /// caller).
+    MultibasePrefix,
+    /// A multihash function (the data cannot be verified).
+    Multihash,
+    /// A multicodec code or name.
+    Multicodec,
+    /// A CID version or a CIDv0 restriction.
+    CidVersion,
+    /// A `did:key` key type.
+    DidKeyType,
+}
+
+/// The description of an unsupported construct: text plus an
+/// [`UnsupportedKind`]. It dereferences to the text, and converts from
+/// `&'static str`, `String` and `Cow<'static, str>` (kind
+/// [`UnsupportedKind::Other`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnsupportedDetail {
+    text: Cow<'static, str>,
+    kind: UnsupportedKind,
+}
+
+impl UnsupportedDetail {
+    /// A description of `kind`.
+    #[must_use]
+    pub fn new(kind: UnsupportedKind, text: impl Into<Cow<'static, str>>) -> Self {
+        Self {
+            text: text.into(),
+            kind,
+        }
+    }
+
+    /// The kind.
+    #[must_use]
+    pub fn kind(&self) -> UnsupportedKind {
+        self.kind
+    }
+
+    /// The text.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.text
+    }
+}
+
+impl Deref for UnsupportedDetail {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.text
+    }
+}
+
+impl fmt::Display for UnsupportedDetail {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+impl From<&'static str> for UnsupportedDetail {
+    fn from(text: &'static str) -> Self {
+        Self::new(UnsupportedKind::Other, text)
+    }
+}
+
+impl From<String> for UnsupportedDetail {
+    fn from(text: String) -> Self {
+        Self::new(UnsupportedKind::Other, text)
+    }
+}
+
+impl From<Cow<'static, str>> for UnsupportedDetail {
+    fn from(text: Cow<'static, str>) -> Self {
+        Self::new(UnsupportedKind::Other, text)
+    }
+}
+
+/// What went wrong with a remote key service ([`CryptoError::Remote`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum RemoteFailure {
+    /// The service could not be reached or answered with a server error;
+    /// nothing was done. Retrying later may succeed.
+    Unavailable,
+    /// The service refused the caller's credentials or permissions.
+    AccessDenied,
+    /// The service is rate-limiting the caller; retry after a delay.
+    Throttled,
+    /// The request may or may not have taken effect (a time-out or a lost
+    /// connection after the request was sent). Do not assume either: check
+    /// the service's state before repeating a non-idempotent operation.
+    OutcomeUnknown,
+}
+
+impl fmt::Display for RemoteFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            RemoteFailure::Unavailable => "unavailable",
+            RemoteFailure::AccessDenied => "access denied",
+            RemoteFailure::Throttled => "throttled",
+            RemoteFailure::OutcomeUnknown => "outcome unknown",
+        })
+    }
+}
+
+/// Longest backend name kept in [`CryptoError::Remote`].
+const MAX_SERVICE_NAME_LEN: usize = 64;
+
 impl CryptoError {
+    /// A [`CryptoError::Remote`] for a key-service backend outside this
+    /// crate (an implementation of [`crate::keystore::KeyBackend`]).
+    /// `service` is the backend's own name, cut to 64 bytes at a character
+    /// boundary; never pass the service's response text.
+    #[must_use]
+    pub fn remote(kind: RemoteFailure, service: impl Into<Cow<'static, str>>) -> Self {
+        let mut service = service.into();
+        if service.len() > MAX_SERVICE_NAME_LEN {
+            let cut = (0..=MAX_SERVICE_NAME_LEN)
+                .rev()
+                .find(|&i| service.is_char_boundary(i))
+                .unwrap_or(0);
+            service = Cow::Owned(service.get(..cut).unwrap_or_default().to_owned());
+        }
+        Self::Remote { service, kind }
+    }
+
+    /// A [`CryptoError::Unsupported`] of a given kind.
+    #[must_use]
+    pub fn unsupported_of(kind: UnsupportedKind, what: impl Into<Cow<'static, str>>) -> Self {
+        Self::Unsupported {
+            what: UnsupportedDetail::new(kind, what),
+        }
+    }
+
+    /// The kind of a [`CryptoError::Unsupported`] (`None` for every other
+    /// variant).
+    #[must_use]
+    pub fn unsupported_kind(&self) -> Option<UnsupportedKind> {
+        match self {
+            Self::Unsupported { what } => Some(what.kind()),
+            _ => None,
+        }
+    }
+
+    /// The failure of a [`CryptoError::Remote`].
+    #[must_use]
+    pub fn remote_failure(&self) -> Option<RemoteFailure> {
+        match self {
+            Self::Remote { kind, .. } => Some(*kind),
+            _ => None,
+        }
+    }
+
+    /// `true` for [`CryptoError::Remote`].
+    #[must_use]
+    pub fn is_remote(&self) -> bool {
+        matches!(self, Self::Remote { .. })
+    }
+
+    /// `true` for a remote service that is unavailable.
+    #[must_use]
+    pub fn is_remote_unavailable(&self) -> bool {
+        self.remote_failure() == Some(RemoteFailure::Unavailable)
+    }
+
+    /// `true` for a remote service that denied access.
+    #[must_use]
+    pub fn is_access_denied(&self) -> bool {
+        self.remote_failure() == Some(RemoteFailure::AccessDenied)
+    }
+
+    /// `true` for a remote service that throttled the caller.
+    #[must_use]
+    pub fn is_throttled(&self) -> bool {
+        self.remote_failure() == Some(RemoteFailure::Throttled)
+    }
+
+    /// `true` when a remote operation may or may not have taken effect.
+    #[must_use]
+    pub fn is_outcome_unknown(&self) -> bool {
+        self.remote_failure() == Some(RemoteFailure::OutcomeUnknown)
+    }
+
     /// Builds a [`CryptoError::Malformed`].
     pub(crate) fn malformed(what: &'static str, reason: impl Into<Cow<'static, str>>) -> Self {
         Self::Malformed {
@@ -192,9 +400,10 @@ impl CryptoError {
         Self::VerificationFailed { what }
     }
 
-    /// Builds a [`CryptoError::Unsupported`].
+    /// Builds a [`CryptoError::Unsupported`] of kind
+    /// [`UnsupportedKind::Other`].
     pub(crate) fn unsupported(what: impl Into<Cow<'static, str>>) -> Self {
-        Self::Unsupported { what: what.into() }
+        Self::unsupported_of(UnsupportedKind::Other, what)
     }
 
     /// Builds a [`CryptoError::NotSatisfied`].
@@ -345,6 +554,48 @@ mod tests {
         let e = CryptoError::not_satisfied("the witness does not satisfy the predicate");
         assert!(e.is_not_satisfied() && !e.is_verification_failure());
         assert!(CryptoError::limit("x").is_limit_exceeded());
+    }
+
+    #[test]
+    fn unsupported_detail_reads_as_text_and_keeps_its_kind() {
+        let e = CryptoError::unsupported_of(UnsupportedKind::Multihash, "multihash code 0x1");
+        assert_eq!(e.unsupported_kind(), Some(UnsupportedKind::Multihash));
+        assert_eq!(e.to_string(), "unsupported: multihash code 0x1");
+        let CryptoError::Unsupported { what } = &e else {
+            panic!("variant");
+        };
+        assert!(what.contains("multihash"));
+        let literal = CryptoError::Unsupported { what: "x".into() };
+        assert_eq!(literal.unsupported_kind(), Some(UnsupportedKind::Other));
+        assert_eq!(CryptoError::RandomnessUnavailable.unsupported_kind(), None);
+    }
+
+    #[test]
+    fn remote_failures_classify_and_bound_the_service_name() {
+        let e = CryptoError::remote(RemoteFailure::Throttled, "aws-kms");
+        assert!(e.is_remote() && e.is_throttled() && !e.is_access_denied());
+        assert_eq!(e.to_string(), "remote key service aws-kms: throttled");
+        for (kind, check) in [
+            (
+                RemoteFailure::Unavailable,
+                CryptoError::is_remote_unavailable as fn(&CryptoError) -> bool,
+            ),
+            (RemoteFailure::AccessDenied, CryptoError::is_access_denied),
+            (
+                RemoteFailure::OutcomeUnknown,
+                CryptoError::is_outcome_unknown,
+            ),
+        ] {
+            assert!(check(&CryptoError::remote(kind, "x")));
+        }
+        // A multi-byte character straddling the 64-byte limit is not split.
+        let long = format!("{}é{}", "a".repeat(63), "b".repeat(100));
+        let CryptoError::Remote { service, .. } =
+            CryptoError::remote(RemoteFailure::Unavailable, long)
+        else {
+            panic!("variant");
+        };
+        assert_eq!(service.len(), 63);
     }
 
     #[test]

@@ -34,6 +34,7 @@ mod envelope;
 mod key;
 mod key_id;
 mod keyring;
+pub mod raw;
 
 pub use algorithm::{AeadAlgorithm, KEY_LEN, TAG_LEN};
 pub use cipher::{open, seal};

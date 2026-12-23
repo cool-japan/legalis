@@ -41,7 +41,7 @@
 //! | 0 | 4 | magic `"LGWK"` |
 //! | 4 | 1 | format version `0x01` or `0x02` |
 //! | 5 | 1 | kind: `0x01` signing key, `0x02` encryption key; version 2 only: `0x03` classical key, `0x04` data key |
-//! | 6 | 1 | algorithm id ([`crate::sign::SignatureAlgorithm::id`], [`crate::kem::KemAlgorithm::id`], classical `0x01` P-256 / `0x02` P-384 / `0x03` RSA, or [`crate::aead::AeadAlgorithm::id`]) |
+//! | 6 | 1 | algorithm id ([`crate::sign::SignatureAlgorithm::id`], [`crate::kem::KemAlgorithm::id`], classical `0x01` P-256 / `0x02` P-384 / `0x03` RSA / `0x04` P-521, or [`crate::aead::AeadAlgorithm::id`]) |
 //! | 7 | 1 | flags: bit 0 = retired; version 2 only: bit 1 = has predecessor; other bits must be zero |
 //! | 8 | 8 | creation time, seconds since the Unix epoch, big-endian |
 //! | 16 | 32 | key id |
@@ -109,13 +109,21 @@ mod wrapped;
 pub use backend::{
     BackendDecapsulator, BackendSigner, KeyBackend, KeyInfo, KeySpec, KeyStatus, PublicKeyMaterial,
 };
-pub use data_key::{DATA_KEY_MAGIC, DataKeyDescriptor, GeneratedDataKey};
+pub use data_key::{DATA_KEY_MAGIC, DataKeyDescriptor, GeneratedDataKey, MAX_WRAPPED_DATA_KEY_LEN};
 pub use memory::MemoryKeyStore;
 pub use raw::{RawSignInput, RawSignatureScheme};
 pub use software::{
     KEY_FILE_EXTENSION, PASSPHRASE_CHECK_FILE, SoftwareKeyStore, SoftwareKeyStoreOptions,
 };
 pub use wrapped::{WRAPPED_KEY_MAGIC, WRAPPED_KEY_VERSION};
+
+/// Feeds bytes to the key-file parsers (`LGWK` v1 / v2 and the `LGKC`
+/// passphrase check) for the crate-wide parser sweep.
+#[cfg(test)]
+pub(crate) fn parse_key_files_for_fuzz(bytes: &[u8]) {
+    let _ = wrapped::WrappedKey::parse(bytes);
+    let _ = check::CheckRecord::parse(bytes);
+}
 
 #[cfg(test)]
 mod tests;

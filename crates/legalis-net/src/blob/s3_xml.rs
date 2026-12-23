@@ -137,3 +137,69 @@ mod tests {
         assert_eq!(unescape("&bogus;"), None);
     }
 }
+
+#[cfg(test)]
+mod mutation_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn samples() -> Vec<Vec<u8>> {
+        [
+            &b"<?xml version=\"1.0\"?><ListBucketResult><IsTruncated>true</IsTruncated><Contents><Key>a&amp;b&#x41;&#66;</Key></Contents><Contents><Key>c</Key></Contents><NextContinuationToken>t&lt;1</NextContinuationToken></ListBucketResult>"[..],
+            b"<Error><Code>NoSuchKey</Code><Message>gone</Message></Error>",
+            "<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>\u{e9}\u{1F600}</Key></Contents></ListBucketResult>".as_bytes(),
+        ]
+        .iter()
+        .map(|s| s.to_vec())
+        .collect()
+    }
+
+    fn parse(data: &[u8]) {
+        let text = String::from_utf8_lossy(data);
+        let _ = parse_list(&text);
+        let _ = error_code(&text);
+        let _ = unescape(&text);
+        let _ = elements(&text, "Key");
+    }
+
+    /// Every truncation, bit flip and number edit (character references
+    /// included) of valid listings and error documents returns.
+    #[test]
+    fn every_mutation_of_valid_documents_returns() {
+        for sample in samples() {
+            for cut in crate::fuzz_support::every_truncation(&sample) {
+                parse(cut);
+            }
+            for flipped in crate::fuzz_support::every_bit_flip(&sample) {
+                parse(&flipped);
+            }
+            for edited in crate::fuzz_support::every_field_edit(&sample, true) {
+                parse(&edited);
+            }
+        }
+        for reference in [
+            "&#1114112;",
+            "&#xD800;",
+            "&#99999999999999999999;",
+            "&#x;",
+            "&#;",
+            "&;",
+        ] {
+            assert_eq!(unescape(reference), None, "{reference}");
+        }
+    }
+
+    proptest! {
+
+        #[test]
+        fn arbitrary_bytes_never_panic(data in proptest::collection::vec(any::<u8>(), 0..512)) {
+            parse(&data);
+        }
+        #[test]
+        fn structurally_mutated_documents_never_panic(
+            data in crate::fuzz_support::one_mutated_text(samples()),
+        ) {
+            parse(&data);
+        }
+    }
+}

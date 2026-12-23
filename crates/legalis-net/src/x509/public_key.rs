@@ -1,10 +1,9 @@
 //! `SubjectPublicKeyInfo`: the key algorithms this crate understands, and
-//! signature verification with them (`oxicrypto-sig`, `oxicrypto-pq`, and
-//! `rsa` for RSASSA-PSS and legacy SHA-1).
+//! signature verification with them through `legalis_crypto::external`.
 
 use std::fmt;
 
-use oxicrypto_core::Verifier as _;
+use legalis_crypto::external::{ExternalKeyType, ExternalPublicKey, MlDsaParameterSet};
 
 use crate::asn1::{Asn1Error, Oid, Reader, Rules, Tag};
 
@@ -16,7 +15,7 @@ use super::error::X509Error;
 use super::oids;
 
 /// Largest RSA modulus accepted, in bits (bounds the verification work).
-const MAX_RSA_BITS: usize = 8192;
+use super::algorithm::MAX_RSA_BITS;
 
 /// A named elliptic curve.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -220,6 +219,11 @@ impl SubjectPublicKeyInfo {
     }
 
     /// Verify `signature` over `message` with this key under `policy`.
+    ///
+    /// The algorithm and key checks of the policy come first (so that the
+    /// refusals keep their [`X509Error`] kinds), then the key is handed to
+    /// `legalis_crypto::external`, which applies the workspace's single
+    /// key-acceptance policy and verifies.
     pub(crate) fn verify(
         &self,
         algorithm: ParsedSignatureAlgorithm,
@@ -229,7 +233,6 @@ impl SubjectPublicKeyInfo {
     ) -> Result<(), X509Error> {
         policy.check_signature(algorithm.algorithm)?;
         self.check_key_policy(policy)?;
-        let invalid = |_| X509Error::SignatureInvalid;
         let mismatch = || X509Error::KeyMismatch {
             reason: format!(
                 "a {} key cannot verify {}",
@@ -239,140 +242,70 @@ impl SubjectPublicKeyInfo {
         let bad_key =
             |_| X509Error::malformed("public key", format!("unusable {}", self.algorithm));
         use SignatureAlgorithm as S;
-        match algorithm.algorithm {
-            S::RsaPkcs1Sha256 | S::RsaPkcs1Sha384 | S::RsaPkcs1Sha512 => {
-                if !matches!(self.algorithm, PublicKeyAlgorithm::Rsa { .. }) {
-                    return Err(mismatch());
+        let key = match (algorithm.algorithm, &self.algorithm) {
+            (
+                S::RsaPkcs1Sha256 | S::RsaPkcs1Sha384 | S::RsaPkcs1Sha512 | S::LegacyRsaPkcs1Sha1,
+                PublicKeyAlgorithm::Rsa { .. },
+            )
+            | (
+                S::RsaPssSha256 | S::RsaPssSha384 | S::RsaPssSha512,
+                PublicKeyAlgorithm::Rsa { .. } | PublicKeyAlgorithm::RsaPss { .. },
+            ) => {
+                if algorithm.algorithm.is_rsa_pss() {
+                    self.check_pss_restriction(algorithm)?;
                 }
-                match algorithm.algorithm {
-                    S::RsaPkcs1Sha256 => {
-                        oxicrypto_sig::RsaPkcs1v15Sha256Verifier::from_spki_der(&self.der)
-                            .map_err(bad_key)?
-                            .verify(message, signature)
-                            .map_err(invalid)
-                    }
-                    S::RsaPkcs1Sha384 => {
-                        oxicrypto_sig::RsaPkcs1v15Sha384Verifier::from_spki_der(&self.der)
-                            .map_err(bad_key)?
-                            .verify(message, signature)
-                            .map_err(invalid)
-                    }
-                    _ => oxicrypto_sig::RsaPkcs1v15Sha512Verifier::from_spki_der(&self.der)
-                        .map_err(bad_key)?
-                        .verify(message, signature)
-                        .map_err(invalid),
-                }
+                ExternalPublicKey::rsa_from_pkcs1_der(&self.key).map_err(bad_key)?
             }
-            S::LegacyRsaPkcs1Sha1 => {
-                if !matches!(self.algorithm, PublicKeyAlgorithm::Rsa { .. }) {
-                    return Err(mismatch());
-                }
-                use rsa::signature::Verifier as _;
-                let key = self.rsa_key()?;
-                let sig = rsa::pkcs1v15::Signature::try_from(signature)
-                    .map_err(|_| X509Error::SignatureInvalid)?;
-                rsa::pkcs1v15::VerifyingKey::<sha1::Sha1>::new(key)
-                    .verify(message, &sig)
-                    .map_err(|_| X509Error::SignatureInvalid)
-            }
-            S::RsaPssSha256 | S::RsaPssSha384 | S::RsaPssSha512 => {
-                if !matches!(
-                    self.algorithm,
-                    PublicKeyAlgorithm::Rsa { .. } | PublicKeyAlgorithm::RsaPss { .. }
-                ) {
-                    return Err(mismatch());
-                }
-                let digest = algorithm
-                    .algorithm
-                    .digest()
-                    .unwrap_or(DigestAlgorithm::Sha256);
-                let salt = algorithm.pss_salt.unwrap_or(digest.output_len());
-                if let Some((key_digest, min_salt)) = self.pss_restriction
-                    && (key_digest != digest || salt < min_salt)
-                {
-                    return Err(X509Error::KeyMismatch {
-                        reason: "the RSASSA-PSS parameters differ from the key's restriction"
-                            .to_string(),
-                    });
-                }
-                use rsa::signature::Verifier as _;
-                let key = self.rsa_key()?;
-                let sig = rsa::pss::Signature::try_from(signature)
-                    .map_err(|_| X509Error::SignatureInvalid)?;
-                let result = match digest {
-                    DigestAlgorithm::Sha384 => {
-                        rsa::pss::VerifyingKey::<rsa::sha2::Sha384>::new_with_salt_len(key, salt)
-                            .verify(message, &sig)
-                    }
-                    DigestAlgorithm::Sha512 => {
-                        rsa::pss::VerifyingKey::<rsa::sha2::Sha512>::new_with_salt_len(key, salt)
-                            .verify(message, &sig)
-                    }
-                    _ => rsa::pss::VerifyingKey::<rsa::sha2::Sha256>::new_with_salt_len(key, salt)
-                        .verify(message, &sig),
+            (
+                S::EcdsaSha256 | S::EcdsaSha384 | S::EcdsaSha512 | S::LegacyEcdsaSha1,
+                PublicKeyAlgorithm::Ec(curve),
+            ) => {
+                let curve = match curve {
+                    EcCurve::P256 => ExternalKeyType::EcP256,
+                    EcCurve::P384 => ExternalKeyType::EcP384,
+                    EcCurve::P521 => ExternalKeyType::EcP521,
                 };
-                result.map_err(|_| X509Error::SignatureInvalid)
+                ExternalPublicKey::ec_from_sec1(curve, &self.key).map_err(bad_key)?
             }
-            S::EcdsaSha256 | S::EcdsaSha384 | S::EcdsaSha512 | S::LegacyEcdsaSha1 => {
-                let PublicKeyAlgorithm::Ec(curve) = self.algorithm else {
-                    return Err(mismatch());
-                };
-                let digest = algorithm
-                    .algorithm
-                    .digest()
-                    .unwrap_or(DigestAlgorithm::Sha256);
-                let prehash = digest
-                    .digest(message)
-                    .map_err(|_| X509Error::SignatureInvalid)?;
-                match curve {
-                    EcCurve::P256 => oxicrypto_sig::EcdsaP256Verifier::from_sec1_bytes(&self.key)
-                        .map_err(bad_key)?
-                        .verify_prehash(&prehash, signature)
-                        .map_err(invalid),
-                    EcCurve::P384 => oxicrypto_sig::EcdsaP384Verifier::from_sec1_bytes(&self.key)
-                        .map_err(bad_key)?
-                        .verify_prehash(&prehash, signature)
-                        .map_err(invalid),
-                    EcCurve::P521 => oxicrypto_sig::EcdsaP521Verifier::from_sec1_bytes(&self.key)
-                        .map_err(bad_key)?
-                        .verify_prehash(&prehash, signature)
-                        .map_err(invalid),
-                }
+            (S::Ed25519, PublicKeyAlgorithm::Ed25519) => {
+                ExternalPublicKey::ed25519(&self.key).map_err(bad_key)?
             }
-            S::Ed25519 => {
-                if self.algorithm != PublicKeyAlgorithm::Ed25519 {
-                    return Err(mismatch());
-                }
-                oxicrypto_sig::Ed25519Verifier
-                    .verify(&self.key, message, signature)
-                    .map_err(invalid)
+            (S::Ed448, PublicKeyAlgorithm::Ed448) => {
+                ExternalPublicKey::ed448(&self.key).map_err(bad_key)?
             }
-            S::Ed448 => {
-                if self.algorithm != PublicKeyAlgorithm::Ed448 {
-                    return Err(mismatch());
-                }
-                oxicrypto_sig::Ed448VerifyingKey::from_bytes(&self.key)
-                    .map_err(bad_key)?
-                    .verify(message, signature)
-                    .map_err(invalid)
+            // RFC 9881 section 3: pure ML-DSA with the empty context.
+            (S::MlDsa44, PublicKeyAlgorithm::MlDsa44) => {
+                ExternalPublicKey::ml_dsa(MlDsaParameterSet::MlDsa44, &self.key).map_err(bad_key)?
             }
-            S::MlDsa44 | S::MlDsa65 | S::MlDsa87 => {
-                // RFC 9881 section 3: pure ML-DSA with the empty context.
-                let result = match (algorithm.algorithm, &self.algorithm) {
-                    (S::MlDsa44, PublicKeyAlgorithm::MlDsa44) => {
-                        oxicrypto_pq::mldsa::mldsa44_verify_ctx(&self.key, message, b"", signature)
-                    }
-                    (S::MlDsa65, PublicKeyAlgorithm::MlDsa65) => {
-                        oxicrypto_pq::mldsa::mldsa65_verify_ctx(&self.key, message, b"", signature)
-                    }
-                    (S::MlDsa87, PublicKeyAlgorithm::MlDsa87) => {
-                        oxicrypto_pq::mldsa::mldsa87_verify_ctx(&self.key, message, b"", signature)
-                    }
-                    _ => return Err(mismatch()),
-                };
-                result.map_err(invalid)
+            (S::MlDsa65, PublicKeyAlgorithm::MlDsa65) => {
+                ExternalPublicKey::ml_dsa(MlDsaParameterSet::MlDsa65, &self.key).map_err(bad_key)?
             }
+            (S::MlDsa87, PublicKeyAlgorithm::MlDsa87) => {
+                ExternalPublicKey::ml_dsa(MlDsaParameterSet::MlDsa87, &self.key).map_err(bad_key)?
+            }
+            _ => return Err(mismatch()),
+        };
+        let scheme = algorithm.external_scheme()?;
+        key.verify(policy.key_policy(), &scheme, message, signature)
+            .map_err(|_| X509Error::SignatureInvalid)
+    }
+
+    /// An RSASSA-PSS key (RFC 4055 section 1.2) restricts the hash and the
+    /// smallest salt of the signatures it verifies.
+    fn check_pss_restriction(&self, algorithm: ParsedSignatureAlgorithm) -> Result<(), X509Error> {
+        let digest = algorithm
+            .algorithm
+            .digest()
+            .unwrap_or(DigestAlgorithm::Sha256);
+        let salt = algorithm.pss_salt.unwrap_or(digest.output_len());
+        if let Some((key_digest, min_salt)) = self.pss_restriction
+            && (key_digest != digest || salt < min_salt)
+        {
+            return Err(X509Error::KeyMismatch {
+                reason: "the RSASSA-PSS parameters differ from the key's restriction".to_string(),
+            });
         }
+        Ok(())
     }
 
     /// Check the key itself against the policy (RSA size).
@@ -387,12 +320,6 @@ impl SubjectPublicKeyInfo {
             }),
             _ => Ok(()),
         }
-    }
-
-    fn rsa_key(&self) -> Result<rsa::PublicKey, X509Error> {
-        use rsa::pkcs1::DecodeRsaPublicKey as _;
-        rsa::PublicKey::from_pkcs1_der(&self.key)
-            .map_err(|_| X509Error::malformed("public key", "unusable RSA public key"))
     }
 }
 

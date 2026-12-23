@@ -13,8 +13,6 @@ mod aws;
 #[cfg(feature = "kms-azure")]
 mod azure;
 #[cfg(feature = "kms-aws")]
-mod der;
-#[cfg(feature = "kms-aws")]
 mod sigv4_check;
 
 #[cfg(feature = "kms-aws")]

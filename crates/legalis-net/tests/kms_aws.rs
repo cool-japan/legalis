@@ -517,10 +517,20 @@ fn key_store_envelope_encryption_and_rotation() -> Result<(), Box<dyn std::error
     let back = store.decrypt_data_key(&id, &wrapped, b"ctx")?;
     assert_eq!(back.expose_secret(), dek.expose_secret());
     assert!(store.decrypt_data_key(&id, &wrapped, b"other").is_err());
-    assert!(matches!(
-        store.generate_data_key(&id, b"ctx"),
-        Err(CryptoError::Unsupported { .. })
-    ));
+    // KeyBackend::generate_data_key returns the same LGKD wrapped key.
+    let generated = store.generate_data_key(&id, b"ctx")?;
+    assert_eq!(&generated.wrapped()[..4], b"LGKD");
+    assert_eq!(
+        store
+            .decrypt_data_key(&id, generated.wrapped(), b"ctx")?
+            .expose_secret(),
+        generated.key().expose_secret()
+    );
+    assert!(
+        store
+            .decrypt_data_key(&id, generated.wrapped(), b"other")
+            .is_err()
+    );
 
     // The descriptor id is stable: a second store registering the ARN sees
     // the same key id.
@@ -604,15 +614,12 @@ fn key_store_call_timeout_is_typed() -> Result<(), Box<dyn std::error::Error>> {
         client,
         KmsStoreOptions::new().call_timeout(Duration::from_millis(300)),
     )?;
+    // The request was sent and never answered: whether the key was created
+    // is unknown, which the typed remote failure says.
     let err = store.generate(KeySpec::DataKey(AeadAlgorithm::default()));
     assert!(
-        matches!(
-            err,
-            Err(CryptoError::Io {
-                kind: std::io::ErrorKind::TimedOut,
-                ..
-            })
-        ),
+        err.as_ref()
+            .is_err_and(|e| e.is_outcome_unknown() && e.to_string().contains("aws-kms")),
         "{err:?}"
     );
     drop(listener);

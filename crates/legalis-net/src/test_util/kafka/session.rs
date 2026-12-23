@@ -110,6 +110,11 @@ pub(super) fn serve(tcp: TcpStream, shared: &Shared, shutdown: &AtomicBool) {
         if shared.kill_epoch.load(Ordering::SeqCst) != epoch {
             return conn.reset();
         }
+        #[cfg(test)]
+        if let Reply::Send(bytes) | Reply::SendThenClose(bytes) = &reply {
+            lock(&shared.exchanges)
+                .push((frame.clone(), bytes.get(4..).unwrap_or_default().to_vec()));
+        }
         match reply {
             Reply::Send(bytes) => {
                 if conn.write_all(&bytes).and_then(|()| conn.flush()).is_err() {
@@ -345,7 +350,7 @@ fn sasl_step(
                 error_code: 0,
                 error_message: None,
                 auth_bytes: bytes,
-                session_lifetime_ms: 0,
+                session_lifetime_ms: shared.session_lifetime_ms,
             },
             version,
         )

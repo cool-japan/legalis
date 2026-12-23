@@ -850,3 +850,59 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod mutation_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn samples() -> Vec<Vec<u8>> {
+        [
+            &br#"{"ShardId":"shardId-000000000001","SequenceNumber":"49590338271490256608559692538361571095921575989136588818","EncryptionType":"KMS"}"#[..],
+            br#"{"FailedRecordCount":1,"Records":[{"ShardId":"shardId-000000000000","SequenceNumber":"4959"},{"ErrorCode":"ProvisionedThroughputExceededException","ErrorMessage":"Rate exceeded for shard \u00e9"}],"EncryptionType":"NONE"}"#,
+        ]
+        .iter()
+        .map(|s| s.to_vec())
+        .collect()
+    }
+
+    fn parse(data: &[u8]) {
+        if let Ok(value) = serde_json::from_slice::<serde_json::Value>(data) {
+            if let Ok(answer) = serde_json::from_value::<PutRecordsAnswer>(value.clone()) {
+                let failed = answer
+                    .records
+                    .iter()
+                    .filter(|r| r.error_code.as_deref().is_some_and(is_retriable_record))
+                    .count();
+                let _ = answer.failed_record_count.map(|n| n == failed as u64);
+            }
+            let _ = serde_json::from_value::<PutRecordAnswer>(value);
+        }
+    }
+
+    /// Every truncation, bit flip and number edit of valid `PutRecord` and
+    /// `PutRecords` answers returns.
+    #[test]
+    fn every_mutation_of_valid_answers_returns() {
+        for sample in samples() {
+            for cut in crate::fuzz_support::every_truncation(&sample) {
+                parse(cut);
+            }
+            for flipped in crate::fuzz_support::every_bit_flip(&sample) {
+                parse(&flipped);
+            }
+            for edited in crate::fuzz_support::every_field_edit(&sample, true) {
+                parse(&edited);
+            }
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn structurally_mutated_answers_never_panic(
+            data in crate::fuzz_support::one_mutated_text(samples()),
+        ) {
+            parse(&data);
+        }
+    }
+}
