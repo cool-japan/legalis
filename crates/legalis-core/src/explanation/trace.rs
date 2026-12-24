@@ -35,7 +35,7 @@ pub struct EvaluationTrace {
 }
 
 /// Same limit as `Condition::evaluate`.
-const MAX_DEPTH: usize = 100;
+const MAX_DEPTH: usize = crate::MAX_CONDITION_DEPTH;
 
 impl EvaluationTrace {
     /// Traces `condition` in `context`.
@@ -92,7 +92,9 @@ impl EvaluationTrace {
                 }
             }
             leaf => {
-                let verdict = match leaf.evaluate(context) {
+                // Depth counted from the root, as `Condition::evaluate`
+                // counts it below a `Composite` or `Probabilistic`.
+                let verdict = match leaf.evaluate_with_depth(context, depth) {
                     Ok(true) => Verdict::Satisfied,
                     Ok(false) => Verdict::Violated,
                     Err(e) => Verdict::Undetermined(e.to_string()),
@@ -123,6 +125,21 @@ impl EvaluationTrace {
             usize::from(!matches!(self.verdict, Verdict::Undetermined(_)))
         } else {
             self.children.iter().map(Self::decided_leaf_count).sum()
+        }
+    }
+}
+
+impl Drop for EvaluationTrace {
+    /// Drops the trace without recursion: every node holds a copy of its
+    /// sub-condition, and the node at the depth limit holds the whole
+    /// subtree below it, which may be far deeper than the limit (see
+    /// [`Condition::drop_deep`]).
+    fn drop(&mut self) {
+        let mut pending: Vec<EvaluationTrace> = std::mem::take(&mut self.children);
+        std::mem::replace(&mut self.condition, crate::nesting::placeholder()).drop_deep();
+        while let Some(mut node) = pending.pop() {
+            pending.append(&mut node.children);
+            std::mem::replace(&mut node.condition, crate::nesting::placeholder()).drop_deep();
         }
     }
 }

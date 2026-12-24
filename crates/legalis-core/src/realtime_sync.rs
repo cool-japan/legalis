@@ -32,7 +32,7 @@
 //!   [`Manual`](ConflictResolution::Manual) keeps the local state and queues
 //!   the incoming update ([`RealtimeSync::pending_conflicts`]) until
 //!   [`RealtimeSync::resolve_conflict`] decides.
-//! * Timestamps come from an injectable [`Clock`](crate::clock::Clock)
+//! * Timestamps come from an injectable [`Clock`]
 //!   (whole seconds); the default is the system clock.
 
 use crate::Statute;

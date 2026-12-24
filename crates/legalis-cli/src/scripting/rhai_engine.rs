@@ -16,7 +16,8 @@
 //! Limits: the wall-clock `timeout` is checked from Rhai's progress callback
 //! (and is sticky: once tripped every later operation stops the script, so
 //! `try`/`catch` cannot swallow it); an operation budget proportional to the
-//! timeout; call depth 64 and expression depth 64; and `memory_limit`,
+//! timeout, as a backstop far above what a script reaches within it
+//! ([`OPERATIONS_PER_SECOND`]); call depth 64 and expression depth 64; and `memory_limit`,
 //! enforced in two ways:
 //!
 //! - on total heap growth, when the host program registered a heap gauge
@@ -56,7 +57,15 @@ pub const MAX_STRING_CEILING: usize = 16 * 1024 * 1024;
 /// Ceiling of the per-array and per-map size limits.
 pub const MAX_COLLECTION_CEILING: usize = 1_000_000;
 /// Operations allowed per second of timeout.
-pub const OPERATIONS_PER_SECOND: u64 = 50_000_000;
+///
+/// A backstop behind the wall clock, not a second clock: it is far above
+/// what the interpreter reaches (an empty loop runs some tens of millions
+/// of operations per second on current hardware), so a script that runs
+/// out of time is stopped by the timeout and reported as one, on a fast
+/// machine as on a slow one. At 50 million the budget of a one-second
+/// timeout was used up in 0.9 s on a fast machine, and the same script
+/// ended as "operation limit" there and as "timeout" elsewhere.
+pub const OPERATIONS_PER_SECOND: u64 = 1_000_000_000;
 /// Maximum nesting of a return value converted to JSON.
 const MAX_VALUE_DEPTH: usize = 128;
 

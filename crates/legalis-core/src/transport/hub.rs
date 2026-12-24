@@ -8,6 +8,12 @@
 //! removes its name from the hub. Messages from one sender to one recipient
 //! arrive in the order sent; the inbox holds messages from all senders in
 //! the order they were accepted.
+//!
+//! Sender names are authenticated by construction
+//! ([`super::SenderAuthentication::Authenticated`]): a name is given out by
+//! [`InProcessHub::join`] only while no endpoint holds it, and an endpoint
+//! sends only under its own name (there is no way to set the sender of a
+//! hub message). A name freed by a dropped endpoint can be joined again.
 
 use std::collections::BTreeMap;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError};
@@ -128,6 +134,12 @@ impl Transport for HubEndpoint {
         self.hub.limits.max_payload
     }
 
+    /// The hub hands out each name once and stamps every message with the
+    /// sending endpoint's own name.
+    fn authenticates_peers(&self) -> bool {
+        true
+    }
+
     fn send(&self, to: &PeerId, payload: &[u8]) -> Result<(), TransportError> {
         let limit = self.hub.limits.max_payload;
         if payload.len() > limit {
@@ -142,10 +154,7 @@ impl Transport for HubEndpoint {
             .get(to)
             .cloned()
             .ok_or_else(|| TransportError::UnknownPeer(to.to_string()))?;
-        let envelope = Envelope {
-            from: self.local.clone(),
-            payload: payload.to_vec(),
-        };
+        let envelope = Envelope::authenticated(self.local.clone(), payload.to_vec());
         match sender.try_send(envelope) {
             Ok(()) => Ok(()),
             Err(TrySendError::Full(_)) => Err(TransportError::InboxFull {
@@ -200,8 +209,11 @@ mod tests {
             alice.send(bob.local_peer(), b"123456789"),
             Err(TransportError::PayloadTooLarge { size: 9, limit: 8 })
         ));
-        assert_eq!(bob.try_recv()?.map(|e| e.payload), Some(b"1".to_vec()));
-        assert_eq!(bob.recv_timeout(Duration::from_millis(50))?.payload, b"2");
+        assert_eq!(
+            bob.try_recv()?.map(Envelope::into_payload),
+            Some(b"1".to_vec())
+        );
+        assert_eq!(bob.recv_timeout(Duration::from_millis(50))?.payload(), b"2");
         assert!(matches!(
             bob.recv_timeout(Duration::from_millis(10)),
             Err(TransportError::Timeout)
@@ -217,8 +229,43 @@ mod tests {
         let again = hub.join(bob_id)?;
         alice.send(again.local_peer(), b"back")?;
         assert_eq!(
-            again.try_recv()?.map(|e| e.from),
+            again
+                .try_recv()?
+                .and_then(|e| e.authenticated_sender().cloned()),
             Some(PeerId::new("alice")?)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn no_endpoint_can_send_under_another_name() -> TestResult {
+        let hub = InProcessHub::new(HubLimits::default());
+        let alice = hub.join(PeerId::new("alice")?)?;
+        let mallory = hub.join(PeerId::new("mallory")?)?;
+        let bob = hub.join(PeerId::new("bob")?)?;
+        assert!(alice.authenticates_peers());
+        // The only way to obtain an endpoint named "alice" is join, which
+        // refuses while alice's endpoint lives.
+        assert!(matches!(
+            hub.join(PeerId::new("alice")?),
+            Err(TransportError::DuplicatePeer(_))
+        ));
+        mallory.send(bob.local_peer(), b"I am alice")?;
+        alice.send(bob.local_peer(), b"really alice")?;
+        let first = bob.recv_timeout(Duration::from_millis(50))?;
+        let second = bob.recv_timeout(Duration::from_millis(50))?;
+        assert_eq!(
+            first.authenticated_sender().map(PeerId::as_str),
+            Some("mallory")
+        );
+        assert_eq!(first.payload(), b"I am alice");
+        assert_eq!(
+            second.authenticated_sender().map(PeerId::as_str),
+            Some("alice")
+        );
+        assert_eq!(
+            second.authentication(),
+            crate::transport::SenderAuthentication::Authenticated
         );
         Ok(())
     }

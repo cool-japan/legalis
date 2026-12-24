@@ -1,59 +1,125 @@
-//! TCP transport with length-prefixed frames (see the `frame` wire format
-//! in the [module documentation of `transport`](super)), optionally over
-//! TLS (cargo feature `transport-tls`).
+//! TCP transport with length-prefixed frames, optionally over TLS (cargo
+//! feature `transport-tls`), with peer authentication.
 //!
 //! A [`TcpTransport`] listens on one address and keeps one outgoing
-//! connection per peer, set up on first use: TCP connect within
-//! [`TcpConfig::connect_timeout`], the TLS handshake when configured, then
-//! a HELLO / HELLO_ACK exchange in which the reached peer must announce the
-//! name it was registered under. Each message is one DATA frame answered by
-//! ACK (accepted into the peer's inbox) or NACK (inbox full, too large,
-//! closing) within [`TcpConfig::ack_timeout`]; sends to one peer are
-//! serialised. A connection that the peer closed while idle is detected
-//! before reuse and replaced.
+//! connection per peer, set up on first use. Each node dials out for its
+//! own messages, so on every connection the dialing side (the *client*)
+//! sends DATA and the accepting side (the *server*) answers.
 //!
-//! Incoming connections are served by one thread each, at most
-//! [`TcpConfig::max_connections`] at a time (further connections are closed
-//! at once). A connection that sends nothing for
-//! [`TcpConfig::idle_timeout`] is closed. Every frame length is checked
-//! against [`TcpConfig::max_payload`] before the body is read.
+//! # Peer authentication
+//!
+//! The mode is chosen when the transport is bound ([`TcpTransport::bind`],
+//! [`TcpTransport::bind_tls`]); there is no default. Both sides must use
+//! the same mode: a HELLO in another mode is refused, and a client refuses
+//! a HELLO_ACK in another mode, so a node bound in an authenticating mode
+//! never exchanges messages in a weaker one.
+//!
+//! * [`PeerAuthentication::Signed`]: peers are registered with their
+//!   public key ([`TcpTransport::add_signed_peer`]).
+//! * [`PeerAuthentication::TlsClientCertificates`] (TLS only): peers are
+//!   registered with their TLS name ([`PeerAddress::tls`],
+//!   [`TcpTransport::add_peer`]).
+//! * [`PeerAuthentication::Unauthenticated`]: peers are registered with an
+//!   address; the server accepts any name, and every envelope is
+//!   [`super::SenderAuthentication::Claimed`].
+//!
+//! Removing a peer or registering it again (a new key, a new address)
+//! closes the pooled connection to it and every incoming connection
+//! authenticated under the old registration; new connections use the new
+//! one. [`TcpTransport::security_counters`] counts refused handshakes and
+//! rejected frames.
+//!
+//! # Protocol (version 2)
+//!
+//! Frames and their encoding: see the `frame` module (kinds HELLO,
+//! HELLO_ACK, DATA, ACK, NACK, REFUSE, CLIENT_AUTH, AUTH_OK). Signatures
+//! and transcripts: see [`super::auth`].
+//!
+//! 1. TCP connect within [`TcpConfig::connect_timeout`], then the TLS
+//!    handshake when configured.
+//! 2. Client → HELLO: version 2, mode, the client's name, a fresh 32-byte
+//!    nonce from legalis-crypto's CSPRNG.
+//! 3. Server: a HELLO of another version or mode, or (signed and TLS
+//!    modes) a name that is not a registered peer, is answered with REFUSE
+//!    and the connection closed; nothing is signed for it. In TLS
+//!    client-certificate mode the client's certificate must be valid for
+//!    the TLS name registered for the announced name, else REFUSE.
+//!    Otherwise → HELLO_ACK: the server's name, the mode, its own fresh
+//!    nonce and (signed mode) its signature over the session digest `H`
+//!    of both names, both nonces, the mode and the version.
+//! 4. Client: the answer must be HELLO_ACK in its own mode from the peer
+//!    it meant to reach, signed (signed mode) with the key registered for
+//!    that peer. Signed mode: client → CLIENT_AUTH, its signature over `H`
+//!    under another context; the server verifies it with the key
+//!    registered for the announced name and answers AUTH_OK, or REFUSE and
+//!    closes.
+//! 5. Each message is one DATA frame: sequence number (1 for the first
+//!    frame of a connection, then exactly the next one), the sender's
+//!    signature (signed mode) over `H`, the sequence number and the
+//!    payload, and the payload. The server answers ACK (accepted into its
+//!    inbox) or NACK (inbox full, too large, closing) for that sequence
+//!    number, signed (signed mode) over `H`, the sequence number and the
+//!    outcome, within [`TcpConfig::ack_timeout`]. A DATA frame with
+//!    another sequence number or a signature that does not verify closes
+//!    the connection without delivering anything.
+//!
+//! The whole handshake of an incoming connection must complete within
+//! [`TcpConfig::io_timeout`] (a deadline, not a per-read timeout, so a
+//! peer that trickles bytes is cut off too); a connection that then sends
+//! no frame for [`TcpConfig::idle_timeout`] is closed, and every frame
+//! body must arrive within [`TcpConfig::io_timeout`] of its header. At
+//! most [`TcpConfig::max_connections`] incoming connections are served at
+//! once (further connections are closed at once). Every frame length is
+//! checked before the body is read: HELLO against its own small limit,
+//! the other control frames against a limit that fits a signature of the
+//! largest algorithm legalis-crypto supports, DATA against
+//! [`TcpConfig::max_payload`] plus the frame header and the signature
+//! length of the peer's key.
+//!
+//! # Errors
 //!
 //! Errors raised while a connection is being set up (before any DATA was
-//! written), [`TransportError::Unreachable`] and
-//! [`TransportError::Protocol`], mean the message was not delivered.
+//! written) mean the message was not delivered:
+//! [`TransportError::Unreachable`], [`TransportError::Protocol`] and
+//! [`TransportError::Authentication`] (a refused or failed handshake). On
+//! an established connection, a missing acknowledgement, one for another
+//! frame, or one whose signature does not verify is
+//! [`TransportError::OutcomeUnknown`]: the true recipient may have
+//! accepted the message.
 
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use super::frame::{
-    DATA_OVERHEAD, Frame, FrameError, NackReason, VERSION, read_frame, write_data, write_frame,
-};
-use super::{Envelope, MAX_PEER_ID_LEN, PeerId, Transport, TransportError};
+use legalis_crypto::sign::PublicKey;
+
+use super::auth::ClientSession;
+use super::frame::DATA_OVERHEAD;
+use super::{AuthenticationMode, Envelope, PeerAuthentication, PeerId, Transport, TransportError};
+
+mod client;
+mod server;
 
 /// The ALPN protocol identifier offered and expected over TLS.
-pub const TRANSPORT_ALPN: &[u8] = b"legalis-transport/1";
-
-/// Largest HELLO / HELLO_ACK / ACK / NACK body: kind, magic, version, name
-/// length and name.
-const CONTROL_FRAME_LIMIT: usize = 1 + 4 + 1 + 1 + MAX_PEER_ID_LEN;
+pub const TRANSPORT_ALPN: &[u8] = b"legalis-transport/2";
 
 /// Settings of a [`TcpTransport`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TcpConfig {
     /// Largest payload sent or accepted. Default 1 MiB: far above a
-    /// serialised statute or a synchronisation batch, and the most a peer
-    /// can make this node allocate per connection.
+    /// serialised statute or a synchronisation batch, and (with the frame
+    /// header and a signature) the most a peer can make this node
+    /// allocate per connection.
     pub max_payload: usize,
     /// Time allowed to establish a TCP connection. Default 5 s.
     pub connect_timeout: Duration,
-    /// Time allowed for each read or write once a frame is under way, and
-    /// for the handshakes. Default 10 s.
+    /// Time allowed for a whole handshake, and for each frame body once
+    /// its header arrived. Default 10 s.
     pub io_timeout: Duration,
     /// Time allowed for the acknowledgement of a DATA frame. Default 10 s.
     pub ack_timeout: Duration,
@@ -107,11 +173,6 @@ impl TcpConfig {
         }
         Ok(())
     }
-
-    /// Largest DATA frame body accepted: kind, sequence and payload.
-    fn frame_limit(&self) -> usize {
-        self.max_payload + DATA_OVERHEAD
-    }
 }
 
 /// Where a peer listens.
@@ -132,7 +193,10 @@ impl PeerAddress {
     }
 
     /// A peer reached over TLS, whose certificate must be valid for
-    /// `server_name` (a DNS name or an IP address).
+    /// `server_name` (a DNS name or an IP address). In
+    /// [`PeerAuthentication::TlsClientCertificates`] mode the certificate
+    /// the peer presents when it connects to this node must be valid for
+    /// the same name.
     #[cfg(feature = "transport-tls")]
     #[must_use]
     pub fn tls(addr: SocketAddr, server_name: impl Into<String>) -> Self {
@@ -162,18 +226,24 @@ impl PeerAddress {
 /// side is a rustls server configuration with this node's certificate.
 /// legalis-net builds no server configurations, so the caller supplies one
 /// built on [`legalis_net::crypto_provider`]; it should offer
-/// [`TRANSPORT_ALPN`].
+/// [`TRANSPORT_ALPN`]. For [`PeerAuthentication::TlsClientCertificates`]
+/// the server configuration must demand client certificates (rustls does
+/// not let this be checked when binding; a connection without one is
+/// refused) and the client options must carry this node's certificate.
 #[cfg(feature = "transport-tls")]
 #[derive(Clone)]
 pub struct TlsSettings {
     client: Arc<legalis_net::rustls::ClientConfig>,
     server: Arc<legalis_net::rustls::ServerConfig>,
+    has_client_identity: bool,
 }
 
 #[cfg(feature = "transport-tls")]
 impl std::fmt::Debug for TlsSettings {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("TlsSettings").finish_non_exhaustive()
+        f.debug_struct("TlsSettings")
+            .field("has_client_identity", &self.has_client_identity)
+            .finish_non_exhaustive()
     }
 }
 
@@ -189,14 +259,40 @@ impl TlsSettings {
         client: &legalis_net::TlsOptions,
         server: Arc<legalis_net::rustls::ServerConfig>,
     ) -> Result<Self, TransportError> {
+        let has_client_identity = client.client_identity_value().is_some();
         let client = client
             .client_config(&[TRANSPORT_ALPN])
             .map_err(|e| TransportError::Configuration(e.to_string()))?;
         Ok(Self {
             client: Arc::new(client),
             server,
+            has_client_identity,
         })
     }
+}
+
+/// Counters of what a [`TcpTransport`] refused (see
+/// [`TcpTransport::security_counters`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SecurityCounters {
+    /// Incoming connections closed before their handshake completed:
+    /// refused names, modes and versions, failed signatures or
+    /// certificates, malformed frames, handshake deadlines.
+    pub refused_handshakes: u64,
+    /// Established incoming connections closed because of a frame that
+    /// failed its checks (signature, sequence number, format).
+    pub rejected_frames: u64,
+    /// Incoming connections closed at once because
+    /// [`TcpConfig::max_connections`] were being served.
+    pub over_connection_limit: u64,
+    /// Outgoing connections whose handshake failed authentication (the
+    /// peer's signature or name, a refusal, a mode mismatch).
+    pub failed_outgoing_handshakes: u64,
+    /// Acknowledgements that were not valid answers to the frame sent (a
+    /// bad or missing signature, another sequence number): each made a
+    /// send report [`TransportError::OutcomeUnknown`].
+    pub rejected_acknowledgements: u64,
 }
 
 /// A connection, plain or TLS.
@@ -237,6 +333,12 @@ impl Stream {
         };
         tcp.set_nonblocking(false).is_err() || stale
     }
+
+    fn shutdown(&self) {
+        // The connection is being discarded; a failure to shut it down
+        // leaves nothing to clean up.
+        self.tcp().shutdown(Shutdown::Both).ok();
+    }
 }
 
 impl Read for Stream {
@@ -273,7 +375,53 @@ impl Write for Stream {
     }
 }
 
-type Slot = Arc<Mutex<Option<Stream>>>;
+/// Reads from a stream until a deadline (monotonic time): before each read
+/// the socket timeout is set to the time left, so the deadline bounds the
+/// whole of a frame or handshake however slowly the peer sends.
+struct Timed<'a> {
+    stream: &'a mut Stream,
+    deadline: &'a std::cell::Cell<Instant>,
+}
+
+impl Read for Timed<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let left = self
+            .deadline
+            .get()
+            .saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "deadline passed"));
+        }
+        self.stream.tcp().set_read_timeout(Some(left))?;
+        self.stream.read(buf)
+    }
+}
+
+/// A registered peer.
+#[derive(Clone)]
+struct PeerEntry {
+    address: PeerAddress,
+    key: Option<PublicKey>,
+    /// Changes whenever the peer is registered again; connections made
+    /// under another generation are closed.
+    generation: u64,
+}
+
+/// An outgoing connection with its session.
+struct Pooled {
+    stream: Stream,
+    session: ClientSession,
+    generation: u64,
+}
+
+type Slot = Arc<Mutex<Option<Pooled>>>;
+
+/// An incoming connection being served.
+struct Live {
+    tcp: TcpStream,
+    /// The authenticated peer, once the handshake completed.
+    peer: Option<PeerId>,
+}
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     // Every critical section leaves its data consistent (single map
@@ -282,17 +430,36 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+#[derive(Default)]
+struct Counters {
+    refused_handshakes: AtomicU64,
+    rejected_frames: AtomicU64,
+    over_connection_limit: AtomicU64,
+    failed_outgoing_handshakes: AtomicU64,
+    rejected_acknowledgements: AtomicU64,
+}
+
+impl Counters {
+    fn bump(counter: &AtomicU64) {
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 struct Shared {
     local: PeerId,
     config: TcpConfig,
-    peers: Mutex<BTreeMap<PeerId, PeerAddress>>,
+    auth: PeerAuthentication,
+    mode: AuthenticationMode,
+    /// Lock order: `peers`, then `live`.
+    peers: Mutex<BTreeMap<PeerId, PeerEntry>>,
     connections: Mutex<BTreeMap<PeerId, Slot>>,
+    next_generation: AtomicU64,
     shutdown: AtomicBool,
     active: AtomicUsize,
-    live: Mutex<BTreeMap<u64, TcpStream>>,
+    live: Mutex<BTreeMap<u64, Live>>,
     next_connection: AtomicU64,
-    next_seq: AtomicU64,
     inbox: SyncSender<Envelope>,
+    counters: Counters,
     #[cfg(feature = "transport-tls")]
     tls: Option<TlsSettings>,
 }
@@ -306,6 +473,17 @@ impl Shared {
         #[cfg(not(feature = "transport-tls"))]
         {
             false
+        }
+    }
+
+    /// Shuts down the incoming connections authenticated as `peer`. The
+    /// caller holds the `peers` lock.
+    fn close_live(&self, peer: &PeerId) {
+        for live in lock(&self.live).values_mut() {
+            if live.peer.as_ref() == Some(peer) {
+                live.tcp.shutdown(Shutdown::Both).ok();
+                live.peer = None;
+            }
         }
     }
 }
@@ -324,26 +502,37 @@ impl std::fmt::Debug for TcpTransport {
             .field("local", &self.shared.local)
             .field("local_addr", &self.local_addr)
             .field("tls", &self.shared.uses_tls())
+            .field("authentication", &self.shared.mode)
             .finish_non_exhaustive()
     }
 }
 
 impl TcpTransport {
-    /// Listens on `listen` (port 0 picks a free port) over plain TCP.
+    /// Listens on `listen` (port 0 picks a free port) over plain TCP,
+    /// authenticating peers as `authentication` says.
     ///
     /// # Errors
     ///
-    /// [`TransportError::Configuration`] for invalid settings,
+    /// [`TransportError::Configuration`] for invalid settings or
+    /// [`PeerAuthentication::TlsClientCertificates`] (which needs TLS),
     /// [`TransportError::Io`] if the address cannot be bound.
     pub fn bind(
         local: PeerId,
         listen: SocketAddr,
         config: TcpConfig,
+        authentication: PeerAuthentication,
     ) -> Result<Self, TransportError> {
+        if authentication.mode() == AuthenticationMode::TlsClientCertificates {
+            return Err(TransportError::Configuration(
+                "TLS client-certificate authentication needs a TLS transport (bind_tls)"
+                    .to_string(),
+            ));
+        }
         Self::start(
             local,
             listen,
             config,
+            authentication,
             #[cfg(feature = "transport-tls")]
             None,
         )
@@ -353,21 +542,33 @@ impl TcpTransport {
     ///
     /// # Errors
     ///
-    /// As for [`TcpTransport::bind`].
+    /// As for [`TcpTransport::bind`]; [`TransportError::Configuration`]
+    /// as well for [`PeerAuthentication::TlsClientCertificates`] with
+    /// client options that carry no client certificate.
     #[cfg(feature = "transport-tls")]
     pub fn bind_tls(
         local: PeerId,
         listen: SocketAddr,
         config: TcpConfig,
         tls: TlsSettings,
+        authentication: PeerAuthentication,
     ) -> Result<Self, TransportError> {
-        Self::start(local, listen, config, Some(tls))
+        if authentication.mode() == AuthenticationMode::TlsClientCertificates
+            && !tls.has_client_identity
+        {
+            return Err(TransportError::Configuration(
+                "TLS client-certificate authentication needs a client certificate in the client options"
+                    .to_string(),
+            ));
+        }
+        Self::start(local, listen, config, authentication, Some(tls))
     }
 
     fn start(
         local: PeerId,
         listen: SocketAddr,
         config: TcpConfig,
+        auth: PeerAuthentication,
         #[cfg(feature = "transport-tls")] tls: Option<TlsSettings>,
     ) -> Result<Self, TransportError> {
         config.validate()?;
@@ -376,24 +577,28 @@ impl TcpTransport {
             .local_addr()
             .map_err(|e| TransportError::Io(e.to_string()))?;
         let (sender, receiver) = mpsc::sync_channel(config.inbox_capacity.max(1));
+        let mode = auth.mode();
         let shared = Arc::new(Shared {
             local,
             config,
+            auth,
+            mode,
             peers: Mutex::new(BTreeMap::new()),
             connections: Mutex::new(BTreeMap::new()),
+            next_generation: AtomicU64::new(1),
             shutdown: AtomicBool::new(false),
             active: AtomicUsize::new(0),
             live: Mutex::new(BTreeMap::new()),
             next_connection: AtomicU64::new(0),
-            next_seq: AtomicU64::new(1),
             inbox: sender,
+            counters: Counters::default(),
             #[cfg(feature = "transport-tls")]
             tls,
         });
         let acceptor_shared = Arc::clone(&shared);
         let acceptor = thread::Builder::new()
             .name("legalis-transport-accept".to_string())
-            .spawn(move || accept_loop(&listener, &acceptor_shared))
+            .spawn(move || server::accept_loop(&listener, &acceptor_shared))
             .map_err(|e| TransportError::Io(e.to_string()))?;
         Ok(Self {
             shared,
@@ -415,146 +620,135 @@ impl TcpTransport {
         &self.shared.config
     }
 
-    /// Registers (or replaces) the address of `peer`.
+    /// The peer-authentication mode.
+    #[must_use]
+    pub fn authentication_mode(&self) -> AuthenticationMode {
+        self.shared.mode
+    }
+
+    /// What this transport refused so far.
+    #[must_use]
+    pub fn security_counters(&self) -> SecurityCounters {
+        let c = &self.shared.counters;
+        SecurityCounters {
+            refused_handshakes: c.refused_handshakes.load(Ordering::Relaxed),
+            rejected_frames: c.rejected_frames.load(Ordering::Relaxed),
+            over_connection_limit: c.over_connection_limit.load(Ordering::Relaxed),
+            failed_outgoing_handshakes: c.failed_outgoing_handshakes.load(Ordering::Relaxed),
+            rejected_acknowledgements: c.rejected_acknowledgements.load(Ordering::Relaxed),
+        }
+    }
+
+    fn check_address(&self, peer: &PeerId, address: &PeerAddress) -> Result<(), TransportError> {
+        match (self.shared.uses_tls(), address.server_name.is_some()) {
+            (true, false) => Err(TransportError::Configuration(format!(
+                "TLS transport needs a server name for peer {peer}"
+            ))),
+            (false, true) => Err(TransportError::Configuration(format!(
+                "plain transport given a TLS address for peer {peer}"
+            ))),
+            _ => Ok(()),
+        }
+    }
+
+    /// Registers (or replaces) `peer` in TLS client-certificate or
+    /// unauthenticated mode. Replacing closes the connections made under
+    /// the old registration.
     ///
     /// # Errors
     ///
     /// [`TransportError::Configuration`] if the address does not match
-    /// the transport: a TLS transport needs a TLS server name, a plain one
-    /// must not have one.
+    /// the transport (a TLS transport needs a TLS server name, a plain one
+    /// must not have one) or the transport is in signed mode (use
+    /// [`TcpTransport::add_signed_peer`]).
     pub fn add_peer(&self, peer: PeerId, address: PeerAddress) -> Result<(), TransportError> {
-        match (self.shared.uses_tls(), address.server_name.is_some()) {
-            (true, false) => {
-                return Err(TransportError::Configuration(format!(
-                    "TLS transport needs a server name for peer {peer}"
-                )));
-            }
-            (false, true) => {
-                return Err(TransportError::Configuration(format!(
-                    "plain transport given a TLS address for peer {peer}"
-                )));
-            }
-            _ => {}
+        if self.shared.mode == AuthenticationMode::Signed {
+            return Err(TransportError::Configuration(format!(
+                "a signed transport needs the public key of peer {peer} (add_signed_peer)"
+            )));
         }
-        lock(&self.shared.connections).remove(&peer);
-        lock(&self.shared.peers).insert(peer, address);
+        self.check_address(&peer, &address)?;
+        self.register(peer, address, None);
         Ok(())
     }
 
-    /// Forgets `peer` and closes the connection to it.
-    pub fn remove_peer(&self, peer: &PeerId) {
-        lock(&self.shared.peers).remove(peer);
-        if let Some(slot) = lock(&self.shared.connections).remove(peer)
-            && let Some(stream) = lock(&slot).take()
-        {
-            // The connection is being discarded; a failure to shut it down
-            // leaves nothing to clean up.
-            stream.tcp().shutdown(Shutdown::Both).ok();
-        }
-    }
-
-    fn connect(&self, to: &PeerId, address: &PeerAddress) -> Result<Stream, TransportError> {
-        let config = &self.shared.config;
-        let unreachable = |reason: String| TransportError::Unreachable {
-            peer: to.to_string(),
-            reason,
-        };
-        let tcp = TcpStream::connect_timeout(&address.addr, config.connect_timeout)
-            .map_err(|e| unreachable(e.to_string()))?;
-        tcp.set_nodelay(true)
-            .and_then(|()| tcp.set_read_timeout(Some(config.io_timeout)))
-            .and_then(|()| tcp.set_write_timeout(Some(config.io_timeout)))
-            .map_err(|e| unreachable(e.to_string()))?;
-        let mut stream = self.wrap_client(tcp, to, address)?;
-        write_frame(
-            &mut stream,
-            &Frame::Hello {
-                version: VERSION,
-                peer: self.shared.local.clone(),
-            },
-        )
-        .map_err(|e| unreachable(e.to_string()))?;
-        match read_frame(&mut stream, CONTROL_FRAME_LIMIT, &mut || {}) {
-            Ok(Frame::HelloAck { peer }) if peer == *to => Ok(stream),
-            Ok(Frame::HelloAck { peer }) => Err(TransportError::Protocol {
-                peer: to.to_string(),
-                reason: format!("{} answers as {peer}", address.addr),
-            }),
-            Ok(other) => Err(TransportError::Protocol {
-                peer: to.to_string(),
-                reason: format!("expected HELLO_ACK, got {other:?}"),
-            }),
-            Err(err) => Err(unreachable(err.to_string())),
-        }
-    }
-
-    fn wrap_client(
+    /// Registers (or replaces) `peer` with its public key in signed mode.
+    /// Replacing (a new key or address) closes the connections made under
+    /// the old registration; new connections verify `key`.
+    ///
+    /// # Errors
+    ///
+    /// [`TransportError::Configuration`] if the address does not match
+    /// the transport or the transport is not in signed mode.
+    pub fn add_signed_peer(
         &self,
-        tcp: TcpStream,
-        to: &PeerId,
-        address: &PeerAddress,
-    ) -> Result<Stream, TransportError> {
-        #[cfg(feature = "transport-tls")]
-        if let (Some(tls), Some(name)) = (&self.shared.tls, &address.server_name) {
-            let server_name = legalis_net::rustls::pki_types::ServerName::try_from(name.clone())
-                .map_err(|e| TransportError::Configuration(format!("server name {name}: {e}")))?;
-            let connection =
-                legalis_net::rustls::ClientConnection::new(Arc::clone(&tls.client), server_name)
-                    .map_err(|e| TransportError::Unreachable {
-                        peer: to.to_string(),
-                        reason: e.to_string(),
-                    })?;
-            return Ok(Stream::TlsClient(Box::new(
-                legalis_net::rustls::StreamOwned::new(connection, tcp),
+        peer: PeerId,
+        address: PeerAddress,
+        key: PublicKey,
+    ) -> Result<(), TransportError> {
+        if self.shared.mode != AuthenticationMode::Signed {
+            return Err(TransportError::Configuration(format!(
+                "peer {peer} given a public key, but the transport is not in signed mode"
             )));
         }
-        let _ = (to, address);
-        Ok(Stream::Plain(tcp))
+        self.check_address(&peer, &address)?;
+        self.register(peer, address, Some(key));
+        Ok(())
     }
 
-    fn exchange(&self, to: &PeerId, stream: &mut Stream, payload: &[u8]) -> Exchange {
-        let config = &self.shared.config;
-        let unknown = |reason: String| {
-            Exchange::Drop(TransportError::OutcomeUnknown {
-                peer: to.to_string(),
-                reason,
-            })
-        };
-        let tcp = stream.tcp();
-        if let Err(err) = tcp
-            .set_write_timeout(Some(config.io_timeout))
-            .and_then(|()| tcp.set_read_timeout(Some(config.ack_timeout)))
+    fn register(&self, peer: PeerId, address: PeerAddress, key: Option<PublicKey>) {
         {
-            return Exchange::Drop(TransportError::Unreachable {
-                peer: to.to_string(),
-                reason: err.to_string(),
-            });
+            let mut peers = lock(&self.shared.peers);
+            let generation = self.shared.next_generation.fetch_add(1, Ordering::SeqCst);
+            peers.insert(
+                peer.clone(),
+                PeerEntry {
+                    address,
+                    key,
+                    generation,
+                },
+            );
+            self.shared.close_live(&peer);
         }
-        let seq = self.shared.next_seq.fetch_add(1, Ordering::SeqCst);
-        if let Err(err) = write_data(stream, seq, payload) {
-            return unknown(format!("sending failed: {err}"));
+        self.close_pooled(&peer);
+    }
+
+    fn close_pooled(&self, peer: &PeerId) {
+        let slot = lock(&self.shared.connections).remove(peer);
+        if let Some(slot) = slot
+            && let Some(pooled) = lock(&slot).take()
+        {
+            pooled.stream.shutdown();
         }
-        match read_frame(stream, CONTROL_FRAME_LIMIT, &mut || {}) {
-            Ok(Frame::Ack { seq: acked }) if acked == seq => Exchange::Delivered,
-            Ok(Frame::Nack {
-                seq: nacked,
-                reason,
-            }) if nacked == seq || reason == NackReason::TooLarge => match reason {
-                NackReason::InboxFull => Exchange::Keep(TransportError::InboxFull {
-                    peer: to.to_string(),
-                }),
-                NackReason::TooLarge => Exchange::Drop(TransportError::Rejected {
-                    peer: to.to_string(),
-                    reason: "message larger than the peer accepts".to_string(),
-                }),
-                NackReason::Closing => Exchange::Drop(TransportError::Rejected {
-                    peer: to.to_string(),
-                    reason: "peer is shutting down".to_string(),
-                }),
-            },
-            Ok(other) => unknown(format!("unexpected answer {other:?}")),
-            Err(err) => unknown(format!("no acknowledgement: {err}")),
+    }
+
+    /// Changes the socket address of a registered peer, keeping its key or
+    /// TLS name and its open connections (they are authenticated); new
+    /// connections go to `addr`. `false` if `peer` is not registered.
+    pub fn update_peer_address(&self, peer: &PeerId, addr: SocketAddr) -> bool {
+        match lock(&self.shared.peers).get_mut(peer) {
+            Some(entry) => {
+                entry.address.addr = addr;
+                true
+            }
+            None => false,
         }
+    }
+
+    /// Whether `peer` is registered.
+    #[must_use]
+    pub fn has_peer(&self, peer: &PeerId) -> bool {
+        lock(&self.shared.peers).contains_key(peer)
+    }
+
+    /// Forgets `peer` and closes the connections to and from it.
+    pub fn remove_peer(&self, peer: &PeerId) {
+        {
+            let mut peers = lock(&self.shared.peers);
+            peers.remove(peer);
+            self.shared.close_live(peer);
+        }
+        self.close_pooled(peer);
     }
 }
 
@@ -574,6 +768,10 @@ impl Transport for TcpTransport {
         self.shared.config.max_payload
     }
 
+    fn authenticates_peers(&self) -> bool {
+        self.shared.mode.authenticates()
+    }
+
     fn send(&self, to: &PeerId, payload: &[u8]) -> Result<(), TransportError> {
         let limit = self.shared.config.max_payload;
         if payload.len() > limit {
@@ -585,7 +783,7 @@ impl Transport for TcpTransport {
         if self.shared.shutdown.load(Ordering::SeqCst) {
             return Err(TransportError::Closed);
         }
-        let address = lock(&self.shared.peers)
+        let entry = lock(&self.shared.peers)
             .get(to)
             .cloned()
             .ok_or_else(|| TransportError::UnknownPeer(to.to_string()))?;
@@ -595,26 +793,28 @@ impl Transport for TcpTransport {
                 .or_insert_with(|| Arc::new(Mutex::new(None))),
         );
         let mut connection = lock(&slot);
-        if connection.as_ref().is_some_and(Stream::is_stale) {
-            *connection = None;
+        if let Some(pooled) = connection.take() {
+            if pooled.generation == entry.generation && !pooled.stream.is_stale() {
+                *connection = Some(pooled);
+            } else {
+                pooled.stream.shutdown();
+            }
         }
-        let mut stream = match connection.take() {
-            Some(stream) => stream,
-            None => self.connect(to, &address)?,
+        let mut pooled = match connection.take() {
+            Some(pooled) => pooled,
+            None => self.connect(to, &entry)?,
         };
-        match self.exchange(to, &mut stream, payload) {
+        match self.exchange(to, &mut pooled, payload) {
             Exchange::Delivered => {
-                *connection = Some(stream);
+                *connection = Some(pooled);
                 Ok(())
             }
             Exchange::Keep(err) => {
-                *connection = Some(stream);
+                *connection = Some(pooled);
                 Err(err)
             }
             Exchange::Drop(err) => {
-                // Discarded after a failure; nothing to report if the
-                // shutdown fails too.
-                stream.tcp().shutdown(Shutdown::Both).ok();
+                pooled.stream.shutdown();
                 Err(err)
             }
         }
@@ -645,12 +845,12 @@ impl Drop for TcpTransport {
         let woken = TcpStream::connect_timeout(&wake, Duration::from_secs(1)).is_ok();
         // Closing: errors from shutting down sockets that are already
         // closed carry no information.
-        for stream in lock(&self.shared.live).values() {
-            stream.shutdown(Shutdown::Both).ok();
+        for live in lock(&self.shared.live).values() {
+            live.tcp.shutdown(Shutdown::Both).ok();
         }
         for slot in lock(&self.shared.connections).values() {
-            if let Some(stream) = lock(slot).take() {
-                stream.tcp().shutdown(Shutdown::Both).ok();
+            if let Some(pooled) = lock(slot).take() {
+                pooled.stream.shutdown();
             }
         }
         if woken && let Some(handle) = self.acceptor.take() {
@@ -673,159 +873,10 @@ fn wake_address(local: SocketAddr) -> SocketAddr {
     }
 }
 
-fn accept_loop(listener: &TcpListener, shared: &Arc<Shared>) {
-    loop {
-        let accepted = listener.accept();
-        if shared.shutdown.load(Ordering::SeqCst) {
-            return;
-        }
-        match accepted {
-            Ok((tcp, _)) => {
-                if shared.active.fetch_add(1, Ordering::SeqCst) >= shared.config.max_connections {
-                    shared.active.fetch_sub(1, Ordering::SeqCst);
-                    // Over the limit: refuse by closing.
-                    tcp.shutdown(Shutdown::Both).ok();
-                    continue;
-                }
-                let worker = Arc::clone(shared);
-                let spawned = thread::Builder::new()
-                    .name("legalis-transport-conn".to_string())
-                    .spawn(move || {
-                        serve(tcp, &worker);
-                        worker.active.fetch_sub(1, Ordering::SeqCst);
-                    });
-                if spawned.is_err() {
-                    // The closure (and the socket) was dropped unrun.
-                    shared.active.fetch_sub(1, Ordering::SeqCst);
-                }
-            }
-            // Transient accept failures (descriptor exhaustion, aborted
-            // handshakes): back off briefly instead of spinning.
-            Err(_) => thread::sleep(Duration::from_millis(10)),
-        }
-    }
-}
-
-/// Removes a served connection from the live set when it ends.
-struct LiveGuard<'a> {
-    shared: &'a Shared,
-    id: u64,
-}
-
-impl Drop for LiveGuard<'_> {
-    fn drop(&mut self) {
-        lock(&self.shared.live).remove(&self.id);
-    }
-}
-
-fn wrap_server(tcp: TcpStream, shared: &Shared) -> Option<Stream> {
-    #[cfg(feature = "transport-tls")]
-    if let Some(tls) = &shared.tls {
-        let connection =
-            legalis_net::rustls::ServerConnection::new(Arc::clone(&tls.server)).ok()?;
-        return Some(Stream::TlsServer(Box::new(
-            legalis_net::rustls::StreamOwned::new(connection, tcp),
-        )));
-    }
-    let _ = shared;
-    Some(Stream::Plain(tcp))
-}
-
-fn serve(tcp: TcpStream, shared: &Shared) {
-    let id = shared.next_connection.fetch_add(1, Ordering::SeqCst);
-    let Ok(control) = tcp.try_clone() else {
-        return;
-    };
-    if let Ok(clone) = tcp.try_clone() {
-        lock(&shared.live).insert(id, clone);
-    }
-    let _guard = LiveGuard { shared, id };
-    if shared.shutdown.load(Ordering::SeqCst) {
-        return;
-    }
-    let config = &shared.config;
-    if tcp
-        .set_nodelay(true)
-        .and_then(|()| tcp.set_read_timeout(Some(config.io_timeout)))
-        .and_then(|()| tcp.set_write_timeout(Some(config.io_timeout)))
-        .is_err()
-    {
-        return;
-    }
-    let Some(mut stream) = wrap_server(tcp, shared) else {
-        return;
-    };
-    let peer = match read_frame(&mut stream, CONTROL_FRAME_LIMIT, &mut || {}) {
-        Ok(Frame::Hello {
-            version: VERSION,
-            peer,
-        }) => peer,
-        _ => return,
-    };
-    if write_frame(
-        &mut stream,
-        &Frame::HelloAck {
-            peer: shared.local.clone(),
-        },
-    )
-    .is_err()
-    {
-        return;
-    }
-    let limit = config.frame_limit();
-    loop {
-        if shared.shutdown.load(Ordering::SeqCst)
-            || control.set_read_timeout(Some(config.idle_timeout)).is_err()
-        {
-            return;
-        }
-        let mut switch_to_io_timeout = || {
-            // If this fails the idle timeout stays in force, which still
-            // bounds the read.
-            control.set_read_timeout(Some(config.io_timeout)).ok();
-        };
-        let reply = match read_frame(&mut stream, limit, &mut switch_to_io_timeout) {
-            Ok(Frame::Data { seq, payload }) => {
-                let reason = if shared.shutdown.load(Ordering::SeqCst) {
-                    Some(NackReason::Closing)
-                } else {
-                    match shared.inbox.try_send(Envelope {
-                        from: peer.clone(),
-                        payload,
-                    }) {
-                        Ok(()) => None,
-                        Err(TrySendError::Full(_)) => Some(NackReason::InboxFull),
-                        Err(TrySendError::Disconnected(_)) => Some(NackReason::Closing),
-                    }
-                };
-                match reason {
-                    None => Frame::Ack { seq },
-                    Some(reason) => Frame::Nack { seq, reason },
-                }
-            }
-            Err(FrameError::TooLarge { length, .. }) => {
-                let nack = Frame::Nack {
-                    seq: 0,
-                    reason: NackReason::TooLarge,
-                };
-                if write_frame(&mut stream, &nack).is_ok() {
-                    // Read and drop the announced body (bounded by its
-                    // length and the I/O timeout) so that closing does not
-                    // reset the connection before the sender reads the NACK.
-                    switch_to_io_timeout();
-                    let mut body = (&mut stream).take(length as u64);
-                    io::copy(&mut body, &mut io::sink()).ok();
-                }
-                return;
-            }
-            _ => return,
-        };
-        if write_frame(&mut stream, &reply).is_err() {
-            return;
-        }
-    }
-}
-
 #[cfg(test)]
 #[path = "tcp_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "signed_tests.rs"]
+mod signed_tests;

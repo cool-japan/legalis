@@ -2,10 +2,8 @@ use super::*;
 use crate::clock::FixedClock;
 use crate::sim_rng::SimRng;
 use crate::transport::hub::{HubLimits, InProcessHub};
-use crate::transport::tcp::{PeerAddress, TcpConfig, TcpTransport};
 use crate::{AttributeBasedContext, ComparisonOp, Condition, Effect, EffectType, EntailmentEngine};
 use proptest::prelude::*;
-use std::net::SocketAddr;
 use std::time::Duration;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -18,10 +16,16 @@ fn fixed_clock() -> Arc<dyn Clock> {
     Arc::new(FixedClock::new(chrono::DateTime::<chrono::Utc>::UNIX_EPOCH))
 }
 
+/// A hub node whose replication membership is every other test name.
 fn hub_node(hub: &InProcessHub, name: &str) -> Result<LocalNode, TransportError> {
-    Ok(LocalNode::connected(Arc::new(
-        hub.join(PeerId::new(name)?)?,
-    )))
+    let members = ["a", "b", "c", "raw"]
+        .into_iter()
+        .filter(|member| *member != name)
+        .map(NodeId::new);
+    Ok(LocalNode::connected(
+        Arc::new(hub.join(PeerId::new(name)?)?),
+        members,
+    ))
 }
 
 #[test]
@@ -277,18 +281,14 @@ fn registries_converge_over_the_hub() -> TestResult {
 
 #[test]
 fn nodes_exchange_statutes_over_loopback_tcp() -> TestResult {
-    let config = TcpConfig {
-        connect_timeout: Duration::from_secs(2),
-        io_timeout: Duration::from_secs(2),
-        ack_timeout: Duration::from_secs(2),
-        ..TcpConfig::default()
-    };
-    let loopback = SocketAddr::from(([127, 0, 0, 1], 0));
-    let ta = TcpTransport::bind(PeerId::new("a")?, loopback, config)?;
-    let tb = TcpTransport::bind(PeerId::new("b")?, loopback, config)?;
-    ta.add_peer(PeerId::new("b")?, PeerAddress::plain(tb.local_addr()))?;
-    let a = LocalNode::connected(Arc::new(ta));
-    let b = LocalNode::connected(Arc::new(tb));
+    let (ta, tb) = crate::transport::test_support::signed_pair(
+        "a",
+        "b",
+        crate::transport::test_support::quick(),
+        crate::transport::test_support::quick(),
+    )?;
+    let a = LocalNode::connected(Arc::new(ta), [NodeId::new("b")]);
+    let b = LocalNode::connected(Arc::new(tb), [NodeId::new("a")]);
     let v = VersionedStatute::new_at(statute("law-1", "Over TCP"), NodeId::new("a"), 7);
     a.send_statute(&NodeId::new("b"), &v)?;
     // The send returned after the acknowledgement: the message is in b's
@@ -648,8 +648,13 @@ fn remote_shards_over_the_hub_match_the_single_node_engine() -> TestResult {
     for i in 0..2u32 {
         let server_name = format!("shard-server-{i}");
         let server_end = Arc::new(hub.join(PeerId::new(server_name.clone())?)?);
-        servers.push(ShardServer::spawn(server_end, Arc::new(LocalShard::new()))?);
-        let client_end = Arc::new(hub.join(PeerId::new(format!("client-{i}"))?)?);
+        let client_name = PeerId::new(format!("client-{i}"))?;
+        servers.push(ShardServer::spawn(
+            server_end,
+            Arc::new(LocalShard::new()),
+            ShardServerPolicy::coordinators([client_name.clone()]),
+        )?);
+        let client_end = Arc::new(hub.join(client_name)?);
         engine.add_entailment_shard(
             ShardId::new(i),
             Arc::new(RemoteShard::new(

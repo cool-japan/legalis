@@ -32,7 +32,7 @@ use crate::text::tokenize::WordTokenizer;
 use crate::{Condition, Statute};
 use std::collections::BTreeSet;
 
-const MAX_DEPTH: usize = 100;
+const MAX_DEPTH: usize = crate::MAX_CONDITION_DEPTH;
 
 /// Weight of the effect in [`statute_similarity`].
 pub const EFFECT_WEIGHT: f64 = 0.3;

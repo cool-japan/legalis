@@ -220,6 +220,90 @@ pub(crate) fn temporal_value(
     }
 }
 
+/// Validates the parameters of a `Composite` condition (the meaning every
+/// evaluator, exporter and validator of the crate gives it):
+///
+/// - at least one weighted condition: an empty `Composite` states nothing
+///   and is an error, not a vacuous truth (as an empty
+///   [`crate::ConditionBuilder`] is);
+/// - every weight finite and not negative (`-0.0` counts as zero): the
+///   variant sums the weights of the satisfied conditions, and its
+///   documentation reads them as positive (typically in `[0, 1]`); a
+///   negative weight would make satisfying a condition lower the score;
+/// - the sum of all weights finite: with weights that are not negative,
+///   every partial sum the evaluator forms is then finite too (rounded
+///   addition is monotone), so the score is never infinite;
+/// - the threshold finite (any finite value; a threshold of at most 0 is
+///   reached by every score, so such a `Composite` holds whenever its
+///   conditions can be evaluated).
+///
+/// # Errors
+///
+/// A message naming the first problem.
+pub(crate) fn validate_composite(
+    conditions: &[(f64, Box<crate::Condition>)],
+    threshold: f64,
+) -> Result<(), String> {
+    if conditions.is_empty() {
+        return Err("a Composite condition without weighted conditions states nothing".to_string());
+    }
+    if !threshold.is_finite() {
+        return Err(format!("Composite threshold {threshold} is not finite"));
+    }
+    let mut total = 0.0_f64;
+    for (i, (weight, _)) in conditions.iter().enumerate() {
+        if !weight.is_finite() {
+            return Err(format!("Composite weight {i} ({weight}) is not finite"));
+        }
+        if *weight < 0.0 {
+            return Err(format!(
+                "Composite weight {i} ({weight}) is negative; weights must not be negative"
+            ));
+        }
+        total += weight;
+    }
+    if !total.is_finite() {
+        return Err(format!(
+            "the Composite weights sum to {total}, which is not finite"
+        ));
+    }
+    Ok(())
+}
+
+/// Whether a `Composite` whose satisfied conditions weigh `score` in total
+/// reaches `threshold` (`score >= threshold` through
+/// [`crate::numeric::approx_ge`], like every comparison of computed
+/// values).
+pub(crate) fn composite_holds(score: f64, threshold: f64) -> bool {
+    crate::numeric::approx_ge(score, threshold)
+}
+
+/// Validates the parameters of a `Probabilistic` condition: the
+/// probability and the threshold are finite and lie in `[0, 1]`.
+///
+/// # Errors
+///
+/// A message naming the first problem.
+pub(crate) fn validate_probabilistic(probability: f64, threshold: f64) -> Result<(), String> {
+    for (what, x) in [("probability", probability), ("threshold", threshold)] {
+        if !x.is_finite() {
+            return Err(format!("Probabilistic {what} {x} is not finite"));
+        }
+        if !(0.0..=1.0).contains(&x) {
+            return Err(format!("Probabilistic {what} {x} is outside [0, 1]"));
+        }
+    }
+    Ok(())
+}
+
+/// The value of a `Probabilistic` condition whose condition evaluated to
+/// `satisfied`: the probability when it holds and 0 otherwise must reach
+/// the threshold (through [`crate::numeric::approx_ge`]). With a threshold
+/// of 0 the condition holds also when its condition is false.
+pub(crate) fn probabilistic_holds(satisfied: bool, probability: f64, threshold: f64) -> bool {
+    crate::numeric::approx_ge(if satisfied { probability } else { 0.0 }, threshold)
+}
+
 /// Validates a fuzzy membership function: every point finite, degrees in
 /// `[0, 1]`, no two points at the same `x`.
 ///

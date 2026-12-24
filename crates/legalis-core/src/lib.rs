@@ -334,6 +334,7 @@ pub mod contradiction;
 pub mod effective_table;
 pub mod forward_chaining;
 pub mod money;
+pub mod nesting;
 pub mod pattern;
 pub mod period;
 pub mod recurrence;
@@ -358,6 +359,7 @@ pub mod parallel_eval;
 pub mod distributed;
 
 // Formal Methods Integration (v0.2.1)
+pub mod formal;
 pub mod formal_methods;
 
 // Legal Knowledge Graphs (v0.2.2)
@@ -474,7 +476,9 @@ pub use types_4::{
 };
 
 // From types_5 (Condition, ComposedEffect, ForwardChaining, StatuteDiff)
-pub use types_5::{ComposedEffect, Condition, ForwardChainingEngine, StatuteDiff};
+pub use types_5::{
+    ComposedEffect, Condition, ForwardChainingEngine, MAX_CONDITION_DEPTH, StatuteDiff,
+};
 
 // From types_6 (LegalResult, Statute, StatuteBuilder, FallbackContext, CompositionStrategy)
 pub use types_6::{

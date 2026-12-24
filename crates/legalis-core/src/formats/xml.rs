@@ -148,6 +148,81 @@ impl Writer {
                 "condition nesting exceeds the XML limit of {MAX_XML_DEPTH} elements"
             )));
         }
+        match c {
+            Condition::Composite {
+                conditions,
+                threshold,
+            } => {
+                self.open(
+                    depth,
+                    "condition",
+                    &[
+                        ("type", "Composite".into()),
+                        ("threshold", f64_text(*threshold, "Composite threshold")?),
+                    ],
+                    false,
+                );
+                for (w, sub) in conditions {
+                    self.open(
+                        depth + 1,
+                        "weighted",
+                        &[("weight", f64_text(*w, "Composite weight")?)],
+                        false,
+                    );
+                    self.condition(sub, depth + 2)?;
+                    self.close(depth + 1, "weighted");
+                }
+                self.close(depth, "condition");
+            }
+            Condition::Probabilistic {
+                condition,
+                probability,
+                threshold,
+            } => {
+                self.open(
+                    depth,
+                    "condition",
+                    &[
+                        ("type", "Probabilistic".into()),
+                        (
+                            "probability",
+                            f64_text(*probability, "Probabilistic probability")?,
+                        ),
+                        (
+                            "threshold",
+                            f64_text(*threshold, "Probabilistic threshold")?,
+                        ),
+                    ],
+                    false,
+                );
+                self.condition(condition, depth + 1)?;
+                self.close(depth, "condition");
+            }
+            Condition::And(l, r) | Condition::Or(l, r) => {
+                let kind = if matches!(c, Condition::And(..)) {
+                    "And"
+                } else {
+                    "Or"
+                };
+                self.open(depth, "condition", &[("type", kind.into())], false);
+                self.condition(l, depth + 1)?;
+                self.condition(r, depth + 1)?;
+                self.close(depth, "condition");
+            }
+            Condition::Not(inner) => {
+                self.open(depth, "condition", &[("type", "Not".into())], false);
+                self.condition(inner, depth + 1)?;
+                self.close(depth, "condition");
+            }
+            _ => self.condition_leaf(c, depth)?,
+        }
+        Ok(())
+    }
+
+    /// [`Self::condition`] of a condition without operands (kept out of the
+    /// recursive function so that its stack frame stays small).
+    #[inline(never)]
+    fn condition_leaf(&mut self, c: &Condition, depth: usize) -> Result<(), FormatError> {
         let a = |k: &'static str, v: &str| -> Result<(&'static str, String), FormatError> {
             Ok((k, esc_attr(v, k)?))
         };
@@ -318,31 +393,6 @@ impl Writer {
                 ],
                 true,
             ),
-            Condition::Composite {
-                conditions,
-                threshold,
-            } => {
-                self.open(
-                    depth,
-                    "condition",
-                    &[
-                        ("type", "Composite".into()),
-                        ("threshold", f64_text(*threshold, "Composite threshold")?),
-                    ],
-                    false,
-                );
-                for (w, sub) in conditions {
-                    self.open(
-                        depth + 1,
-                        "weighted",
-                        &[("weight", f64_text(*w, "Composite weight")?)],
-                        false,
-                    );
-                    self.condition(sub, depth + 2)?;
-                    self.close(depth + 1, "weighted");
-                }
-                self.close(depth, "condition");
-            }
             Condition::Threshold {
                 attributes,
                 operator,
@@ -402,30 +452,6 @@ impl Writer {
                 }
                 self.close(depth, "condition");
             }
-            Condition::Probabilistic {
-                condition,
-                probability,
-                threshold,
-            } => {
-                self.open(
-                    depth,
-                    "condition",
-                    &[
-                        ("type", "Probabilistic".into()),
-                        (
-                            "probability",
-                            f64_text(*probability, "Probabilistic probability")?,
-                        ),
-                        (
-                            "threshold",
-                            f64_text(*threshold, "Probabilistic threshold")?,
-                        ),
-                    ],
-                    false,
-                );
-                self.condition(condition, depth + 1)?;
-                self.close(depth, "condition");
-            }
             Condition::Temporal {
                 base_value,
                 reference_time,
@@ -448,28 +474,21 @@ impl Writer {
                 ],
                 true,
             ),
-            Condition::And(l, r) | Condition::Or(l, r) => {
-                let kind = if matches!(c, Condition::And(..)) {
-                    "And"
-                } else {
-                    "Or"
-                };
-                self.open(depth, "condition", &[("type", kind.into())], false);
-                self.condition(l, depth + 1)?;
-                self.condition(r, depth + 1)?;
-                self.close(depth, "condition");
-            }
-            Condition::Not(inner) => {
-                self.open(depth, "condition", &[("type", "Not".into())], false);
-                self.condition(inner, depth + 1)?;
-                self.close(depth, "condition");
-            }
             Condition::Custom { description } => self.open(
                 depth,
                 "condition",
                 &[("type", "Custom".into()), a("description", description)?],
                 true,
             ),
+            Condition::Composite { .. }
+            | Condition::Probabilistic { .. }
+            | Condition::And(..)
+            | Condition::Or(..)
+            | Condition::Not(..) => {
+                return Err(FormatError::InvalidValue(
+                    "a compound condition outside the compound writer".to_string(),
+                ));
+            }
         }
         Ok(())
     }

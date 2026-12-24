@@ -285,23 +285,28 @@ fn dependencies(statute: &Statute, derived_by: &HashMap<String, usize>) -> Vec<u
     steps.into_iter().collect()
 }
 
-/// The attribute keys [`Condition::evaluate_simple`] may read for `c`.
+/// The attribute keys [`Condition::evaluate_simple`] may read for `c`
+/// (collected without recursion, for a tree of any depth).
 pub(crate) fn referenced_keys(c: &Condition, out: &mut BTreeSet<String>) {
+    let mut todo = vec![c];
+    while let Some(node) = todo.pop() {
+        todo.extend(crate::nesting::children(node));
+        leaf_keys(node, out);
+    }
+}
+
+/// The attribute keys a condition without operands reads (nothing for a
+/// compound condition: its operands are visited by [`referenced_keys`]).
+fn leaf_keys(c: &Condition, out: &mut BTreeSet<String>) {
     fn put(out: &mut BTreeSet<String>, k: &str) {
         out.insert(k.to_string());
     }
     match c {
-        Condition::And(a, b) | Condition::Or(a, b) => {
-            referenced_keys(a, out);
-            referenced_keys(b, out);
-        }
-        Condition::Not(a) => referenced_keys(a, out),
-        Condition::Probabilistic { condition, .. } => referenced_keys(condition, out),
-        Condition::Composite { conditions, .. } => {
-            for (_, child) in conditions {
-                referenced_keys(child, out);
-            }
-        }
+        Condition::And(..)
+        | Condition::Or(..)
+        | Condition::Not(..)
+        | Condition::Probabilistic { .. }
+        | Condition::Composite { .. } => {}
         Condition::Age { .. } => put(out, "age"),
         Condition::Income { .. } => put(out, "income"),
         Condition::ResidencyDuration { .. } => put(out, "residency_months"),

@@ -59,7 +59,7 @@ use chrono::{Datelike, NaiveDate};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The engine's nesting limit (`Condition::evaluate` fails deeper).
-const MAX_DEPTH: usize = 100;
+const MAX_DEPTH: usize = crate::MAX_CONDITION_DEPTH;
 
 /// More weighted conditions than this in a `Composite` make it opaque (the
 /// exact translation enumerates every subset).
@@ -568,14 +568,48 @@ impl Lowering {
             });
         }
         let key = format!("{condition:?}");
-        self.sig
-            .opaque
-            .insert(key.clone(), format!("{condition} ({reason})"));
+        let description = format!("{condition} ({reason})");
+        Ok(self.opaque_atom(key, description))
+    }
+
+    /// [`Self::opaque`] of a compound `condition` lowered `depth` levels
+    /// below the root of the evaluation. When the condition reaches below
+    /// the evaluator's limit, its key and description leave out what is
+    /// below the limit (the evaluator stops there with an error whatever it
+    /// is): the text of each opaque fact then stays within the limit, and
+    /// a deep tree is not written out once per level above it.
+    fn opaque_at(&mut self, condition: &Condition, depth: usize, gap: Gap, reason: &str) -> R<Tf> {
+        let within = MAX_DEPTH.saturating_sub(depth);
+        if !condition.exceeds_nesting(within) {
+            return self.opaque(condition, gap, reason);
+        }
+        let reject = match self.strictness {
+            Strictness::Lenient => false,
+            Strictness::RejectUndecidable => gap == Gap::Engine,
+            Strictness::RejectOpaque => true,
+        };
+        let key = crate::nesting::debug::truncated_debug(condition, within);
+        if reject {
+            return Err(FormalExportError::Unsupported {
+                condition: key,
+                reason: reason.to_string(),
+            });
+        }
+        let description = format!(
+            "{key} ({reason}; nested beyond the limit of {MAX_DEPTH} levels, \
+             where the evaluator stops with an error)"
+        );
+        Ok(self.opaque_atom(key, description))
+    }
+
+    /// The opaque fact named `key`, recorded with its description.
+    fn opaque_atom(&mut self, key: String, description: String) -> Tf {
+        self.sig.opaque.insert(key.clone(), description);
         let decided = BoolFact::Decided(key.clone());
         let holds = BoolFact::Holds(key);
         self.sig.bools.insert(decided.clone());
         self.sig.bools.insert(holds.clone());
-        Ok(Tf::atom(F::Bool(decided), F::Bool(holds)))
+        Tf::atom(F::Bool(decided), F::Bool(holds))
     }
 
     fn int(&mut self, condition: &Condition, fact: IntFact, cmp: Cmp, value: i128) -> R<Tf> {
@@ -675,18 +709,215 @@ impl Lowering {
         self.lower_at(condition, 0)
     }
 
-    fn lower_at(&mut self, c: &Condition, depth: usize) -> R<Tf> {
-        if depth > MAX_DEPTH {
-            return Ok(Tf::never());
+    /// `T(c)` and `F(c)` of `root`, `start` levels below the root of the
+    /// evaluation, with an explicit work stack: a node is lowered after its
+    /// operands. A node deeper than the evaluator's limit is
+    /// [`Tf::never`] (the evaluator's error when it reaches the node).
+    fn lower_at(&mut self, root: &Condition, start: usize) -> R<Tf> {
+        enum Step<'a> {
+            Visit(&'a Condition, usize),
+            Combine(&'a Condition, usize),
         }
-        let tf = self.lower_node(c, depth)?;
+        let mut todo = vec![Step::Visit(root, start)];
+        let mut done: Vec<Tf> = Vec::new();
+        while let Some(step) = todo.pop() {
+            match step {
+                Step::Visit(c, depth) => {
+                    if depth > MAX_DEPTH {
+                        done.push(Tf::never());
+                        continue;
+                    }
+                    match self.decided_without_operands(c, depth)? {
+                        Some(tf) => {
+                            let tf = self.within_budget(c, depth, tf)?;
+                            done.push(tf);
+                        }
+                        None => {
+                            todo.push(Step::Combine(c, depth));
+                            for child in crate::nesting::children(c).rev() {
+                                todo.push(Step::Visit(child, depth + 1));
+                            }
+                        }
+                    }
+                }
+                Step::Combine(c, depth) => {
+                    let arity = crate::nesting::children(c).count();
+                    let parts = done.split_off(done.len().saturating_sub(arity));
+                    let tf = self.combine(c, depth, parts)?;
+                    let tf = self.within_budget(c, depth, tf)?;
+                    done.push(tf);
+                }
+            }
+        }
+        match done.pop() {
+            Some(tf) => Ok(tf),
+            // Every visit leaves one result; an empty stack cannot occur.
+            None => self.opaque_at(root, start, Gap::Engine, "no lowering was produced"),
+        }
+    }
+
+    /// `tf`, or an opaque fact when it is larger than the node budget.
+    fn within_budget(&mut self, c: &Condition, depth: usize, tf: Tf) -> R<Tf> {
         if size(&tf.t, MAX_NODES).saturating_add(size(&tf.f, MAX_NODES)) > MAX_NODES {
-            return self.opaque(c, Gap::Target, TOO_LARGE);
+            return self.opaque_at(c, depth, Gap::Target, TOO_LARGE);
         }
         Ok(tf)
     }
 
-    fn lower_node(&mut self, c: &Condition, depth: usize) -> R<Tf> {
+    /// The lowering of `c` when it does not depend on its operands: a
+    /// leaf, or a `Composite` / `Probabilistic` whose parameters the engine
+    /// refuses, or a `Composite` too large to enumerate. `None` when the
+    /// operands are to be lowered first and then [`Self::combine`]d.
+    fn decided_without_operands(&mut self, c: &Condition, depth: usize) -> R<Option<Tf>> {
+        match c {
+            Condition::And(..) | Condition::Or(..) | Condition::Not(..) => Ok(None),
+            Condition::Probabilistic {
+                probability,
+                threshold,
+                ..
+            } => {
+                // Parameters the engine refuses: an error whatever the
+                // condition.
+                if crate::simple_eval::validate_probabilistic(*probability, *threshold).is_err() {
+                    Ok(Some(Tf::never()))
+                } else {
+                    Ok(None)
+                }
+            }
+            Condition::Composite {
+                conditions,
+                threshold,
+            } => {
+                // Parameters the engine refuses: an error whatever the
+                // weighted conditions.
+                if crate::simple_eval::validate_composite(conditions, *threshold).is_err() {
+                    return Ok(Some(Tf::never()));
+                }
+                if conditions.len() > MAX_COMPOSITE {
+                    return self
+                        .opaque_at(
+                            c,
+                            depth,
+                            Gap::Target,
+                            "more weighted conditions than the exact translation enumerates",
+                        )
+                        .map(Some);
+                }
+                Ok(None)
+            }
+            leaf => self.lower_leaf(leaf).map(Some),
+        }
+    }
+
+    /// The lowering of a compound `c` from the lowerings of its operands,
+    /// in order.
+    fn combine(&mut self, c: &Condition, depth: usize, parts: Vec<Tf>) -> R<Tf> {
+        let mut it = parts.into_iter();
+        match c {
+            Condition::And(..) | Condition::Or(..) => match (it.next(), it.next()) {
+                (Some(a), Some(b)) => Ok(if matches!(c, Condition::And(..)) {
+                    Tf {
+                        t: and(vec![a.t.clone(), b.t]),
+                        f: or(vec![a.f, and(vec![a.t, b.f])]),
+                    }
+                } else {
+                    Tf {
+                        t: or(vec![a.t, and(vec![a.f.clone(), b.t])]),
+                        f: and(vec![a.f, b.f]),
+                    }
+                }),
+                _ => self.opaque_at(c, depth, Gap::Engine, "an operand was not lowered"),
+            },
+            Condition::Not(_) => match it.next() {
+                Some(a) => Ok(Tf { t: a.f, f: a.t }),
+                None => self.opaque_at(c, depth, Gap::Engine, "an operand was not lowered"),
+            },
+            Condition::Probabilistic {
+                probability,
+                threshold,
+                ..
+            } => match it.next() {
+                Some(inner) => {
+                    let when_true =
+                        crate::simple_eval::probabilistic_holds(true, *probability, *threshold);
+                    let when_false =
+                        crate::simple_eval::probabilistic_holds(false, *probability, *threshold);
+                    Ok(Tf {
+                        t: or(vec![
+                            and(vec![inner.t.clone(), konst(when_true)]),
+                            and(vec![inner.f.clone(), konst(when_false)]),
+                        ]),
+                        f: or(vec![
+                            and(vec![inner.t, konst(!when_true)]),
+                            and(vec![inner.f, konst(!when_false)]),
+                        ]),
+                    })
+                }
+                None => self.opaque_at(c, depth, Gap::Engine, "an operand was not lowered"),
+            },
+            Condition::Composite {
+                conditions,
+                threshold,
+            } => {
+                let parts: Vec<Tf> = it.collect();
+                if parts.len() != conditions.len() {
+                    return self.opaque_at(c, depth, Gap::Engine, "an operand was not lowered");
+                }
+                self.combine_composite(c, depth, conditions, *threshold, parts)
+            }
+            _ => self.opaque_at(
+                c,
+                depth,
+                Gap::Engine,
+                "a leaf among the compound conditions",
+            ),
+        }
+    }
+
+    /// The lowering of a `Composite` `c` from the lowerings of its weighted
+    /// conditions: one case per subset of conditions that hold.
+    fn combine_composite(
+        &mut self,
+        c: &Condition,
+        depth: usize,
+        conditions: &[(f64, Box<Condition>)],
+        threshold: f64,
+        parts: Vec<Tf>,
+    ) -> R<Tf> {
+        let n = parts.len();
+        // Every subset copies one side of every part: refuse before
+        // building what would be too large.
+        let per_case: usize = parts
+            .iter()
+            .map(|p| size(&p.t, MAX_NODES).max(size(&p.f, MAX_NODES)))
+            .fold(0, usize::saturating_add);
+        if per_case.saturating_mul(1 << n) > MAX_NODES {
+            return self.opaque_at(c, depth, Gap::Target, TOO_LARGE);
+        }
+        let (mut t, mut f) = (Vec::new(), Vec::new());
+        for mask in 0u32..(1u32 << n) {
+            // Sum in the engine's order, in f64, as it does.
+            let mut score = 0.0;
+            let mut case = Vec::with_capacity(n);
+            for (i, part) in parts.iter().enumerate() {
+                if mask & (1 << i) != 0 {
+                    score += conditions[i].0;
+                    case.push(part.t.clone());
+                } else {
+                    case.push(part.f.clone());
+                }
+            }
+            if crate::simple_eval::composite_holds(score, threshold) {
+                t.push(and(case));
+            } else {
+                f.push(and(case));
+            }
+        }
+        Ok(Tf { t: or(t), f: or(f) })
+    }
+
+    /// The lowering of a condition without operands.
+    fn lower_leaf(&mut self, c: &Condition) -> R<Tf> {
         match c {
             Condition::Age { operator, value } => {
                 self.int(c, IntFact::Age, operator.into(), i128::from(*value))
@@ -876,25 +1107,6 @@ impl Lowering {
                     None => self.opaque(c, Gap::Target, "constants too large for exact arithmetic"),
                 }
             }
-            Condition::Probabilistic {
-                condition,
-                probability,
-                threshold,
-            } => {
-                let inner = self.lower_at(condition, depth + 1)?;
-                let when_true = *probability >= *threshold;
-                let when_false = 0.0 >= *threshold;
-                Ok(Tf {
-                    t: or(vec![
-                        and(vec![inner.t.clone(), konst(when_true)]),
-                        and(vec![inner.f.clone(), konst(when_false)]),
-                    ]),
-                    f: or(vec![
-                        and(vec![inner.t, konst(!when_true)]),
-                        and(vec![inner.f, konst(!when_false)]),
-                    ]),
-                })
-            }
             Condition::Temporal {
                 base_value,
                 rate,
@@ -919,76 +1131,19 @@ impl Lowering {
                     )
                 }
             }
-            Condition::Composite {
-                conditions,
-                threshold,
-            } => {
-                if conditions.len() > MAX_COMPOSITE {
-                    return self.opaque(
-                        c,
-                        Gap::Target,
-                        "more weighted conditions than the exact translation enumerates",
-                    );
-                }
-                let parts: Vec<Tf> = conditions
-                    .iter()
-                    .map(|(_, sub)| self.lower_at(sub, depth + 1))
-                    .collect::<R<_>>()?;
-                let n = parts.len();
-                // Every subset copies one side of every part: refuse before
-                // building what would be too large.
-                let per_case: usize = parts
-                    .iter()
-                    .map(|p| size(&p.t, MAX_NODES).max(size(&p.f, MAX_NODES)))
-                    .fold(0, usize::saturating_add);
-                if per_case.saturating_mul(1 << n) > MAX_NODES {
-                    return self.opaque(c, Gap::Target, TOO_LARGE);
-                }
-                let (mut t, mut f) = (Vec::new(), Vec::new());
-                for mask in 0u32..(1u32 << n) {
-                    // Sum in the engine's order, in f64, as it does.
-                    let mut score = 0.0;
-                    let mut case = Vec::with_capacity(n);
-                    for (i, part) in parts.iter().enumerate() {
-                        if mask & (1 << i) != 0 {
-                            score += conditions[i].0;
-                            case.push(part.t.clone());
-                        } else {
-                            case.push(part.f.clone());
-                        }
-                    }
-                    if score >= *threshold {
-                        t.push(and(case));
-                    } else {
-                        f.push(and(case));
-                    }
-                }
-                Ok(Tf { t: or(t), f: or(f) })
-            }
-            Condition::And(l, r) => {
-                let a = self.lower_at(l, depth + 1)?;
-                let b = self.lower_at(r, depth + 1)?;
-                Ok(Tf {
-                    t: and(vec![a.t.clone(), b.t]),
-                    f: or(vec![a.f, and(vec![a.t, b.f])]),
-                })
-            }
-            Condition::Or(l, r) => {
-                let a = self.lower_at(l, depth + 1)?;
-                let b = self.lower_at(r, depth + 1)?;
-                Ok(Tf {
-                    t: or(vec![a.t, and(vec![a.f.clone(), b.t])]),
-                    f: and(vec![a.f, b.f]),
-                })
-            }
-            Condition::Not(inner) => {
-                let a = self.lower_at(inner, depth + 1)?;
-                Ok(Tf { t: a.f, f: a.t })
-            }
             Condition::Custom { .. } => self.opaque(
                 c,
                 Gap::Engine,
                 "a Custom condition, which Condition::evaluate never decides",
+            ),
+            Condition::Probabilistic { .. }
+            | Condition::Composite { .. }
+            | Condition::And(..)
+            | Condition::Or(..)
+            | Condition::Not(..) => self.opaque(
+                c,
+                Gap::Engine,
+                "a compound condition outside the compound lowering",
             ),
         }
     }

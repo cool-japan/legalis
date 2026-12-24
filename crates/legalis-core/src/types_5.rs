@@ -3,8 +3,6 @@
 //! 🤖 Generated with [SplitRS](https://github.com/cool-japan/splitrs)
 
 use chrono::NaiveDate;
-#[cfg(feature = "parallel")]
-use rayon::prelude::*;
 #[cfg(feature = "schema")]
 use schemars::JsonSchema;
 #[cfg(feature = "serde")]
@@ -18,6 +16,9 @@ use super::types_3::{
 };
 use super::types_4::{ComparisonOp, RelationshipType, StatuteChange};
 use super::types_6::{CompositionStrategy, Statute};
+
+#[cfg(feature = "parallel")]
+mod parallel_eval;
 
 /// Condition type for statute preconditions.
 ///
@@ -59,7 +60,10 @@ use super::types_6::{CompositionStrategy, Statute};
 ///
 /// assert!(format!("{}", eligibility).contains("AND"));
 /// ```
-#[derive(Debug, Clone, PartialEq)]
+///
+/// `Clone`, `PartialEq`, `Debug` and `Display` work for a tree of any
+/// depth, [`Condition::drop_deep`] drops one, and serde refuses a nesting
+/// deeper than [`MAX_CONDITION_DEPTH`] (see [`crate::nesting`]).
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 pub enum Condition {
@@ -123,11 +127,29 @@ pub enum Condition {
     },
     /// Composite condition - combines multiple conditions with weighted scoring
     /// Useful for complex eligibility where multiple factors contribute to a decision
+    ///
+    /// Holds when the weights of the conditions that hold sum to at least
+    /// the threshold (summed in order, compared with
+    /// [`crate::numeric::approx_ge`]). Every condition is evaluated (no
+    /// short circuit), so an error of any of them is the answer. Refused
+    /// with an evaluation error before any condition is evaluated: no
+    /// conditions (an empty Composite states nothing), a weight that is not
+    /// finite or is negative, weights whose sum is not finite, a threshold
+    /// that is not finite ([`Condition::try_composite`] checks the same).
+    /// A threshold of at most 0 is reached by every score.
     Composite {
-        /// List of weighted conditions (weight, condition)
-        /// Weights should be positive, typically 0.0-1.0 but not enforced
+        /// List of weighted conditions (weight, condition), at least one.
+        /// Weights must be finite and not negative, typically 0.0-1.0
+        #[cfg_attr(
+            feature = "serde",
+            serde(
+                serialize_with = "crate::nesting::serde_guard::serialize_weighted",
+                deserialize_with = "crate::nesting::serde_guard::deserialize_weighted"
+            )
+        )]
         conditions: Vec<(f64, Box<Condition>)>,
-        /// Minimum total score required (sum of weights for satisfied conditions)
+        /// Minimum total score required (sum of weights for satisfied
+        /// conditions); finite
         threshold: f64,
     },
     /// Threshold condition - aggregate scoring across multiple numeric attributes
@@ -153,13 +175,26 @@ pub enum Condition {
     },
     /// Probabilistic condition - probability-based evaluation
     /// Useful for modeling uncertain conditions or risk assessment
+    ///
+    /// Holds when `probability` (if `condition` holds) or 0 (if it does
+    /// not) reaches `threshold` ([`crate::numeric::approx_ge`]); with a
+    /// threshold of 0 it holds also when `condition` does not. Refused with
+    /// an evaluation error before `condition` is evaluated: a probability
+    /// or threshold that is not finite or lies outside `[0, 1]`
+    /// ([`Condition::try_probabilistic`] checks the same).
     Probabilistic {
         /// Base condition to evaluate
+        #[cfg_attr(
+            feature = "serde",
+            serde(
+                serialize_with = "crate::nesting::serde_guard::serialize_operand",
+                deserialize_with = "crate::nesting::serde_guard::deserialize_operand"
+            )
+        )]
         condition: Box<Condition>,
-        /// Probability that this condition is relevant (0.0-1.0)
-        /// If p < 1.0, condition might be randomly evaluated as uncertain
+        /// Probability that this condition is relevant, in `[0, 1]`
         probability: f64,
-        /// Minimum probability to consider condition satisfied
+        /// Minimum probability to consider condition satisfied, in `[0, 1]`
         threshold: f64,
     },
     /// Temporal condition - time-sensitive condition with decay/growth
@@ -178,14 +213,66 @@ pub enum Condition {
         target_value: f64,
     },
     /// Logical AND of conditions
-    And(Box<Condition>, Box<Condition>),
+    And(
+        #[cfg_attr(
+            feature = "serde",
+            serde(
+                serialize_with = "crate::nesting::serde_guard::serialize_operand",
+                deserialize_with = "crate::nesting::serde_guard::deserialize_operand"
+            )
+        )]
+        Box<Condition>,
+        #[cfg_attr(
+            feature = "serde",
+            serde(
+                serialize_with = "crate::nesting::serde_guard::serialize_operand",
+                deserialize_with = "crate::nesting::serde_guard::deserialize_operand"
+            )
+        )]
+        Box<Condition>,
+    ),
     /// Logical OR of conditions
-    Or(Box<Condition>, Box<Condition>),
+    Or(
+        #[cfg_attr(
+            feature = "serde",
+            serde(
+                serialize_with = "crate::nesting::serde_guard::serialize_operand",
+                deserialize_with = "crate::nesting::serde_guard::deserialize_operand"
+            )
+        )]
+        Box<Condition>,
+        #[cfg_attr(
+            feature = "serde",
+            serde(
+                serialize_with = "crate::nesting::serde_guard::serialize_operand",
+                deserialize_with = "crate::nesting::serde_guard::deserialize_operand"
+            )
+        )]
+        Box<Condition>,
+    ),
     /// Logical NOT
-    Not(Box<Condition>),
+    Not(
+        #[cfg_attr(
+            feature = "serde",
+            serde(
+                serialize_with = "crate::nesting::serde_guard::serialize_operand",
+                deserialize_with = "crate::nesting::serde_guard::deserialize_operand"
+            )
+        )]
+        Box<Condition>,
+    ),
     /// Custom condition with description
     Custom { description: String },
 }
+/// The deepest nesting of conditions that the crate processes with
+/// recursion (see [`crate::nesting`]): [`Condition::evaluate`] and
+/// [`Condition::evaluate_simple`] (with the default
+/// [`AttributeBasedContext`]) answer `MaxDepthExceeded` when they reach a
+/// node more than this many compound levels below the root, and every walk
+/// of the crate that recurses over a condition refuses a deeper tree with
+/// its own typed error. [`Condition::nesting_depth`] measures a tree on
+/// this scale (a leaf is 0).
+pub const MAX_CONDITION_DEPTH: usize = 100;
 impl Condition {
     /// Returns true if this is a compound condition (AND/OR/NOT).
     #[must_use]
@@ -202,36 +289,20 @@ impl Condition {
     pub const fn is_negation(&self) -> bool {
         matches!(self, Self::Not(..))
     }
-    /// Counts the total number of conditions (including nested ones).
+    /// Counts the total number of conditions (including nested ones): the
+    /// nodes of the tree, the operands of `Composite` and `Probabilistic`
+    /// included. Counted without recursion, so it is exact for a tree of
+    /// any depth.
     #[must_use]
     pub fn count_conditions(&self) -> usize {
-        match self {
-            Self::And(left, right) | Self::Or(left, right) => {
-                1 + left.count_conditions() + right.count_conditions()
-            }
-            Self::Not(inner) => 1 + inner.count_conditions(),
-            Self::Composite { conditions, .. } => {
-                1 + conditions
-                    .iter()
-                    .map(|(_, c)| c.count_conditions())
-                    .sum::<usize>()
-            }
-            Self::Probabilistic { condition, .. } => 1 + condition.count_conditions(),
-            _ => 1,
-        }
+        self.node_count()
     }
-    /// Returns the depth of nested conditions.
+    /// Returns the depth of nested conditions: 1 for a leaf, one more for
+    /// every compound level ([`Condition::nesting_depth`] + 1). Measured
+    /// without recursion, so it is exact for a tree of any depth.
     #[must_use]
     pub fn depth(&self) -> usize {
-        match self {
-            Self::And(left, right) | Self::Or(left, right) => 1 + left.depth().max(right.depth()),
-            Self::Not(inner) => 1 + inner.depth(),
-            Self::Composite { conditions, .. } => {
-                1 + conditions.iter().map(|(_, c)| c.depth()).max().unwrap_or(0)
-            }
-            Self::Probabilistic { condition, .. } => 1 + condition.depth(),
-            _ => 1,
-        }
+        self.nesting_depth().saturating_add(1)
     }
     /// Creates a new Age condition.
     pub fn age(operator: ComparisonOp, value: u32) -> Self {
@@ -346,6 +417,37 @@ impl Condition {
             threshold,
         }
     }
+    /// Creates a Composite condition after checking its parameters: at
+    /// least one weighted condition, every weight finite and not negative,
+    /// a finite sum of the weights and a finite threshold (the meaning
+    /// [`Condition::evaluate`] gives a `Composite`; see the variant).
+    ///
+    /// [`Condition::composite`] accepts any parameters; a Composite that
+    /// fails this check is an evaluation error, never silently true or
+    /// false.
+    ///
+    /// # Errors
+    ///
+    /// [`ConditionError::Custom`] naming the problem.
+    ///
+    /// ```
+    /// # use legalis_core::{Condition, ComparisonOp};
+    /// let adult = Box::new(Condition::age(ComparisonOp::GreaterOrEqual, 18));
+    /// assert!(Condition::try_composite(vec![(0.5, adult.clone())], 0.5).is_ok());
+    /// assert!(Condition::try_composite(vec![(-0.5, adult)], 0.5).is_err());
+    /// assert!(Condition::try_composite(Vec::new(), 0.0).is_err());
+    /// ```
+    pub fn try_composite(
+        conditions: Vec<(f64, Box<Condition>)>,
+        threshold: f64,
+    ) -> Result<Self, ConditionError> {
+        crate::simple_eval::validate_composite(&conditions, threshold)
+            .map_err(|message| ConditionError::Custom { message })?;
+        Ok(Self::Composite {
+            conditions,
+            threshold,
+        })
+    }
     /// Creates a new Threshold condition for aggregate scoring.
     ///
     /// # Arguments
@@ -456,6 +558,35 @@ impl Condition {
             threshold,
         }
     }
+    /// Creates a Probabilistic condition after checking that the
+    /// probability and the threshold are finite and lie in `[0, 1]`.
+    ///
+    /// [`Condition::probabilistic`] accepts any values; a Probabilistic
+    /// condition that fails this check is an evaluation error.
+    ///
+    /// # Errors
+    ///
+    /// [`ConditionError::Custom`] naming the problem.
+    ///
+    /// ```
+    /// # use legalis_core::{Condition, ComparisonOp};
+    /// let adult = Box::new(Condition::age(ComparisonOp::GreaterOrEqual, 18));
+    /// assert!(Condition::try_probabilistic(adult.clone(), 0.8, 0.5).is_ok());
+    /// assert!(Condition::try_probabilistic(adult, 5.0, 2.0).is_err());
+    /// ```
+    pub fn try_probabilistic(
+        condition: Box<Condition>,
+        probability: f64,
+        threshold: f64,
+    ) -> Result<Self, ConditionError> {
+        crate::simple_eval::validate_probabilistic(probability, threshold)
+            .map_err(|message| ConditionError::Custom { message })?;
+        Ok(Self::Probabilistic {
+            condition,
+            probability,
+            threshold,
+        })
+    }
     /// Creates a new Temporal condition with decay/growth over time.
     ///
     /// # Arguments
@@ -523,39 +654,65 @@ impl Condition {
     /// // normalized is equivalent to: age >= 18
     /// ```
     #[must_use]
-    pub fn normalize(self) -> Self {
-        match self {
-            Self::Not(inner) => match *inner {
-                Self::Not(double_inner) => double_inner.normalize(),
-                Self::And(left, right) => Self::Or(
-                    Box::new(Self::Not(left).normalize()),
-                    Box::new(Self::Not(right).normalize()),
-                ),
-                Self::Or(left, right) => Self::And(
-                    Box::new(Self::Not(left).normalize()),
-                    Box::new(Self::Not(right).normalize()),
-                ),
-                other => Self::Not(Box::new(other.normalize())),
-            },
-            Self::And(left, right) => {
-                Self::And(Box::new(left.normalize()), Box::new(right.normalize()))
+    pub fn normalize(mut self) -> Self {
+        // In place, top down: a slot is rewritten until its top is stable
+        // (`NOT NOT x` becomes `x`, `NOT (a AND b)` becomes
+        // `(NOT a) OR (NOT b)`), then its `And` / `Or` operands are visited.
+        // `NOT` of any other condition, and the operands of `Composite` and
+        // `Probabilistic`, are left as they are.
+        let take =
+            |b: &mut Box<Condition>| std::mem::replace(&mut **b, crate::nesting::placeholder());
+        let mut todo: Vec<&mut Condition> = vec![&mut self];
+        while let Some(slot) = todo.pop() {
+            loop {
+                let replacement = match slot {
+                    Self::Not(inner) => match &mut **inner {
+                        Self::Not(x) => Some(take(x)),
+                        Self::And(l, r) => Some(Self::Or(
+                            Box::new(Self::Not(Box::new(take(l)))),
+                            Box::new(Self::Not(Box::new(take(r)))),
+                        )),
+                        Self::Or(l, r) => Some(Self::And(
+                            Box::new(Self::Not(Box::new(take(l)))),
+                            Box::new(Self::Not(Box::new(take(r)))),
+                        )),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                match replacement {
+                    Some(next) => *slot = next,
+                    None => break,
+                }
             }
-            Self::Or(left, right) => {
-                Self::Or(Box::new(left.normalize()), Box::new(right.normalize()))
+            if let Self::And(l, r) | Self::Or(l, r) = slot {
+                todo.push(&mut **r);
+                todo.push(&mut **l);
             }
-            other => other,
         }
+        self
     }
-    /// Checks if this condition is in normalized form.
+    /// Checks if this condition is in normalized form: no `NOT NOT` along
+    /// the `And` / `Or` / `Not` structure. Checked without recursion.
     #[must_use]
     pub fn is_normalized(&self) -> bool {
-        match self {
-            Self::Not(inner) => !matches!(**inner, Self::Not(_)) && inner.is_normalized(),
-            Self::And(left, right) | Self::Or(left, right) => {
-                left.is_normalized() && right.is_normalized()
+        let mut todo: Vec<&Condition> = vec![self];
+        while let Some(node) = todo.pop() {
+            match node {
+                Self::Not(inner) => {
+                    if matches!(**inner, Self::Not(_)) {
+                        return false;
+                    }
+                    todo.push(inner);
+                }
+                Self::And(left, right) | Self::Or(left, right) => {
+                    todo.push(right);
+                    todo.push(left);
+                }
+                _ => {}
             }
-            _ => true,
         }
+        true
     }
     /// Evaluates this condition with lazy evaluation and short-circuit logic.
     ///
@@ -616,38 +773,25 @@ impl Condition {
     /// assert_eq!(condition.evaluate_simple(&ctx).unwrap(), true);
     /// ```
     pub fn evaluate_simple(&self, ctx: &AttributeBasedContext) -> Result<bool, ConditionError> {
-        self.evaluate_simple_with_depth(ctx, 0)
+        crate::nesting::evaluate::evaluate(
+            self,
+            0,
+            ctx.max_depth,
+            &mut |leaf| leaf.evaluate_simple_leaf(ctx),
+            &|problem| match problem {
+                crate::nesting::evaluate::Problem::TooDeep { max_depth } => {
+                    ConditionError::MaxDepthExceeded { max_depth }
+                }
+                crate::nesting::evaluate::Problem::Invalid(message) => {
+                    ConditionError::Custom { message }
+                }
+            },
+        )
     }
-    /// Internal evaluation with depth tracking.
-    fn evaluate_simple_with_depth(
-        &self,
-        ctx: &AttributeBasedContext,
-        depth: usize,
-    ) -> Result<bool, ConditionError> {
-        if depth > ctx.max_depth {
-            return Err(ConditionError::MaxDepthExceeded {
-                max_depth: ctx.max_depth,
-            });
-        }
+    /// One leaf of [`Condition::evaluate_simple`] (compound conditions are
+    /// evaluated by [`crate::nesting::evaluate`]).
+    fn evaluate_simple_leaf(&self, ctx: &AttributeBasedContext) -> Result<bool, ConditionError> {
         match self {
-            Self::And(left, right) => {
-                let left_result = left.evaluate_simple_with_depth(ctx, depth + 1)?;
-                if !left_result {
-                    return Ok(false);
-                }
-                right.evaluate_simple_with_depth(ctx, depth + 1)
-            }
-            Self::Or(left, right) => {
-                let left_result = left.evaluate_simple_with_depth(ctx, depth + 1)?;
-                if left_result {
-                    return Ok(true);
-                }
-                right.evaluate_simple_with_depth(ctx, depth + 1)
-            }
-            Self::Not(inner) => {
-                let result = inner.evaluate_simple_with_depth(ctx, depth + 1)?;
-                Ok(!result)
-            }
             Self::Age { operator, value } => {
                 let age_str =
                     ctx.attributes
@@ -747,18 +891,6 @@ impl Condition {
                 values,
                 negated,
             } => crate::simple_eval::set_membership(ctx, attribute, values, *negated),
-            Self::Composite {
-                conditions,
-                threshold,
-            } => {
-                let mut total_score = 0.0;
-                for (weight, condition) in conditions {
-                    if condition.evaluate_simple_with_depth(ctx, depth + 1)? {
-                        total_score += weight;
-                    }
-                }
-                Ok(total_score >= *threshold)
-            }
             Self::Threshold {
                 attributes,
                 operator,
@@ -769,15 +901,6 @@ impl Condition {
                 membership_points,
                 min_membership,
             } => crate::simple_eval::fuzzy(ctx, attribute, membership_points, *min_membership),
-            Self::Probabilistic {
-                condition,
-                probability,
-                threshold,
-            } => {
-                let satisfied = condition.evaluate_simple_with_depth(ctx, depth + 1)?;
-                let effective_probability = if satisfied { *probability } else { 0.0 };
-                Ok(effective_probability >= *threshold)
-            }
             Self::Temporal {
                 base_value,
                 reference_time,
@@ -795,6 +918,11 @@ impl Condition {
             Self::Custom { description } => Err(ConditionError::Custom {
                 message: format!("Cannot evaluate custom condition: {}", description),
             }),
+            Self::And(..)
+            | Self::Or(..)
+            | Self::Not(..)
+            | Self::Composite { .. }
+            | Self::Probabilistic { .. } => self.evaluate_simple(ctx),
         }
     }
     /// Evaluates a formula using the shared pure-Rust recursive-descent parser.
@@ -851,37 +979,33 @@ impl Condition {
     pub fn evaluate<C: EvaluationContext>(&self, context: &C) -> Result<bool, EvaluationError> {
         self.evaluate_with_depth(context, 0)
     }
-    /// Internal evaluation with depth tracking using the `EvaluationContext` trait.
-    fn evaluate_with_depth<C: EvaluationContext>(
+    /// [`Condition::evaluate`] of a node `depth` levels below the root of
+    /// an evaluation (compound conditions by [`crate::nesting::evaluate`],
+    /// with the limit [`MAX_CONDITION_DEPTH`]).
+    pub(crate) fn evaluate_with_depth<C: EvaluationContext>(
         &self,
         context: &C,
         depth: usize,
     ) -> Result<bool, EvaluationError> {
-        const MAX_DEPTH: usize = 100;
-        if depth > MAX_DEPTH {
-            return Err(EvaluationError::MaxDepthExceeded {
-                max_depth: MAX_DEPTH,
-            });
-        }
+        crate::nesting::evaluate::evaluate(
+            self,
+            depth,
+            MAX_CONDITION_DEPTH,
+            &mut |leaf| leaf.evaluate_leaf(context),
+            &|problem| match problem {
+                crate::nesting::evaluate::Problem::TooDeep { max_depth } => {
+                    EvaluationError::MaxDepthExceeded { max_depth }
+                }
+                crate::nesting::evaluate::Problem::Invalid(message) => {
+                    EvaluationError::Custom { message }
+                }
+            },
+        )
+    }
+    /// One leaf of [`Condition::evaluate`] (compound conditions are
+    /// evaluated by [`crate::nesting::evaluate`]).
+    fn evaluate_leaf<C: EvaluationContext>(&self, context: &C) -> Result<bool, EvaluationError> {
         match self {
-            Self::And(left, right) => {
-                let left_result = left.evaluate_with_depth(context, depth + 1)?;
-                if !left_result {
-                    return Ok(false);
-                }
-                right.evaluate_with_depth(context, depth + 1)
-            }
-            Self::Or(left, right) => {
-                let left_result = left.evaluate_with_depth(context, depth + 1)?;
-                if left_result {
-                    return Ok(true);
-                }
-                right.evaluate_with_depth(context, depth + 1)
-            }
-            Self::Not(inner) => {
-                let result = inner.evaluate_with_depth(context, depth + 1)?;
-                Ok(!result)
-            }
             Self::Age { operator, value } => {
                 let age = context
                     .get_age()
@@ -1013,19 +1137,6 @@ impl Condition {
                 let before_end = end.is_none_or(|e| current_date <= e);
                 Ok(after_start && before_end)
             }
-            Self::Composite {
-                conditions,
-                threshold,
-            } => {
-                let mut total_score = 0.0;
-                for (weight, condition) in conditions {
-                    let satisfied = condition.evaluate_with_depth(context, depth + 1)?;
-                    if satisfied {
-                        total_score += weight;
-                    }
-                }
-                Ok(total_score >= *threshold)
-            }
             Self::Threshold {
                 attributes,
                 operator,
@@ -1064,15 +1175,6 @@ impl Condition {
                         .map_err(|message| EvaluationError::Custom { message })?;
                 Ok(membership >= *min_membership)
             }
-            Self::Probabilistic {
-                condition,
-                probability,
-                threshold,
-            } => {
-                let satisfied = condition.evaluate_with_depth(context, depth + 1)?;
-                let effective_probability = if satisfied { *probability } else { 0.0 };
-                Ok(effective_probability >= *threshold)
-            }
             Self::Temporal {
                 base_value,
                 reference_time,
@@ -1097,6 +1199,11 @@ impl Condition {
             Self::Custom { description } => Err(EvaluationError::Custom {
                 message: format!("Cannot evaluate custom condition: {}", description),
             }),
+            Self::And(..)
+            | Self::Or(..)
+            | Self::Not(..)
+            | Self::Composite { .. }
+            | Self::Probabilistic { .. } => self.evaluate(context),
         }
     }
     /// Evaluates the condition with detailed step-by-step explanation.
@@ -1145,10 +1252,9 @@ impl Condition {
         depth: usize,
         steps: &mut Vec<ExplanationStep>,
     ) -> Result<bool, EvaluationError> {
-        const MAX_DEPTH: usize = 100;
-        if depth > MAX_DEPTH {
+        if depth > MAX_CONDITION_DEPTH {
             return Err(EvaluationError::MaxDepthExceeded {
-                max_depth: MAX_DEPTH,
+                max_depth: MAX_CONDITION_DEPTH,
             });
         }
         let start_time = std::time::Instant::now();
@@ -1195,6 +1301,28 @@ impl Condition {
                     format!("NOT: inner={} -> {}", inner_result, !inner_result),
                 )
             }
+            _ => self.explain_leaf(context, depth)?,
+        };
+        let elapsed = start_time.elapsed().as_micros() as u64;
+        steps.push(ExplanationStep {
+            condition: format!("{}", self),
+            result,
+            details,
+            depth,
+            duration_micros: elapsed,
+        });
+        Ok(result)
+    }
+    /// One step of [`Condition::evaluate_with_explanation`] for a node
+    /// that is not `And`, `Or` or `Not` (kept out of the recursive function
+    /// so that its stack frame stays small).
+    #[inline(never)]
+    fn explain_leaf<C: EvaluationContext>(
+        &self,
+        context: &C,
+        depth: usize,
+    ) -> Result<(bool, String), EvaluationError> {
+        Ok(match self {
             Self::Age { operator, value } => {
                 let age = context
                     .get_age()
@@ -1245,16 +1373,7 @@ impl Condition {
                     format!("Condition '{}' evaluated to {}", self, result),
                 )
             }
-        };
-        let elapsed = start_time.elapsed().as_micros() as u64;
-        steps.push(ExplanationStep {
-            condition: format!("{}", self),
-            result,
-            details,
-            depth,
-            duration_micros: elapsed,
-        });
-        Ok(result)
+        })
     }
     /// Performs partial evaluation, allowing unknown values.
     ///
@@ -1309,8 +1428,7 @@ impl Condition {
         context: &C,
         depth: usize,
     ) -> PartialBool {
-        const MAX_DEPTH: usize = 100;
-        if depth > MAX_DEPTH {
+        if depth > MAX_CONDITION_DEPTH {
             return PartialBool::unknown(0.0, "Maximum depth exceeded");
         }
         match self {
@@ -1392,6 +1510,17 @@ impl Condition {
                     }
                 }
             }
+            _ => self.partial_leaf(context, depth),
+        }
+    }
+    /// [`Condition::partial_evaluate`] of a node that is not `And`, `Or` or
+    /// `Not`, `depth` levels below the root (kept out of the recursive
+    /// function so that its stack frame stays small). A `Composite` or
+    /// `Probabilistic` is evaluated with the depth counted from the root,
+    /// as [`Condition::evaluate`] counts it.
+    #[inline(never)]
+    fn partial_leaf<C: EvaluationContext>(&self, context: &C, depth: usize) -> PartialBool {
+        match self {
             Self::Age { operator, value } => match context.get_age() {
                 Some(age) => {
                     let result = operator.compare_u32(age, *value);
@@ -1441,7 +1570,7 @@ impl Condition {
                 }
                 None => PartialBool::unknown(0.0, "current date missing"),
             },
-            _ => match self.evaluate(context) {
+            _ => match self.evaluate_with_depth(context, depth) {
                 Ok(result) => {
                     if result {
                         PartialBool::true_with_confidence(1.0)
@@ -1452,181 +1581,6 @@ impl Condition {
                 Err(e) => PartialBool::unknown(0.0, &format!("{self}: {e}")),
             },
         }
-    }
-}
-impl Condition {
-    /// Evaluates this condition with parallel processing for independent conditions.
-    ///
-    /// When the `parallel` feature is enabled, this method will evaluate independent
-    /// And/Or branches in parallel for better performance on multi-core systems.
-    ///
-    /// # Examples
-    ///
-    /// ```no_run
-    /// use legalis_core::{Condition, ComparisonOp, EvaluationContext, RegionType, RelationshipType, DurationUnit};
-    /// use chrono::NaiveDate;
-    ///
-    /// struct MyContext { age: u32, income: u64 }
-    ///
-    /// impl EvaluationContext for MyContext {
-    ///     fn get_attribute(&self, _key: &str) -> Option<String> { None }
-    ///     fn get_age(&self) -> Option<u32> { Some(self.age) }
-    ///     fn get_income(&self) -> Option<u64> { Some(self.income) }
-    ///     fn get_current_date(&self) -> Option<NaiveDate> { None }
-    ///     fn check_geographic(&self, _region_type: RegionType, _region_id: &str) -> bool { false }
-    ///     fn check_relationship(&self, _relationship_type: RelationshipType, _target_id: Option<&str>) -> bool { false }
-    ///     fn get_residency_months(&self) -> Option<u32> { None }
-    ///     fn get_duration(&self, _unit: DurationUnit) -> Option<u32> { None }
-    ///     fn get_percentage(&self, _context: &str) -> Option<u32> { None }
-    ///     fn evaluate_formula(&self, _formula: &str) -> Option<f64> { None }
-    /// }
-    ///
-    /// let ctx = MyContext { age: 25, income: 45000 };
-    ///
-    /// // Complex condition with multiple independent checks
-    /// let condition = Condition::age(ComparisonOp::GreaterOrEqual, 18)
-    ///     .and(Condition::income(ComparisonOp::LessThan, 50000));
-    ///
-    /// // Evaluates branches in parallel when possible
-    /// let result = condition.evaluate_parallel(&ctx);
-    /// ```
-    #[cfg(feature = "parallel")]
-    pub fn evaluate_parallel<C: EvaluationContext + Sync>(
-        &self,
-        context: &C,
-    ) -> Result<bool, EvaluationError> {
-        self.evaluate_parallel_with_depth(context, 0, 100)
-    }
-    #[cfg(feature = "parallel")]
-    #[allow(clippy::too_many_lines)]
-    fn evaluate_parallel_with_depth<C: EvaluationContext + Sync>(
-        &self,
-        context: &C,
-        depth: usize,
-        max_depth: usize,
-    ) -> Result<bool, EvaluationError> {
-        if depth > max_depth {
-            return Err(EvaluationError::MaxDepthExceeded { max_depth });
-        }
-        match self {
-            Self::Age { .. }
-            | Self::Income { .. }
-            | Self::HasAttribute { .. }
-            | Self::AttributeEquals { .. }
-            | Self::DateRange { .. }
-            | Self::Geographic { .. }
-            | Self::EntityRelationship { .. }
-            | Self::ResidencyDuration { .. }
-            | Self::Duration { .. }
-            | Self::Percentage { .. }
-            | Self::SetMembership { .. }
-            | Self::Pattern { .. }
-            | Self::Calculation { .. }
-            | Self::Threshold { .. }
-            | Self::Fuzzy { .. }
-            | Self::Temporal { .. }
-            | Self::Custom { .. } => self.evaluate(context),
-            Self::Composite {
-                conditions,
-                threshold,
-            } => {
-                let results: Vec<_> = conditions
-                    .par_iter()
-                    .map(|(weight, cond)| {
-                        cond.evaluate_parallel_with_depth(context, depth + 1, max_depth)
-                            .map(|satisfied| if satisfied { *weight } else { 0.0 })
-                    })
-                    .collect();
-                for result in &results {
-                    if let Err(e) = result {
-                        return Err(e.clone());
-                    }
-                }
-                let total_score: f64 = results.iter().filter_map(|r| r.as_ref().ok()).sum();
-                Ok(total_score >= *threshold)
-            }
-            Self::Probabilistic {
-                condition,
-                probability,
-                threshold,
-            } => {
-                let satisfied =
-                    condition.evaluate_parallel_with_depth(context, depth + 1, max_depth)?;
-                let effective_probability = if satisfied { *probability } else { 0.0 };
-                Ok(effective_probability >= *threshold)
-            }
-            Self::And(left, right) => {
-                let (left_result, right_result) = rayon::join(
-                    || left.evaluate_parallel_with_depth(context, depth + 1, max_depth),
-                    || right.evaluate_parallel_with_depth(context, depth + 1, max_depth),
-                );
-                match (left_result, right_result) {
-                    (Ok(true), Ok(true)) => Ok(true),
-                    (Ok(false), _) | (_, Ok(false)) => Ok(false),
-                    (Err(e), _) | (_, Err(e)) => Err(e),
-                }
-            }
-            Self::Or(left, right) => {
-                let (left_result, right_result) = rayon::join(
-                    || left.evaluate_parallel_with_depth(context, depth + 1, max_depth),
-                    || right.evaluate_parallel_with_depth(context, depth + 1, max_depth),
-                );
-                match (left_result, right_result) {
-                    (Ok(true), _) | (_, Ok(true)) => Ok(true),
-                    (Ok(false), Ok(false)) => Ok(false),
-                    (Err(e), _) | (_, Err(e)) => Err(e),
-                }
-            }
-            Self::Not(inner) => {
-                let result = inner.evaluate_parallel_with_depth(context, depth + 1, max_depth)?;
-                Ok(!result)
-            }
-        }
-    }
-    /// Evaluates a collection of conditions in parallel.
-    ///
-    /// This is useful when you have multiple independent conditions to evaluate
-    /// and want to leverage parallel processing.
-    ///
-    /// # Examples
-    ///
-    /// ```no_run
-    /// use legalis_core::{Condition, ComparisonOp, EvaluationContext, RegionType, RelationshipType, DurationUnit};
-    /// use chrono::NaiveDate;
-    ///
-    /// struct MyContext { age: u32, income: u64 }
-    ///
-    /// impl EvaluationContext for MyContext {
-    ///     fn get_attribute(&self, _key: &str) -> Option<String> { None }
-    ///     fn get_age(&self) -> Option<u32> { Some(self.age) }
-    ///     fn get_income(&self) -> Option<u64> { Some(self.income) }
-    ///     fn get_current_date(&self) -> Option<NaiveDate> { None }
-    ///     fn check_geographic(&self, _region_type: RegionType, _region_id: &str) -> bool { false }
-    ///     fn check_relationship(&self, _relationship_type: RelationshipType, _target_id: Option<&str>) -> bool { false }
-    ///     fn get_residency_months(&self) -> Option<u32> { None }
-    ///     fn get_duration(&self, _unit: DurationUnit) -> Option<u32> { None }
-    ///     fn get_percentage(&self, _context: &str) -> Option<u32> { None }
-    ///     fn evaluate_formula(&self, _formula: &str) -> Option<f64> { None }
-    /// }
-    ///
-    /// let ctx = MyContext { age: 25, income: 45000 };
-    /// let conditions = vec![
-    ///     Condition::age(ComparisonOp::GreaterOrEqual, 18),
-    ///     Condition::income(ComparisonOp::LessThan, 50000),
-    /// ];
-    ///
-    /// let results = Condition::evaluate_all_parallel(&conditions, &ctx);
-    /// assert_eq!(results.len(), 2);
-    /// ```
-    #[cfg(feature = "parallel")]
-    pub fn evaluate_all_parallel<C: EvaluationContext + Sync>(
-        conditions: &[Condition],
-        context: &C,
-    ) -> Vec<Result<bool, EvaluationError>> {
-        conditions
-            .par_iter()
-            .map(|cond| cond.evaluate_parallel(context))
-            .collect()
     }
 }
 /// Composed effect combining multiple effects with priority ordering.
@@ -1768,6 +1722,11 @@ impl ForwardChainingEngine {
     #[must_use]
     pub fn new(statutes: Vec<Statute>) -> Self {
         Self { statutes }
+    }
+    /// The statutes, taken back (for tests that dismantle deep trees).
+    #[cfg(test)]
+    pub(crate) fn into_statutes(self) -> Vec<Statute> {
+        self.statutes
     }
     /// Performs forward chaining for at most `max_steps` passes over the
     /// statutes and returns the statutes that fired, in order (the `steps`

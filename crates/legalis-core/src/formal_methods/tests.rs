@@ -1176,3 +1176,7 @@ fn comment_text_cannot_end_a_line_comment() {
         }
     }
 }
+
+/// One formal reading: the exporters' translation against
+/// [`crate::formal::lower`].
+mod differential;

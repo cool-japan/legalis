@@ -28,14 +28,36 @@
 //!
 //! # Trust and limits
 //!
-//! The sender name of a message is the transport's claim
-//! ([`crate::transport::Envelope::from`]), not an authenticated identity.
-//! A node accepts a provider record only for the sender itself (no node
-//! can announce another node as provider), but nothing stops a peer from
-//! choosing many names: Sybil and eclipse attacks are not addressed, and a
-//! provider record is only a hint where to fetch content, which must then
-//! be verified against its CID ([`super::ContentId::decode_block`]).
-//! Addresses learned from peers ([`PeerDirectory`]) are claims as well.
+//! A node acts only on messages whose sender the transport authenticated
+//! ([`crate::transport::Envelope::authenticated_sender`]: the in-process
+//! hub, TCP in signed or TLS client-certificate mode); others are dropped
+//! and recorded ([`KademliaNode::take_refusals`]), unless
+//! [`KademliaConfig::insecure_trust_claimed_sender_names`] is set for a
+//! closed network. Over TCP in signed mode, where every node's key is
+//! registered with the transport beforehand, this is a *permissioned*
+//! DHT: only registered nodes can take part. Per message kind, an
+//! authenticated node (whether or not it is in the routing table) may:
+//!
+//! * PING, FIND_NODE, GET_PROVIDERS: be answered, and is observed into
+//!   the routing table like every authenticated sender (section 2.2);
+//! * ADD_PROVIDER: store a provider record naming itself only (the message
+//!   has no provider field, so no node can announce another), within
+//!   [`KademliaConfig::max_provider_records`];
+//! * an answer (PONG, NODES, PROVIDERS, ADD_PROVIDER_ACK): counts only
+//!   when it comes from the node that was asked, under the request id.
+//!
+//! Addresses: a node's own announced address is bound to its name in the
+//! [`PeerDirectory`] only when that name is the authenticated sender; the
+//! contacts listed in an answer are the answering node's claims about
+//! third parties and are used as lookup candidates only (their addresses
+//! never reach the directory, and a signed transport cannot reach a
+//! contact whose key it does not know). Authentication does not stop a
+//! registered node from lying in its answers (wrong contacts, hidden
+//! providers): a provider record is only a hint where to fetch content,
+//! which must then be verified against its CID
+//! ([`super::ContentId::decode_block`]), and with claims trusted nothing
+//! stops a peer from choosing many names (Sybil and eclipse attacks are
+//! not addressed then).
 //! Bucket refresh of idle ranges (section 2.3) is not run on a timer;
 //! [`KademliaNode::bootstrap`] and every lookup refresh the buckets they
 //! touch.
@@ -47,7 +69,8 @@ mod wire;
 
 pub use key::{KEY_BITS, KadKey};
 pub use node::{
-    AnnounceReport, KademliaConfig, KademliaError, KademliaNode, PeerDirectory, ProviderLookup,
+    AnnounceReport, KademliaConfig, KademliaError, KademliaNode, MAX_REMEMBERED_REFUSALS,
+    PeerDirectory, ProviderLookup, RefusedMessage,
 };
 pub use routing::{Contact, RoutingTable};
 pub use wire::{MAX_CONTACTS_PER_MESSAGE, WIRE_VERSION as KADEMLIA_WIRE_VERSION};

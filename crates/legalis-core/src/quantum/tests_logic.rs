@@ -40,7 +40,7 @@ fn sample_conditions() -> Vec<Condition> {
         has("a").and(has("b")).or(has("a").not().and(has("c"))),
         Condition::probabilistic(Box::new(has("b")), 0.9, 0.5).or(has("c")),
         Condition::probabilistic(Box::new(has("b")), 0.2, 0.5).or(has("c")),
-        Condition::probabilistic(Box::new(has("b")), 0.2, -1.0).and(has("c")),
+        Condition::probabilistic(Box::new(has("b")), 0.2, 1.0).and(has("c")),
         Condition::probabilistic(Box::new(has("a")), 0.1, 0.0).and(has("c")),
         Condition::composite(
             vec![(0.5, Box::new(has("a"))), (0.6, Box::new(has("b")))],
@@ -530,4 +530,39 @@ fn a_statute_too_deep_to_encode_is_an_error_not_an_empty_problem() {
         .statute_to_condition_qubo(&empty)
         .expect("empty encodes");
     assert_eq!(enc.problem().num_vars, 0);
+}
+
+/// Parameters that `Condition::evaluate` refuses (a threshold or
+/// probability outside [0, 1], an empty Composite, a negative weight) are
+/// refused by the compilers too: no atom stands for an evaluation error.
+#[test]
+fn compilers_refuse_what_the_evaluator_refuses() {
+    let refused = [
+        Condition::probabilistic(Box::new(has("b")), 0.2, -1.0).and(has("c")),
+        Condition::probabilistic(Box::new(has("b")), 5.0, 2.0),
+        Condition::composite(vec![], 0.0),
+        Condition::composite(vec![(-1.0, Box::new(has("a")))], 0.5),
+    ];
+    for condition in refused {
+        assert!(
+            condition
+                .evaluate(&attrs_ctx(&["a", "b", "c"], 0b111))
+                .is_err(),
+            "{condition:?}"
+        );
+        assert!(
+            matches!(
+                CompiledOracle::compile(&condition),
+                Err(QuantumError::InvalidInput(_))
+            ),
+            "{condition:?}"
+        );
+        assert!(
+            matches!(
+                ConditionQubo::encode(&condition),
+                Err(QuantumError::InvalidInput(_))
+            ),
+            "{condition:?}"
+        );
+    }
 }

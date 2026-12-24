@@ -12,5 +12,31 @@ homepage.workspace = true
 documentation = "https://docs.rs/legalis-formal"
 readme = "README.md"
 
+[features]
+default = []
+# In-process kernel check of Lean Core profile text with OxiLean (elaborator
+# and kernel), the Core lemmas built as kernel terms.
+lean = ["dep:oxilean-elab", "dep:oxilean-kernel"]
+# SMT back end on OxiZ: the flat encoding of legalis_core::formal::smtlib
+# solved with a fresh solver per question under conflict and decision
+# limits and a watchdog; witnesses replayed, cores minimised by hand.
+smt = ["dep:oxiz-solver", "dep:oxiz-core"]
+
 [dependencies]
 legalis-core.workspace = true
+# The obligation engine: domain-separated digests of proof texts, versioned
+# JSON certificates.
+legalis-crypto.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+oxilean-elab = { workspace = true, optional = true }
+oxilean-kernel = { workspace = true, optional = true }
+oxiz-solver = { workspace = true, optional = true }
+oxiz-core = { workspace = true, optional = true }
+
+[dev-dependencies]
+proptest.workspace = true
+
+[[example]]
+name = "prove_statutes"
+required-features = ["smt", "lean"]

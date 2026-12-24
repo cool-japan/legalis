@@ -8,15 +8,18 @@
 //!
 //! `Probabilistic { condition, probability, threshold }` evaluates, in
 //! [`Condition::evaluate`], to `(if c { probability } else { 0.0 }) >=
-//! threshold`; the skeleton reproduces that exactly as one of `true`,
-//! `false`, `c` or `NOT c`.
+//! threshold` (compared with `numeric::approx_ge`); the skeleton
+//! reproduces that exactly as one of `true`, `false`, `c` or `NOT c`. A
+//! `Composite` or `Probabilistic` whose parameters evaluation refuses
+//! (see the variants) is [`QuantumError::InvalidInput`], never an atom
+//! that could be true or false.
 
 use super::QuantumError;
 use crate::Condition;
 
 /// The deepest nesting the compilers accept (the same bound as
 /// [`Condition::evaluate`]).
-pub(crate) const MAX_SKELETON_DEPTH: usize = 100;
+pub(crate) const MAX_SKELETON_DEPTH: usize = crate::MAX_CONDITION_DEPTH;
 
 /// A Boolean formula over numbered atoms.
 #[derive(Debug, Clone, PartialEq)]
@@ -96,14 +99,40 @@ fn build(
             probability,
             threshold,
         } => {
-            let when_true = *probability >= *threshold;
-            let when_false = 0.0 >= *threshold;
+            crate::simple_eval::validate_probabilistic(*probability, *threshold)
+                .map_err(QuantumError::InvalidInput)?;
+            // The operand counts against the limit even where the
+            // parameters decide the value, as it does for
+            // `Condition::evaluate`, which evaluates it.
+            if c.exceeds_nesting(MAX_SKELETON_DEPTH - depth) {
+                return Err(QuantumError::TooDeep {
+                    max_depth: MAX_SKELETON_DEPTH,
+                });
+            }
+            let when_true = crate::simple_eval::probabilistic_holds(true, *probability, *threshold);
+            let when_false =
+                crate::simple_eval::probabilistic_holds(false, *probability, *threshold);
             match (when_true, when_false) {
                 (true, true) => BoolExpr::Const(true),
                 (false, false) => BoolExpr::Const(false),
                 (true, false) => build(condition, atoms, depth + 1)?,
                 (false, true) => BoolExpr::Not(Box::new(build(condition, atoms, depth + 1)?)),
             }
+        }
+        Condition::Composite {
+            conditions,
+            threshold,
+        } => {
+            crate::simple_eval::validate_composite(conditions, *threshold)
+                .map_err(QuantumError::InvalidInput)?;
+            // The atom is evaluated whole: it must fit in the limit counted
+            // from the root.
+            if c.exceeds_nesting(MAX_SKELETON_DEPTH - depth) {
+                return Err(QuantumError::TooDeep {
+                    max_depth: MAX_SKELETON_DEPTH,
+                });
+            }
+            BoolExpr::Atom(atom_index(atoms, c))
         }
         other => BoolExpr::Atom(atom_index(atoms, other)),
     })

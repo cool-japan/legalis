@@ -10,7 +10,7 @@ use chrono::NaiveDate;
 pub const MAX_CONTRACT_FLAGS: usize = 64;
 
 /// Deepest condition nesting that is compiled.
-const MAX_DEPTH: usize = 100;
+const MAX_DEPTH: usize = crate::MAX_CONDITION_DEPTH;
 
 /// A yes/no fact about the entity that the caller of a contract supplies,
 /// one per distinct attribute condition of the statute.

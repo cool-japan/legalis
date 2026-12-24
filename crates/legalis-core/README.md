@@ -189,8 +189,16 @@ of their own approximations:
 - `transport`: a `Transport` trait for framed messages to named peers, an
   in-process hub and a TCP implementation with size limits, timeouts and
   acknowledged delivery; TLS through legalis-net with the
-  `transport-tls` feature.
-- `distributed`: statute replication between nodes over a `Transport`,
+  `transport-tls` feature. Every envelope says whether its sender name is
+  authenticated. TCP takes an explicit mode at bind: signed (each peer's
+  legalis-crypto public key registered; a signed handshake and signed
+  frames and acknowledgements, hybrid Ed25519 + ML-DSA-65 by default),
+  TLS client certificates, or unauthenticated (names are claims). The
+  signed mode authenticates but does not encrypt: plain TCP content is
+  readable on the path.
+- `distributed`: statute replication between nodes over a `Transport`
+  (only from authenticated members of a node's membership; shard servers
+  serve only their coordinators),
   vector-clock conflict resolution (manual conflicts are reported and
   queued), gossip with uniformly random peers and push-pull anti-entropy,
   and sharded entailment (in process or over a transport) whose complete
@@ -199,7 +207,11 @@ of their own approximations:
 - `decentralized_registry`: statute CIDs (CIDv1, raw, sha2-256 over the
   canonical JSON-LD block), verified block exchange, replication through an
   IPFS (Kubo) node with the `ipfs` feature, and a Kademlia DHT for finding
-  providers. Messages are not authenticated; see the module documentation.
+  providers (permissioned: only authenticated senders are heard, and only
+  a sender's own announced address is bound to its name). Unauthenticated
+  senders are refused everywhere unless an
+  `insecure_trust_claimed_sender_names` opt-in is set; see the module
+  documentation.
 
 - `applicability`: whether a statute applies in an evaluation context:
   in force on the current date, every precondition true, no exception

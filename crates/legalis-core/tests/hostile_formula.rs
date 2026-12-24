@@ -4,7 +4,7 @@
 //! server answering a peer).
 
 use legalis_core::distributed::{
-    EntailmentShard, LocalShard, RemoteShard, ShardQuery, ShardServer,
+    EntailmentShard, LocalShard, RemoteShard, ShardQuery, ShardServer, ShardServerPolicy,
 };
 use legalis_core::transport::hub::{HubLimits, InProcessHub};
 use legalis_core::transport::{PeerId, Transport};
@@ -139,8 +139,12 @@ fn shard_server_survives_a_deep_formula_from_a_peer() {
                 .expect("join"),
         );
         let server_peer = server_ep.local_peer().clone();
-        let _server =
-            ShardServer::spawn(server_ep, Arc::new(LocalShard::new())).expect("spawn server");
+        let _server = ShardServer::spawn(
+            server_ep,
+            Arc::new(LocalShard::new()),
+            ShardServerPolicy::coordinators([client_ep.local_peer().clone()]),
+        )
+        .expect("spawn server");
         let remote = RemoteShard::new(client_ep, server_peer, Duration::from_secs(30));
         for (sequence, depth) in [(1, 2_000), (2, 100_000)] {
             let statute = Statute::new(format!("deep-{depth}"), "Deep", Effect::grant("x"))

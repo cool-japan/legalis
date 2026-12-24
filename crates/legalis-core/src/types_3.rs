@@ -1163,7 +1163,10 @@ impl DiagnosticReporter {
 pub struct AttributeBasedContext {
     /// Entity attributes as key-value pairs.
     pub attributes: HashMap<String, String>,
-    /// Maximum evaluation depth to prevent stack overflow.
+    /// The deepest nesting [`crate::Condition::evaluate_simple`] evaluates
+    /// ([`crate::MAX_CONDITION_DEPTH`] by default). `evaluate_simple`
+    /// walks the tree with an explicit work stack, so any value is safe;
+    /// a larger one only lets deeper trees be evaluated.
     pub max_depth: usize,
     /// Optional cache for memoizing condition evaluation results.
     pub cache: Option<ConditionCache>,
@@ -1171,12 +1174,13 @@ pub struct AttributeBasedContext {
     pub audit_trail: Option<EvaluationAuditTrail>,
 }
 impl AttributeBasedContext {
-    /// Creates a new evaluation context with default max depth (100).
+    /// Creates a new evaluation context with the default max depth
+    /// ([`crate::MAX_CONDITION_DEPTH`]).
     #[must_use]
     pub fn new(attributes: HashMap<String, String>) -> Self {
         Self {
             attributes,
-            max_depth: 100,
+            max_depth: crate::MAX_CONDITION_DEPTH,
             cache: None,
             audit_trail: None,
         }
@@ -1196,7 +1200,7 @@ impl AttributeBasedContext {
     pub fn with_cache(attributes: HashMap<String, String>) -> Self {
         Self {
             attributes,
-            max_depth: 100,
+            max_depth: crate::MAX_CONDITION_DEPTH,
             cache: Some(ConditionCache::new()),
             audit_trail: None,
         }
@@ -1220,7 +1224,7 @@ impl AttributeBasedContext {
     pub fn with_audit_trail(attributes: HashMap<String, String>) -> Self {
         Self {
             attributes,
-            max_depth: 100,
+            max_depth: crate::MAX_CONDITION_DEPTH,
             cache: None,
             audit_trail: Some(EvaluationAuditTrail::new()),
         }

@@ -67,7 +67,7 @@ impl Stopwatch for MonotonicStopwatch {
 }
 
 /// The deepest nesting the batch paths accept.
-const MAX_BATCH_CONDITION_DEPTH: usize = 100;
+const MAX_BATCH_CONDITION_DEPTH: usize = crate::MAX_CONDITION_DEPTH;
 
 /// Checks that `condition` only uses age and income, the facts of a batch.
 pub(super) fn check_batch_condition(

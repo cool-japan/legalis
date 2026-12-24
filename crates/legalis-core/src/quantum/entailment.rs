@@ -351,21 +351,27 @@ fn evaluate_in(c: &Condition, model: &Model<'_>) -> Option<bool> {
             conditions,
             threshold,
         } => {
+            crate::simple_eval::validate_composite(conditions, *threshold).ok()?;
             let mut total = 0.0;
             for (w, child) in conditions {
                 if evaluate_in(child, model)? {
                     total += w;
                 }
             }
-            Some(total >= *threshold)
+            Some(crate::simple_eval::composite_holds(total, *threshold))
         }
         Condition::Probabilistic {
             condition,
             probability,
             threshold,
         } => {
+            crate::simple_eval::validate_probabilistic(*probability, *threshold).ok()?;
             let s = evaluate_in(condition, model)?;
-            Some((if s { *probability } else { 0.0 }) >= *threshold)
+            Some(crate::simple_eval::probabilistic_holds(
+                s,
+                *probability,
+                *threshold,
+            ))
         }
         Condition::Custom { description } => Some(model.bool_of(&Key::Custom(description.clone()))),
         leaf => leaf.evaluate(model).ok(),

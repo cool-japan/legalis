@@ -49,21 +49,16 @@ pub(crate) fn statute_text(statute: &Statute) -> String {
     format!("{} {}", statute.title, statute.effect.description)
 }
 
-/// The leaves of a condition tree.
+/// The leaves of a condition tree, left to right (collected without
+/// recursion, for a tree of any depth).
 pub(crate) fn leaves<'a>(condition: &'a Condition, out: &mut Vec<&'a Condition>) {
-    match condition {
-        Condition::And(a, b) | Condition::Or(a, b) => {
-            leaves(a, out);
-            leaves(b, out);
+    let mut todo = vec![condition];
+    while let Some(node) = todo.pop() {
+        if crate::nesting::has_operands(node) {
+            todo.extend(crate::nesting::children(node).rev());
+        } else {
+            out.push(node);
         }
-        Condition::Not(inner) => leaves(inner, out),
-        Condition::Probabilistic { condition, .. } => leaves(condition, out),
-        Condition::Composite { conditions, .. } => {
-            for (_, c) in conditions {
-                leaves(c, out);
-            }
-        }
-        other => out.push(other),
     }
 }
 

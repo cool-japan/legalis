@@ -67,6 +67,88 @@ pub(crate) fn condition_to_value(c: &Condition, depth: usize) -> Result<Value, F
         return Err(too_deep());
     }
     let v = match c {
+        Condition::Composite {
+            conditions,
+            threshold,
+        } => composite_to_value(conditions, *threshold, depth)?,
+        Condition::Probabilistic {
+            condition,
+            probability,
+            threshold,
+        } => probabilistic_to_value(condition, *probability, *threshold, depth)?,
+        Condition::And(l, r) => binary_to_value("And", l, r, depth)?,
+        Condition::Or(l, r) => binary_to_value("Or", l, r, depth)?,
+        Condition::Not(inner) => condition_obj(vec![
+            ("conditionType", json!("Not")),
+            ("inner", condition_to_value(inner, depth + 1)?),
+        ]),
+        _ => leaf_to_value(c)?,
+    };
+    Ok(v)
+}
+
+/// A `Composite` (its own function, so that the recursive frame of
+/// [`condition_to_value`] stays small).
+#[inline(never)]
+fn composite_to_value(
+    conditions: &[(f64, Box<Condition>)],
+    threshold: f64,
+    depth: usize,
+) -> Result<Value, FormatError> {
+    let mut items = Vec::with_capacity(conditions.len());
+    for (w, sub) in conditions {
+        items.push(json!({
+            "legalis:weight": num(*w, "Composite weight")?,
+            "legalis:condition": condition_to_value(sub, depth + 3)?,
+        }));
+    }
+    Ok(condition_obj(vec![
+        ("conditionType", json!("Composite")),
+        ("conditions", Value::Array(items)),
+        ("threshold", num(threshold, "Composite threshold")?),
+    ]))
+}
+
+/// A `Probabilistic` condition (its own function, as
+/// [`composite_to_value`]).
+#[inline(never)]
+fn probabilistic_to_value(
+    condition: &Condition,
+    probability: f64,
+    threshold: f64,
+    depth: usize,
+) -> Result<Value, FormatError> {
+    Ok(condition_obj(vec![
+        ("conditionType", json!("Probabilistic")),
+        ("condition", condition_to_value(condition, depth + 1)?),
+        (
+            "probability",
+            num(probability, "Probabilistic probability")?,
+        ),
+        ("threshold", num(threshold, "Probabilistic threshold")?),
+    ]))
+}
+
+/// An `And` or `Or` (its own function, as [`composite_to_value`]).
+#[inline(never)]
+fn binary_to_value(
+    kind: &str,
+    l: &Condition,
+    r: &Condition,
+    depth: usize,
+) -> Result<Value, FormatError> {
+    Ok(condition_obj(vec![
+        ("conditionType", json!(kind)),
+        ("left", condition_to_value(l, depth + 1)?),
+        ("right", condition_to_value(r, depth + 1)?),
+    ]))
+}
+
+/// [`condition_to_value`] of a condition without operands (kept out of the
+/// recursive function so that its stack frame stays small).
+#[inline(never)]
+fn leaf_to_value(c: &Condition) -> Result<Value, FormatError> {
+    let v = match c {
         Condition::Age { operator, value } => condition_obj(vec![
             ("conditionType", json!("Age")),
             ("operator", json!(op_name(*operator))),
@@ -175,23 +257,6 @@ pub(crate) fn condition_to_value(c: &Condition, depth: usize) -> Result<Value, F
             ("operator", json!(op_name(*operator))),
             ("value", num(*value, "Calculation value")?),
         ]),
-        Condition::Composite {
-            conditions,
-            threshold,
-        } => {
-            let mut items = Vec::with_capacity(conditions.len());
-            for (w, sub) in conditions {
-                items.push(json!({
-                    "legalis:weight": num(*w, "Composite weight")?,
-                    "legalis:condition": condition_to_value(sub, depth + 3)?,
-                }));
-            }
-            condition_obj(vec![
-                ("conditionType", json!("Composite")),
-                ("conditions", Value::Array(items)),
-                ("threshold", num(*threshold, "Composite threshold")?),
-            ])
-        }
         Condition::Threshold {
             attributes,
             operator,
@@ -230,19 +295,6 @@ pub(crate) fn condition_to_value(c: &Condition, depth: usize) -> Result<Value, F
                 ("minMembership", num(*min_membership, "Fuzzy minimum")?),
             ])
         }
-        Condition::Probabilistic {
-            condition,
-            probability,
-            threshold,
-        } => condition_obj(vec![
-            ("conditionType", json!("Probabilistic")),
-            ("condition", condition_to_value(condition, depth + 1)?),
-            (
-                "probability",
-                num(*probability, "Probabilistic probability")?,
-            ),
-            ("threshold", num(*threshold, "Probabilistic threshold")?),
-        ]),
         Condition::Temporal {
             base_value,
             reference_time,
@@ -257,24 +309,19 @@ pub(crate) fn condition_to_value(c: &Condition, depth: usize) -> Result<Value, F
             ("operator", json!(op_name(*operator))),
             ("targetValue", num(*target_value, "Temporal target value")?),
         ]),
-        Condition::And(l, r) => condition_obj(vec![
-            ("conditionType", json!("And")),
-            ("left", condition_to_value(l, depth + 1)?),
-            ("right", condition_to_value(r, depth + 1)?),
-        ]),
-        Condition::Or(l, r) => condition_obj(vec![
-            ("conditionType", json!("Or")),
-            ("left", condition_to_value(l, depth + 1)?),
-            ("right", condition_to_value(r, depth + 1)?),
-        ]),
-        Condition::Not(inner) => condition_obj(vec![
-            ("conditionType", json!("Not")),
-            ("inner", condition_to_value(inner, depth + 1)?),
-        ]),
         Condition::Custom { description } => condition_obj(vec![
             ("conditionType", json!("Custom")),
             ("description", json!(description)),
         ]),
+        Condition::Composite { .. }
+        | Condition::Probabilistic { .. }
+        | Condition::And(..)
+        | Condition::Or(..)
+        | Condition::Not(..) => {
+            return Err(FormatError::InvalidValue(
+                "a compound condition outside the compound writer".to_string(),
+            ));
+        }
     };
     Ok(v)
 }

@@ -1,7 +1,7 @@
 //! A Kademlia node: request handling on a background thread, iterative
 //! lookups, provider records.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -38,6 +38,13 @@ pub struct KademliaConfig {
     /// The address this node announces in every message (for peers that
     /// reach it over TCP), if any.
     pub advertised_address: Option<SocketAddr>,
+    /// Act on messages whose sender name the transport did not authenticate
+    /// (default `false`: they are dropped and recorded). Insecure: with it,
+    /// anyone who can reach the node can speak under any name, announce
+    /// itself as provider under any name, and bind any name to any address
+    /// in the [`PeerDirectory`] (also from the contact lists of answers).
+    /// Only for a closed network whose every host is trusted.
+    pub insecure_trust_claimed_sender_names: bool,
 }
 
 impl Default for KademliaConfig {
@@ -49,21 +56,50 @@ impl Default for KademliaConfig {
             provider_ttl: chrono::Duration::hours(24),
             max_provider_records: 65_536,
             advertised_address: None,
+            insecure_trust_claimed_sender_names: false,
         }
     }
 }
 
+/// Most refused messages a [`KademliaNode`] remembers (the oldest are
+/// dropped first).
+pub const MAX_REMEMBERED_REFUSALS: usize = 1024;
+
+/// A message a [`KademliaNode`] dropped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefusedMessage {
+    /// The sender's name as announced (authenticated or not).
+    pub from: String,
+    /// Why it was dropped.
+    pub reason: String,
+}
+
 /// Where a node records the addresses peers announce, so that its
-/// transport can reach them (for [`TcpTransport`]: `add_peer`).
+/// transport can reach them.
+///
+/// A [`KademliaNode`] reports an address only when the name it belongs to
+/// is the authenticated sender of the message that carried it (the
+/// sender's own address), or when it was given as a bootstrap seed — and,
+/// with [`KademliaConfig::insecure_trust_claimed_sender_names`], every
+/// claimed address.
 pub trait PeerDirectory: Send + Sync {
-    /// `peer` announced `address` (a claim of the peer).
+    /// `peer` is reachable at `address`.
     fn learned(&self, peer: &PeerId, address: SocketAddr);
 }
 
+/// A signed or TLS client-certificate transport only moves a peer that is
+/// already registered (with its key or TLS name) to the new address: an
+/// address never makes a peer known. An unauthenticated transport also
+/// registers unknown names (plain TCP).
 impl PeerDirectory for TcpTransport {
     fn learned(&self, peer: &PeerId, address: SocketAddr) {
-        // A refused registration only means the peer stays unreachable.
-        let _ = self.add_peer(peer.clone(), PeerAddress::plain(address));
+        if self.update_peer_address(peer, address) {
+            return;
+        }
+        if self.authentication_mode() == crate::transport::AuthenticationMode::Unauthenticated {
+            // A refused registration only means the peer stays unreachable.
+            let _ = self.add_peer(peer.clone(), PeerAddress::plain(address));
+        }
     }
 }
 
@@ -146,6 +182,7 @@ struct Inner {
     pending: Mutex<HashMap<u64, Waiter>>,
     next_request: AtomicU64,
     stop: AtomicBool,
+    refused: Mutex<VecDeque<RefusedMessage>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -194,6 +231,7 @@ impl KademliaNode {
             pending: Mutex::new(HashMap::new()),
             next_request: AtomicU64::new(1),
             stop: AtomicBool::new(false),
+            refused: Mutex::new(VecDeque::new()),
         });
         let worker = Arc::clone(&inner);
         let handle = std::thread::Builder::new()
@@ -210,6 +248,13 @@ impl KademliaNode {
     #[must_use]
     pub fn local(&self) -> &Contact {
         &self.inner.local
+    }
+
+    /// The messages dropped since the last call (unauthenticated senders,
+    /// answers from a peer other than the one asked, undecodable
+    /// messages), at most [`MAX_REMEMBERED_REFUSALS`].
+    pub fn take_refusals(&self) -> Vec<RefusedMessage> {
+        lock(&self.inner.refused).drain(..).collect()
     }
 
     /// A copy of the routing table.
@@ -392,11 +437,47 @@ impl Inner {
         }
     }
 
+    fn refuse(&self, from: &PeerId, reason: impl Into<String>) {
+        let mut refused = lock(&self.refused);
+        if refused.len() >= MAX_REMEMBERED_REFUSALS {
+            refused.pop_front();
+        }
+        refused.push_back(RefusedMessage {
+            from: from.as_str().to_string(),
+            reason: reason.into(),
+        });
+    }
+
+    /// The sender this node may act on, or `None` (recorded).
+    fn sender_of<'e>(&self, envelope: &'e Envelope) -> Option<&'e PeerId> {
+        match envelope.authenticated_sender() {
+            Some(sender) => Some(sender),
+            None if self.config.insecure_trust_claimed_sender_names => {
+                Some(envelope.claimed_sender())
+            }
+            None => {
+                self.refuse(
+                    envelope.claimed_sender(),
+                    "the transport did not authenticate the sender",
+                );
+                None
+            }
+        }
+    }
+
     fn handle(&self, envelope: Envelope) {
-        let Ok(message) = Message::decode(&envelope.payload) else {
+        let Some(sender_name) = self.sender_of(&envelope) else {
             return;
         };
-        let sender = Contact::new(envelope.from.clone(), message.sender_address);
+        let message = match Message::decode(envelope.payload()) {
+            Ok(message) => message,
+            Err(e) => {
+                self.refuse(sender_name, e);
+                return;
+            }
+        };
+        // The sender's own address binds to its (authenticated) name.
+        let sender = Contact::new(sender_name.clone(), message.sender_address);
         if let (Some(directory), Some(address)) = (&self.directory, message.sender_address) {
             directory.learned(&sender.peer, address);
         }
@@ -410,8 +491,9 @@ impl Inner {
                 // An answer from someone else: put the waiter back.
                 Some(waiter) => {
                     lock(&self.pending).insert(message.request, waiter);
+                    self.refuse(&sender.peer, "an answer to a request sent to another node");
                 }
-                None => {}
+                None => self.refuse(&sender.peer, "an answer to no pending request"),
             }
             return;
         }
@@ -425,7 +507,8 @@ impl Inner {
                     closer: self.closest_except(&key, &sender.peer),
                 }
             }
-            // Only the sender itself can be announced as provider.
+            // Only the (authenticated) sender itself can be announced as
+            // provider.
             Body::AddProvider(cid) => Body::AddProviderAck(self.store_record(&cid, &sender)),
             _ => return,
         };
@@ -434,7 +517,7 @@ impl Inner {
             sender_address: self.local.address,
             body: reply,
         };
-        let _ = self.transport.send(&envelope.from, &answer.encode());
+        let _ = self.transport.send(&sender.peer, &answer.encode());
     }
 
     fn closest_except(&self, target: &KadKey, except: &PeerId) -> Vec<Contact> {
@@ -620,7 +703,12 @@ impl Inner {
                     if node.peer == self.local.peer || failed.contains(&node.peer) {
                         continue;
                     }
-                    if let (Some(directory), Some(address)) = (&self.directory, node.address) {
+                    // A contact in an answer is the answering node's claim
+                    // about a third party: its address binds to the name
+                    // only on a network that trusts claims.
+                    if self.config.insecure_trust_claimed_sender_names
+                        && let (Some(directory), Some(address)) = (&self.directory, node.address)
+                    {
                         directory.learned(&node.peer, address);
                     }
                     shortlist

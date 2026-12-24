@@ -9,33 +9,86 @@
 //!   sent), with no I/O; for tests and single-process deployments.
 //! * [`tcp::TcpTransport`]: TCP with length-prefixed frames, a size limit
 //!   checked before any allocation, connect / I/O / acknowledgement / idle
-//!   timeouts and a bound on concurrent connections. With the cargo
-//!   feature `transport-tls` (off by default) the connections run over TLS
-//!   configured through legalis-net (Pure Rust rustls provider, hybrid
-//!   post-quantum key exchange preferred).
+//!   timeouts, a deadline on every handshake and a bound on concurrent
+//!   connections, and a peer-authentication mode chosen when it is bound
+//!   ([`PeerAuthentication`]). With the cargo feature `transport-tls` (off
+//!   by default) the connections run over TLS configured through
+//!   legalis-net (Pure Rust rustls provider, hybrid post-quantum key
+//!   exchange preferred).
 //!
 //! # Delivery semantics
 //!
 //! [`Transport::send`] returns `Ok(())` only after the recipient's
 //! transport has accepted the message into its inbox (the hub: the channel
-//! accepted it; TCP: the peer acknowledged it). Every error says whether
+//! accepted it; TCP: the peer acknowledged it, in signed mode with a
+//! signature of the authenticated recipient). Every error says whether
 //! the message was delivered:
 //!
 //! * not delivered: [`TransportError::UnknownPeer`],
 //!   [`TransportError::PayloadTooLarge`], [`TransportError::InboxFull`],
-//!   [`TransportError::Rejected`], [`TransportError::Unreachable`];
+//!   [`TransportError::Rejected`], [`TransportError::Unreachable`],
+//!   [`TransportError::Authentication`];
 //! * unknown: [`TransportError::OutcomeUnknown`] (the connection failed
-//!   after the message was handed to the network and before the
-//!   acknowledgement arrived). The transport never retries such a send;
-//!   whether a retry is safe depends on the message, so the caller decides.
+//!   after the message was handed to the network and before a valid
+//!   acknowledgement arrived, or the acknowledgement was not signed by the
+//!   recipient). The transport never retries such a send; whether a retry
+//!   is safe depends on the message, so the caller decides.
 //!
 //! # Authenticity
 //!
-//! [`Envelope::from`] is the name the sending peer announced when it
-//! connected. Over plain TCP it is a claim, not an authenticated identity;
-//! TLS authenticates the receiving server to the sender, not the sender's
-//! name. Messages that decide anything should carry a signature from
-//! legalis-crypto that the receiver verifies.
+//! Every [`Envelope`] says whether its sender name was authenticated
+//! ([`SenderAuthentication`]); [`Envelope::authenticated_sender`] gives the
+//! name only when it was, and [`Transport::authenticates_peers`] tells
+//! whether a transport authenticates at all. The consumers in this crate
+//! (`distributed`, `decentralized_registry::kademlia`) drop envelopes whose
+//! sender is not authenticated unless they were built with an explicit,
+//! risk-naming opt-in.
+//!
+//! What each transport and mode guarantees:
+//!
+//! * **In-process hub**: authenticated by construction. Names are given
+//!   out by [`hub::InProcessHub::join`], unique while the endpoint lives,
+//!   and an endpoint can only send under its own name. A name freed by a
+//!   dropped endpoint can be joined again by new code in the same process.
+//! * **TCP, [`PeerAuthentication::Signed`]** (plain TCP or TLS): each node
+//!   holds a signing key ([`legalis_crypto::sign::Signer`], so a key store
+//!   or HSM can hold it) and knows the public key of every peer. The
+//!   handshake binds the protocol version, the mode, both names and two
+//!   fresh 32-byte nonces into a transcript that both sides sign under
+//!   their own context; every DATA frame is signed by its sender and every
+//!   ACK / NACK by its recipient over the transcript digest, the sequence
+//!   number and the payload or outcome (see [`tcp`] for the protocol).
+//!   Guaranteed: the sender name is the holder of the registered key; a
+//!   frame cannot be forged or altered on the path, replayed on another
+//!   connection or twice on one, reordered, or acknowledged by anyone but
+//!   the authenticated recipient; a node in this mode neither accepts nor
+//!   opens a connection in another mode (the mode is in the signed
+//!   transcript). With the default hybrid Ed25519 + ML-DSA-65 key both a
+//!   classical and a post-quantum signature must verify. **Not**
+//!   guaranteed: confidentiality (over plain TCP everything, payloads
+//!   included, is readable on the path; run it over TLS to hide it);
+//!   availability (anyone on the path can drop or delay packets or reset
+//!   connections, which ends in an error, never in a wrong delivery);
+//!   anything about a peer whose key leaked. Keys are trusted as
+//!   registered: there is no revocation besides removing or replacing a
+//!   peer.
+//! * **TCP over TLS, [`PeerAuthentication::TlsClientCertificates`]**
+//!   (feature `transport-tls`): the server's rustls configuration must
+//!   demand a client certificate (a connection without one is refused),
+//!   chain validation is the configured verifier's, and the end-entity
+//!   certificate must be valid for the TLS name registered for the
+//!   announced peer (the name this node uses to reach that peer). Guaranteed:
+//!   the sender name, and TLS's confidentiality and integrity; the
+//!   authentication is classical (the certificate signatures), the key
+//!   exchange hybrid post-quantum when both sides offer it.
+//! * **TCP, [`PeerAuthentication::Unauthenticated`]**, and TLS without
+//!   client certificates and without signed mode: nothing about the
+//!   sender. Every envelope is [`SenderAuthentication::Claimed`]; TLS then
+//!   authenticates only the receiving server to the sender.
+//!
+//! Authentication covers the transport sender only. Data inside a message
+//! that names a node (the `modified_by` of a statute version, a contact
+//! list in a Kademlia answer) stays that sender's claim.
 //!
 //! ```
 //! use std::time::Duration;
@@ -46,14 +99,59 @@
 //! let bob = hub.join(PeerId::new("bob")?)?;
 //! alice.send(bob.local_peer(), b"statute 42 amended")?;
 //! let envelope = bob.recv_timeout(Duration::from_millis(100))?;
-//! assert_eq!(envelope.from.as_str(), "alice");
-//! assert_eq!(envelope.payload, b"statute 42 amended");
+//! assert_eq!(envelope.authenticated_sender().map(PeerId::as_str), Some("alice"));
+//! assert_eq!(envelope.payload(), b"statute 42 amended");
 //! # Ok::<(), legalis_core::transport::TransportError>(())
 //! ```
+//!
+//! Two signed nodes on loopback:
+//!
+//! ```
+//! use std::net::SocketAddr;
+//! use std::sync::Arc;
+//! use std::time::Duration;
+//! use legalis_core::transport::tcp::{PeerAddress, TcpConfig, TcpTransport};
+//! use legalis_core::transport::{PeerAuthentication, PeerId, Transport};
+//! use legalis_crypto::sign::{SignatureAlgorithm, SigningKey};
+//!
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! // Each node has its own key (hybrid Ed25519 + ML-DSA-65).
+//! let alice_key = SigningKey::generate(SignatureAlgorithm::default())?;
+//! let bob_key = SigningKey::generate(SignatureAlgorithm::default())?;
+//! let alice_public = alice_key.public_key().clone();
+//! let bob_public = bob_key.public_key().clone();
+//!
+//! let loopback = SocketAddr::from(([127, 0, 0, 1], 0));
+//! let alice = TcpTransport::bind(
+//!     PeerId::new("alice")?, loopback, TcpConfig::default(),
+//!     PeerAuthentication::signed(Arc::new(alice_key)),
+//! )?;
+//! let bob = TcpTransport::bind(
+//!     PeerId::new("bob")?, loopback, TcpConfig::default(),
+//!     PeerAuthentication::signed(Arc::new(bob_key)),
+//! )?;
+//! // Each knows the other's address and public key.
+//! alice.add_signed_peer(PeerId::new("bob")?, PeerAddress::plain(bob.local_addr()), bob_public)?;
+//! bob.add_signed_peer(PeerId::new("alice")?, PeerAddress::plain(alice.local_addr()), alice_public)?;
+//!
+//! alice.send(&PeerId::new("bob")?, b"statute 42 amended")?;
+//! let envelope = bob.recv_timeout(Duration::from_secs(5))?;
+//! assert_eq!(envelope.authenticated_sender().map(PeerId::as_str), Some("alice"));
+//! assert_eq!(envelope.payload(), b"statute 42 amended");
+//! # Ok(())
+//! # }
+//! ```
 
+pub mod auth;
 pub(crate) mod frame;
 pub mod hub;
 pub mod tcp;
+#[cfg(test)]
+pub(crate) mod test_support;
+#[cfg(feature = "transport-tls")]
+mod tls_identity;
+
+pub use auth::{AuthenticationMode, PeerAuthentication};
 
 use std::fmt;
 use std::time::Duration;
@@ -105,14 +203,88 @@ impl<'de> serde::Deserialize<'de> for PeerId {
     }
 }
 
+/// Whether the sender name of an [`Envelope`] was authenticated by the
+/// transport that delivered it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum SenderAuthentication {
+    /// The transport verified that the message comes from the named peer
+    /// (see the module documentation for what each transport checks).
+    Authenticated,
+    /// The name is what the sending side announced; anyone who can reach
+    /// the transport can announce any name.
+    Claimed,
+}
+
 /// A received message.
+///
+/// The sender name is reachable only together with its authentication
+/// status: [`Envelope::authenticated_sender`] gives it when the transport
+/// authenticated it, [`Envelope::claimed_sender`] always (for logs and
+/// for consumers that were explicitly configured to trust claims).
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Envelope {
-    /// The sender's announced name (see the module documentation on
-    /// authenticity).
-    pub from: PeerId,
+    from: PeerId,
+    authentication: SenderAuthentication,
+    payload: Vec<u8>,
+}
+
+impl Envelope {
+    /// A message whose sender name the delivering transport authenticated.
+    /// For [`Transport`] implementations that verify their peers.
+    #[must_use]
+    pub fn authenticated(from: PeerId, payload: Vec<u8>) -> Self {
+        Self {
+            from,
+            authentication: SenderAuthentication::Authenticated,
+            payload,
+        }
+    }
+
+    /// A message whose sender name is only what the sending side announced.
+    #[must_use]
+    pub fn claimed(from: PeerId, payload: Vec<u8>) -> Self {
+        Self {
+            from,
+            authentication: SenderAuthentication::Claimed,
+            payload,
+        }
+    }
+
+    /// The sender, if the transport authenticated it.
+    #[must_use]
+    pub fn authenticated_sender(&self) -> Option<&PeerId> {
+        match self.authentication {
+            SenderAuthentication::Authenticated => Some(&self.from),
+            SenderAuthentication::Claimed => None,
+        }
+    }
+
+    /// The sender name as announced, authenticated or not (see
+    /// [`Envelope::authentication`]).
+    #[must_use]
+    pub fn claimed_sender(&self) -> &PeerId {
+        &self.from
+    }
+
+    /// Whether the sender name was authenticated.
+    #[must_use]
+    pub fn authentication(&self) -> SenderAuthentication {
+        self.authentication
+    }
+
     /// The message bytes.
-    pub payload: Vec<u8>,
+    #[must_use]
+    pub fn payload(&self) -> &[u8] {
+        &self.payload
+    }
+
+    /// The message bytes, by value.
+    #[must_use]
+    pub fn into_payload(self) -> Vec<u8> {
+        self.payload
+    }
 }
 
 /// Why a transport operation failed (see the module documentation for
@@ -168,6 +340,16 @@ pub enum TransportError {
         /// Why.
         reason: String,
     },
+    /// The peer could not be authenticated, refused to authenticate this
+    /// node, or uses another authentication mode. Not delivered (the
+    /// handshake failed before any message was sent).
+    #[error("authentication with {peer} failed: {reason}")]
+    Authentication {
+        /// The peer.
+        peer: String,
+        /// Why.
+        reason: String,
+    },
     /// The peer violated the wire protocol.
     #[error("protocol error with {peer}: {reason}")]
     Protocol {
@@ -198,6 +380,14 @@ pub trait Transport: Send + Sync {
 
     /// The largest payload this transport sends or accepts.
     fn max_payload(&self) -> usize;
+
+    /// Whether the envelopes this transport delivers carry authenticated
+    /// sender names ([`SenderAuthentication::Authenticated`]). The
+    /// provided implementation says `false`: a transport that does not say
+    /// otherwise is treated as unauthenticated.
+    fn authenticates_peers(&self) -> bool {
+        false
+    }
 
     /// Sends `payload` to `to`; `Ok` once the recipient accepted it.
     ///

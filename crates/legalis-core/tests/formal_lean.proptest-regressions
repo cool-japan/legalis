@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 70d3bb897556a2ebc4898a333e325c4610031237000947137bc28740d9b3e408 # shrinks to statutes = [Statute { id: "s-0", title: "generated", preconditions: [], effect: Effect { effect_type: Grant, description: "benefit", parameters: {} }, discretion_logic: None, temporal_validity: TemporalValidity { effective_date: None, expiry_date: Some(2020-01-01), enacted_at: None, amended_at: None }, version: 1, jurisdiction: None, derives_from: [], applies_to: [], exceptions: [] }], attributes = {}, seed = 0
+cc dc8764cdb82a4a9b836868c80ff34022ba90a76bbd96ee5cf7de3bb415acbd1c # shrinks to statutes = [Statute { id: "s-0", title: "generated", preconditions: [], effect: Effect { effect_type: Grant, description: "benefit", parameters: {} }, discretion_logic: None, temporal_validity: TemporalValidity { effective_date: None, expiry_date: None, enacted_at: None, amended_at: None }, version: 1, jurisdiction: None, derives_from: [], applies_to: [], exceptions: [StatuteException { id: "e0", description: "generated", condition: Composite { conditions: [(1000000000000.0, Percentage { operator: GreaterOrEqual, value: 0, context: "tax" })], threshold: 1.0 } }] }], attributes = {}, seed = 0

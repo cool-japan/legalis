@@ -145,10 +145,17 @@ everything its bullets describe. What is not real yet is listed under
       checker or cross-evaluation).
 - [ ] `scenario_simulation`: applicable effects are reported, not applied
       to the state, so statutes do not chain within one run.
-- [ ] `distributed` / `decentralized_registry` / `kademlia`: messages are
-      not authenticated (sender names are transport claims); Sybil and
-      eclipse attacks on the DHT are not addressed; DHT bucket refresh and
-      provider republishing run only when called.
+- [ ] `distributed` / `decentralized_registry` / `kademlia`: senders are
+      authenticated only by the transport (hub; TCP in signed or TLS
+      client-certificate mode) and checked against configured allow-lists
+      (coordinators, replication members); the content of an authenticated
+      member's message (a version's `modified_by`, a DHT node's contact
+      lists and provider answers) is still that member's word. The signed
+      mode gives no confidentiality (plain TCP content is readable) and no
+      protection against dropped packets. With the
+      `insecure_trust_claimed_sender_names` opt-ins, Sybil and eclipse
+      attacks on the DHT are not addressed; DHT bucket refresh and provider
+      republishing run only when called.
 - [ ] Entry points without a time argument (`LegalEvent::new`,
       `OracleFeed::is_stale`, `Amendment::new`, ...) still read the system
       clock; each now has an `_at` sibling (or `OracleContext::with_clock`)

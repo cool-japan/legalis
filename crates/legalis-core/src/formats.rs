@@ -329,7 +329,10 @@ impl YamlConverter {
     /// # }
     /// ```
     pub fn to_yaml(statute: &Statute) -> Result<String, FormatError> {
-        serde_yaml::to_string(statute).map_err(|e| FormatError::YamlError(e.to_string()))
+        on_converter_stack(
+            || serde_yaml::to_string(statute).map_err(|e| FormatError::YamlError(e.to_string())),
+            FormatError::YamlError,
+        )
     }
 
     /// Parse a statute from YAML format.
@@ -356,7 +359,10 @@ impl YamlConverter {
     /// # }
     /// ```
     pub fn from_yaml(yaml: &str) -> Result<Statute, FormatError> {
-        serde_yaml::from_str(yaml).map_err(|e| FormatError::YamlError(e.to_string()))
+        on_converter_stack(
+            || serde_yaml::from_str(yaml).map_err(|e| FormatError::YamlError(e.to_string())),
+            FormatError::YamlError,
+        )
     }
 
     /// Parse multiple statutes from a YAML document.
@@ -406,7 +412,10 @@ impl YamlConverter {
     /// # }
     /// ```
     pub fn from_yaml_multi(yaml: &str) -> Result<Vec<Statute>, FormatError> {
-        serde_yaml::from_str(yaml).map_err(|e| FormatError::YamlError(e.to_string()))
+        on_converter_stack(
+            || serde_yaml::from_str(yaml).map_err(|e| FormatError::YamlError(e.to_string())),
+            FormatError::YamlError,
+        )
     }
 }
 
@@ -464,7 +473,10 @@ impl TomlConverter {
     /// # }
     /// ```
     pub fn to_toml(statute: &Statute) -> Result<String, FormatError> {
-        toml::to_string(statute).map_err(|e| FormatError::TomlError(e.to_string()))
+        on_converter_stack(
+            || toml::to_string(statute).map_err(|e| FormatError::TomlError(e.to_string())),
+            FormatError::TomlError,
+        )
     }
 
     /// Parse a statute from TOML format.
@@ -491,7 +503,54 @@ impl TomlConverter {
     /// # }
     /// ```
     pub fn from_toml(toml: &str) -> Result<Statute, FormatError> {
-        toml::from_str(toml).map_err(|e| FormatError::TomlError(e.to_string()))
+        on_converter_stack(
+            || toml::from_str(toml).map_err(|e| FormatError::TomlError(e.to_string())),
+            FormatError::TomlError,
+        )
+    }
+}
+
+/// Stack of the thread [`YamlConverter`] and [`TomlConverter`] run the
+/// `serde_yaml` / `toml` serializers and parsers on. They use a large stack
+/// frame per level of a nested condition (measured in a debug build: about
+/// 15 KiB per level for `toml`, so 40 levels do not fit in 512 KiB; YAML
+/// reading of 100 levels of `And` does not fit either); serde stops a
+/// condition nested deeper than [`crate::MAX_CONDITION_DEPTH`], which then
+/// fits with room to spare. The stack is reserved address space; only the
+/// pages used are committed.
+#[cfg(any(feature = "yaml", feature = "toml"))]
+const CONVERTER_STACK: usize = 64 * 1024 * 1024;
+
+/// Runs `work` on a thread with a [`CONVERTER_STACK`] stack, so that a
+/// nested condition within the limit converts whatever the caller's stack
+/// is. Where no thread can be started (a target without threads), `work`
+/// runs on the caller's thread. `failure` makes the error of a converter
+/// thread that panicked.
+#[cfg(any(feature = "yaml", feature = "toml"))]
+fn on_converter_stack<T: Send>(
+    work: impl FnOnce() -> Result<T, FormatError> + Send,
+    failure: fn(String) -> FormatError,
+) -> Result<T, FormatError> {
+    let mut pending = Some(work);
+    let spawned = std::thread::scope(|scope| {
+        let slot = &mut pending;
+        let worker = std::thread::Builder::new()
+            .name("legalis-format".to_string())
+            .stack_size(CONVERTER_STACK)
+            .spawn_scoped(scope, move || slot.take().map(|work| work()));
+        match worker {
+            Ok(handle) => Some(
+                handle
+                    .join()
+                    .unwrap_or_else(|_| Some(Err(failure("the converter panicked".to_string())))),
+            ),
+            Err(_) => None,
+        }
+    });
+    match (spawned, pending.take()) {
+        (Some(Some(result)), _) => result,
+        (_, Some(work)) => work(),
+        (_, None) => Err(failure("the converter did not run".to_string())),
     }
 }
 

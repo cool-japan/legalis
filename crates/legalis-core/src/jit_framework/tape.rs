@@ -35,7 +35,7 @@ pub enum Instruction {
 }
 
 /// The nesting limit of [`Condition::evaluate`].
-const MAX_DEPTH: usize = 100;
+const MAX_DEPTH: usize = crate::MAX_CONDITION_DEPTH;
 
 /// A condition compiled to an instruction tape (see the [module
 /// documentation](self)).
@@ -94,6 +94,15 @@ impl CompiledCondition {
                 self.ops.push(Instruction::Income(*operator, *value));
             }
             leaf => {
+                // A `Composite` or `Probabilistic` is kept whole and
+                // evaluated by `Condition::evaluate`; like the rest of the
+                // tape it must stay within the limit counted from the root
+                // (and is then never copied deeper than the limit).
+                if leaf.exceeds_nesting(MAX_DEPTH - depth) {
+                    return Err(JitError::TooDeep {
+                        max_depth: MAX_DEPTH,
+                    });
+                }
                 self.ops.push(Instruction::Leaf(self.leaves.len()));
                 self.leaves.push(leaf.clone());
             }

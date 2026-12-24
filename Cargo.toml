@@ -189,6 +189,9 @@ oxiz-core = { version = "0.3.4", default-features = false, features = ["std"] }
 # Lean 4 elaborator and kernel (OxiLean — COOLJAPAN, Pure Rust); legalis-core
 # type-checks its Lean export with it in tests.
 oxilean-elab = "0.1.7"
+# The kernel itself: legalis-formal (feature "lean") builds its Core lemmas as
+# kernel terms and admits them through the kernel's checking entry point.
+oxilean-kernel = "0.1.7"
 num-bigint = "0.4"
 
 # Additional dependencies
@@ -429,7 +432,6 @@ syn = { version = "3.0.10", default-features = false, features = ["full", "parsi
 # --- Reserved for upcoming 0.1.7 work (not yet used by any member) ---
 
 # Lean kernel checking (OxiLean — COOLJAPAN, Pure Rust)
-oxilean-kernel = "0.1.7"
 oxilean-export = "0.1.7"
 oxilean-verify = "0.1.7"
 

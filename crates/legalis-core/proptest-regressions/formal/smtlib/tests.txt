@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 220bca38c6b54da9560175506fb3a8745ca3ca1f791b9ac27167c153dd8e0398 # shrinks to ctx = AttributeBasedContext { attributes: {"bonus": "10.5"}, max_depth: 100, cache: None, audit_trail: None }
+cc fba0d151e7754c2dbf99b4ee1cb7b643122775c889e357ceaaced483e5326151 # shrinks to ctx = AttributeBasedContext { attributes: {}, max_depth: 100, cache: None, audit_trail: None }

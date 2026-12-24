@@ -1,38 +1,65 @@
-//! Wire format of [`super::tcp::TcpTransport`], version 1.
+//! Wire format of [`super::tcp::TcpTransport`], version 2.
 //!
 //! Every frame is `length: u32 big-endian` followed by `length` bytes:
-//! one kind byte and the body. The length is checked against the limit
-//! before anything is allocated.
+//! one kind byte and the body. The length is checked against the limit of
+//! the frame expected next before anything is allocated, and every field
+//! inside the body is checked against the bytes that remain (and the
+//! signature length against [`MAX_SIGNATURE_LEN`]) before it is copied.
 //!
 //! | kind | name | body |
 //! |---|---|---|
-//! | 1 | HELLO | `"LGTP"`, version `u8` (= 1), name length `u8`, name (UTF-8) |
-//! | 2 | HELLO_ACK | name length `u8`, name |
-//! | 3 | DATA | sequence `u64` BE, payload |
-//! | 4 | ACK | sequence `u64` BE |
-//! | 5 | NACK | sequence `u64` BE, reason `u8` (1 inbox full, 2 too large, 3 closing) |
+//! | 1 | HELLO | `"LGTP"`, version `u8` (= 2), mode `u8`, name length `u8`, name (UTF-8), client nonce (32 bytes) |
+//! | 2 | HELLO_ACK | name length `u8`, name, mode `u8`, server nonce (32 bytes), signature |
+//! | 3 | DATA | sequence `u64` BE, signature, payload |
+//! | 4 | ACK | sequence `u64` BE, signature |
+//! | 5 | NACK | sequence `u64` BE, reason `u8` (1 inbox full, 2 too large, 3 closing), signature |
+//! | 6 | REFUSE | reason `u8` (see [`RefuseReason`]) |
+//! | 7 | CLIENT_AUTH | signature |
+//! | 8 | AUTH_OK | (empty) |
 //!
-//! The dialing side sends HELLO with its name; the accepting side answers
-//! HELLO_ACK with its own name, then answers each DATA with ACK or NACK
-//! carrying the same sequence number. A NACK for a frame whose header
-//! announced more than the limit carries sequence 0 (the body was not
-//! read) and the connection is closed after it.
+//! `signature` is `length: u16 BE` and that many bytes of an encoded
+//! legalis-crypto signature; the length is 0 where the mode signs nothing.
+//! Modes: 1 signed, 2 TLS client certificates, 3 unauthenticated. What
+//! each frame means and what is signed is described in
+//! [`super::auth`] and the module documentation of [`super::tcp`].
 
 use std::io::{self, Read, Write};
 
+use super::auth::{MAX_SIGNATURE_LEN, NONCE_LEN};
 use super::{MAX_PEER_ID_LEN, PeerId};
 
 pub(crate) const MAGIC: &[u8; 4] = b"LGTP";
-pub(crate) const VERSION: u8 = 1;
+pub(crate) const VERSION: u8 = 2;
 
 const KIND_HELLO: u8 = 1;
 const KIND_HELLO_ACK: u8 = 2;
 const KIND_DATA: u8 = 3;
 const KIND_ACK: u8 = 4;
 const KIND_NACK: u8 = 5;
+const KIND_REFUSE: u8 = 6;
+const KIND_CLIENT_AUTH: u8 = 7;
+const KIND_AUTH_OK: u8 = 8;
 
-/// Bytes of a DATA frame besides the payload: kind and sequence.
-pub(crate) const DATA_OVERHEAD: usize = 1 + 8;
+/// Bytes of a signature field besides the signature: its length.
+const SIGNATURE_FIELD: usize = 2;
+
+/// Largest HELLO body: kind, magic, version, mode, name length, name and
+/// nonce.
+pub(crate) const HELLO_LIMIT: usize = 1 + 4 + 1 + 1 + 1 + MAX_PEER_ID_LEN + NONCE_LEN;
+
+/// Largest body of every other control frame (HELLO_ACK is the largest:
+/// kind, name length, name, mode, nonce and a signature of the largest
+/// supported algorithm).
+pub(crate) const CONTROL_FRAME_LIMIT: usize =
+    1 + 1 + MAX_PEER_ID_LEN + 1 + NONCE_LEN + SIGNATURE_FIELD + MAX_SIGNATURE_LEN;
+
+/// Bytes of a DATA frame besides the payload and the signature: kind,
+/// sequence and the signature length.
+pub(crate) const DATA_HEADER: usize = 1 + 8 + SIGNATURE_FIELD;
+
+/// The most bytes a DATA frame adds to its payload: [`DATA_HEADER`] and
+/// a signature of the largest supported algorithm.
+pub(crate) const DATA_OVERHEAD: usize = DATA_HEADER + MAX_SIGNATURE_LEN;
 
 /// Why a NACK was sent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,7 +70,7 @@ pub(crate) enum NackReason {
 }
 
 impl NackReason {
-    fn code(self) -> u8 {
+    pub(crate) fn code(self) -> u8 {
         match self {
             Self::InboxFull => 1,
             Self::TooLarge => 2,
@@ -61,13 +88,101 @@ impl NackReason {
     }
 }
 
+/// Why the accepting side refused a connection (unsigned: a refusal can
+/// only make a connection fail, never make one succeed).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RefuseReason {
+    /// The announced name is not a registered peer (signed mode: no key
+    /// is registered for it).
+    UnknownPeer,
+    /// The dialing side uses another authentication mode.
+    ModeMismatch,
+    /// The dialing side speaks another protocol version.
+    Version,
+    /// A signature or certificate check failed.
+    AuthenticationFailed,
+}
+
+impl RefuseReason {
+    fn code(self) -> u8 {
+        match self {
+            Self::UnknownPeer => 1,
+            Self::ModeMismatch => 2,
+            Self::Version => 3,
+            Self::AuthenticationFailed => 4,
+        }
+    }
+
+    fn from_code(code: u8) -> Option<Self> {
+        match code {
+            1 => Some(Self::UnknownPeer),
+            2 => Some(Self::ModeMismatch),
+            3 => Some(Self::Version),
+            4 => Some(Self::AuthenticationFailed),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn describe(self) -> &'static str {
+        match self {
+            Self::UnknownPeer => "the peer does not know this node's name (no key registered)",
+            Self::ModeMismatch => "the peer uses another authentication mode",
+            Self::Version => "the peer speaks another protocol version",
+            Self::AuthenticationFailed => "the peer could not authenticate this node",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Frame {
-    Hello { version: u8, peer: PeerId },
-    HelloAck { peer: PeerId },
-    Data { seq: u64, payload: Vec<u8> },
-    Ack { seq: u64 },
-    Nack { seq: u64, reason: NackReason },
+    Hello {
+        mode: u8,
+        peer: PeerId,
+        nonce: [u8; NONCE_LEN],
+    },
+    HelloAck {
+        peer: PeerId,
+        mode: u8,
+        nonce: [u8; NONCE_LEN],
+        signature: Vec<u8>,
+    },
+    Data {
+        seq: u64,
+        signature: Vec<u8>,
+        payload: Vec<u8>,
+    },
+    Ack {
+        seq: u64,
+        signature: Vec<u8>,
+    },
+    Nack {
+        seq: u64,
+        reason: NackReason,
+        signature: Vec<u8>,
+    },
+    Refuse {
+        reason: RefuseReason,
+    },
+    ClientAuth {
+        signature: Vec<u8>,
+    },
+    AuthOk,
+}
+
+impl Frame {
+    /// The frame's name, for error messages (never its contents).
+    pub(crate) fn name(&self) -> &'static str {
+        match self {
+            Self::Hello { .. } => "HELLO",
+            Self::HelloAck { .. } => "HELLO_ACK",
+            Self::Data { .. } => "DATA",
+            Self::Ack { .. } => "ACK",
+            Self::Nack { .. } => "NACK",
+            Self::Refuse { .. } => "REFUSE",
+            Self::ClientAuth { .. } => "CLIENT_AUTH",
+            Self::AuthOk => "AUTH_OK",
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -78,6 +193,8 @@ pub(crate) enum FrameError {
     Io(io::Error),
     /// The header announced more than the limit.
     TooLarge { length: usize, limit: usize },
+    /// A HELLO of another protocol version.
+    Version(u8),
     /// The frame does not follow the format.
     Malformed(String),
 }
@@ -90,6 +207,7 @@ impl std::fmt::Display for FrameError {
             Self::TooLarge { length, limit } => {
                 write!(f, "frame of {length} bytes exceeds the limit of {limit}")
             }
+            Self::Version(version) => write!(f, "protocol version {version} is not supported"),
             Self::Malformed(what) => write!(f, "malformed frame: {what}"),
         }
     }
@@ -112,52 +230,115 @@ fn push_name(out: &mut Vec<u8>, peer: &PeerId) {
     out.extend_from_slice(name);
 }
 
+fn push_signature(out: &mut Vec<u8>, signature: &[u8]) -> io::Result<()> {
+    out.extend_from_slice(&signature_length(signature)?.to_be_bytes());
+    out.extend_from_slice(signature);
+    Ok(())
+}
+
+fn signature_length(signature: &[u8]) -> io::Result<u16> {
+    if signature.len() > MAX_SIGNATURE_LEN {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "signature longer than any supported algorithm",
+        ));
+    }
+    u16::try_from(signature.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "signature too long"))
+}
+
 /// The bytes of `frame`, length prefix included.
-pub(crate) fn encode(frame: &Frame) -> Vec<u8> {
+///
+/// # Errors
+///
+/// [`io::ErrorKind::InvalidInput`] for a signature longer than
+/// [`MAX_SIGNATURE_LEN`] or a frame longer than `u32::MAX`.
+pub(crate) fn encode(frame: &Frame) -> io::Result<Vec<u8>> {
     let mut body = Vec::new();
     match frame {
-        Frame::Hello { version, peer } => {
+        Frame::Hello { mode, peer, nonce } => {
             body.push(KIND_HELLO);
             body.extend_from_slice(MAGIC);
-            body.push(*version);
+            body.push(VERSION);
+            body.push(*mode);
             push_name(&mut body, peer);
+            body.extend_from_slice(nonce);
         }
-        Frame::HelloAck { peer } => {
+        Frame::HelloAck {
+            peer,
+            mode,
+            nonce,
+            signature,
+        } => {
             body.push(KIND_HELLO_ACK);
             push_name(&mut body, peer);
+            body.push(*mode);
+            body.extend_from_slice(nonce);
+            push_signature(&mut body, signature)?;
         }
-        Frame::Data { seq, payload } => {
-            body.reserve(DATA_OVERHEAD + payload.len());
+        Frame::Data {
+            seq,
+            signature,
+            payload,
+        } => {
+            body.reserve(DATA_HEADER + signature.len() + payload.len());
             body.push(KIND_DATA);
             body.extend_from_slice(&seq.to_be_bytes());
+            push_signature(&mut body, signature)?;
             body.extend_from_slice(payload);
         }
-        Frame::Ack { seq } => {
+        Frame::Ack { seq, signature } => {
             body.push(KIND_ACK);
             body.extend_from_slice(&seq.to_be_bytes());
+            push_signature(&mut body, signature)?;
         }
-        Frame::Nack { seq, reason } => {
+        Frame::Nack {
+            seq,
+            reason,
+            signature,
+        } => {
             body.push(KIND_NACK);
             body.extend_from_slice(&seq.to_be_bytes());
             body.push(reason.code());
+            push_signature(&mut body, signature)?;
         }
+        Frame::Refuse { reason } => {
+            body.push(KIND_REFUSE);
+            body.push(reason.code());
+        }
+        Frame::ClientAuth { signature } => {
+            body.push(KIND_CLIENT_AUTH);
+            push_signature(&mut body, signature)?;
+        }
+        Frame::AuthOk => body.push(KIND_AUTH_OK),
     }
-    let length = u32::try_from(body.len()).unwrap_or(u32::MAX);
+    let length = u32::try_from(body.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "frame too large"))?;
     let mut out = Vec::with_capacity(4 + body.len());
     out.extend_from_slice(&length.to_be_bytes());
     out.extend_from_slice(&body);
-    out
+    Ok(out)
 }
 
 /// Writes a DATA frame without copying the payload, and flushes.
-pub(crate) fn write_data(writer: &mut impl Write, seq: u64, payload: &[u8]) -> io::Result<()> {
-    let length = u32::try_from(DATA_OVERHEAD + payload.len()).map_err(|_| {
-        io::Error::new(io::ErrorKind::InvalidInput, "payload too large for a frame")
-    })?;
-    let mut head = [0u8; 4 + DATA_OVERHEAD];
-    head[..4].copy_from_slice(&length.to_be_bytes());
-    head[4] = KIND_DATA;
-    head[5..].copy_from_slice(&seq.to_be_bytes());
+pub(crate) fn write_data(
+    writer: &mut impl Write,
+    seq: u64,
+    signature: &[u8],
+    payload: &[u8],
+) -> io::Result<()> {
+    let total = DATA_HEADER
+        .checked_add(signature.len())
+        .and_then(|n| n.checked_add(payload.len()))
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "payload too large for a frame")
+        })?;
+    let mut head = Vec::with_capacity(4 + DATA_HEADER + signature.len());
+    head.extend_from_slice(&total.to_be_bytes());
+    head.push(KIND_DATA);
+    head.extend_from_slice(&seq.to_be_bytes());
+    push_signature(&mut head, signature)?;
     writer.write_all(&head)?;
     writer.write_all(payload)?;
     writer.flush()
@@ -165,88 +346,171 @@ pub(crate) fn write_data(writer: &mut impl Write, seq: u64, payload: &[u8]) -> i
 
 /// Writes `frame` and flushes.
 pub(crate) fn write_frame(writer: &mut impl Write, frame: &Frame) -> io::Result<()> {
-    writer.write_all(&encode(frame))?;
+    writer.write_all(&encode(frame)?)?;
     writer.flush()
 }
 
-fn read_u64(bytes: &[u8]) -> Option<u64> {
-    let array: [u8; 8] = bytes.get(..8)?.try_into().ok()?;
-    Some(u64::from_be_bytes(array))
+/// A cursor over a frame body that never reads past its end.
+struct Cursor<'a> {
+    bytes: &'a [u8],
 }
 
-fn read_name(bytes: &[u8]) -> Result<(PeerId, &[u8]), FrameError> {
-    let (&length, rest) = bytes
-        .split_first()
-        .ok_or_else(|| FrameError::Malformed("missing name length".to_string()))?;
-    let length = usize::from(length);
-    if length == 0 || length > MAX_PEER_ID_LEN || rest.len() < length {
-        return Err(FrameError::Malformed("bad name length".to_string()));
+impl<'a> Cursor<'a> {
+    fn take(&mut self, n: usize, what: &str) -> Result<&'a [u8], FrameError> {
+        if self.bytes.len() < n {
+            return Err(FrameError::Malformed(format!("short {what}")));
+        }
+        let (head, rest) = self.bytes.split_at(n);
+        self.bytes = rest;
+        Ok(head)
     }
-    let (name, rest) = rest.split_at(length);
-    let name = std::str::from_utf8(name)
-        .map_err(|_| FrameError::Malformed("name is not UTF-8".to_string()))?;
-    let peer = PeerId::new(name).map_err(|e| FrameError::Malformed(e.to_string()))?;
-    Ok((peer, rest))
+
+    fn u8(&mut self, what: &str) -> Result<u8, FrameError> {
+        let (&first, rest) = self
+            .bytes
+            .split_first()
+            .ok_or_else(|| FrameError::Malformed(format!("short {what}")))?;
+        self.bytes = rest;
+        Ok(first)
+    }
+
+    fn u64(&mut self, what: &str) -> Result<u64, FrameError> {
+        let array: [u8; 8] = self
+            .take(8, what)?
+            .try_into()
+            .map_err(|_| FrameError::Malformed(format!("short {what}")))?;
+        Ok(u64::from_be_bytes(array))
+    }
+
+    fn nonce(&mut self, what: &str) -> Result<[u8; NONCE_LEN], FrameError> {
+        self.take(NONCE_LEN, what)?
+            .try_into()
+            .map_err(|_| FrameError::Malformed(format!("short {what}")))
+    }
+
+    fn name(&mut self) -> Result<PeerId, FrameError> {
+        let length = usize::from(self.u8("name length")?);
+        if length == 0 || length > MAX_PEER_ID_LEN {
+            return Err(FrameError::Malformed("bad name length".to_string()));
+        }
+        let name = std::str::from_utf8(self.take(length, "name")?)
+            .map_err(|_| FrameError::Malformed("name is not UTF-8".to_string()))?;
+        PeerId::new(name).map_err(|e| FrameError::Malformed(e.to_string()))
+    }
+
+    /// A signature field: the length is checked against
+    /// [`MAX_SIGNATURE_LEN`] and the remaining bytes before the copy.
+    fn signature(&mut self) -> Result<Vec<u8>, FrameError> {
+        let length: [u8; 2] = self
+            .take(SIGNATURE_FIELD, "signature length")?
+            .try_into()
+            .map_err(|_| FrameError::Malformed("short signature length".to_string()))?;
+        let length = usize::from(u16::from_be_bytes(length));
+        if length > MAX_SIGNATURE_LEN {
+            return Err(FrameError::Malformed(
+                "signature longer than any supported algorithm".to_string(),
+            ));
+        }
+        Ok(self.take(length, "signature")?.to_vec())
+    }
+
+    fn rest(self) -> &'a [u8] {
+        self.bytes
+    }
+
+    fn finish(self, what: &str) -> Result<(), FrameError> {
+        if self.bytes.is_empty() {
+            Ok(())
+        } else {
+            Err(FrameError::Malformed(format!(
+                "trailing bytes after {what}"
+            )))
+        }
+    }
 }
 
 /// Decodes the bytes after the length prefix.
 pub(crate) fn decode(body: &[u8]) -> Result<Frame, FrameError> {
-    let malformed = |what: &str| FrameError::Malformed(what.to_string());
-    let (&kind, rest) = body.split_first().ok_or_else(|| malformed("empty frame"))?;
-    match kind {
+    let mut cursor = Cursor { bytes: body };
+    let kind = cursor.u8("frame")?;
+    let frame = match kind {
         KIND_HELLO => {
-            let magic = rest.get(..4).ok_or_else(|| malformed("short HELLO"))?;
-            if magic != MAGIC {
-                return Err(malformed("bad magic"));
+            if cursor.take(4, "HELLO")? != MAGIC {
+                return Err(FrameError::Malformed("bad magic".to_string()));
             }
-            let version = *rest.get(4).ok_or_else(|| malformed("short HELLO"))?;
-            let tail = rest.get(5..).ok_or_else(|| malformed("short HELLO"))?;
-            let (peer, trailing) = read_name(tail)?;
-            if !trailing.is_empty() {
-                return Err(malformed("trailing bytes after HELLO"));
+            let version = cursor.u8("HELLO")?;
+            if version != VERSION {
+                return Err(FrameError::Version(version));
             }
-            Ok(Frame::Hello { version, peer })
+            let mode = cursor.u8("HELLO")?;
+            let peer = cursor.name()?;
+            let nonce = cursor.nonce("HELLO nonce")?;
+            cursor.finish("HELLO")?;
+            Frame::Hello { mode, peer, nonce }
         }
         KIND_HELLO_ACK => {
-            let (peer, trailing) = read_name(rest)?;
-            if !trailing.is_empty() {
-                return Err(malformed("trailing bytes after HELLO_ACK"));
+            let peer = cursor.name()?;
+            let mode = cursor.u8("HELLO_ACK")?;
+            let nonce = cursor.nonce("HELLO_ACK nonce")?;
+            let signature = cursor.signature()?;
+            cursor.finish("HELLO_ACK")?;
+            Frame::HelloAck {
+                peer,
+                mode,
+                nonce,
+                signature,
             }
-            Ok(Frame::HelloAck { peer })
         }
         KIND_DATA => {
-            let seq = read_u64(rest).ok_or_else(|| malformed("short DATA"))?;
-            Ok(Frame::Data {
+            let seq = cursor.u64("DATA")?;
+            let signature = cursor.signature()?;
+            Frame::Data {
                 seq,
-                payload: rest.get(8..).unwrap_or_default().to_vec(),
-            })
+                signature,
+                payload: cursor.rest().to_vec(),
+            }
         }
         KIND_ACK => {
-            if rest.len() != 8 {
-                return Err(malformed("ACK length"));
-            }
-            let seq = read_u64(rest).ok_or_else(|| malformed("short ACK"))?;
-            Ok(Frame::Ack { seq })
+            let seq = cursor.u64("ACK")?;
+            let signature = cursor.signature()?;
+            cursor.finish("ACK")?;
+            Frame::Ack { seq, signature }
         }
         KIND_NACK => {
-            if rest.len() != 9 {
-                return Err(malformed("NACK length"));
+            let seq = cursor.u64("NACK")?;
+            let reason = NackReason::from_code(cursor.u8("NACK")?)
+                .ok_or_else(|| FrameError::Malformed("unknown NACK reason".to_string()))?;
+            let signature = cursor.signature()?;
+            cursor.finish("NACK")?;
+            Frame::Nack {
+                seq,
+                reason,
+                signature,
             }
-            let seq = read_u64(rest).ok_or_else(|| malformed("short NACK"))?;
-            let reason = rest
-                .get(8)
-                .copied()
-                .and_then(NackReason::from_code)
-                .ok_or_else(|| malformed("unknown NACK reason"))?;
-            Ok(Frame::Nack { seq, reason })
         }
-        _ => Err(malformed("unknown frame kind")),
-    }
+        KIND_REFUSE => {
+            let reason = RefuseReason::from_code(cursor.u8("REFUSE")?)
+                .ok_or_else(|| FrameError::Malformed("unknown REFUSE reason".to_string()))?;
+            cursor.finish("REFUSE")?;
+            Frame::Refuse { reason }
+        }
+        KIND_CLIENT_AUTH => {
+            let signature = cursor.signature()?;
+            cursor.finish("CLIENT_AUTH")?;
+            Frame::ClientAuth { signature }
+        }
+        KIND_AUTH_OK => {
+            cursor.finish("AUTH_OK")?;
+            Frame::AuthOk
+        }
+        _ => return Err(FrameError::Malformed("unknown frame kind".to_string())),
+    };
+    Ok(frame)
 }
 
 /// Reads one frame whose body (kind byte included) is at most `limit`
 /// bytes. `after_header` runs once the length is known and accepted, before
-/// the body is read (to switch from an idle timeout to an I/O timeout).
+/// the body is read (to switch from an idle deadline to an I/O deadline).
 pub(crate) fn read_frame(
     reader: &mut impl Read,
     limit: usize,
@@ -268,107 +532,5 @@ pub(crate) fn read_frame(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use proptest::prelude::*;
-
-    fn peer(name: &str) -> PeerId {
-        PeerId::new(name).unwrap_or_else(|_| PeerId(String::from("x")))
-    }
-
-    fn samples() -> Vec<Frame> {
-        vec![
-            Frame::Hello {
-                version: VERSION,
-                peer: peer("node-a"),
-            },
-            Frame::HelloAck {
-                peer: peer("ノードB"),
-            },
-            Frame::Data {
-                seq: 7,
-                payload: b"payload".to_vec(),
-            },
-            Frame::Data {
-                seq: u64::MAX,
-                payload: Vec::new(),
-            },
-            Frame::Ack { seq: 42 },
-            Frame::Nack {
-                seq: 9,
-                reason: NackReason::InboxFull,
-            },
-        ]
-    }
-
-    #[test]
-    fn frames_round_trip() {
-        for frame in samples() {
-            let bytes = encode(&frame);
-            let mut reader = bytes.as_slice();
-            let decoded = read_frame(&mut reader, 1 << 20, &mut || {});
-            assert!(matches!(decoded, Ok(ref f) if *f == frame), "{frame:?}");
-            assert!(reader.is_empty());
-        }
-    }
-
-    #[test]
-    fn write_data_matches_encode() {
-        let mut out = Vec::new();
-        assert!(write_data(&mut out, 7, b"payload").is_ok());
-        assert_eq!(
-            out,
-            encode(&Frame::Data {
-                seq: 7,
-                payload: b"payload".to_vec()
-            })
-        );
-    }
-
-    #[test]
-    fn oversized_header_is_rejected_before_allocation() {
-        let bytes = [0xFF, 0xFF, 0xFF, 0xFF, KIND_DATA];
-        let result = read_frame(&mut bytes.as_slice(), 1024, &mut || {});
-        assert!(matches!(
-            result,
-            Err(FrameError::TooLarge {
-                length: 0xFFFF_FFFF,
-                limit: 1024
-            })
-        ));
-        assert!(matches!(
-            read_frame(&mut [0u8, 0, 0, 0].as_slice(), 1024, &mut || {}),
-            Err(FrameError::Malformed(_))
-        ));
-        assert!(matches!(
-            read_frame(&mut [0u8, 0].as_slice(), 1024, &mut || {}),
-            Err(FrameError::Eof)
-        ));
-    }
-
-    proptest! {
-        #[test]
-        fn mutated_frames_never_panic(index in 0usize..6, edits in proptest::collection::vec((any::<usize>(), any::<u8>(), 0u8..3), 1..8)) {
-            let frames = samples();
-            let mut bytes = encode(&frames[index % frames.len()]);
-            for (position, byte, op) in edits {
-                let at = position % (bytes.len() + 1);
-                match op {
-                    0 => bytes.insert(at, byte),
-                    1 if at < bytes.len() => { bytes.remove(at); }
-                    _ => if let Some(slot) = bytes.get_mut(at) { *slot = byte; },
-                }
-            }
-            let _ = read_frame(&mut bytes.as_slice(), 4096, &mut || {});
-            if bytes.len() > 4 {
-                let _ = decode(&bytes[4..]);
-            }
-        }
-
-        #[test]
-        fn arbitrary_bytes_never_panic(bytes in proptest::collection::vec(any::<u8>(), 0..64)) {
-            let _ = read_frame(&mut bytes.as_slice(), 4096, &mut || {});
-            let _ = decode(&bytes);
-        }
-    }
-}
+#[path = "frame_tests.rs"]
+mod tests;

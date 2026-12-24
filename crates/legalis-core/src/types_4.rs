@@ -738,8 +738,13 @@ impl SubsumptionAnalyzer {
         a.effect_type == b.effect_type && a.description == b.description
     }
     /// Sound syntactic test: every condition of A is implied by a condition
-    /// of B.
+    /// of B. The test recurses over the conditions, so for a condition
+    /// nested deeper than [`crate::MAX_CONDITION_DEPTH`] it establishes
+    /// nothing (`false`: subsumption is not shown).
     fn conditions_subsume(a_conds: &[Condition], b_conds: &[Condition]) -> bool {
+        if crate::nesting::any_too_deep(a_conds.iter().chain(b_conds)) {
+            return false;
+        }
         a_conds.iter().all(|a_cond| {
             b_conds
                 .iter()

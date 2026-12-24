@@ -405,52 +405,131 @@ impl fmt::Display for CompositionStrategy {
     }
 }
 
+/// One piece of the `Display` text of a condition still to be written.
+enum DisplayPiece<'a> {
+    Node(&'a Condition),
+    Text(&'static str),
+    Number(f64),
+}
+
 impl fmt::Display for Condition {
+    /// Writes the condition with an explicit work stack, so a tree of any
+    /// depth is written in full: `(a AND b)`, `(a OR b)`, `NOT a`,
+    /// `composite[w*a, ...] >= t`, `prob(a, p=..) >= t` and the leaf forms.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Age { operator, value } => write!(f, "age {} {}", operator, value),
-            Self::Income { operator, value } => {
+        let mut todo = vec![DisplayPiece::Node(self)];
+        while let Some(piece) = todo.pop() {
+            match piece {
+                DisplayPiece::Text(s) => f.write_str(s)?,
+                DisplayPiece::Number(x) => write!(f, "{}", x)?,
+                DisplayPiece::Node(node) => match node {
+                    Self::And(left, right) | Self::Or(left, right) => {
+                        f.write_str("(")?;
+                        let op = if matches!(node, Self::And(..)) {
+                            " AND "
+                        } else {
+                            " OR "
+                        };
+                        todo.extend([
+                            DisplayPiece::Text(")"),
+                            DisplayPiece::Node(right),
+                            DisplayPiece::Text(op),
+                            DisplayPiece::Node(left),
+                        ]);
+                    }
+                    Self::Not(inner) => {
+                        f.write_str("NOT ")?;
+                        todo.push(DisplayPiece::Node(inner));
+                    }
+                    Self::Composite {
+                        conditions,
+                        threshold,
+                    } => {
+                        f.write_str("composite[")?;
+                        todo.extend([
+                            DisplayPiece::Number(*threshold),
+                            DisplayPiece::Text("] >= "),
+                        ]);
+                        for (i, (weight, cond)) in conditions.iter().enumerate().rev() {
+                            todo.extend([
+                                DisplayPiece::Node(cond),
+                                DisplayPiece::Text("*"),
+                                DisplayPiece::Number(*weight),
+                            ]);
+                            if i > 0 {
+                                todo.push(DisplayPiece::Text(", "));
+                            }
+                        }
+                    }
+                    Self::Probabilistic {
+                        condition,
+                        probability,
+                        threshold,
+                    } => {
+                        f.write_str("prob(")?;
+                        todo.extend([
+                            DisplayPiece::Number(*threshold),
+                            DisplayPiece::Text(") >= "),
+                            DisplayPiece::Number(*probability),
+                            DisplayPiece::Text(", p="),
+                            DisplayPiece::Node(condition),
+                        ]);
+                    }
+                    leaf => display_leaf(leaf, f)?,
+                },
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The `Display` text of a condition without operands.
+fn display_leaf(c: &Condition, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    {
+        match c {
+            Condition::Age { operator, value } => write!(f, "age {} {}", operator, value),
+            Condition::Income { operator, value } => {
                 write!(f, "income {} {}", operator, value)
             }
-            Self::HasAttribute { key } => write!(f, "has_attribute({})", key),
-            Self::AttributeEquals { key, value } => write!(f, "{} == \"{}\"", key, value),
-            Self::DateRange { start, end } => match (start, end) {
+            Condition::HasAttribute { key } => write!(f, "has_attribute({})", key),
+            Condition::AttributeEquals { key, value } => write!(f, "{} == \"{}\"", key, value),
+            Condition::DateRange { start, end } => match (start, end) {
                 (Some(s), Some(e)) => write!(f, "date in [{}, {}]", s, e),
                 (Some(s), None) => write!(f, "date >= {}", s),
                 (None, Some(e)) => write!(f, "date <= {}", e),
                 (None, None) => write!(f, "date (any)"),
             },
-            Self::Geographic {
+            Condition::Geographic {
                 region_type,
                 region_id,
             } => {
                 write!(f, "in {:?}({})", region_type, region_id)
             }
-            Self::EntityRelationship {
+            Condition::EntityRelationship {
                 relationship_type,
                 target_entity_id,
             } => match target_entity_id {
                 Some(id) => write!(f, "{:?} with {}", relationship_type, id),
                 None => write!(f, "has {:?}", relationship_type),
             },
-            Self::ResidencyDuration { operator, months } => {
+            Condition::ResidencyDuration { operator, months } => {
                 write!(f, "residency {} {} months", operator, months)
             }
-            Self::Duration {
+            Condition::Duration {
                 operator,
                 value,
                 unit,
             } => {
                 write!(f, "duration {} {} {}", operator, value, unit)
             }
-            Self::Percentage {
+            Condition::Percentage {
                 operator,
                 value,
                 context,
             } => {
                 write!(f, "{} {} {}%", context, operator, value)
             }
-            Self::SetMembership {
+            Condition::SetMembership {
                 attribute,
                 values,
                 negated,
@@ -458,7 +537,7 @@ impl fmt::Display for Condition {
                 let op = if *negated { "NOT IN" } else { "IN" };
                 write!(f, "{} {} {{{}}}", attribute, op, values.join(", "))
             }
-            Self::Pattern {
+            Condition::Pattern {
                 attribute,
                 pattern,
                 negated,
@@ -466,27 +545,14 @@ impl fmt::Display for Condition {
                 let op = if *negated { "!~" } else { "=~" };
                 write!(f, "{} {} /{}/", attribute, op, pattern)
             }
-            Self::Calculation {
+            Condition::Calculation {
                 formula,
                 operator,
                 value,
             } => {
                 write!(f, "({}) {} {}", formula, operator, value)
             }
-            Self::Composite {
-                conditions,
-                threshold,
-            } => {
-                write!(f, "composite[")?;
-                for (i, (weight, cond)) in conditions.iter().enumerate() {
-                    if i > 0 {
-                        write!(f, ", ")?;
-                    }
-                    write!(f, "{}*{}", weight, cond)?;
-                }
-                write!(f, "] >= {}", threshold)
-            }
-            Self::Threshold {
+            Condition::Threshold {
                 attributes,
                 operator,
                 value,
@@ -504,7 +570,7 @@ impl fmt::Display for Condition {
                 }
                 write!(f, "] {} {}", operator, value)
             }
-            Self::Fuzzy {
+            Condition::Fuzzy {
                 attribute,
                 membership_points,
                 min_membership,
@@ -515,14 +581,7 @@ impl fmt::Display for Condition {
                     attribute, membership_points, min_membership
                 )
             }
-            Self::Probabilistic {
-                condition,
-                probability,
-                threshold,
-            } => {
-                write!(f, "prob({}, p={}) >= {}", condition, probability, threshold)
-            }
-            Self::Temporal {
+            Condition::Temporal {
                 base_value,
                 reference_time,
                 rate,
@@ -535,10 +594,14 @@ impl fmt::Display for Condition {
                     base_value, reference_time, rate, operator, target_value
                 )
             }
-            Self::And(left, right) => write!(f, "({} AND {})", left, right),
-            Self::Or(left, right) => write!(f, "({} OR {})", left, right),
-            Self::Not(inner) => write!(f, "NOT {}", inner),
-            Self::Custom { description } => write!(f, "custom({})", description),
+            Condition::Custom { description } => write!(f, "custom({})", description),
+            // Written piece by piece by `Display for Condition` itself; never
+            // passed here.
+            Condition::And(..)
+            | Condition::Or(..)
+            | Condition::Not(..)
+            | Condition::Composite { .. }
+            | Condition::Probabilistic { .. } => Err(fmt::Error),
         }
     }
 }

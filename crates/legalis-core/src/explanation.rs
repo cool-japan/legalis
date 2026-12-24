@@ -156,8 +156,49 @@ impl NaturalLanguageExplainer {
         self
     }
 
-    /// Explain a condition in natural language
+    /// Explain a condition in natural language.
+    ///
+    /// The text is written with an explicit work stack, so a condition of
+    /// any depth is explained in full (in time linear in the length of the
+    /// text).
     pub fn explain_condition(&self, condition: &Condition) -> String {
+        enum Piece<'a> {
+            Node(&'a Condition),
+            Text(&'static str),
+        }
+        let mut out = String::new();
+        let mut todo = vec![Piece::Node(condition)];
+        while let Some(piece) = todo.pop() {
+            match piece {
+                Piece::Text(text) => out.push_str(text),
+                Piece::Node(Condition::And(left, right)) => {
+                    out.push_str("Both of the following must be true:\n  1. ");
+                    todo.extend([
+                        Piece::Node(right),
+                        Piece::Text("\n  2. "),
+                        Piece::Node(left),
+                    ]);
+                }
+                Piece::Node(Condition::Or(left, right)) => {
+                    out.push_str("At least one of the following must be true:\n  1. ");
+                    todo.extend([
+                        Piece::Node(right),
+                        Piece::Text("\n  2. "),
+                        Piece::Node(left),
+                    ]);
+                }
+                Piece::Node(Condition::Not(inner)) => {
+                    out.push_str("The following must NOT be true: ");
+                    todo.push(Piece::Node(inner));
+                }
+                Piece::Node(leaf) => out.push_str(&self.explain_leaf(leaf)),
+            }
+        }
+        out
+    }
+
+    /// The explanation of a condition that is not `And`, `Or` or `Not`.
+    fn explain_leaf(&self, condition: &Condition) -> String {
         match condition {
             Condition::Age { operator, value } => {
                 format!(
@@ -178,28 +219,6 @@ impl NaturalLanguageExplainer {
             }
             Condition::AttributeEquals { key, value } => {
                 format!("The '{}' attribute must equal '{}'", key, value)
-            }
-            Condition::And(left, right) => {
-                let left_text = self.explain_condition(left);
-                let right_text = self.explain_condition(right);
-                format!(
-                    "Both of the following must be true:\n  1. {}\n  2. {}",
-                    left_text, right_text
-                )
-            }
-            Condition::Or(left, right) => {
-                let left_text = self.explain_condition(left);
-                let right_text = self.explain_condition(right);
-                format!(
-                    "At least one of the following must be true:\n  1. {}\n  2. {}",
-                    left_text, right_text
-                )
-            }
-            Condition::Not(inner) => {
-                format!(
-                    "The following must NOT be true: {}",
-                    self.explain_condition(inner)
-                )
             }
             Condition::Percentage {
                 operator,
@@ -453,14 +472,47 @@ pub struct ExplanationLayer {
 }
 
 impl ExplanationDrillDown {
-    /// Create a new drill-down explanation for a condition
+    /// Create a new drill-down explanation for a condition.
+    ///
+    /// Layers are built down to [`crate::MAX_CONDITION_DEPTH`] levels; a
+    /// part of the condition nested deeper is one layer whose description
+    /// says that it is not expanded (and names the limit). Use
+    /// [`ExplanationDrillDown::try_new`] to get an error instead.
     pub fn new(condition: &Condition) -> Self {
         let layers = vec![Self::build_layer(condition, 0)];
         Self { layers }
     }
 
+    /// Like [`ExplanationDrillDown::new`], for a condition nested at most
+    /// [`crate::MAX_CONDITION_DEPTH`] levels deep.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::ConditionError::MaxDepthExceeded`] for a deeper condition.
+    ///
+    /// ```
+    /// use legalis_core::explanation::ExplanationDrillDown;
+    /// use legalis_core::{ComparisonOp, Condition};
+    /// let c = Condition::age(ComparisonOp::GreaterOrEqual, 18).not();
+    /// assert_eq!(ExplanationDrillDown::try_new(&c).map(|d| d.max_depth()), Ok(1));
+    /// ```
+    pub fn try_new(condition: &Condition) -> Result<Self, crate::ConditionError> {
+        condition.check_nesting()?;
+        Ok(Self::new(condition))
+    }
+
     /// Build a layer from a condition
     fn build_layer(condition: &Condition, depth: usize) -> ExplanationLayer {
+        if depth >= crate::MAX_CONDITION_DEPTH && crate::nesting::has_operands(condition) {
+            return ExplanationLayer {
+                depth,
+                description: format!(
+                    "[not expanded: nested deeper than {} levels]",
+                    crate::MAX_CONDITION_DEPTH
+                ),
+                children: Vec::new(),
+            };
+        }
         match condition {
             Condition::And(left, right) => ExplanationLayer {
                 depth,

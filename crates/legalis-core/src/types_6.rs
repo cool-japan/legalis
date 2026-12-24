@@ -926,29 +926,56 @@ impl Statute {
                 .all(|c| c.is_alphanumeric() || c == '-' || c == '_')
             && id.chars().next().is_some_and(|c| c.is_alphabetic())
     }
-    /// Validates a condition recursively.
+    /// The first problem of a precondition, visiting the tree in order
+    /// (without recursion): a nesting deeper than
+    /// [`crate::MAX_CONDITION_DEPTH`], an unrealistic age or residency,
+    /// and the parameters that evaluation refuses - a `Composite` without
+    /// conditions or with a weight, weight sum or threshold that is not
+    /// finite or a negative weight, a `Probabilistic` probability or
+    /// threshold outside `[0, 1]`, an invalid fuzzy membership function.
     fn validate_condition(condition: &Condition) -> Option<String> {
-        match condition {
-            Condition::Age { value, .. } => {
-                if *value > 150 {
-                    Some(format!("Unrealistic age value: {}", value))
-                } else {
-                    None
-                }
-            }
-            Condition::And(left, right) | Condition::Or(left, right) => {
-                Self::validate_condition(left).or_else(|| Self::validate_condition(right))
-            }
-            Condition::Not(inner) => Self::validate_condition(inner),
-            Condition::ResidencyDuration { months, .. } => {
-                if *months > 1200 {
-                    Some(format!("Unrealistic residency duration: {} months", months))
-                } else {
-                    None
-                }
-            }
-            _ => None,
+        if condition.exceeds_nesting(crate::MAX_CONDITION_DEPTH) {
+            return Some(format!(
+                "condition nested deeper than {} levels",
+                crate::MAX_CONDITION_DEPTH
+            ));
         }
+        let mut todo = vec![condition];
+        while let Some(node) = todo.pop() {
+            let problem = match node {
+                Condition::Age { value, .. } if *value > 150 => {
+                    Some(format!("Unrealistic age value: {}", value))
+                }
+                Condition::ResidencyDuration { months, .. } if *months > 1200 => {
+                    Some(format!("Unrealistic residency duration: {} months", months))
+                }
+                Condition::Composite {
+                    conditions,
+                    threshold,
+                } => crate::simple_eval::validate_composite(conditions, *threshold).err(),
+                Condition::Probabilistic {
+                    probability,
+                    threshold,
+                    ..
+                } => crate::simple_eval::validate_probabilistic(*probability, *threshold).err(),
+                Condition::Fuzzy {
+                    membership_points,
+                    min_membership,
+                    ..
+                } => crate::simple_eval::validate_fuzzy_points(membership_points)
+                    .err()
+                    .or_else(|| {
+                        (!min_membership.is_finite())
+                            .then(|| format!("fuzzy min_membership {min_membership} is not finite"))
+                    }),
+                _ => None,
+            };
+            if problem.is_some() {
+                return problem;
+            }
+            todo.extend(crate::nesting::children(node).rev());
+        }
+        None
     }
     /// Checks if this statute subsumes another statute: wherever `other`
     /// applies, `self` applies too, with an equal effect (type, description

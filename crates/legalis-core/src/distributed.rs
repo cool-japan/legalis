@@ -25,12 +25,28 @@
 //!
 //! # Trust
 //!
-//! The sender name of a message ([`crate::transport::Envelope::from`]) and
-//! the `modified_by` of a version are claims of the peer, not
-//! authenticated identities; any peer that can reach a node can offer it
-//! statute versions. Deploy on a network whose members are trusted, or
-//! sign the statutes themselves (legalis-crypto) and verify them before
-//! use.
+//! Every consumer here acts only on messages whose sender the transport
+//! authenticated ([`crate::transport::Envelope::authenticated_sender`]:
+//! the in-process hub, TCP in signed or TLS client-certificate mode) and
+//! that it is allowed to hear from:
+//!
+//! * a connected [`LocalNode`] takes replication messages only from the
+//!   members it was given ([`LocalNode::connected`]); others are dropped
+//!   and reported by [`LocalNode::take_rejections`];
+//! * a [`ShardServer`] serves only its coordinators
+//!   ([`ShardServerPolicy`]); a [`RemoteShard`] takes answers only from its
+//!   server.
+//!
+//! Each has an opt-in for transports that do not authenticate
+//! (`insecure_trust_claimed_sender_names`): then sender names are claims
+//! and any host that reaches a node can speak for any member. Only for a
+//! closed network whose every host is trusted.
+//!
+//! Authentication covers the transport sender, not the content: the
+//! `modified_by` and the vector clock of a version are what the
+//! (authenticated) member that sent it says. Members are trusted to
+//! replicate faithfully; to verify who wrote a statute, sign the statutes
+//! themselves (legalis-crypto) and verify them before use.
 //!
 //! ## Example
 //!
@@ -67,7 +83,7 @@ pub mod wire;
 pub use conflict::{ConflictChoice, MergeOutcome, PendingConflict, Resolution};
 pub use coordinator::ScatterGather;
 pub use gossip::{GossipRoundReport, SyncReport};
-pub use remote_shard::{RemoteShard, ShardServer};
+pub use remote_shard::{RemoteShard, ShardServer, ShardServerPolicy};
 pub use shards::{DistributedEntailment, EntailmentShard, LocalShard, ShardQuery, ShardResult};
 pub use wire::DigestEntry;
 
@@ -428,18 +444,22 @@ impl NodeMessage {
 /// A message a node received.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReceivedMessage {
-    /// The sender's announced name (not authenticated; `None` when the node
-    /// implementation does not report senders).
+    /// The sender: for a connected [`LocalNode`] a member whose name the
+    /// transport authenticated (or, with
+    /// [`LocalNode::insecure_trust_claimed_sender_names`], a member's
+    /// claimed name); `None` when the node implementation does not report
+    /// senders.
     pub from: Option<NodeId>,
     /// The message.
     pub message: NodeMessage,
 }
 
-/// A received message that was dropped because it could not be decoded or
-/// is not a replication message.
+/// A received message that was dropped: its sender was not authenticated
+/// or not allowed, or it could not be decoded or was not for the receiver.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RejectedMessage {
-    /// The sender's announced name.
+    /// The sender's name as announced (authenticated or not: a refusal
+    /// may be the very reason it was not).
     pub from: String,
     /// Why it was dropped.
     pub reason: String,
@@ -497,8 +517,8 @@ pub const MAX_REMEMBERED_REJECTIONS: usize = 1024;
 /// [`LocalNode::new`] creates a node without a network (for a single
 /// process: sending fails with [`DistributedError::NotConnected`], nothing
 /// is ever received). [`LocalNode::connected`] attaches a
-/// [`Transport`] whose local name is the node id; messages then travel in
-/// the [`wire`] format.
+/// [`Transport`] whose local name is the node id and the membership it
+/// replicates with; messages then travel in the [`wire`] format.
 pub struct LocalNode {
     id: NodeId,
     available: bool,
@@ -509,6 +529,10 @@ pub struct LocalNode {
     /// Messages drained from the transport and not yet handed out.
     pending: Mutex<VecDeque<ReceivedMessage>>,
     rejected: Mutex<VecDeque<RejectedMessage>>,
+    /// The nodes replication messages are accepted from.
+    members: std::collections::BTreeSet<NodeId>,
+    /// Accept claimed (unauthenticated) sender names.
+    trust_claims: bool,
 }
 
 impl LocalNode {
@@ -530,11 +554,19 @@ impl LocalNode {
             transport: None,
             pending: Mutex::new(VecDeque::new()),
             rejected: Mutex::new(VecDeque::new()),
+            members: std::collections::BTreeSet::new(),
+            trust_claims: false,
         }
     }
 
     /// Creates a node that sends and receives through `transport`; the node
-    /// id is the transport's local peer name.
+    /// id is the transport's local peer name. Replication messages are
+    /// accepted only from `members`, identified by the sender name the
+    /// transport authenticated; everything else is dropped and reported by
+    /// [`LocalNode::take_rejections`]. With no members nothing is accepted.
+    /// Over a transport that does not authenticate peers nothing is
+    /// accepted either, unless the node was told to trust claimed names
+    /// ([`LocalNode::insecure_trust_claimed_sender_names`]).
     ///
     /// # Example
     ///
@@ -545,18 +577,39 @@ impl LocalNode {
     /// use legalis_core::{Effect, EffectType, Statute};
     ///
     /// let hub = InProcessHub::new(HubLimits::default());
-    /// let a = LocalNode::connected(Arc::new(hub.join(PeerId::new("a")?)?));
-    /// let b = LocalNode::connected(Arc::new(hub.join(PeerId::new("b")?)?));
+    /// let a = LocalNode::connected(Arc::new(hub.join(PeerId::new("a")?)?), [NodeId::new("b")]);
+    /// let b = LocalNode::connected(Arc::new(hub.join(PeerId::new("b")?)?), [NodeId::new("a")]);
     /// let statute = Statute::new("law-1", "Tax Law", Effect::new(EffectType::Grant, "credit"));
     /// let version = VersionedStatute::new_at(statute, NodeId::new("a"), 1_700_000_000);
     /// a.send_statute(&NodeId::new("b"), &version).expect("delivered");
     /// assert_eq!(b.receive_statutes(), vec![version]);
     /// # Ok::<(), legalis_core::transport::TransportError>(())
     /// ```
-    pub fn connected(transport: Arc<dyn Transport>) -> Self {
+    pub fn connected(
+        transport: Arc<dyn Transport>,
+        members: impl IntoIterator<Item = NodeId>,
+    ) -> Self {
         let mut node = Self::new(NodeId::new(transport.local_peer().as_str()));
         node.transport = Some(std::panic::AssertUnwindSafe(transport));
+        node.members = members.into_iter().collect();
         node
+    }
+
+    /// Accepts replication messages whose sender name is only claimed (a
+    /// transport without peer authentication), still only from members.
+    /// Insecure: anyone who can reach this node's transport can then offer
+    /// statute versions in a member's name. Only for a closed network whose
+    /// every host is trusted.
+    #[must_use]
+    pub fn insecure_trust_claimed_sender_names(mut self) -> Self {
+        self.trust_claims = true;
+        self
+    }
+
+    /// The members replication messages are accepted from.
+    #[must_use]
+    pub fn members(&self) -> Vec<NodeId> {
+        self.members.iter().cloned().collect()
     }
 
     /// Sets the node's availability status.
@@ -596,8 +649,9 @@ impl LocalNode {
         Ok(())
     }
 
-    /// The messages dropped since the last call (undecodable or not
-    /// replication messages), at most [`MAX_REMEMBERED_REJECTIONS`].
+    /// The messages dropped since the last call (unauthenticated senders,
+    /// senders that are not members, undecodable or not replication
+    /// messages), at most [`MAX_REMEMBERED_REJECTIONS`].
     pub fn take_rejections(&self) -> Vec<RejectedMessage> {
         lock(&self.rejected).drain(..).collect()
     }
@@ -611,8 +665,22 @@ impl LocalNode {
             return;
         }
         while let Ok(Some(envelope)) = transport.try_recv() {
-            let from = envelope.from.as_str().to_string();
-            let message = match wire::WireMessage::decode(&envelope.payload) {
+            let from = envelope.claimed_sender().as_str().to_string();
+            let sender = match remote_shard::trusted_sender(&envelope, self.trust_claims) {
+                Ok(sender) => NodeId::new(sender.as_str()),
+                Err(reason) => {
+                    self.reject(from, reason);
+                    continue;
+                }
+            };
+            if !self.members.contains(&sender) {
+                self.reject(
+                    from,
+                    "not a member of this node's replication membership".to_string(),
+                );
+                continue;
+            }
+            let message = match wire::WireMessage::decode(envelope.payload()) {
                 Ok(wire::WireMessage::Statute(v)) => NodeMessage::Statute(v),
                 Ok(wire::WireMessage::Digest(d)) => NodeMessage::Digest(d),
                 Ok(wire::WireMessage::DigestReply(d)) => NodeMessage::DigestReply(d),
@@ -629,7 +697,7 @@ impl LocalNode {
                 }
             };
             lock(&self.pending).push_back(ReceivedMessage {
-                from: Some(NodeId::new(from)),
+                from: Some(sender),
                 message,
             });
         }
@@ -1196,3 +1264,6 @@ impl Default for CrossShardCoordinator {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod attack_tests;

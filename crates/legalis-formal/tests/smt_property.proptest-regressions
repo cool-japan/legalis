@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc b7ecddf649420f5cd09261a120ce438e460f139ee7b3fffbfc3dd30d5e6b6ac3 # shrinks to s = Statute { id: "s", title: "S", preconditions: [AttributeEquals { key: "status", value: "a" }], effect: Effect { effect_type: Grant, description: "g", parameters: {} }, discretion_logic: None, temporal_validity: TemporalValidity { effective_date: None, expiry_date: None, enacted_at: None, amended_at: None }, version: 1, jurisdiction: None, derives_from: [], applies_to: [], exceptions: [StatuteException { id: "e", description: "e", condition: And(Not(HasAttribute { key: "flag" }), Not(Age { operator: Equal, value: 0 })) }] }, ctx = AttributeBasedContext { attributes: {"age": "0"}, max_depth: 100, cache: None, audit_trail: None }

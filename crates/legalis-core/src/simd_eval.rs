@@ -296,7 +296,7 @@ impl SimdEvaluator {
         condition: &Condition,
         depth: usize,
     ) -> Result<PackedMask, SimdError> {
-        const MAX_DEPTH: usize = 100;
+        const MAX_DEPTH: usize = crate::MAX_CONDITION_DEPTH;
         if depth > MAX_DEPTH {
             return Err(SimdError::UnsupportedCondition(format!(
                 "nesting deeper than {MAX_DEPTH}"

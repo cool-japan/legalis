@@ -142,7 +142,7 @@ impl Formula {
     }
 }
 
-const MAX_DEPTH: usize = 100;
+const MAX_DEPTH: usize = crate::MAX_CONDITION_DEPTH;
 
 fn build<'a>(
     condition: &'a Condition,
@@ -163,6 +163,12 @@ fn build<'a>(
         ),
         Condition::Not(a) => Formula::Not(Box::new(build(a, atoms, depth + 1)?)),
         leaf => {
+            // A `Composite` or `Probabilistic` atom is evaluated whole: it
+            // must fit in the limit counted from the root, as it does for
+            // `Condition::evaluate`.
+            if leaf.exceeds_nesting(MAX_DEPTH - depth) {
+                return Err(ExplainError::TooDeep(MAX_DEPTH));
+            }
             let index = match atoms.iter().position(|a| *a == leaf) {
                 Some(i) => i,
                 None => {

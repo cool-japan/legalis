@@ -35,7 +35,7 @@ pub(crate) fn witness_text(witness: String) -> String {
 }
 
 mod precedence;
-mod preemption;
+pub mod preemption;
 mod resolution;
 mod similarity;
 

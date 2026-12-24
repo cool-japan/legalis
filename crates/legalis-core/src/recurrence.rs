@@ -30,8 +30,8 @@
 //! of its periods (400 years, 4 800 months, 20 871 weeks or 146 097 days)
 //! has none at all. The answer `None` is therefore exact.
 
-mod cron;
-mod rrule;
+pub mod cron;
+pub mod rrule;
 
 pub use cron::CronSchedule;
 pub use rrule::{Frequency, RRule};

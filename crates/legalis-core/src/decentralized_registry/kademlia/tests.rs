@@ -8,7 +8,7 @@ use super::*;
 use crate::clock::FixedClock;
 use crate::decentralized_registry::ContentId;
 use crate::transport::hub::{HubLimits, InProcessHub};
-use crate::transport::tcp::{TcpConfig, TcpTransport};
+use crate::transport::tcp::TcpTransport;
 use crate::transport::{PeerId, Transport, TransportError};
 use proptest::prelude::*;
 use std::net::SocketAddr;
@@ -233,7 +233,7 @@ fn a_node_cannot_announce_another_node() -> TestResult {
     };
     raw.send(&peer("kad-01"), &message.encode())?;
     let answer = raw.recv_timeout(Duration::from_secs(2))?;
-    let decoded = Message::decode(&answer.payload)?;
+    let decoded = Message::decode(answer.payload())?;
     assert_eq!(decoded.body, Body::AddProviderAck(true));
     let stored: Vec<String> = nodes[1]
         .stored_providers(&hello_cid())
@@ -313,18 +313,25 @@ fn lookup_before_bootstrap_is_an_error() -> TestResult {
 
 #[test]
 fn nodes_find_each_other_over_loopback_tcp() -> TestResult {
-    let config = TcpConfig {
-        connect_timeout: Duration::from_secs(2),
-        io_timeout: Duration::from_secs(2),
-        ack_timeout: Duration::from_secs(2),
-        ..TcpConfig::default()
-    };
-    let loopback = SocketAddr::from(([127, 0, 0, 1], 0));
+    use crate::transport::test_support::{introduce, quick, signed_node};
+    // A permissioned DHT: every node's key is registered with every
+    // transport beforehand.
+    let mut transports = Vec::new();
+    for name in ["tcp-a", "tcp-b", "tcp-c"] {
+        transports.push(signed_node(name, quick())?);
+    }
+    let pairs: Vec<(&TcpTransport, &legalis_crypto::sign::PublicKey)> =
+        transports.iter().map(|(t, k)| (t, k)).collect();
+    introduce(&pairs)?;
+    // tcp-c holds a stale address for tcp-b (a port nobody listens on).
+    let stale = std::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))?.local_addr()?;
+    assert!(transports[2].0.update_peer_address(&peer("tcp-b"), stale));
     let mut nodes = Vec::new();
     let mut first_address = None;
-    for name in ["tcp-a", "tcp-b", "tcp-c"] {
-        let transport = Arc::new(TcpTransport::bind(PeerId::new(name)?, loopback, config)?);
+    for (transport, _) in transports {
+        let transport = Arc::new(transport);
         let address = transport.local_addr();
+        let name = transport.local_peer().clone();
         let node = KademliaNode::start(
             Arc::clone(&transport) as Arc<dyn Transport>,
             KademliaConfig {
@@ -339,13 +346,148 @@ fn nodes_find_each_other_over_loopback_tcp() -> TestResult {
         } else {
             first_address = Some(address);
         }
+        assert_eq!(node.local().peer, name);
         nodes.push(node);
     }
-    // tcp-c learned tcp-b's address from tcp-a's answers.
+    // tcp-c cannot reach tcp-b at the stale address...
+    assert!(nodes[2].ping(&peer("tcp-b")).is_err());
+    // ...until tcp-b itself (authenticated) tells tcp-c its address.
+    nodes[1].ping(&peer("tcp-c"))?;
+    nodes[2].ping(&peer("tcp-b"))?;
     let cid = hello_cid();
     nodes[1].announce(&cid)?;
     assert_eq!(nodes[2].find_providers(&cid)?, vec![peer("tcp-b")]);
-    assert!(nodes[2].ping(&peer("tcp-b")).is_ok());
+    for node in &nodes {
+        assert!(node.take_refusals().is_empty());
+    }
+    Ok(())
+}
+
+/// Records every address the node reports.
+#[derive(Default)]
+struct RecordingDirectory(std::sync::Mutex<Vec<(PeerId, SocketAddr)>>);
+
+impl PeerDirectory for RecordingDirectory {
+    fn learned(&self, peer: &PeerId, address: SocketAddr) {
+        if let Ok(mut seen) = self.0.lock() {
+            seen.push((peer.clone(), address));
+        }
+    }
+}
+
+/// A raw hub endpoint that answers every request with a NODES list naming
+/// `victim_target` at `evil`, and announces `own` as its own address.
+fn lying_peer(
+    endpoint: crate::transport::hub::HubEndpoint,
+    own: SocketAddr,
+    evil: SocketAddr,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        while let Ok(envelope) = endpoint.recv_timeout(Duration::from_secs(2)) {
+            let Ok(request) = Message::decode(envelope.payload()) else {
+                continue;
+            };
+            let body = match request.body {
+                Body::Ping => Body::Pong,
+                _ => Body::Nodes(vec![Contact::new(peer("kad-00"), Some(evil))]),
+            };
+            let answer = Message {
+                request: request.request,
+                sender_address: Some(own),
+                body,
+            };
+            let _ = endpoint.send(envelope.claimed_sender(), &answer.encode());
+        }
+    })
+}
+
+#[test]
+fn relayed_contacts_never_bind_a_name_to_an_address() -> TestResult {
+    let own = SocketAddr::from(([10, 0, 0, 9], 4001));
+    let evil = SocketAddr::from(([10, 6, 6, 6], 4001));
+    for trust_claims in [false, true] {
+        let hub = InProcessHub::new(HubLimits::default());
+        let _honest = hub.join(PeerId::new("kad-00")?)?;
+        let mallory = lying_peer(hub.join(PeerId::new("mallory")?)?, own, evil);
+        let directory = Arc::new(RecordingDirectory::default());
+        let victim = KademliaNode::start(
+            Arc::new(hub.join(PeerId::new("victim")?)?),
+            KademliaConfig {
+                insecure_trust_claimed_sender_names: trust_claims,
+                ..quick_config(20)
+            },
+            clock(),
+            Some(Arc::clone(&directory) as Arc<dyn PeerDirectory>),
+        )?;
+        let _ = victim.bootstrap(&[(peer("mallory"), None)]);
+        let seen = directory.0.lock().map_err(|_| "poisoned")?.clone();
+        // Mallory's own (authenticated) address is recorded under its name.
+        assert!(seen.contains(&(peer("mallory"), own)), "{seen:?}");
+        // Its claim about kad-00 is not, unless claims are trusted.
+        assert_eq!(
+            seen.contains(&(peer("kad-00"), evil)),
+            trust_claims,
+            "trust_claims = {trust_claims}: {seen:?}"
+        );
+        drop(victim);
+        let _ = mallory.join();
+    }
+    Ok(())
+}
+
+#[test]
+fn unauthenticated_messages_are_refused_unless_opted_in() -> TestResult {
+    use crate::transport::PeerAuthentication;
+    use crate::transport::tcp::PeerAddress;
+    use crate::transport::test_support::{loopback, quick};
+    for opt_in in [false, true] {
+        let open = |name: &str| {
+            TcpTransport::bind(
+                PeerId::new(name)?,
+                loopback(),
+                quick(),
+                PeerAuthentication::Unauthenticated,
+            )
+        };
+        let node_transport = Arc::new(open("kad-node")?);
+        let raw = open("raw")?;
+        raw.add_peer(
+            peer("kad-node"),
+            PeerAddress::plain(node_transport.local_addr()),
+        )?;
+        node_transport.add_peer(peer("raw"), PeerAddress::plain(raw.local_addr()))?;
+        let node = KademliaNode::start(
+            Arc::clone(&node_transport) as Arc<dyn Transport>,
+            KademliaConfig {
+                insecure_trust_claimed_sender_names: opt_in,
+                ..quick_config(20)
+            },
+            clock(),
+            None,
+        )?;
+        let add = Message {
+            request: 5,
+            sender_address: None,
+            body: Body::AddProvider(hello_cid()),
+        };
+        raw.send(&peer("kad-node"), &add.encode())?;
+        let answer = raw.recv_timeout(Duration::from_millis(800));
+        let stored = node.stored_providers(&hello_cid());
+        if opt_in {
+            let answer = Message::decode(answer?.payload())?;
+            assert_eq!(answer.body, Body::AddProviderAck(true));
+            assert_eq!(stored.len(), 1);
+            assert!(node.take_refusals().is_empty());
+        } else {
+            assert!(matches!(answer, Err(TransportError::Timeout)), "{answer:?}");
+            assert!(stored.is_empty());
+            let refusals = node.take_refusals();
+            assert_eq!(refusals.len(), 1);
+            assert_eq!(refusals[0].from, "raw");
+            assert!(refusals[0].reason.contains("authenticate"));
+            assert!(node.routing_table().is_empty());
+        }
+    }
     Ok(())
 }
 
