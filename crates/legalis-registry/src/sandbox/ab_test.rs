@@ -7,10 +7,12 @@
 //! statistical significance, and Cohen's d as an effect-size measure on the
 //! monetary deltas.
 
+use std::sync::Arc;
+
 use chrono::{DateTime, Utc};
 use legalis_core::Statute;
+use legalis_core::clock::{Clock, FixedClock, SystemClock};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use super::impact::{ImpactModel, ImpactPredictionSandbox, ImpactReport, SyntheticEntity};
 
@@ -65,6 +67,8 @@ pub struct AbTest {
     pub alpha: f64,
     /// Impact model used for both arms.
     model: ImpactModel,
+    /// The time both arms are judged at.
+    clock: Arc<dyn Clock>,
 }
 
 impl AbTest {
@@ -84,6 +88,7 @@ impl AbTest {
             cohort_attribute: None,
             alpha: DEFAULT_ALPHA,
             model: ImpactModel::new(),
+            clock: Arc::new(SystemClock),
         }
     }
 
@@ -122,6 +127,15 @@ impl AbTest {
         self
     }
 
+    /// Sets the clock that decides whether the variants are in force (see
+    /// [`ImpactPredictionSandbox::with_clock`]). Both arms are judged at the
+    /// same instant.
+    #[must_use]
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
+    }
+
     /// Deterministically assigns an entity to a cohort arm.
     #[must_use]
     pub fn assign(&self, entity_id: &str) -> CohortArm {
@@ -144,7 +158,9 @@ impl AbTest {
             }
         }
 
-        let predictor = ImpactPredictionSandbox::new(self.model.clone());
+        let now = self.clock.now();
+        let predictor = ImpactPredictionSandbox::new(self.model.clone())
+            .with_clock(Arc::new(FixedClock::new(now)));
         let cohort_attribute = self.cohort_attribute.as_deref();
         let control_report =
             predictor.predict_statute(&self.control.statute, &control_entities, cohort_attribute);
@@ -197,7 +213,7 @@ impl AbTest {
             significant,
             control_report,
             treatment_report,
-            generated_at: Utc::now(),
+            generated_at: now,
         }
     }
 }
@@ -277,11 +293,11 @@ impl AbTestResult {
 
 /// Maps a salted entity identifier to a uniform fraction in `[0, 1)`.
 fn hash_fraction(salt: &str, entity_id: &str) -> f64 {
-    let mut hasher = Sha256::new();
-    hasher.update(salt.as_bytes());
-    hasher.update(b":");
-    hasher.update(entity_id.as_bytes());
-    let digest = hasher.finalize();
+    let mut input = Vec::with_capacity(salt.len() + 1 + entity_id.len());
+    input.extend_from_slice(salt.as_bytes());
+    input.push(b':');
+    input.extend_from_slice(entity_id.as_bytes());
+    let digest = legalis_crypto::hash::sha256(&input).into_bytes();
     let mut bytes = [0u8; 8];
     bytes.copy_from_slice(&digest[..8]);
     let value = u64::from_be_bytes(bytes);
@@ -490,5 +506,38 @@ mod tests {
     fn test_two_proportion_z_guards_zero() {
         assert_eq!(two_proportion_z(0, 0, 1, 10), 0.0);
         assert_eq!(two_proportion_z(5, 10, 5, 10), 0.0);
+    }
+
+    #[test]
+    fn test_exceptions_and_dates_decide_the_comparison() {
+        let exempting = |label: &str| {
+            let mut variant = variant(label, 18);
+            variant.statute = variant
+                .statute
+                .with_exception(legalis_core::StatuteException::new(
+                    "everyone",
+                    "",
+                    Condition::age(ComparisonOp::GreaterOrEqual, 0),
+                ));
+            variant
+        };
+        let entities = population(200);
+        let result = AbTest::new("t", variant("all", 0), exempting("exempt")).run(&entities);
+        assert_eq!(result.control_coverage, 1.0);
+        assert_eq!(result.treatment_coverage, 0.0);
+        assert_eq!(result.treatment_report.total_monetary_delta, 0.0);
+
+        let mut later = variant("later", 0);
+        later.statute.temporal_validity.effective_date =
+            chrono::NaiveDate::from_ymd_opt(2030, 1, 1);
+        let test = AbTest::new("t", variant("now", 0), later);
+        let run_at = |seconds: i64| {
+            let clock = FixedClock::from_unix_seconds(seconds).expect("instant");
+            test.clone().with_clock(Arc::new(clock)).run(&entities)
+        };
+        assert_eq!(run_at(1_767_225_600).treatment_coverage, 0.0); // 2026-01-01
+        let result = run_at(1_900_000_000); // 2030-03-17
+        assert_eq!(result.treatment_coverage, 1.0);
+        assert_eq!(result.generated_at.timestamp(), 1_900_000_000);
     }
 }

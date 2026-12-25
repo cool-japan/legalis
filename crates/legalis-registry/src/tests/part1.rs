@@ -1588,22 +1588,22 @@ fn test_transaction_partial_failure() {
     let entry1 = StatuteEntry::new(test_statute("statute-1"), "JP");
     registry.register(entry1).unwrap();
 
-    // Create a transaction that includes an operation on a non-existent statute
+    // A transaction with an operation on a non-existent statute fails as a
+    // whole (0.1.6 applied the other two and reported success).
     let tx = Transaction::new()
         .add_tag("statute-1", "tag1")
         .add_tag("non-existent", "tag2")
         .add_metadata("statute-1", "key1", "value1");
 
-    let result = tx.commit(&mut registry).unwrap();
+    let err = tx.try_commit(&mut registry).unwrap_err();
+    assert_eq!(err.index, 1);
+    assert_eq!(err.total, 3);
+    assert!(matches!(err.source, RegistryError::StatuteNotFound(_)));
 
-    assert!(result.has_failures());
-    assert_eq!(result.successful, 2); // tag1 and metadata
-    assert_eq!(result.failed, 1); // non-existent statute
-
-    // Verify partial success
+    // Nothing was applied.
     let statute = registry.get_uncached("statute-1").unwrap();
-    assert!(statute.tags.contains(&"tag1".to_string()));
-    assert_eq!(statute.metadata.get("key1"), Some(&"value1".to_string()));
+    assert!(statute.tags.is_empty());
+    assert!(statute.metadata.is_empty());
 }
 
 #[test]

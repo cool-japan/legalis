@@ -38,7 +38,7 @@ toml = ["dep:toml", "serde"]
 net = ["dep:legalis-net"]
 # TLS for `transport::tcp::TcpTransport` through legalis-net's rustls
 # configuration (Pure Rust provider, hybrid post-quantum key exchange).
-transport-tls = ["net"]
+transport-tls = ["net", "legalis-net/tls-server"]
 # Test-only: runs the TLS transport tests against legalis-net's in-process
 # test PKI. Not for use by dependents.
 transport-tls-tests = ["transport-tls", "legalis-net/test-util"]

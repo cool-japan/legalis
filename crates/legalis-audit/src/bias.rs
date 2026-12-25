@@ -7,6 +7,7 @@
 //! - Unusual approval/rejection patterns
 //! - Statistical significance of observed differences
 
+use crate::stats::{ContingencyTest, binomial_lower_tail, binomial_upper_tail, contingency_test};
 use crate::{AuditRecord, AuditResult};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -61,7 +62,8 @@ pub struct BiasEvidence {
     pub expected_rate: f64,
     /// Observed outcome rate
     pub observed_rate: f64,
-    /// Statistical significance (p-value)
+    /// Statistical significance (p-value): a chi-square test of the groups,
+    /// or an exact binomial test against the limit for a single rate.
     pub p_value: f64,
     /// Sample sizes for groups
     pub sample_sizes: HashMap<String, usize>,
@@ -78,7 +80,8 @@ pub struct BiasStatistics {
     pub approval_rate_variance: f64,
     /// Number of distinct groups analyzed
     pub groups_analyzed: usize,
-    /// Chi-square statistic
+    /// Chi-square statistic of the 2 x k table of outcomes by statute,
+    /// without continuity correction.
     pub chi_square: f64,
 }
 
@@ -88,6 +91,11 @@ pub struct BiasDetector {
     confidence_level: f64,
     /// Minimum sample size per group
     min_sample_size: usize,
+}
+
+/// The chi-square test of `(total, positive)` outcomes by group.
+fn contingency_of(groups: &HashMap<String, (usize, usize)>) -> ContingencyTest {
+    contingency_test(groups.values().map(|&(total, positive)| (positive, total)))
 }
 
 impl BiasDetector {
@@ -187,7 +195,7 @@ impl BiasDetector {
         }
 
         if !affected_statutes.is_empty() {
-            let p_value = self.calculate_chi_square_p_value(&statute_outcomes, overall_rate);
+            let p_value = contingency_of(&statute_outcomes).p_value;
             Some(BiasIndicator {
                 bias_type: BiasType::DisparateImpact,
                 severity: (max_deviation * 2.0_f64).min(1.0_f64),
@@ -227,12 +235,13 @@ impl BiasDetector {
                 evidence: BiasEvidence {
                     expected_rate: 0.75,
                     observed_rate: overall_rate,
-                    p_value: 0.01,
+                    // Is the rate above the 95 % limit by more than chance?
+                    p_value: binomial_upper_tail(self.positive_count(records), records.len(), 0.95),
                     sample_sizes: [("all".to_string(), records.len())].into_iter().collect(),
                     group_rates: [("all".to_string(), overall_rate)].into_iter().collect(),
                 },
             })
-        } else if overall_rate < 0.05 {
+        } else if overall_rate < 0.05 && !records.is_empty() {
             Some(BiasIndicator {
                 bias_type: BiasType::ApprovalRateBias,
                 severity: ((0.05 - overall_rate) * 20.0).min(1.0),
@@ -244,7 +253,7 @@ impl BiasDetector {
                 evidence: BiasEvidence {
                     expected_rate: 0.25,
                     observed_rate: overall_rate,
-                    p_value: 0.01,
+                    p_value: binomial_lower_tail(self.positive_count(records), records.len(), 0.05),
                     sample_sizes: [("all".to_string(), records.len())].into_iter().collect(),
                     group_rates: [("all".to_string(), overall_rate)].into_iter().collect(),
                 },
@@ -276,7 +285,8 @@ impl BiasDetector {
                 evidence: BiasEvidence {
                     expected_rate: 0.10,
                     observed_rate: override_rate,
-                    p_value: 0.05,
+                    // Is the rate above the 15 % limit by more than chance?
+                    p_value: binomial_upper_tail(override_count, records.len(), 0.15),
                     sample_sizes: [("overrides".to_string(), records.len())]
                         .into_iter()
                         .collect(),
@@ -334,8 +344,18 @@ impl BiasDetector {
                 evidence: BiasEvidence {
                     expected_rate: 0.5,
                     observed_rate: (max_rate + min_rate) / 2.0,
-                    p_value: 0.05,
-                    sample_sizes: HashMap::new(),
+                    p_value: contingency_test(
+                        hour_outcomes
+                            .values()
+                            .filter(|(total, _)| *total >= 10)
+                            .map(|&(total, positive)| (positive, total)),
+                    )
+                    .p_value,
+                    sample_sizes: hour_outcomes
+                        .iter()
+                        .filter(|(_, (total, _))| *total >= 10)
+                        .map(|(hour, (total, _))| (format!("hour_{}", hour), *total))
+                        .collect(),
                     group_rates,
                 },
             })
@@ -393,8 +413,11 @@ impl BiasDetector {
                 evidence: BiasEvidence {
                     expected_rate: overall_rate,
                     observed_rate: overall_rate,
-                    p_value: 0.05,
-                    sample_sizes: HashMap::new(),
+                    p_value: contingency_of(&actor_outcomes).p_value,
+                    sample_sizes: actor_outcomes
+                        .iter()
+                        .map(|(actor, (total, _))| (actor.clone(), *total))
+                        .collect(),
                     group_rates,
                 },
             })
@@ -420,28 +443,11 @@ impl BiasDetector {
         positive as f64 / records.len() as f64
     }
 
-    /// Calculates chi-square p-value (simplified).
-    fn calculate_chi_square_p_value(
-        &self,
-        outcomes: &HashMap<String, (usize, usize)>,
-        expected_rate: f64,
-    ) -> f64 {
-        let mut chi_square = 0.0;
-        for (total, positive) in outcomes.values() {
-            let expected = *total as f64 * expected_rate;
-            let observed = *positive as f64;
-            if expected > 0.0 {
-                chi_square += (observed - expected).powi(2) / expected;
-            }
-        }
-        // Simplified p-value approximation
-        if chi_square > 10.0 {
-            0.001
-        } else if chi_square > 5.0 {
-            0.025
-        } else {
-            0.1
-        }
+    fn positive_count(&self, records: &[AuditRecord]) -> usize {
+        records
+            .iter()
+            .filter(|r| self.is_positive_outcome(r))
+            .count()
     }
 
     /// Calculates statistical summary.
@@ -475,11 +481,20 @@ impl BiasDetector {
             0.0
         };
 
+        let chi_square = contingency_test(statute_counts.iter().map(|(statute, &total)| {
+            let positive = records
+                .iter()
+                .filter(|r| r.statute_id == *statute && self.is_positive_outcome(r))
+                .count();
+            (positive, total)
+        }))
+        .statistic;
+
         BiasStatistics {
             overall_approval_rate: overall_rate,
             approval_rate_variance: variance,
             groups_analyzed: statute_rates.len(),
-            chi_square: 0.0, // Simplified
+            chi_square,
         }
     }
 }
@@ -628,5 +643,24 @@ mod tests {
         let stats = detector.calculate_statistics(&records);
         assert_eq!(stats.groups_analyzed, 2);
         assert!(stats.overall_approval_rate > 0.0);
+    }
+
+    #[test]
+    fn p_values_come_from_the_tables() {
+        // 90 of 100 and 30 of 100: chi-square 75, 1 degree of freedom.
+        let mut records = Vec::new();
+        for i in 0..100 {
+            records.push(create_test_record("a", i < 90));
+            records.push(create_test_record("b", i < 30));
+        }
+        let report = BiasDetector::new().analyze(&records).expect("analyze");
+        assert!((report.statistics.chi_square - 75.0).abs() < 1e-9);
+        let disparate = report
+            .bias_indicators
+            .iter()
+            .find(|i| i.bias_type == BiasType::DisparateImpact)
+            .expect("disparate impact");
+        let expected = 4.707_140_590_140_388e-18;
+        assert!((disparate.evidence.p_value / expected - 1.0).abs() < 1e-9);
     }
 }

@@ -1,35 +1,28 @@
 //! Additional impl blocks for StatuteRegistry (split from types_4.rs).
 
 use chrono::{DateTime, Utc};
-use fuzzy_matcher::FuzzyMatcher;
-use fuzzy_matcher::skim::SkimMatcherV2;
 // serde_json used via fully-qualified paths below
 use std::collections::{HashMap, HashSet};
-use uuid::Uuid;
 
 use super::functions::RegistryResult;
-use super::types::{DuplicateCandidate, EnrichmentType, FieldProfile, HealthStatus, RegistryError};
+use super::types::{DuplicateCandidate, EnrichmentType, FieldProfile, RegistryError};
 #[cfg(feature = "yaml")]
 use super::types_3::BackupMetadata;
-use super::types_3::{
-    BulkConfig, DataProfile, RegistryDifference, RegistryEvent, StatuteDifferenceDetail,
-};
+use super::types_3::{BulkConfig, DataProfile, RegistryDifference, StatuteDifferenceDetail};
 use super::types_4::StatuteRegistry;
 #[cfg(feature = "yaml")]
 use super::types_5::RegistryBackup;
 use super::types_5::{
-    ComplianceDashboard, DataRetentionConfig, DataRetentionRule, LineageEntry, PiiDetector,
-    QualityAssessment, StatuteDiff,
+    ComplianceDashboard, LineageEntry, PiiDetector, QualityAssessment, StatuteDiff,
 };
 use super::types_6::{AuditReportConfig, StatuteEntry, StatuteStatus};
 use super::types_7::{
     BulkOperationResult, DataSovereigntyConfig, DuplicateDetectionResult, EnrichmentResult,
-    EnrichmentSuggestion, GeographicRegion, HealthCheckResult, OperationMetrics,
-    RetentionExecutionResult, SimilarityScore,
+    EnrichmentSuggestion, GeographicRegion, HealthCheckResult, OperationMetrics, SimilarityScore,
 };
 #[cfg(feature = "csv-export")]
 use super::types_8::StatuteSummary;
-use super::types_8::{AuditReport, ComponentHealth, EnrichmentConfig, PiiScanResult, QualityScore};
+use super::types_8::{AuditReport, EnrichmentConfig, PiiScanResult, QualityScore};
 
 impl StatuteRegistry {
     /// Computes the difference between two versions of a statute.
@@ -62,10 +55,19 @@ impl StatuteRegistry {
 impl StatuteRegistry {
     /// Returns the current operation metrics.
     ///
-    /// Note: This requires the registry to track metrics internally.
-    /// This is a placeholder that returns default metrics.
+    /// Successful calls count by kind: `register`, `update`, `delete`
+    /// (also through `archive_statute`), `set_status`, `add_tag` /
+    /// `remove_tag`, `add_metadata` / `remove_metadata`; reads are `get`
+    /// (with a cache hit or miss) and `get_uncached`; searches are `search`,
+    /// `full_text_search`, `fuzzy_search`, `query_by_tag` and
+    /// `query_by_jurisdiction`; a webhook trigger is an event recorded while
+    /// at least one webhook is subscribed. `validation_failures` counts
+    /// counted operations refused for their input (a duplicate id, an
+    /// invalid operation, an ETag mismatch); every failed counted operation
+    /// is in [`StatuteRegistry::failed_operation_count`]. 0.1.6 always
+    /// returned zeros.
     pub fn metrics(&self) -> OperationMetrics {
-        OperationMetrics::default()
+        self.metrics_snapshot()
     }
 }
 #[cfg(feature = "yaml")]
@@ -209,13 +211,25 @@ impl StatuteRegistry {
     ///
     /// # Errors
     ///
-    /// Returns an error if decompression or deserialization fails.
+    /// Returns an error if decompression or deserialization fails, and for a
+    /// backup of more than
+    /// [`MAX_RESTORED_BACKUP_BYTES`](crate::autonomous::MAX_RESTORED_BACKUP_BYTES)
+    /// decompressed (a small file can expand to more than the memory holds).
     pub fn import_compressed_backup(
         &mut self,
         compressed: &[u8],
     ) -> Result<(), Box<dyn std::error::Error>> {
-        use oxiarc_deflate::gzip::gzip_decompress;
-        let bytes = gzip_decompress(compressed)?;
+        self.import_compressed_backup_within(
+            compressed,
+            crate::autonomous::MAX_RESTORED_BACKUP_BYTES,
+        )
+    }
+    pub(crate) fn import_compressed_backup_within(
+        &mut self,
+        compressed: &[u8],
+        max_bytes: usize,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let bytes = crate::autonomous::gunzip(compressed, max_bytes)?;
         let json = String::from_utf8(bytes)?;
         self.import_backup(&json)?;
         Ok(())
@@ -232,63 +246,26 @@ impl StatuteRegistry {
 }
 impl StatuteRegistry {
     /// Performs a comprehensive health check on the registry.
+    ///
+    /// Unhealthy when an index entry disagrees with the statutes (in either
+    /// direction) or a cached entry differs from the registry's; degraded
+    /// when the registry is empty or very large, a statute's current
+    /// version is missing from its history, or a part cannot be measured.
+    /// `cache_hit_rate` comes from [`StatuteRegistry::metrics`];
+    /// `memory_estimate_bytes` is the JSON-serialized size of the statutes,
+    /// versions, events and archive (a measured proxy, not the heap size).
     pub fn health_check(&self) -> HealthCheckResult {
-        let start = std::time::Instant::now();
-        let mut component_checks = HashMap::new();
-        let cache_health = ComponentHealth::healthy("cache".to_string())
-            .with_metric("capacity".to_string(), self.cache.cap().get() as f64)
-            .with_metric("current_size".to_string(), self.cache.len() as f64);
-        component_checks.insert("cache".to_string(), cache_health);
-        let statute_count = self.statutes.len();
-        let version_count: usize = self.versions.values().map(|v| v.len()).sum();
-        let storage_health = ComponentHealth::healthy("storage".to_string())
-            .with_metric("statutes".to_string(), statute_count as f64)
-            .with_metric("versions".to_string(), version_count as f64);
-        component_checks.insert("storage".to_string(), storage_health);
-        let tag_count = self.tag_index.len();
-        let jurisdiction_count = self.jurisdiction_index.len();
-        let index_health = ComponentHealth::healthy("indexes".to_string())
-            .with_metric("tags".to_string(), tag_count as f64)
-            .with_metric("jurisdictions".to_string(), jurisdiction_count as f64);
-        component_checks.insert("indexes".to_string(), index_health);
-        let event_count = self.event_store.events.len();
-        let event_health = ComponentHealth::healthy("event_store".to_string())
-            .with_metric("events".to_string(), event_count as f64);
-        component_checks.insert("event_store".to_string(), event_health);
-        let mut issues = Vec::new();
-        let errors = Vec::new();
-        if statute_count == 0 {
-            issues.push("Registry is empty".to_string());
-        }
-        if statute_count > 100000 {
-            issues.push("Registry has very large number of statutes (>100k)".to_string());
-        }
-        if event_count > 1000000 {
-            issues.push("Event store has very large number of events (>1M)".to_string());
-        }
-        let status = if !errors.is_empty() {
-            HealthStatus::Unhealthy { errors }
-        } else if !issues.is_empty() {
-            HealthStatus::Degraded { issues }
-        } else {
-            HealthStatus::Healthy
-        };
-        let memory_estimate = statute_count * 1024 + version_count * 1024 + event_count * 512;
-        let duration_ms = start.elapsed().as_millis() as u64;
-        HealthCheckResult {
-            status,
-            timestamp: Utc::now(),
-            statute_count,
-            version_count,
-            event_count,
-            cache_hit_rate: 0.0,
-            archived_count: self.archive.count(),
-            memory_estimate_bytes: memory_estimate,
-            check_duration_ms: duration_ms,
-            component_checks,
-        }
+        self.health_check_impl()
     }
     /// Compares this registry with another registry.
+    ///
+    /// Two entries of a statute are identical when nothing in
+    /// `differing_fields` applies: `content` (anything in the statute: title,
+    /// effect, conditions, ...), `title`, `version`, `status`, `jurisdiction`,
+    /// `tags`, `effective_date`, `expiry_date`, `amends`, `supersedes`,
+    /// `references`, `metadata`. The bookkeeping of each registry (registry
+    /// id, ETag, creation and modification time) is not compared. A statute
+    /// that cannot be serialized is reported as different in `content`.
     pub fn compare_with(&self, other: &StatuteRegistry) -> RegistryDifference {
         let mut diff = RegistryDifference::new();
         let left_ids: HashSet<_> = self.statutes.keys().cloned().collect();
@@ -300,10 +277,10 @@ impl StatuteRegistry {
         for statute_id in left_ids.intersection(&right_ids) {
             let left_entry = &self.statutes[statute_id];
             let right_entry = &other.statutes[statute_id];
-            if self.are_entries_identical(left_entry, right_entry) {
+            let differing_fields = Self::find_differing_fields(left_entry, right_entry);
+            if differing_fields.is_empty() {
                 diff.identical_statutes.push(statute_id.clone());
             } else {
-                let differing_fields = self.find_differing_fields(left_entry, right_entry);
                 diff.different_statutes.push(StatuteDifferenceDetail {
                     statute_id: statute_id.clone(),
                     differing_fields,
@@ -313,42 +290,34 @@ impl StatuteRegistry {
             }
         }
         diff.identical_statutes.sort();
+        diff.different_statutes
+            .sort_by(|a, b| a.statute_id.cmp(&b.statute_id));
         diff
     }
-    /// Checks if two statute entries are identical.
-    fn are_entries_identical(&self, left: &StatuteEntry, right: &StatuteEntry) -> bool {
-        left.statute.id == right.statute.id
-            && left.statute.title == right.statute.title
-            && left.version == right.version
-            && left.status == right.status
-            && left.jurisdiction == right.jurisdiction
-            && left.tags == right.tags
-    }
-    /// Finds fields that differ between two entries.
-    fn find_differing_fields(&self, left: &StatuteEntry, right: &StatuteEntry) -> Vec<String> {
-        let mut fields = Vec::new();
-        if left.statute.title != right.statute.title {
-            fields.push("title".to_string());
-        }
-        if left.version != right.version {
-            fields.push("version".to_string());
-        }
-        if left.status != right.status {
-            fields.push("status".to_string());
-        }
-        if left.jurisdiction != right.jurisdiction {
-            fields.push("jurisdiction".to_string());
-        }
-        if left.tags != right.tags {
-            fields.push("tags".to_string());
-        }
-        if left.effective_date != right.effective_date {
-            fields.push("effective_date".to_string());
-        }
-        if left.expiry_date != right.expiry_date {
-            fields.push("expiry_date".to_string());
-        }
-        fields
+    /// The fields in which two entries differ, in a fixed order.
+    fn find_differing_fields(left: &StatuteEntry, right: &StatuteEntry) -> Vec<String> {
+        let same_content = crate::incremental::same(&left.statute, &right.statute);
+        [
+            ("content", same_content),
+            ("title", left.statute.title == right.statute.title),
+            ("version", left.version == right.version),
+            ("status", left.status == right.status),
+            ("jurisdiction", left.jurisdiction == right.jurisdiction),
+            ("tags", left.tags == right.tags),
+            (
+                "effective_date",
+                left.effective_date == right.effective_date,
+            ),
+            ("expiry_date", left.expiry_date == right.expiry_date),
+            ("amends", left.amends == right.amends),
+            ("supersedes", left.supersedes == right.supersedes),
+            ("references", left.references == right.references),
+            ("metadata", left.metadata == right.metadata),
+        ]
+        .into_iter()
+        .filter(|(_, same)| !same)
+        .map(|(field, _)| field.to_string())
+        .collect()
     }
     /// Performs bulk registration with configuration.
     pub fn bulk_register(
@@ -358,7 +327,7 @@ impl StatuteRegistry {
     ) -> BulkOperationResult {
         let start = std::time::Instant::now();
         let mut result = BulkOperationResult::new();
-        for chunk in entries.chunks(config.batch_size) {
+        for chunk in entries.chunks(config.batch_size.max(1)) {
             for entry in chunk {
                 result.total_processed += 1;
                 match self.register(entry.clone()) {
@@ -387,7 +356,7 @@ impl StatuteRegistry {
     ) -> BulkOperationResult {
         let start = std::time::Instant::now();
         let mut result = BulkOperationResult::new();
-        for chunk in statute_ids.chunks(config.batch_size) {
+        for chunk in statute_ids.chunks(config.batch_size.max(1)) {
             for statute_id in chunk {
                 result.total_processed += 1;
                 match self.delete(statute_id) {
@@ -417,7 +386,8 @@ impl StatuteRegistry {
             .map(|(id, _)| id.clone())
             .collect()
     }
-    /// Streams entries matching a predicate with batching.
+    /// Streams entries matching a predicate with batching (a `batch_size` of
+    /// 0 is taken as 1).
     pub fn stream_entries<F>(&self, predicate: F, batch_size: usize) -> Vec<Vec<StatuteEntry>>
     where
         F: Fn(&StatuteEntry) -> bool,
@@ -429,7 +399,7 @@ impl StatuteRegistry {
             .cloned()
             .collect();
         entries
-            .chunks(batch_size)
+            .chunks(batch_size.max(1))
             .map(|chunk| chunk.to_vec())
             .collect()
     }
@@ -548,42 +518,16 @@ impl StatuteRegistry {
             .filter_map(|id| self.assess_quality(id).ok())
             .collect()
     }
-    /// Calculates similarity between two statute entries.
+    /// Calculates similarity between two statute entries: word-set cosine
+    /// of the titles, of the bodies (averaged with the reference Jaccard
+    /// index when there are references) and the tag Jaccard index (see
+    /// `registry_insights` in the crate source for the definitions).
     pub fn calculate_similarity(
         &self,
         entry1: &StatuteEntry,
         entry2: &StatuteEntry,
     ) -> SimilarityScore {
-        let matcher = SkimMatcherV2::default();
-        let title_sim = matcher
-            .fuzzy_match(&entry1.statute.title, &entry2.statute.title)
-            .map(|score| (score as f64 / 100.0).min(1.0))
-            .unwrap_or(0.0);
-        let content_sim = {
-            let refs1: HashSet<_> = entry1.references.iter().collect();
-            let refs2: HashSet<_> = entry2.references.iter().collect();
-            let common = refs1.intersection(&refs2).count();
-            let total = refs1.union(&refs2).count();
-            if total > 0 {
-                common as f64 / total as f64
-            } else {
-                if entry1.statute.effect.effect_type == entry2.statute.effect.effect_type {
-                    0.5
-                } else {
-                    0.0
-                }
-            }
-        };
-        let tags1: HashSet<_> = entry1.tags.iter().collect();
-        let tags2: HashSet<_> = entry2.tags.iter().collect();
-        let common_tags = tags1.intersection(&tags2).count();
-        let total_tags = tags1.union(&tags2).count();
-        let metadata_sim = if total_tags > 0 {
-            common_tags as f64 / total_tags as f64
-        } else {
-            0.0
-        };
-        SimilarityScore::new(title_sim, content_sim, metadata_sim)
+        Self::similarity_impl(entry1, entry2)
     }
     /// Detects potential duplicate statutes.
     pub fn detect_duplicates(&self, threshold: f64) -> DuplicateDetectionResult {
@@ -754,38 +698,67 @@ impl StatuteRegistry {
             }
         }
     }
-    /// Suggests metadata based on analysis.
+    /// Suggests metadata based on analysis: the category, and remarks about
+    /// what is missing.
     fn suggest_metadata(&self, entry: &StatuteEntry, result: &mut EnrichmentResult) {
+        // A remark states a fact about the record, so it is certain; it has
+        // no value to store.
         if !entry.metadata.contains_key("description") {
             result.add_suggestion(EnrichmentSuggestion::new(
                 EnrichmentType::MetadataInference,
                 "description".to_string(),
-                0.6,
+                1.0,
                 "Missing description metadata - consider adding statute summary".to_string(),
             ));
         }
-        if !entry.metadata.contains_key("category") && !entry.tags.is_empty() {
-            let category = entry
-                .tags
-                .first()
-                .expect("invariant: tags.is_empty() checked above");
+        if !entry.metadata.contains_key("category")
+            && let Some(category) = entry.tags.first()
+        {
+            let (confidence, reason) = self.category_confidence(entry, category);
             result.add_suggestion(EnrichmentSuggestion::new(
                 EnrichmentType::CategoryClassification,
                 category.clone(),
-                0.75,
-                format!("Category inferred from primary tag: {}", category),
+                confidence,
+                reason,
             ));
         }
         if entry.effective_date.is_none() && !entry.metadata.contains_key("effective_date_note") {
             result.add_suggestion(EnrichmentSuggestion::new(
                 EnrichmentType::MetadataInference,
                 "effective_date_note".to_string(),
-                0.5,
+                1.0,
                 "Consider adding effective date information".to_string(),
             ));
         }
     }
-    /// Suggests jurisdiction-related metadata.
+    /// How sure it is that `category`, the primary tag of `entry`, is its
+    /// category: `(agree + 1/n) / (seen + 1)` for `n` tags, where `seen`
+    /// other statutes of the registry carry the tag and have a category and
+    /// `agree` of them have this one. Without such statutes that is `1/n`,
+    /// one of the tags at random; each statute seen moves it towards the
+    /// share that agrees.
+    fn category_confidence(&self, entry: &StatuteEntry, category: &String) -> (f64, String) {
+        let (mut seen, mut agree) = (0u32, 0u32);
+        for other in self.statutes.values() {
+            if other.statute.id != entry.statute.id
+                && other.tags.contains(category)
+                && let Some(theirs) = other.metadata.get("category")
+            {
+                seen = seen.saturating_add(1);
+                agree = agree.saturating_add(u32::from(theirs == category));
+            }
+        }
+        let prior = 1.0 / entry.tags.len().max(1) as f64;
+        (
+            (f64::from(agree) + prior) / (f64::from(seen) + 1.0),
+            format!(
+                "Category inferred from primary tag: {category} (first of {} tags; {agree} of \
+                 {seen} categorised statutes with this tag have the category)",
+                entry.tags.len()
+            ),
+        )
+    }
+    /// Remarks on the jurisdiction (nothing to store).
     fn suggest_jurisdiction_metadata(&self, entry: &StatuteEntry, result: &mut EnrichmentResult) {
         let jurisdiction_count = self
             .statutes
@@ -796,7 +769,7 @@ impl StatuteRegistry {
             result.add_suggestion(EnrichmentSuggestion::new(
                 EnrichmentType::JurisdictionInference,
                 "jurisdiction_family".to_string(),
-                0.8,
+                1.0,
                 format!(
                     "Part of {} statute family in jurisdiction {}",
                     jurisdiction_count, entry.jurisdiction
@@ -804,49 +777,92 @@ impl StatuteRegistry {
             ));
         }
     }
-    /// Applies enrichment suggestions to a statute.
+    /// Applies the suggestions of at least `min_confidence` to a statute and
+    /// returns how many changed it.
+    ///
+    /// * [`EnrichmentType::AutoTag`] adds the tag,
+    /// * [`EnrichmentType::RelatedStatute`] adds the reference,
+    /// * [`EnrichmentType::CategoryClassification`] stores the suggested
+    ///   category under the metadata key `category`,
+    /// * [`EnrichmentType::MetadataInference`] names a metadata key; it is
+    ///   stored when the value follows from the statute - for `category`, the
+    ///   primary tag. The other keys (a missing description or date note) and
+    ///   [`EnrichmentType::JurisdictionInference`] are remarks for an editor:
+    ///   there is no value to store, and nothing is stored or counted.
+    ///
+    /// Present values are never overwritten. Every change is recorded like
+    /// the same change made by hand (event, modification time, ETag); a
+    /// statute that is not changed keeps its ETag. 0.1.6 stored the text
+    /// `Auto-enriched: <remark>` as if it were the value.
+    ///
+    /// # Errors
+    ///
+    /// [`RegistryError::StatuteNotFound`].
     pub fn apply_enrichment(
         &mut self,
         statute_id: &str,
         suggestions: &[EnrichmentSuggestion],
         min_confidence: f64,
     ) -> RegistryResult<usize> {
+        if !self.statutes.contains_key(statute_id) {
+            return Err(RegistryError::StatuteNotFound(statute_id.to_string()));
+        }
+        let mut applied_count = 0;
+        for suggestion in suggestions {
+            let Some(entry) = self.statutes.get(statute_id) else {
+                return Err(RegistryError::StatuteNotFound(statute_id.to_string()));
+            };
+            if !suggestion.meets_threshold(min_confidence) {
+                continue;
+            }
+            let value = &suggestion.suggestion;
+            let category = match suggestion.enrichment_type {
+                EnrichmentType::AutoTag => {
+                    if !entry.tags.contains(value) {
+                        self.add_tag(statute_id, value.as_str())?;
+                        applied_count += 1;
+                    }
+                    continue;
+                }
+                EnrichmentType::RelatedStatute => {
+                    if !entry.references.contains(value) {
+                        self.add_reference(statute_id, value)?;
+                        applied_count += 1;
+                    }
+                    continue;
+                }
+                EnrichmentType::CategoryClassification => Some(value.clone()),
+                EnrichmentType::MetadataInference if value == "category" => {
+                    entry.tags.first().cloned()
+                }
+                EnrichmentType::MetadataInference | EnrichmentType::JurisdictionInference => None,
+            };
+            if let Some(category) = category
+                && !entry.metadata.contains_key("category")
+            {
+                self.add_metadata(statute_id, "category", category)?;
+                applied_count += 1;
+            }
+        }
+        Ok(applied_count)
+    }
+    /// Adds a reference to another statute, with its event.
+    fn add_reference(&mut self, statute_id: &str, referenced_id: &str) -> RegistryResult<()> {
+        let now = self.now();
         let entry = self
             .statutes
             .get_mut(statute_id)
             .ok_or_else(|| RegistryError::StatuteNotFound(statute_id.to_string()))?;
-        let mut applied_count = 0;
-        for suggestion in suggestions {
-            if !suggestion.meets_threshold(min_confidence) {
-                continue;
-            }
-            match suggestion.enrichment_type {
-                EnrichmentType::AutoTag => {
-                    if !entry.tags.contains(&suggestion.suggestion) {
-                        entry.tags.push(suggestion.suggestion.clone());
-                        applied_count += 1;
-                    }
-                }
-                EnrichmentType::MetadataInference
-                | EnrichmentType::CategoryClassification
-                | EnrichmentType::JurisdictionInference => {
-                    let key = suggestion.suggestion.clone();
-                    if let std::collections::hash_map::Entry::Vacant(e) = entry.metadata.entry(key)
-                    {
-                        e.insert(format!("Auto-enriched: {}", suggestion.reason));
-                        applied_count += 1;
-                    }
-                }
-                EnrichmentType::RelatedStatute => {
-                    if !entry.references.contains(&suggestion.suggestion) {
-                        entry.references.push(suggestion.suggestion.clone());
-                        applied_count += 1;
-                    }
-                }
-            }
-        }
-        entry.etag = Uuid::new_v4().to_string();
-        Ok(applied_count)
+        entry.references.push(referenced_id.to_string());
+        entry.modified_at = now;
+        entry.update_etag();
+        self.cache.pop(statute_id);
+        self.record_event(crate::RegistryEvent::ReferenceAdded {
+            statute_id: statute_id.to_string(),
+            referenced_id: referenced_id.to_string(),
+            timestamp: now,
+        });
+        Ok(())
     }
     /// Auto-enriches all statutes in the registry.
     pub fn auto_enrich_all(&mut self, config: &EnrichmentConfig) -> Vec<(String, usize)> {
@@ -870,12 +886,18 @@ impl StatuteRegistry {
     }
 }
 impl StatuteRegistry {
-    /// Records a lineage entry for a statute.
-    #[allow(dead_code)]
-    pub fn record_lineage(&mut self, _entry: LineageEntry) {}
+    /// Records a lineage entry for a statute (the registry keeps the latest
+    /// [`crate::DEFAULT_LINEAGE_CAPACITY`]; query them with
+    /// [`StatuteRegistry::lineage_of`] and
+    /// [`StatuteRegistry::lineage_by_operation`]). 0.1.6 discarded it.
+    pub fn record_lineage(&mut self, entry: LineageEntry) {
+        self.record_lineage_impl(entry);
+    }
 }
 impl StatuteRegistry {
-    /// Scans a statute for PII using the detector.
+    /// Scans a statute for PII using the detector: the text (title, effect,
+    /// conditions, discretion logic) and the metadata values in key order, one
+    /// per line. 0.1.6 read the title and the metadata only.
     pub fn scan_for_pii(
         &mut self,
         statute_id: &str,
@@ -884,161 +906,42 @@ impl StatuteRegistry {
         let entry = self
             .get(statute_id)
             .ok_or_else(|| RegistryError::StatuteNotFound(statute_id.to_string()))?;
-        let content = format!(
-            "{} {}",
-            entry.statute.title,
-            entry
-                .metadata
-                .values()
-                .cloned()
-                .collect::<Vec<_>>()
-                .join(" ")
-        );
+        let content = crate::registry_insights::pii_text(&entry);
         Ok(detector.scan(statute_id, &content))
     }
-    /// Applies data retention rules and returns affected statutes.
-    pub fn apply_retention_rules(
-        &mut self,
-        config: &DataRetentionConfig,
-    ) -> RetentionExecutionResult {
-        let mut to_delete = Vec::new();
-        let mut to_archive = Vec::new();
-        let now = Utc::now();
-        for (statute_id, entry) in self.statutes.iter() {
-            for rule in config.rules() {
-                match rule {
-                    DataRetentionRule::RetainForDays(days) => {
-                        let age = now.signed_duration_since(entry.created_at).num_days();
-                        if age > *days as i64 {
-                            to_delete.push(statute_id.clone());
-                        }
-                    }
-                    DataRetentionRule::RetainUntil(until) => {
-                        if now > *until {
-                            to_delete.push(statute_id.clone());
-                        }
-                    }
-                    DataRetentionRule::DeleteInactiveAfterDays(days) => {
-                        if !entry.is_active() {
-                            let age = now.signed_duration_since(entry.modified_at).num_days();
-                            if age > *days as i64 {
-                                to_delete.push(statute_id.clone());
-                            }
-                        }
-                    }
-                    DataRetentionRule::ArchiveAfterDays(days) => {
-                        let age = now.signed_duration_since(entry.created_at).num_days();
-                        if age > *days as i64 {
-                            to_archive.push(statute_id.clone());
-                        }
-                    }
-                    DataRetentionRule::RetainIndefinitely => {}
-                }
-            }
-        }
-        to_delete.sort();
-        to_delete.dedup();
-        to_archive.sort();
-        to_archive.dedup();
-        if !config.is_dry_run() {
-            for statute_id in &to_delete {
-                let _ = self.delete(statute_id);
-            }
-            for statute_id in &to_archive {
-                let _ = self.archive_statute(statute_id, "Automatic retention policy".to_string());
-            }
-        }
-        RetentionExecutionResult::new(to_delete, to_archive, config.is_dry_run())
-    }
     /// Generates an audit report based on configuration.
+    ///
+    /// The numbers are always computed: `total_operations` from
+    /// [`StatuteRegistry::metrics`], `pii_detections` from a
+    /// [`PiiDetector::new`] scan of every statute's text and metadata,
+    /// `avg_quality_score` from the quality scores. The content holds a
+    /// summary section and, as configured, the operation counters, the
+    /// events of the period (either bound may be open), the quality score
+    /// and PII count per statute: CSV (RFC 4180, header
+    /// `section,key,value,time`, CRLF line ends), HTML (escaped) or text;
+    /// JSON reports carry no content (the report is the JSON).
     pub fn generate_audit_report(&self, config: &AuditReportConfig) -> AuditReport {
-        let mut content_parts = Vec::new();
-        content_parts.push(format!("Audit Report: {}", config.title));
-        content_parts.push(format!("Generated: {}", Utc::now()));
-        if let (Some(start), Some(end)) = (config.start_date, config.end_date) {
-            content_parts.push(format!("Period: {} to {}", start, end));
-        }
-        content_parts.push(String::new());
-        content_parts.push("=== Statistics ===".to_string());
-        content_parts.push(format!("Total Statutes: {}", self.statutes.len()));
-        content_parts.push(format!("Total Events: {}", self.event_store.events.len()));
-        content_parts.push(String::new());
-        if config.include_events {
-            content_parts.push("=== Events ===".to_string());
-            let mut event_count = 0;
-            for event in &self.event_store.events {
-                let event_timestamp = match event {
-                    RegistryEvent::StatuteRegistered { timestamp, .. } => *timestamp,
-                    RegistryEvent::StatuteUpdated { timestamp, .. } => *timestamp,
-                    RegistryEvent::StatusChanged { timestamp, .. } => *timestamp,
-                    RegistryEvent::TagAdded { timestamp, .. } => *timestamp,
-                    RegistryEvent::TagRemoved { timestamp, .. } => *timestamp,
-                    RegistryEvent::ReferenceAdded { timestamp, .. } => *timestamp,
-                    RegistryEvent::ReferenceRemoved { timestamp, .. } => *timestamp,
-                    RegistryEvent::MetadataUpdated { timestamp, .. } => *timestamp,
-                    RegistryEvent::StatuteDeleted { timestamp, .. } => *timestamp,
-                    RegistryEvent::StatuteArchived { timestamp, .. } => *timestamp,
-                };
-                let include = if let (Some(start), Some(end)) = (config.start_date, config.end_date)
-                {
-                    event_timestamp >= start && event_timestamp <= end
-                } else {
-                    true
-                };
-                if include {
-                    content_parts.push(format!("- {:?} at {}", event, event_timestamp));
-                    event_count += 1;
-                }
-            }
-            content_parts.push(format!("Total events in period: {}", event_count));
-            content_parts.push(String::new());
-        }
-        let content = content_parts.join("\n");
-        AuditReport::new(
-            config.title.clone(),
-            (config.start_date, config.end_date),
-            self.statutes.len(),
-            self.event_store.events.len(),
-            0,
-            0,
-            0.0,
-            content,
-            config.format,
-        )
+        self.audit_report_impl(config)
     }
     /// Generates a compliance dashboard with current metrics.
+    ///
+    /// As [`StatuteRegistry::generate_compliance_dashboard_with`] without a
+    /// sovereignty configuration: `sovereignty_violations` is 0.
     pub fn generate_compliance_dashboard(&mut self, quality_threshold: f64) -> ComplianceDashboard {
-        let total_statutes = self.statutes.len();
-        let total_audit_events = self.event_store.events.len();
-        let assessments = self.assess_all_quality();
-        let low_quality = assessments
-            .iter()
-            .filter(|a| !a.score.meets_threshold(quality_threshold))
-            .count();
-        let avg_quality = if !assessments.is_empty() {
-            assessments.iter().map(|a| a.score.overall).sum::<f64>() / assessments.len() as f64
-        } else {
-            0.0
-        };
-        ComplianceDashboard::new(
-            total_statutes,
-            0,
-            0,
-            avg_quality,
-            low_quality,
-            total_audit_events,
-            0,
-            0,
-        )
+        self.dashboard_impl(quality_threshold, None)
     }
-    /// Checks if a statute can be accessed from a specific region.
+    /// Checks if a statute can be accessed from a specific region:
+    /// [`StatuteRegistry::sovereignty_decision`]`.allowed`. Unregistered
+    /// statutes and statutes of unknown residency are denied (0.1.6 looked
+    /// at the requesting region only).
     pub fn check_sovereignty_access(
         &self,
-        _statute_id: &str,
-        _requesting_region: &GeographicRegion,
+        statute_id: &str,
+        requesting_region: &GeographicRegion,
         config: &DataSovereigntyConfig,
     ) -> bool {
-        config.is_region_allowed(_requesting_region)
+        self.sovereignty_decision(statute_id, requesting_region, config)
+            .allowed
     }
 }
 /// Selective export by criteria.

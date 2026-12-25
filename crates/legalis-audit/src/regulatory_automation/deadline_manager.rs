@@ -3,10 +3,12 @@
 //! Tracks regulatory deadlines, sends reminders, and monitors
 //! compliance submission timeliness.
 
-use crate::AuditResult;
+use crate::{AuditResult, timespan};
 use chrono::{DateTime, Duration, Utc};
+use legalis_core::clock::{Clock, SystemClock};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use uuid::Uuid;
 
 /// Deadline manager for regulatory compliance
@@ -14,16 +16,15 @@ pub struct DeadlineManager {
     deadlines: HashMap<Uuid, Deadline>,
     reminders: ReminderConfig,
     notifications: Vec<DeadlineNotification>,
+    /// What was notified, per deadline: the limits, `None` for overdue.
+    notified: HashSet<(Uuid, Option<usize>)>,
+    clock: Arc<dyn Clock>,
 }
 
 impl DeadlineManager {
     /// Create a new deadline manager
     pub fn new() -> Self {
-        Self {
-            deadlines: HashMap::new(),
-            reminders: ReminderConfig::default(),
-            notifications: Vec::new(),
-        }
+        Self::with_reminders(ReminderConfig::default())
     }
 
     /// Create with custom reminder configuration
@@ -32,13 +33,24 @@ impl DeadlineManager {
             deadlines: HashMap::new(),
             reminders,
             notifications: Vec::new(),
+            notified: HashSet::new(),
+            clock: Arc::new(SystemClock),
         }
     }
 
-    /// Add a deadline
+    /// Uses `clock` for everything that depends on the current time.
+    #[must_use]
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    /// Add a deadline. One with the id of an existing deadline replaces it,
+    /// and its reminders start again.
     pub fn add_deadline(&mut self, deadline: Deadline) -> Uuid {
         let id = deadline.id;
         self.deadlines.insert(id, deadline);
+        self.notified.retain(|(of, _)| *of != id);
         id
     }
 
@@ -52,9 +64,9 @@ impl DeadlineManager {
         self.deadlines.values().collect()
     }
 
-    /// Get upcoming deadlines
+    /// Open deadlines due within `days` from now, overdue ones included.
     pub fn get_upcoming_deadlines(&self, days: i64) -> Vec<&Deadline> {
-        let cutoff = Utc::now() + Duration::days(days);
+        let cutoff = timespan::after(self.clock.now(), timespan::days(days));
         self.deadlines
             .values()
             .filter(|d| {
@@ -67,7 +79,7 @@ impl DeadlineManager {
 
     /// Get overdue deadlines
     pub fn get_overdue_deadlines(&self) -> Vec<&Deadline> {
-        let now = Utc::now();
+        let now = self.clock.now();
         self.deadlines
             .values()
             .filter(|d| {
@@ -86,7 +98,7 @@ impl DeadlineManager {
             .ok_or(crate::AuditError::RecordNotFound(id))?;
 
         deadline.status = DeadlineStatus::Completed;
-        deadline.completed_at = Some(Utc::now());
+        deadline.completed_at = Some(self.clock.now());
 
         Ok(())
     }
@@ -102,65 +114,77 @@ impl DeadlineManager {
         Ok(())
     }
 
-    /// Check and generate reminder notifications
+    /// Creates the notifications that became due since the last call: for
+    /// every open deadline one reminder when a configured limit is reached
+    /// (only for the closest one when several were passed since then), and
+    /// one when it is overdue. Each is given once.
     pub fn check_reminders(&mut self) -> Vec<DeadlineNotification> {
-        let now = Utc::now();
+        let now = self.clock.now();
+        let mut open: Vec<&Deadline> = self.deadlines.values().filter(|d| d.is_open()).collect();
+        open.sort_by_key(|d| (d.due_date, d.id));
         let mut new_notifications = Vec::new();
-
-        for deadline in self.deadlines.values() {
-            if deadline.status == DeadlineStatus::Completed
-                || deadline.status == DeadlineStatus::Cancelled
-            {
-                continue;
-            }
-
-            let days_until = (deadline.due_date - now).num_days();
-
-            // Check if reminders should be sent
-            for days_before in &self.reminders.remind_before_days {
-                if days_until == *days_before as i64 {
-                    let notification = DeadlineNotification {
-                        id: Uuid::new_v4(),
-                        deadline_id: deadline.id,
-                        regulation: deadline.regulation.clone(),
-                        message: format!(
-                            "Reminder: {} deadline in {} days",
-                            deadline.title, days_before
-                        ),
-                        severity: if *days_before <= 3 {
-                            NotificationSeverity::Urgent
-                        } else if *days_before <= 7 {
-                            NotificationSeverity::Warning
-                        } else {
-                            NotificationSeverity::Info
-                        },
-                        created_at: now,
-                        sent: false,
-                    };
-                    new_notifications.push(notification.clone());
-                    self.notifications.push(notification);
-                }
-            }
-
-            // Check for overdue
-            if days_until < 0 && self.reminders.notify_overdue {
-                let notification = DeadlineNotification {
+        for deadline in open {
+            let mut notify = |message: String, severity| {
+                new_notifications.push(DeadlineNotification {
                     id: Uuid::new_v4(),
                     deadline_id: deadline.id,
                     regulation: deadline.regulation.clone(),
-                    message: format!(
-                        "OVERDUE: {} deadline passed {} days ago",
-                        deadline.title, -days_until
-                    ),
-                    severity: NotificationSeverity::Critical,
+                    message,
+                    severity,
                     created_at: now,
                     sent: false,
-                };
-                new_notifications.push(notification.clone());
-                self.notifications.push(notification);
+                });
+            };
+            if deadline.due_date < now {
+                if self.reminders.notify_overdue && self.notified.insert((deadline.id, None)) {
+                    let ago = match (now - deadline.due_date).num_days() {
+                        0 => "less than a day".to_string(),
+                        1 => "1 day".to_string(),
+                        days => format!("{days} days"),
+                    };
+                    notify(
+                        format!("OVERDUE: {} deadline passed {ago} ago", deadline.title),
+                        NotificationSeverity::Critical,
+                    );
+                }
+                continue;
             }
+            let remaining = deadline.due_date - now;
+            let mut reached: Vec<usize> = self
+                .reminders
+                .remind_before_days
+                .iter()
+                .copied()
+                .filter(|days| {
+                    remaining <= timespan::days(i64::try_from(*days).unwrap_or(i64::MAX))
+                })
+                .collect();
+            reached.sort_unstable();
+            let mut closest = None;
+            for limit in reached {
+                if self.notified.insert((deadline.id, Some(limit))) && closest.is_none() {
+                    closest = Some(limit);
+                }
+            }
+            let Some(limit) = closest else { continue };
+            let days =
+                remaining.num_days() + i64::from(remaining > Duration::days(remaining.num_days()));
+            notify(
+                format!(
+                    "Reminder: {} deadline in {days} day{}",
+                    deadline.title,
+                    if days == 1 { "" } else { "s" }
+                ),
+                if limit <= 3 {
+                    NotificationSeverity::Urgent
+                } else if limit <= 7 {
+                    NotificationSeverity::Warning
+                } else {
+                    NotificationSeverity::Info
+                },
+            );
         }
-
+        self.notifications.extend(new_notifications.iter().cloned());
         new_notifications
     }
 
@@ -209,10 +233,18 @@ impl DeadlineManager {
             .count();
         let overdue = self.get_overdue_deadlines().len();
 
-        let on_time_rate = if total > 0 {
-            (completed as f64 / total as f64) * 100.0
+        // Decided: completed, or open and past due.
+        let decided = completed + overdue;
+        let on_time = self
+            .deadlines
+            .values()
+            .filter(|d| d.status == DeadlineStatus::Completed)
+            .filter(|d| d.completed_at.is_some_and(|at| at <= d.due_date))
+            .count();
+        let on_time_rate = if decided > 0 {
+            (on_time as f64 / decided as f64) * 100.0
         } else {
-            0.0
+            f64::NAN
         };
 
         DeadlineStatistics {
@@ -269,9 +301,15 @@ impl Deadline {
 
     /// Check if deadline is overdue
     pub fn is_overdue(&self) -> bool {
-        Utc::now() > self.due_date
-            && self.status != DeadlineStatus::Completed
-            && self.status != DeadlineStatus::Cancelled
+        self.is_open() && Utc::now() > self.due_date
+    }
+
+    /// Neither completed nor cancelled.
+    fn is_open(&self) -> bool {
+        !matches!(
+            self.status,
+            DeadlineStatus::Completed | DeadlineStatus::Cancelled
+        )
     }
 
     /// Get days until deadline
@@ -344,7 +382,20 @@ pub struct DeadlineStatistics {
     pub completed: usize,
     pub pending: usize,
     pub overdue: usize,
+    /// The percentage of the deadlines completed or past due that were
+    /// completed by their due date (one without a completion time counts as
+    /// late); NaN (`null` in JSON) when there are none. See
+    /// [`DeadlineStatistics::measured_on_time_rate`].
+    #[serde(deserialize_with = "super::rate_or_null")]
     pub on_time_rate: f64,
+}
+
+impl DeadlineStatistics {
+    /// The on-time rate, or `None` when no deadline is completed or past due.
+    #[must_use]
+    pub fn measured_on_time_rate(&self) -> Option<f64> {
+        (!self.on_time_rate.is_nan()).then_some(self.on_time_rate)
+    }
 }
 
 #[cfg(test)]

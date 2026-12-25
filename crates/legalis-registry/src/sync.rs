@@ -19,24 +19,32 @@ pub enum SyncSchedule {
 }
 
 impl SyncSchedule {
-    /// Returns the next sync time from a given timestamp.
+    /// Returns the next sync time from a given timestamp; `None` when there
+    /// is none (a manual schedule, or an interval that ends after the last
+    /// day of the calendar).
     pub fn next_sync(&self, from: DateTime<Utc>) -> Option<DateTime<Utc>> {
         match self {
             Self::Manual => None,
-            Self::Hourly => Some(from + chrono::Duration::hours(1)),
+            Self::Hourly => from.checked_add_signed(chrono::Duration::hours(1)),
             Self::Daily { hour } => {
-                let next = from + chrono::Duration::days(1);
+                let next = from.checked_add_signed(chrono::Duration::days(1))?;
                 Some(next.with_hour(*hour as u32).unwrap_or(next))
             }
             Self::Weekly { day: _, hour } => {
-                let next = from + chrono::Duration::weeks(1);
+                let next = from.checked_add_signed(chrono::Duration::weeks(1))?;
                 Some(next.with_hour(*hour as u32).unwrap_or(next))
             }
             Self::Monthly { day, hour } => {
-                let next = from.with_day(*day as u32).unwrap_or(from) + chrono::Duration::days(30);
+                let next = from
+                    .with_day(*day as u32)
+                    .unwrap_or(from)
+                    .checked_add_signed(chrono::Duration::days(30))?;
                 Some(next.with_hour(*hour as u32).unwrap_or(next))
             }
-            Self::Interval { seconds } => Some(from + chrono::Duration::seconds(*seconds as i64)),
+            Self::Interval { seconds } => i64::try_from(*seconds)
+                .ok()
+                .and_then(chrono::Duration::try_seconds)
+                .and_then(|interval| from.checked_add_signed(interval)),
         }
     }
 

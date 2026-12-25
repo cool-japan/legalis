@@ -1,7 +1,7 @@
 //! Advanced model checking for temporal legal specifications.
 //!
 //! This module deepens the lightweight temporal-logic helpers already present in
-//! the crate (`verify_ltl`, `verify_ctl`, `verify_timed_reachability`,
+//! the crate (`verify_ltl`, `verify_ctl`, `try_verify_timed_reachability`,
 //! `synthesize_ltl_property`) with full, algorithmically faithful model-checking
 //! engines. It is organised into four sub-modules, each reusing the crate's
 //! existing temporal types ([`crate::LtlFormula`], [`crate::CtlFormula`],
@@ -39,6 +39,7 @@
 
 pub mod bdd;
 pub mod buchi;
+pub mod exact;
 pub mod synthesis;
 pub mod zones;
 
@@ -59,5 +60,7 @@ pub use zones::{
     verify_deadline_reachable,
 };
 
+#[cfg(test)]
+mod exact_tests;
 #[cfg(test)]
 mod tests;

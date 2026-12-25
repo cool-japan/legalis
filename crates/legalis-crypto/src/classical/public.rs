@@ -6,7 +6,7 @@ use std::fmt;
 use p256::ecdsa::signature::hazmat::PrehashVerifier;
 use p256::pkcs8::{DecodePublicKey, EncodePublicKey};
 use rsa::pss::Pss;
-use rsa::traits::PublicKeyParts;
+use rsa::traits::{PaddingScheme as _, PublicKeyParts};
 use rsa::{BoxedUint, Pkcs1v15Sign};
 use spki::der::Decode;
 
@@ -563,6 +563,39 @@ impl ClassicalPublicKey {
         rng: &mut dyn SecureRandom,
         plaintext: &[u8],
     ) -> Result<Vec<u8>> {
+        self.rsa_oaep_encrypt_with_label_and_rng(rng, plaintext, b"")
+    }
+
+    /// RSA-OAEP encryption as [`ClassicalPublicKey::rsa_oaep_encrypt`], with
+    /// the label `L` of RFC 8017 §7.1: data that is not encrypted and not
+    /// transmitted, but that the decryption must repeat exactly. An empty
+    /// label is the same as none.
+    ///
+    /// # Errors
+    ///
+    /// As for [`ClassicalPublicKey::rsa_oaep_encrypt`].
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use legalis_crypto::classical::{ClassicalKeySpec, ClassicalPrivateKey};
+    ///
+    /// let key = ClassicalPrivateKey::generate(ClassicalKeySpec::Rsa2048)?;
+    /// let sealed = key.public_key().rsa_oaep_encrypt_with_label(b"secret", b"case 7")?;
+    /// assert_eq!(key.rsa_oaep_decrypt_with_label(&sealed, b"case 7")?.expose(), b"secret");
+    /// assert!(key.rsa_oaep_decrypt_with_label(&sealed, b"case 8").is_err());
+    /// # Ok::<(), legalis_crypto::CryptoError>(())
+    /// ```
+    pub fn rsa_oaep_encrypt_with_label(&self, plaintext: &[u8], label: &[u8]) -> Result<Vec<u8>> {
+        self.rsa_oaep_encrypt_with_label_and_rng(&mut SystemRandom, plaintext, label)
+    }
+
+    fn rsa_oaep_encrypt_with_label_and_rng(
+        &self,
+        rng: &mut dyn SecureRandom,
+        plaintext: &[u8],
+        label: &[u8],
+    ) -> Result<Vec<u8>> {
         let PublicInner::Rsa(k) = &self.inner else {
             return Err(CryptoError::unsupported("RSA-OAEP with an EC key"));
         };
@@ -573,7 +606,8 @@ impl ClassicalPublicKey {
             ));
         }
         let mut op_rng = crate::rng_bridge::operation_rng(rng)?;
-        k.oaep_encrypt_with_rng::<rsa::sha2::Sha256, _>(&mut op_rng, plaintext)
+        rsa::Oaep::<rsa::sha2::Sha256>::new_with_label(label)
+            .encrypt(&mut op_rng, k, plaintext)
             .map_err(|_| CryptoError::Internal {
                 context: "RSA-OAEP encryption",
             })

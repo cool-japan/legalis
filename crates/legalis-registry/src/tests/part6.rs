@@ -167,10 +167,11 @@ fn test_escalation_condition_after_duration() {
     let condition = EscalationCondition::AfterDuration { seconds: 60 };
 
     let old_time = Utc::now() - Duration::seconds(120);
-    assert!(condition.is_met(old_time, false));
+    let context = |created| EscalationContext::at(Utc::now()).with_created_at(created);
+    assert_eq!(condition.evaluate(&context(old_time)), Some(true));
 
     let recent_time = Utc::now() - Duration::seconds(30);
-    assert!(!condition.is_met(recent_time, false));
+    assert_eq!(condition.evaluate(&context(recent_time)), Some(false));
 }
 
 #[test]
@@ -190,7 +191,8 @@ fn test_escalation_manager() {
     manager.add_rule(rule);
 
     let old_time = Utc::now() - chrono::Duration::seconds(7200);
-    let actions = manager.check_escalations("entity-1", old_time, false);
+    let context = EscalationContext::at(Utc::now()).with_created_at(old_time);
+    let actions = manager.check_escalations_with("entity-1", &context).actions;
 
     assert_eq!(actions.len(), 1);
 }
@@ -221,7 +223,8 @@ fn test_escalation_manager_priority() {
     manager.add_rule(rule2);
 
     let old_time = Utc::now() - chrono::Duration::seconds(120);
-    let actions = manager.check_escalations("entity-1", old_time, false);
+    let context = EscalationContext::at(Utc::now()).with_created_at(old_time);
+    let actions = manager.check_escalations_with("entity-1", &context).actions;
 
     // Both should trigger, but order should be by priority
     assert_eq!(actions.len(), 2);
@@ -492,9 +495,11 @@ fn test_semantic_search() {
     semantic.enable();
     assert!(semantic.is_enabled());
 
-    // Placeholder search returns empty (no ML integration yet)
-    let results = semantic.search("test query", 10);
-    assert!(results.is_empty());
+    // Without an embedding generator there is nothing to search with.
+    let err = semantic
+        .try_search("test query", 10)
+        .expect_err("no generator");
+    assert!(err.is_not_configured(), "{err}");
 }
 
 #[test]
@@ -760,6 +765,7 @@ fn test_version_control_commit_chain() {
 
 #[test]
 fn test_version_control_commit_signing() {
+    use legalis_crypto::sign::{SignatureAlgorithm, SigningKey};
     use version_control::*;
 
     let mut vc = VersionControlManager::new();
@@ -769,16 +775,20 @@ fn test_version_control_commit_signing() {
         .commit("main", "S1", entry, "Signed commit", "alice")
         .unwrap();
 
-    // Sign the commit
-    let result = vc.sign_commit(commit_id, "SIG:alice:abcdef1234567890");
-    assert!(result.is_ok());
+    // 0.1.6 accepted any string as a signature; the forgery is refused.
+    #[allow(deprecated)]
+    let forged = vc.sign_commit(commit_id, "SIG:alice:abcdef1234567890");
+    assert!(forged.is_err());
+
+    let alice = SigningKey::generate(SignatureAlgorithm::default()).unwrap();
+    let bob = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
+    vc.sign_commit_with(commit_id, &alice).unwrap();
 
     let commit = vc.get_commit(commit_id).unwrap();
     assert!(commit.signature.is_some());
-
-    // Verify signature
-    assert!(commit.verify_signature("alice"));
-    assert!(!commit.verify_signature("bob"));
+    assert!(commit.verify_signature(&encode_commit_public_key(alice.public_key())));
+    assert!(!commit.verify_signature(&encode_commit_public_key(bob.public_key())));
+    assert!(!commit.verify_signature("alice"));
 }
 
 #[test]
@@ -820,17 +830,21 @@ fn test_version_control_branch_merge_conflict() {
 
     let mut vc = VersionControlManager::new();
 
-    // Create conflicting commits on different branches
-    let mut entry1 = StatuteEntry::new(test_statute("S1"), "JP");
+    // Both branches change the jurisdiction of the common base differently.
+    let entry1 = StatuteEntry::new(test_statute("S1"), "JP");
     vc.commit("main", "S1", entry1.clone(), "Main commit", "alice")
         .unwrap();
 
     vc.create_branch("feature", Some("main".to_string()), "alice")
         .unwrap();
 
-    // Different jurisdiction on feature branch
-    entry1.jurisdiction = "US".to_string();
-    vc.commit("feature", "S1", entry1, "Feature commit", "bob")
+    let mut on_feature = entry1.clone();
+    on_feature.jurisdiction = "US".to_string();
+    vc.commit("feature", "S1", on_feature, "Feature commit", "bob")
+        .unwrap();
+    let mut on_main = entry1;
+    on_main.jurisdiction = "UK".to_string();
+    vc.commit("main", "S1", on_main, "Main change", "alice")
         .unwrap();
 
     // Merge should detect conflict
@@ -839,6 +853,7 @@ fn test_version_control_branch_merge_conflict() {
     assert!(result.has_conflicts());
     assert_eq!(result.conflict_count(), 1);
     assert_eq!(result.conflicts[0].field_name, "jurisdiction");
+    assert_eq!(result.conflicts[0].base_value.as_deref(), Some("\"JP\""));
 }
 
 #[test]
@@ -1378,6 +1393,22 @@ fn test_event_stream_manager() {
     assert_eq!(manager.list_streams().len(), 1);
     assert_eq!(manager.get_message_count("test-stream"), 0);
 
+    // Messages count once the destination acknowledged them; a stub
+    // publisher stands in for the broker here.
+    #[derive(Debug)]
+    struct Acknowledging;
+    impl StreamPublisher for Acknowledging {
+        fn publish<'a>(&'a self, message: &'a StreamMessage) -> PublishFuture<'a> {
+            Box::pin(async move {
+                Ok(PublishReceipt {
+                    destination: StreamDestination::Kafka,
+                    reference: message.statute_id.clone(),
+                    duplicate: false,
+                })
+            })
+        }
+    }
+    manager.set_publisher("test-stream", Arc::new(Acknowledging));
     let message = StreamMessage::new("test", "S1", "payload");
     manager.publish("test-stream", message).unwrap();
     assert_eq!(manager.get_message_count("test-stream"), 1);

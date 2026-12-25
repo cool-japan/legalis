@@ -8,7 +8,7 @@
 
 use anyhow::Result;
 use chrono::NaiveDate;
-use legalis_core::{ComparisonOp, Condition};
+use legalis_core::{ComparisonOp, Condition, MAX_CONDITION_DEPTH};
 use num_bigint::BigInt;
 use oxiz_core::{TermId, TermKind, TermManager};
 use oxiz_solver::{Solver, SolverResult};
@@ -26,6 +26,11 @@ pub struct SmtVerifier {
     int_arrays: HashMap<String, TermId>,
     /// Maps bitvector names to OxiZ bitvector variables
     bv_vars: HashMap<String, TermId>,
+    /// Injective numbering of the string values seen so far. Never cleared
+    /// by [`SmtVerifier::reset`]: a string keeps its number for the life of
+    /// the verifier, so two checks never give one string two numbers or two
+    /// strings one.
+    strings: HashMap<String, i64>,
 }
 
 impl Default for SmtVerifier {
@@ -48,6 +53,7 @@ impl SmtVerifier {
             bool_vars: HashMap::new(),
             int_arrays: HashMap::new(),
             bv_vars: HashMap::new(),
+            strings: HashMap::new(),
         }
     }
 
@@ -178,59 +184,60 @@ impl SmtVerifier {
         self.equivalent(cond1, cond2)
     }
 
-    /// Finds the minimal unsatisfiable core of conditions.
+    /// Finds a minimal unsatisfiable core of conditions.
     ///
-    /// Given a set of conditions that are unsatisfiable together,
-    /// returns a minimal subset that is still unsatisfiable.
+    /// Given conditions that are unsatisfiable together, returns the
+    /// (ascending) indices of a subset that is still unsatisfiable and from
+    /// which no condition can be dropped without making it satisfiable. The
+    /// core is found by deletion: every condition is dropped in turn, and
+    /// stays dropped when the rest is still unsatisfiable.
+    ///
+    /// # Errors
+    ///
+    /// When the conditions together are satisfiable (there is no core; this
+    /// includes the empty set), when a condition cannot be translated, or
+    /// when the solver answers unknown at any step. No answer is made up: a
+    /// core that could not be minimised is not returned.
     pub fn find_unsat_core(&mut self, conditions: &[Condition]) -> Result<Vec<usize>> {
-        self.reset_solver();
-        self.solver.set_produce_unsat_cores(true);
-
-        // Assert each condition with a tracking literal
-        let mut tracking_literals = Vec::new();
-        for (i, cond) in conditions.iter().enumerate() {
-            let formula = self.translate_condition(cond)?;
-            let track_name = format!("track_{}", i);
-            let track_lit = self.tm.mk_var(&track_name, self.tm.sorts.bool_sort);
-            tracking_literals.push((i, track_lit));
-
-            // Assert: track_lit => formula
-            let not_track = self.tm.mk_not(track_lit);
-            let implication = self.tm.mk_or([not_track, formula]);
-            self.solver.assert(implication, &mut self.tm);
-        }
-
-        // Assert all tracking literals
-        for (_, lit) in &tracking_literals {
-            self.solver.assert(*lit, &mut self.tm);
-        }
-
-        match self.solver.check(&mut self.tm) {
-            SolverResult::Unsat => {
-                // Get unsat core
-                let mut core_indices = Vec::new();
-
-                if let Some(core) = self.solver.get_unsat_core() {
-                    // Use the names to find tracking literals
-                    for name in &core.names {
-                        if let Some(idx_str) = name.strip_prefix("track_")
-                            && let Ok(idx) = idx_str.parse::<usize>()
-                        {
-                            core_indices.push(idx);
-                        }
-                    }
-                }
-
-                // If core is empty, return all indices as a fallback
-                if core_indices.is_empty() {
-                    core_indices = (0..conditions.len()).collect();
-                }
-
-                Ok(core_indices)
+        let mut core: Vec<usize> = (0..conditions.len()).collect();
+        match self.check_conjunction(conditions, &core)? {
+            SolverResult::Unsat => {}
+            SolverResult::Sat => {
+                return Err(anyhow::anyhow!("Conditions are satisfiable, no unsat core"));
             }
-            SolverResult::Sat => Err(anyhow::anyhow!("Conditions are satisfiable, no unsat core")),
-            SolverResult::Unknown => Err(anyhow::anyhow!("SMT solver returned unknown")),
+            SolverResult::Unknown => return Err(anyhow::anyhow!("SMT solver returned unknown")),
         }
+        for index in 0..conditions.len() {
+            let without: Vec<usize> = core.iter().copied().filter(|&i| i != index).collect();
+            match self.check_conjunction(conditions, &without)? {
+                SolverResult::Unsat => core = without,
+                SolverResult::Sat => {}
+                SolverResult::Unknown => {
+                    return Err(anyhow::anyhow!(
+                        "SMT solver returned unknown while minimising the core"
+                    ));
+                }
+            }
+        }
+        Ok(core)
+    }
+
+    /// Whether the conjunction of the selected conditions is satisfiable,
+    /// on a fresh solver.
+    fn check_conjunction(
+        &mut self,
+        conditions: &[Condition],
+        selected: &[usize],
+    ) -> Result<SolverResult> {
+        self.reset_solver();
+        for &i in selected {
+            let condition = conditions
+                .get(i)
+                .ok_or_else(|| anyhow::anyhow!("no condition {i}"))?;
+            let formula = self.translate_condition(condition)?;
+            self.solver.assert(formula, &mut self.tm);
+        }
+        Ok(self.solver.check(&mut self.tm))
     }
 
     /// Resets the solver state, clearing all assertions.
@@ -347,16 +354,24 @@ impl SmtVerifier {
     }
 
     /// Translates a Legalis condition to an OxiZ formula.
+    ///
+    /// Every entry point goes through here, so none of them recurses into a
+    /// condition nested deeper than [`MAX_CONDITION_DEPTH`].
     fn translate_condition(&mut self, condition: &Condition) -> Result<TermId> {
+        check_depth(condition)?;
+        self.translate_node(condition)
+    }
+
+    fn translate_node(&mut self, condition: &Condition) -> Result<TermId> {
         match condition {
             Condition::Age { operator, value } => {
                 let age_var = self.get_or_create_int_var("age");
-                self.translate_comparison(age_var, operator, i64::from(*value))
+                self.translate_comparison(age_var, operator, BigInt::from(*value))
             }
 
             Condition::Income { operator, value } => {
                 let income_var = self.get_or_create_int_var("income");
-                self.translate_comparison(income_var, operator, *value as i64)
+                self.translate_comparison(income_var, operator, BigInt::from(*value))
             }
 
             Condition::HasAttribute { key } => {
@@ -367,11 +382,13 @@ impl SmtVerifier {
 
             Condition::AttributeEquals { key, value } => {
                 // Create an integer variable for the attribute and check equality
-                let attr_var = self.get_or_create_int_var(&format!("attr_{}", key));
-                // Hash the string value to an integer for comparison
-                let hash_value = Self::hash_string(value);
-                let hash_term = self.tm.mk_int(BigInt::from(hash_value));
-                Ok(self.tm.mk_eq(attr_var, hash_term))
+                // The string is a value of the attribute's own variable,
+                // numbered injectively (distinct strings are distinct
+                // numbers); numeric attributes use `attr_{key}`.
+                let attr_var = self.get_or_create_int_var(&format!("str_attr_{}", key));
+                let id = self.intern(value);
+                let id_term = self.tm.mk_int(BigInt::from(id));
+                Ok(self.tm.mk_eq(attr_var, id_term))
             }
 
             Condition::DateRange { start, end } => {
@@ -420,7 +437,7 @@ impl SmtVerifier {
 
             Condition::ResidencyDuration { operator, months } => {
                 let duration_var = self.get_or_create_int_var("residency_months");
-                self.translate_comparison(duration_var, operator, i64::from(*months))
+                self.translate_comparison(duration_var, operator, BigInt::from(*months))
             }
 
             Condition::Duration {
@@ -436,7 +453,7 @@ impl SmtVerifier {
                     legalis_core::DurationUnit::Years => i64::from(*value) * 365,
                 };
                 let duration_var = self.get_or_create_int_var("duration_days");
-                self.translate_comparison(duration_var, operator, normalized_value)
+                self.translate_comparison(duration_var, operator, BigInt::from(normalized_value))
             }
 
             Condition::Percentage {
@@ -446,7 +463,7 @@ impl SmtVerifier {
             } => {
                 // Create a percentage variable specific to the context
                 let percentage_var = self.get_or_create_int_var(&format!("percentage_{}", context));
-                self.translate_comparison(percentage_var, operator, i64::from(*value))
+                self.translate_comparison(percentage_var, operator, BigInt::from(*value))
             }
 
             Condition::SetMembership {
@@ -455,13 +472,13 @@ impl SmtVerifier {
                 negated,
             } => {
                 // For set membership, we create a disjunction of equality checks
-                let attr_var = self.get_or_create_int_var(&format!("attr_{}", attribute));
+                let attr_var = self.get_or_create_int_var(&format!("str_attr_{}", attribute));
                 let mut membership_checks = Vec::new();
 
                 for value in values {
-                    let hash_value = Self::hash_string(value);
-                    let hash_term = self.tm.mk_int(BigInt::from(hash_value));
-                    let eq_check = self.tm.mk_eq(attr_var, hash_term);
+                    let id = self.intern(value);
+                    let id_term = self.tm.mk_int(BigInt::from(id));
+                    let eq_check = self.tm.mk_eq(attr_var, id_term);
                     membership_checks.push(eq_check);
                 }
 
@@ -486,9 +503,10 @@ impl SmtVerifier {
                 negated,
             } => {
                 // For pattern matching, we use a boolean variable representing the match result
-                let pattern_hash = Self::hash_string(&format!("{}:{}", attribute, pattern));
-                let pattern_var =
-                    self.get_or_create_bool_var(&format!("pattern_match_{}", pattern_hash));
+                // One variable per (attribute, pattern) pair; the pair is
+                // numbered injectively, so two patterns never share one.
+                let pair = self.intern(&format!("{}:{}{}", attribute.len(), attribute, pattern));
+                let pattern_var = self.get_or_create_bool_var(&format!("pattern_match_{}", pair));
 
                 if *negated {
                     Ok(self.tm.mk_not(pattern_var))
@@ -497,140 +515,76 @@ impl SmtVerifier {
                 }
             }
 
-            Condition::Calculation {
-                formula,
-                operator,
-                value,
-            } => {
-                // For calculations, create a variable representing the formula result
-                let calc_var =
-                    self.get_or_create_int_var(&format!("calc_{}", Self::hash_string(formula)));
-                self.translate_comparison(calc_var, operator, *value as i64)
-            }
-
-            Condition::Composite {
-                conditions,
-                threshold,
-            } => {
-                // For composite conditions, we need to sum the weights of satisfied conditions
-                // and check if the sum meets the threshold.
-
-                if conditions.is_empty() {
-                    // No conditions means the composite is always false
-                    return Ok(self.tm.mk_false());
-                }
-
-                // Create boolean variables for each condition
-                let mut sum_terms = Vec::new();
-                for (weight, cond) in conditions {
-                    let cond_bool = self.translate_condition(cond)?;
-                    // Convert weight to integer (scale by 1000 to preserve precision)
-                    let weight_val = (*weight * 1000.0) as i64;
-                    let weight_int = self.tm.mk_int(BigInt::from(weight_val));
-                    let zero = self.tm.mk_int(BigInt::from(0));
-                    // If condition is true, add weight; otherwise add 0
-                    let term = self.tm.mk_ite(cond_bool, weight_int, zero);
-                    sum_terms.push(term);
-                }
-
-                // Sum all terms using mk_add which takes an iterator
-                let total = self.tm.mk_add(sum_terms);
-
-                // Compare against threshold (scaled)
-                let threshold_int = self.tm.mk_int(BigInt::from((*threshold * 1000.0) as i64));
-                Ok(self.tm.mk_ge(total, threshold_int))
-            }
-
             Condition::And(left, right) => {
-                let left_formula = self.translate_condition(left)?;
-                let right_formula = self.translate_condition(right)?;
+                let left_formula = self.translate_node(left)?;
+                let right_formula = self.translate_node(right)?;
                 Ok(self.tm.mk_and([left_formula, right_formula]))
             }
 
             Condition::Or(left, right) => {
-                let left_formula = self.translate_condition(left)?;
-                let right_formula = self.translate_condition(right)?;
+                let left_formula = self.translate_node(left)?;
+                let right_formula = self.translate_node(right)?;
                 Ok(self.tm.mk_or([left_formula, right_formula]))
             }
 
             Condition::Not(inner) => {
-                let inner_formula = self.translate_condition(inner)?;
+                let inner_formula = self.translate_node(inner)?;
                 Ok(self.tm.mk_not(inner_formula))
             }
 
-            Condition::Threshold {
-                attributes,
-                operator,
-                value,
-            } => {
-                // Sum all attribute values with multipliers
-                if attributes.is_empty() {
-                    return Ok(self.tm.mk_false());
-                }
+            // Reals and formulas: an encoding in scaled integers rounds the
+            // numbers and answers for another condition.
+            Condition::Calculation { formula, .. } => Err(anyhow::anyhow!(
+                "calculation {formula:?} has no exact SMT encoding yet (phase 4b); not checked"
+            )),
 
-                let mut sum_terms = Vec::new();
-                for (attr_name, multiplier) in attributes {
-                    let attr_var = self.get_or_create_int_var(&format!("attr_{}", attr_name));
-                    // Scale multiplier to integer (multiply by 1000)
-                    let mult_val = (*multiplier * 1000.0) as i64;
-                    let mult_term = self.tm.mk_int(BigInt::from(mult_val));
-                    let scaled = self.tm.mk_mul([attr_var, mult_term]);
-                    sum_terms.push(scaled);
-                }
+            Condition::Composite { .. } => Err(anyhow::anyhow!(
+                "composite condition has no exact SMT encoding yet (phase 4b); not checked"
+            )),
 
-                let total = self.tm.mk_add(sum_terms);
-                // Scale threshold value similarly
-                let threshold_scaled = (*value * 1000.0) as i64;
-                self.translate_comparison(total, operator, threshold_scaled)
-            }
+            Condition::Threshold { .. } => Err(anyhow::anyhow!(
+                "threshold condition has no exact SMT encoding yet (phase 4b); not checked"
+            )),
 
-            Condition::Fuzzy {
-                attribute,
-                membership_points: _,
-                min_membership,
-            } => {
-                // For fuzzy conditions, we model as a boolean representing
-                // whether the membership degree meets the minimum threshold.
-                // This is a simplification for SMT purposes.
-                let fuzzy_var = self.get_or_create_bool_var(&format!(
-                    "fuzzy_{}_{:.2}",
-                    Self::hash_string(attribute),
-                    min_membership
-                ));
-                Ok(fuzzy_var)
-            }
+            Condition::Fuzzy { attribute, .. } => Err(anyhow::anyhow!(
+                "fuzzy condition on {attribute:?} has no SMT encoding yet (phase 4b); \
+                 not checked"
+            )),
 
             Condition::Probabilistic {
                 condition,
-                probability: _,
-                threshold: _,
+                probability,
+                threshold,
             } => {
-                // For probabilistic conditions, we model the underlying condition.
-                // The probability aspect is abstracted away for SMT verification.
-                self.translate_condition(condition)
+                // Exactly the evaluator's reading: the probability when the
+                // inner condition holds, 0 when it does not, must reach the
+                // threshold (tolerant comparison). Both outcomes are
+                // constants, so the condition is the inner one, its negation,
+                // true or false.
+                legalis_core::validate_probabilistic(*probability, *threshold)
+                    .map_err(anyhow::Error::msg)?;
+                let when_true = legalis_core::numeric::approx_ge(*probability, *threshold);
+                let when_false = legalis_core::numeric::approx_ge(0.0, *threshold);
+                match (when_true, when_false) {
+                    (true, true) => Ok(self.tm.mk_true()),
+                    (false, false) => Ok(self.tm.mk_false()),
+                    (true, false) => self.translate_node(condition),
+                    (false, true) => {
+                        let inner = self.translate_node(condition)?;
+                        Ok(self.tm.mk_not(inner))
+                    }
+                }
             }
 
-            Condition::Temporal {
-                base_value,
-                reference_time: _,
-                rate: _,
-                operator,
-                target_value,
-            } => {
-                // For temporal conditions, we create a variable representing the
-                // current value and compare against the target.
-                // The time-based decay/growth is abstracted for SMT purposes.
-                let temporal_var = self.get_or_create_int_var(&format!(
-                    "temporal_{}",
-                    Self::hash_string(&base_value.to_string())
-                ));
-                self.translate_comparison(temporal_var, operator, *target_value as i64)
-            }
+            Condition::Temporal { base_value, .. } => Err(anyhow::anyhow!(
+                "temporal condition on base value {base_value} has no SMT encoding yet \
+                 (phase 4b); not checked"
+            )),
 
             Condition::Custom { description } => {
                 // Custom conditions are modeled as boolean variables
-                let custom_var = self
-                    .get_or_create_bool_var(&format!("custom_{}", Self::hash_string(description)));
+                let description_id = self.intern(description);
+                let custom_var = self.get_or_create_bool_var(&format!("custom_{}", description_id));
                 Ok(custom_var)
             }
         }
@@ -641,9 +595,9 @@ impl SmtVerifier {
         &mut self,
         var: TermId,
         op: &ComparisonOp,
-        value: i64,
+        value: BigInt,
     ) -> Result<TermId> {
-        let value_term = self.tm.mk_int(BigInt::from(value));
+        let value_term = self.tm.mk_int(value);
         let result = match op {
             ComparisonOp::Equal => self.tm.mk_eq(var, value_term),
             ComparisonOp::NotEqual => {
@@ -680,12 +634,16 @@ impl SmtVerifier {
         }
     }
 
-    /// Hashes a string to an i64 value for SMT comparison.
-    fn hash_string(s: &str) -> i64 {
-        use std::hash::{Hash, Hasher};
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        s.hash(&mut hasher);
-        hasher.finish() as i64
+    /// The number of a string: the same string always gets the same number
+    /// and different strings get different numbers (1, 2, 3, ... in order of
+    /// first use).
+    fn intern(&mut self, text: &str) -> i64 {
+        if let Some(&id) = self.strings.get(text) {
+            return id;
+        }
+        let id = i64::try_from(self.strings.len()).map_or(i64::MAX, |n| n.saturating_add(1));
+        self.strings.insert(text.to_string(), id);
+        id
     }
 
     /// Converts a NaiveDate to days since epoch.
@@ -697,7 +655,14 @@ impl SmtVerifier {
     /// Simplifies a condition using SMT-based techniques.
     ///
     /// Returns the simplified condition and whether any changes were made.
+    ///
+    /// # Errors
+    ///
+    /// When the condition is nested deeper than [`MAX_CONDITION_DEPTH`],
+    /// contains a part without an SMT encoding below `And` or `Or`, or the
+    /// solver answers unknown.
     pub fn simplify(&mut self, condition: &Condition) -> Result<(Condition, bool)> {
+        check_depth(condition)?;
         let mut changed = false;
         let simplified = self.simplify_inner(condition, &mut changed)?;
         Ok((simplified, changed))
@@ -767,51 +732,30 @@ impl SmtVerifier {
     pub fn analyze_complexity(&self, condition: &Condition) -> (usize, Vec<String>) {
         let mut complexity = 0;
         let mut suggestions = Vec::new();
-        self.analyze_complexity_inner(condition, &mut complexity, &mut suggestions);
-        (complexity, suggestions)
-    }
-
-    fn analyze_complexity_inner(
-        &self,
-        condition: &Condition,
-        complexity: &mut usize,
-        suggestions: &mut Vec<String>,
-    ) {
-        *complexity += 1;
-
-        match condition {
-            Condition::Not(inner) => {
-                // Check for double negation
-                if let Condition::Not(_) = inner.as_ref() {
-                    suggestions.push("Contains double negation that can be simplified".to_string());
+        let mut stack = vec![condition];
+        while let Some(node) = stack.pop() {
+            complexity += 1;
+            match node {
+                Condition::Not(inner) => {
+                    if let Condition::Not(_) = inner.as_ref() {
+                        suggestions
+                            .push("Contains double negation that can be simplified".to_string());
+                    }
                 }
-                self.analyze_complexity_inner(inner, complexity, suggestions);
-            }
-
-            Condition::And(left, right) => {
-                self.analyze_complexity_inner(left, complexity, suggestions);
-                self.analyze_complexity_inner(right, complexity, suggestions);
-
-                // Check for potentially redundant conditions
-                if Self::conditions_similar(left, right) {
+                Condition::And(left, right) if Self::conditions_similar(left, right) => {
                     suggestions
                         .push("Contains similar conditions that might be simplified".to_string());
                 }
+                _ => {}
             }
-
-            Condition::Or(left, right) => {
-                self.analyze_complexity_inner(left, complexity, suggestions);
-                self.analyze_complexity_inner(right, complexity, suggestions);
-            }
-
-            Condition::Composite { conditions, .. } => {
-                for (_, cond) in conditions {
-                    self.analyze_complexity_inner(cond, complexity, suggestions);
-                }
-            }
-
-            _ => {}
+            stack.extend(crate::checks::walk::children(node));
         }
+        if condition.exceeds_nesting(MAX_CONDITION_DEPTH) {
+            suggestions.push(format!(
+                "The condition is nested too deeply to be checked (more than {MAX_CONDITION_DEPTH} levels)"
+            ));
+        }
+        (complexity, suggestions)
     }
 
     fn conditions_similar(cond1: &Condition, cond2: &Condition) -> bool {
@@ -985,6 +929,16 @@ impl SmtVerifier {
     }
 }
 
+/// Refuses a condition that is nested too deeply to be walked recursively.
+fn check_depth(condition: &Condition) -> Result<()> {
+    if condition.exceeds_nesting(MAX_CONDITION_DEPTH) {
+        return Err(anyhow::anyhow!(
+            "the condition is nested deeper than {MAX_CONDITION_DEPTH} levels; not checked"
+        ));
+    }
+    Ok(())
+}
+
 // Convert BigInt method for num-bigint compatibility
 trait BigIntExt {
     fn to_i64(&self) -> Option<i64>;
@@ -996,6 +950,9 @@ impl BigIntExt for BigInt {
         i64::try_from(self.clone()).ok()
     }
 }
+
+#[cfg(test)]
+mod tests_real;
 
 #[cfg(test)]
 mod tests {
@@ -1551,38 +1508,5 @@ mod tests {
         assert!(explanation.contains("Unsatisfiability Explanation"));
         assert!(explanation.contains("Total conditions:"));
         assert!(explanation.contains("Core conditions"));
-    }
-
-    #[test]
-    fn test_calculation_satisfiable() {
-        let mut verifier = SmtVerifier::new();
-
-        let condition = Condition::Calculation {
-            formula: "income * 0.2".to_string(),
-            operator: ComparisonOp::GreaterThan,
-            value: 1000.0,
-        };
-
-        assert!(verifier.is_satisfiable(&condition).unwrap());
-    }
-
-    #[test]
-    fn test_calculation_contradiction() {
-        let mut verifier = SmtVerifier::new();
-
-        let cond1 = Condition::Calculation {
-            formula: "net_worth / 12".to_string(),
-            operator: ComparisonOp::GreaterThan,
-            value: 5000.0,
-        };
-
-        let cond2 = Condition::Calculation {
-            formula: "net_worth / 12".to_string(),
-            operator: ComparisonOp::LessThan,
-            value: 1000.0,
-        };
-
-        let combined = Condition::And(Box::new(cond1), Box::new(cond2));
-        assert!(!verifier.is_satisfiable(&combined).unwrap());
     }
 }

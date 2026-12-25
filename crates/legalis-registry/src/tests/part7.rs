@@ -182,7 +182,7 @@ fn test_sdk_generation_go() {
 
     let code = SdkGenerator::generate(&config).unwrap();
     assert!(code.contains("legalis-sdk Go SDK"));
-    assert!(code.contains("type Statute struct"));
+    assert!(code.contains("type StatuteSummary struct"));
     assert!(code.contains("type Client struct"));
 }
 
@@ -297,52 +297,45 @@ fn test_event_replay_engine_creation() {
 fn test_event_replay_basic() {
     use event_sourcing_v2::*;
 
-    let store = Arc::new(Mutex::new(EventStore::new()));
-    {
-        let mut s = store.lock().unwrap();
-        let event = RegistryEvent::StatuteRegistered {
-            registry_id: Uuid::new_v4(),
-            statute_id: "S1".to_string(),
-            jurisdiction: "JP".to_string(),
-            timestamp: Utc::now() - chrono::Duration::hours(1),
-        };
-        s.record(event);
-    }
+    let mut registry = StatuteRegistry::new();
+    registry
+        .register(StatuteEntry::new(
+            Statute::new("S1", "Replayed", Effect::new(EffectType::Grant, "g")),
+            "JP",
+        ))
+        .unwrap();
 
-    let engine = EventReplayEngine::new(store);
-    let query = TimeTravelQuery::new(Utc::now());
+    let engine = EventReplayEngine::from_registry(&registry);
+    let query = TimeTravelQuery::new(Utc::now() + chrono::Duration::hours(1));
     let result = engine.replay(query).unwrap();
 
     assert_eq!(result.events_replayed, 1);
     assert_eq!(result.statutes.len(), 1);
-    assert!(result.statutes.contains_key("S1"));
+    assert_eq!(result.statutes["S1"].statute.title, "Replayed");
+
+    // Without content the engine refuses instead of inventing a statute.
+    let store = Arc::new(Mutex::new(registry.event_store.clone()));
+    let bare = EventReplayEngine::new(store);
+    assert!(bare.replay(TimeTravelQuery::new(Utc::now())).is_err());
 }
 
 #[test]
 fn test_event_replay_with_filter() {
     use event_sourcing_v2::*;
 
-    let store = Arc::new(Mutex::new(EventStore::new()));
-    {
-        let mut s = store.lock().unwrap();
-        let event1 = RegistryEvent::StatuteRegistered {
-            registry_id: Uuid::new_v4(),
-            statute_id: "S1".to_string(),
-            jurisdiction: "JP".to_string(),
-            timestamp: Utc::now() - chrono::Duration::hours(2),
-        };
-        let event2 = RegistryEvent::StatuteRegistered {
-            registry_id: Uuid::new_v4(),
-            statute_id: "S2".to_string(),
-            jurisdiction: "US".to_string(),
-            timestamp: Utc::now() - chrono::Duration::hours(1),
-        };
-        s.record(event1);
-        s.record(event2);
+    let mut registry = StatuteRegistry::new();
+    for (id, jurisdiction) in [("S1", "JP"), ("S2", "US")] {
+        registry
+            .register(StatuteEntry::new(
+                Statute::new(id, id, Effect::new(EffectType::Grant, "g")),
+                jurisdiction,
+            ))
+            .unwrap();
     }
 
-    let engine = EventReplayEngine::new(store);
-    let query = TimeTravelQuery::new(Utc::now()).for_statute("S1".to_string());
+    let engine = EventReplayEngine::from_registry(&registry);
+    let query =
+        TimeTravelQuery::new(Utc::now() + chrono::Duration::hours(1)).for_statute("S1".to_string());
     let result = engine.replay(query).unwrap();
 
     assert_eq!(result.events_replayed, 1);
@@ -494,7 +487,8 @@ fn test_notification_manager_process_event() {
 
     let manager = NotificationManager::new();
     let rule = NotificationRule::new("Test Rule".to_string(), "StatuteRegistered".to_string())
-        .add_channel(NotificationChannel::Email("test@example.com".to_string()));
+        .add_channel(NotificationChannel::Email("test@example.com".to_string()))
+        .add_channel(NotificationChannel::InApp("alice".to_string()));
 
     manager.add_rule(rule);
 
@@ -505,8 +499,18 @@ fn test_notification_manager_process_event() {
         timestamp: Utc::now(),
     };
 
-    let notifications_sent = manager.process_event(&event);
-    assert_eq!(notifications_sent, 1);
+    // No SMTP client is configured: only the in-app notification is sent.
+    let report = manager.process_event_with_report(&event);
+    assert_eq!(report.deliveries.len(), 2);
+    assert!(matches!(
+        report.deliveries[0].status,
+        DeliveryStatus::NotConfigured { .. }
+    ));
+    assert!(report.deliveries[1].status.is_delivered());
+    assert_eq!(manager.dispatcher().inbox("alice").len(), 1);
+    // A second processing of the same event is de-duplicated in the inbox.
+    assert_eq!(manager.process_event(&event), 1);
+    assert_eq!(manager.dispatcher().inbox("alice").len(), 1);
 }
 
 #[test]
@@ -515,7 +519,7 @@ fn test_notification_manager_wildcard_pattern() {
 
     let manager = NotificationManager::new();
     let rule = NotificationRule::new("Catch All".to_string(), "*".to_string())
-        .add_channel(NotificationChannel::Email("test@example.com".to_string()));
+        .add_channel(NotificationChannel::InApp("ops".to_string()));
 
     manager.add_rule(rule);
 
@@ -552,13 +556,11 @@ fn test_event_archiver_creation() {
 fn test_event_archiver_archive_old_events() {
     use event_sourcing_v2::*;
 
+    let archive_dir = tempfile::tempdir().unwrap();
     let config = ColdStorageConfig {
         archive_after: chrono::Duration::hours(1),
         compression: true,
-        archive_path: std::env::temp_dir()
-            .join("legalis-registry-archive-test")
-            .to_string_lossy()
-            .into_owned(),
+        archive_path: archive_dir.path().to_string_lossy().into_owned(),
     };
     let archiver = EventArchiver::new(config);
     let mut store = EventStore::new();
@@ -590,13 +592,11 @@ fn test_event_archiver_archive_old_events() {
 fn test_event_archiver_get_archived_events() {
     use event_sourcing_v2::*;
 
+    let archive_dir = tempfile::tempdir().unwrap();
     let config = ColdStorageConfig {
         archive_after: chrono::Duration::hours(1),
         compression: true,
-        archive_path: std::env::temp_dir()
-            .join("legalis-registry-archive-test")
-            .to_string_lossy()
-            .into_owned(),
+        archive_path: archive_dir.path().to_string_lossy().into_owned(),
     };
     let archiver = EventArchiver::new(config);
     let mut store = EventStore::new();
@@ -619,13 +619,11 @@ fn test_event_archiver_get_archived_events() {
 fn test_event_archiver_restore_batch() {
     use event_sourcing_v2::*;
 
+    let archive_dir = tempfile::tempdir().unwrap();
     let config = ColdStorageConfig {
         archive_after: chrono::Duration::hours(1),
         compression: true,
-        archive_path: std::env::temp_dir()
-            .join("legalis-registry-archive-test")
-            .to_string_lossy()
-            .into_owned(),
+        archive_path: archive_dir.path().to_string_lossy().into_owned(),
     };
     let archiver = EventArchiver::new(config);
     let mut store = EventStore::new();
@@ -862,7 +860,15 @@ fn test_federated_query_engine_execute() {
 
     assert_eq!(result.query, "test");
     assert_eq!(result.registries_queried, 1);
-    assert_eq!(result.successful_queries, 1);
+    // Without a federation client (FederatedQueryEngine::with_federation)
+    // nothing is asked, and the registry is reported as failed.
+    assert_eq!(result.successful_queries, 0);
+    assert!(
+        result.registry_results[0]
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("not configured"))
+    );
 }
 
 #[test]

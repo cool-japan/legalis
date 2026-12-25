@@ -20,7 +20,7 @@ use serde_json::{Map, Value, json};
 
 use super::http_server::{MockHttpServer, MockResponse, RecordedRequest};
 use crate::error::NetError;
-use crate::ethereum::{SignedTransaction, TxHash};
+use crate::ethereum::{ReceiptLog, SignedTransaction, TxHash};
 use crate::http::HttpClientOptions;
 
 /// Base fee per gas the node reports by default (1 gwei).
@@ -88,6 +88,7 @@ struct NodeState {
     required_header: Option<(String, String)>,
     fault: Option<EthFault>,
     calls: HashMap<(EthereumAddress, Vec<u8>), Vec<u8>>,
+    logs: HashMap<TxHash, Vec<ReceiptLog>>,
     methods: Vec<String>,
 }
 
@@ -169,6 +170,7 @@ impl MockEthereumNode {
             required_header: None,
             fault: None,
             calls: HashMap::new(),
+            logs: HashMap::new(),
             methods: Vec::new(),
         }));
         let shared = Arc::clone(&state);
@@ -243,6 +245,12 @@ impl MockEthereumNode {
         lock(&self.state)
             .calls
             .insert((to, data.to_vec()), output.to_vec());
+    }
+
+    /// Put `logs` in the receipt of transaction `hash` (served once it is
+    /// mined).
+    pub fn set_receipt_logs(&self, hash: TxHash, logs: Vec<ReceiptLog>) {
+        lock(&self.state).logs.insert(hash, logs);
     }
 
     /// The current block number.
@@ -489,7 +497,20 @@ fn dispatch(
                     "status": if mined.success { "0x1" } else { "0x0" },
                     "gasUsed": quantity(u128::from(intrinsic_gas(mined.tx.transaction().data_value()))),
                     "effectiveGasPrice": quantity(state.base_fee + mined.tx.transaction().max_priority_fee_per_gas_value()),
-                    "logs": [],
+                    "logs": state
+                        .logs
+                        .get(&hash)
+                        .into_iter()
+                        .flatten()
+                        .enumerate()
+                        .map(|(index, log)| json!({
+                            "address": data(log.address().as_bytes()),
+                            "topics": log.topics().iter().map(|t| data(t)).collect::<Vec<_>>(),
+                            "data": data(log.data()),
+                            "logIndex": quantity(index as u128),
+                            "removed": log.is_removed(),
+                        }))
+                        .collect::<Vec<_>>(),
                     "type": "0x2",
                 }),
             })

@@ -284,7 +284,7 @@ pub(crate) fn composite_holds(score: f64, threshold: f64) -> bool {
 /// # Errors
 ///
 /// A message naming the first problem.
-pub(crate) fn validate_probabilistic(probability: f64, threshold: f64) -> Result<(), String> {
+pub fn validate_probabilistic(probability: f64, threshold: f64) -> Result<(), String> {
     for (what, x) in [("probability", probability), ("threshold", threshold)] {
         if !x.is_finite() {
             return Err(format!("Probabilistic {what} {x} is not finite"));

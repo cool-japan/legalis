@@ -4,18 +4,23 @@
 //! adversaries using **hash-based cryptography** — the one integrity/signature
 //! family that is both believed quantum-resistant and implementable in pure Rust
 //! with no elliptic-curve or lattice machinery. It is strictly *additive* and
-//! reuses the existing [`AuditRecord`](crate::AuditRecord) and
+//! reuses the existing [`AuditRecord`] and
 //! [`crate::integrity::MerkleTree`] types rather than re-modelling them.
 //!
 //! ## Building blocks
-//! - [`pq_hash`] — clean-room **SHA-256 / SHA-512** (FIPS 180-4) and a
-//!   post-quantum [`PqHashChain`] over records (crypto-agile via
-//!   [`PqHashAlgorithm`]).
-//! - [`signatures`] — quantum-resistant **hash-based signatures**: Lamport and
-//!   Winternitz (WOTS) one-time schemes plus a [`MerkleSignatureScheme`]
-//!   (XMSS-style) many-time scheme with a compact [`MerklePublicKey`] root.
-//! - [`key_management`] — a [`QuantumKeyStore`] that enforces one-time-leaf
-//!   reuse protection and key lifecycle (rotation / revocation / exhaustion).
+//! - [`pq_hash`] — **SHA-256 / SHA-512** (FIPS 180-4, from `legalis-crypto`)
+//!   and a second hash chain over records, [`PqHashChain`], with the digest
+//!   chosen by [`PqHashAlgorithm`].
+//! - [`standard`] — [`SignedHybridProof`]s under a **standardised**
+//!   post-quantum signature of `legalis_crypto::sign` (SLH-DSA, ML-DSA or a
+//!   hybrid with Ed25519). Use these for new proofs.
+//! - [`signatures`] — this crate's own, **not standardised** hash-based
+//!   signatures: Lamport and Winternitz (WOTS) one-time schemes plus a
+//!   stateful many-time [`MerkleSignatureScheme`] with a compact
+//!   [`MerklePublicKey`] root.
+//! - [`key_management`] — a [`QuantumKeyStore`] that tracks the one-time
+//!   leaves its keys have used (within one store object; see there about
+//!   saved copies) and the key lifecycle (rotation / revocation / exhaustion).
 //! - [`hybrid`] — [`HybridProof`]s that bind a record set with *both* the
 //!   classical Merkle root and a post-quantum chain head + signature.
 //! - [`beacon`] — a verifiable [`QuantumRandomBeacon`] over a pluggable
@@ -33,6 +38,7 @@ pub mod hybrid;
 pub mod key_management;
 pub mod pq_hash;
 pub mod signatures;
+pub mod standard;
 
 pub use beacon::{
     BeaconRound, EntropySource, QuantumRandomBeacon, SeededEntropySource, SystemEntropySource,
@@ -48,6 +54,7 @@ pub use signatures::{
     MerklePublicKey, MerkleSignature, MerkleSignatureScheme, WotsSecretKey, WotsSignature,
     wots_keygen, wots_recover_public, wots_sign, wots_verify,
 };
+pub use standard::SignedHybridProof;
 
 use crate::{AuditRecord, AuditResult};
 use uuid::Uuid;
@@ -101,14 +108,22 @@ impl QuantumIntegrityEngine {
         HybridProof::build(records, self.algorithm, &mut self.store, self.signing_key)
     }
 
-    /// Verifies a hybrid `proof` against `records`.
+    /// Verifies that this engine made `proof` over `records`: the signature
+    /// must be by the engine's own key of that id, whether current, rotated
+    /// or exhausted. A proof by an unknown or a revoked key is refused,
+    /// whatever public key it carries.
+    ///
+    /// Use [`HybridProof::verify_with_pinned_key`] for a proof made elsewhere.
     pub fn verify(&self, records: &[AuditRecord], proof: &HybridProof) -> bool {
-        proof.verify(records)
+        self.store.get(proof.signing_key_id).is_ok_and(|key| {
+            key.status != KeyStatus::Revoked
+                && proof.verify_with_pinned_key(records, &key.public_key())
+        })
     }
 
     /// Rotates the signing key, returning the new key's identifier. Subsequent
-    /// seals use the new key; proofs from the old key still verify against their
-    /// embedded public key.
+    /// seals use the new key; the old key stays in the store, so proofs made
+    /// with it still verify.
     pub fn rotate_signing_key(&mut self) -> AuditResult<Uuid> {
         let new_id = self.store.rotate(self.signing_key)?;
         self.signing_key = new_id;
@@ -184,7 +199,7 @@ mod tests {
 
         let new_key = engine.rotate_signing_key().expect("rotate");
         assert_ne!(old_key, new_key);
-        // Old proof still verifies (uses its embedded public key).
+        // The old key still verifies its proofs.
         assert!(engine.verify(&records, &proof));
         // New seals work under the new key.
         let proof2 = engine.seal(&records).expect("seal2");

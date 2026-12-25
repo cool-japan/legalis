@@ -40,7 +40,9 @@ clean; 324 tests passing). New modules and the commands wiring them in:
 - `src/commands/enterprise.rs` — handlers for `audit-log`, `policy`,
   `central-config`, `assistant`, `diagnose`, `repair`, `recover`, plus the
   cross-cutting policy/compliance gate, usage recording, and audit recording
-  invoked from `main.rs` around every command.
+  invoked from `main.rs` around every command. `audit-log verify` checks the
+  whole hash chain; its options `--repair` and `--migrate` are added in
+  `lib.rs::command` because the public `AuditLogOperation` cannot change.
 - New `PluginOperation` subcommands `scan` / `deps` / `check-version` handled in
   `src/commands/registry_plugin_config.rs`.
 

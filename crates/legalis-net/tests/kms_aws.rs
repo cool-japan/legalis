@@ -462,6 +462,7 @@ fn key_store_classical_raw_signatures_and_oaep() -> Result<(), Box<dyn std::erro
         RawSignInput::Digest(&digest),
     )?;
     rsa_public.verify_digest(pss, &digest, &ClassicalSignature::from_rsa(pss, &sig)?)?;
+    assert!(!store.can_rsa_oaep_unwrap(&rsa.key_id())?);
     assert!(matches!(
         store.rsa_oaep_unwrap(&rsa.key_id(), &[0; 256]),
         Err(CryptoError::KeyUnusable { .. })
@@ -477,6 +478,7 @@ fn key_store_classical_raw_signatures_and_oaep() -> Result<(), Box<dyn std::erro
         .as_classical()
         .cloned()
         .ok_or("not classical")?;
+    assert!(enc_store.can_rsa_oaep_unwrap(&wrap.key_id())?);
     let ct = wrap_public.rsa_oaep_encrypt(b"wrapped data key")?;
     assert_eq!(
         enc_store.rsa_oaep_unwrap(&wrap.key_id(), &ct)?.expose(),

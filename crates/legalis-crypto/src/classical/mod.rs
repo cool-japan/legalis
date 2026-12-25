@@ -18,7 +18,7 @@
 //! |---|---|
 //! | Key generation | P-256, P-384, RSA 2048 / 3072 / 4096 (e = 65537) |
 //! | Sign / verify a message or a caller digest | [`ClassicalAlgorithm`] |
-//! | Encrypt / decrypt | RSA-OAEP with SHA-256, MGF1-SHA-256, empty label |
+//! | Encrypt / decrypt | RSA-OAEP with SHA-256, MGF1-SHA-256, empty label or a caller's label |
 //! | Public key formats | SPKI DER / PEM, JWK, SEC1, RSA `n` / `e` |
 //! | Private key formats | PKCS#8 DER / PEM (unencrypted), private JWK (EC; RSA with two primes) |
 //!

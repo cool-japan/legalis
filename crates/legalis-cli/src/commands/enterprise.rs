@@ -92,19 +92,89 @@ pub fn handle_audit_log_verify() -> Result<()> {
 
 /// Handles `legalis audit-log verify` against the audit log in `dirs`.
 pub fn handle_audit_log_verify_with(dirs: &CliDirs) -> Result<()> {
-    let logger = AuditLogger::open_at(dirs.audit_log_path()?)?;
-    let count = logger.count();
-    if logger.verify_integrity()? {
+    handle_audit_log_verify_options(&crate::AuditLogVerifyOptions::default(), dirs)
+}
+
+/// Handles `legalis audit-log verify [--repair] [--migrate]` against the audit
+/// log in `dirs`: repairs, then migrates, then verifies what is on disk.
+///
+/// Fails when the log does not verify, and also when it still holds records
+/// of release 0.1.6: their hash does not show tampering, so the log cannot be
+/// called intact.
+pub fn handle_audit_log_verify_options(
+    options: &crate::AuditLogVerifyOptions,
+    dirs: &CliDirs,
+) -> Result<()> {
+    let path = dirs.audit_log_path()?;
+    let mut set_aside = 0;
+    if options.repair && path.exists() {
+        let report = AuditLogger::repair(&path)?;
+        set_aside = report.quarantined_lines.len();
+        if report.changed {
+            println!(
+                "Repaired: {} record(s) kept, {} joined line(s) split, {} unreadable line(s) set aside",
+                report.records_kept,
+                report.split_lines.len(),
+                report.quarantined_lines.len()
+            );
+            if let Some(quarantine) = &report.quarantine_path {
+                println!("  set-aside lines: {}", quarantine.display());
+            }
+            if let Some(backup) = &report.backup_path {
+                println!("  original log: {}", backup.display());
+            }
+        } else {
+            println!("Nothing to repair");
+        }
+    }
+    if options.migrate && path.exists() {
+        let report = AuditLogger::migrate(&path)?;
+        if report.legacy_records > 0 {
+            println!(
+                "Migrated: {} record(s) of release 0.1.6 re-sealed; the original log is kept \
+                 next to it with the suffix .v016",
+                report.legacy_records
+            );
+            if let Some(head) = &report.old_head {
+                println!("  head of the original log: {head}");
+            }
+        } else {
+            println!("Nothing to migrate");
+        }
+    }
+
+    let report = AuditLogger::open_at(path)?.verify_chain()?;
+    if report.is_tamper_evident() {
+        if set_aside > 0 {
+            // A line set aside from the end of the log leaves a chain that
+            // verifies although a record is missing from it.
+            println!(
+                "{}",
+                format!(
+                    "The {} remaining record(s) verify, but {set_aside} unreadable line(s) were \
+                     set aside: records may be missing from the log",
+                    report.records
+                )
+                .yellow()
+                .bold()
+            );
+            return Ok(());
+        }
         println!(
             "{}",
-            format!("Audit log intact: {count} record(s) verified")
+            format!("Audit log intact: {} record(s) verified", report.records)
                 .green()
                 .bold()
         );
-        Ok(())
-    } else {
-        anyhow::bail!("Audit log integrity check FAILED — possible tampering detected");
+        return Ok(());
     }
+    anyhow::bail!(
+        "Audit log is linked correctly, but {} of its {} record(s) were written by release 0.1.6, \
+         whose hash does not show tampering. Run `legalis audit-log verify --migrate` to re-seal \
+         the log; the original is kept.",
+        report.legacy_records,
+        report.records
+    );
 }
 
 /// Handles `legalis audit-log path`.
@@ -722,7 +792,7 @@ mod tests {
             &dirs,
         );
         let logger = AuditLogger::open_at(dirs.audit_log_path().expect("path")).expect("open");
-        assert_eq!(logger.count(), 1);
+        assert_eq!(logger.try_count().expect("count"), 1);
     }
 
     #[test]

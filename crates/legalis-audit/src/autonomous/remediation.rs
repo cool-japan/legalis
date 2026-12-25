@@ -16,8 +16,12 @@
 //! itself auditable — a hard requirement for autonomous compliance.
 
 use crate::autonomous::monitor::{MonitorFinding, MonitorSeverity, MonitoredMetric};
+use crate::contexts::REMEDIATION_HASH_DOMAIN;
 use crate::quantum::{sha256, to_hex};
+use crate::{AuditError, AuditResult};
 use chrono::{DateTime, Utc};
+use legalis_crypto::canonical::canonical_digest_with;
+use legalis_crypto::hash::HashAlgorithm;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use uuid::Uuid;
@@ -216,21 +220,45 @@ pub struct RemediationAction {
     pub executed_at: Option<DateTime<Utc>>,
 }
 
+/// What an executor did with an action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ActionOutcome {
+    /// The effect happened.
+    Applied(String),
+    /// The executor did not do it (no back end for it, nothing to change);
+    /// the action is recorded as [`ActionStatus::Skipped`] and will be tried
+    /// again in a later pass.
+    Declined(String),
+    /// It was attempted and failed.
+    Failed(String),
+}
+
 /// Pluggable executor that actually carries out [`RemediationAction`]s in
 /// [`ExecutionMode::Apply`].
 ///
 /// Implementations decide how an abstract [`RemediationKind`] maps onto real
-/// side effects (mutating policies, calling APIs, ...). The default
-/// [`RecordingExecutor`] simply records that it would have run, which keeps the
-/// engine usable and testable with no external dependencies.
+/// side effects (mutating policies, calling APIs, ...). An implementation
+/// returns `Ok` only when the effect happened; one that may decline an action
+/// overrides [`RemediationExecutor::execute_outcome`].
 pub trait RemediationExecutor {
     /// Executes `action`, returning `Ok(detail)` on success or `Err(detail)` on
     /// failure. Implementations must not panic.
     fn execute(&mut self, action: &RemediationAction) -> Result<String, String>;
+
+    /// Executes `action` and says whether it happened. The engine calls this
+    /// method; the default maps [`RemediationExecutor::execute`].
+    fn execute_outcome(&mut self, action: &RemediationAction) -> ActionOutcome {
+        match self.execute(action) {
+            Ok(detail) => ActionOutcome::Applied(detail),
+            Err(detail) => ActionOutcome::Failed(detail),
+        }
+    }
 }
 
-/// A default executor that records (rather than performs) each action and
-/// always succeeds. Useful as a baseline and in tests.
+/// An executor that only records the actions it was given. It performs
+/// nothing, so no action is ever reported as applied. Useful in tests and to
+/// see what a pass would ask for.
 #[derive(Debug, Default)]
 pub struct RecordingExecutor {
     /// The kinds it was asked to execute, in order.
@@ -240,14 +268,25 @@ pub struct RecordingExecutor {
 impl RemediationExecutor for RecordingExecutor {
     fn execute(&mut self, action: &RemediationAction) -> Result<String, String> {
         self.executed.push(action.kind.clone());
-        Ok(format!("recorded {}", action.kind.label()))
+        Err(format!(
+            "not executed: {} was only recorded",
+            action.kind.label()
+        ))
+    }
+
+    fn execute_outcome(&mut self, action: &RemediationAction) -> ActionOutcome {
+        self.executed.push(action.kind.clone());
+        ActionOutcome::Declined(format!(
+            "not executed: {} was only recorded",
+            action.kind.label()
+        ))
     }
 }
 
 /// An immutable, hash-chained record of one remediation pass.
 ///
-/// The `record_hash` binds the mode, all actions, and the previous record's
-/// hash, so a sequence of [`RemediationRecord`]s forms a tamper-evident log of
+/// The `record_hash` covers every other field, the previous record's hash
+/// included, so a sequence of [`RemediationRecord`]s forms a tamper-evident log of
 /// autonomous interventions — mirroring the crate's primary audit chain.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RemediationRecord {
@@ -263,14 +302,132 @@ pub struct RemediationRecord {
     pub generated_at: DateTime<Utc>,
     /// Hash of the previous remediation record (chain linkage).
     pub previous_hash: Option<String>,
-    /// SHA-256 fingerprint of this record.
+    /// Hash of this record ([`RemediationRecord::try_compute_hash`]).
     pub record_hash: String,
 }
 
+/// The hashed form of a [`RemediationKind`]: numbers as their bits, so that
+/// every value (also one that is not a number) has exactly one form.
+#[derive(Serialize)]
+struct KindView<'a> {
+    kind: &'static str,
+    metric: Option<MonitoredMetric>,
+    severity: Option<MonitorSeverity>,
+    bits: Option<String>,
+    text: Option<&'a str>,
+}
+
+impl<'a> From<&'a RemediationKind> for KindView<'a> {
+    fn from(kind: &'a RemediationKind) -> Self {
+        let bits = |value: &f64| Some(format!("{:016x}", value.to_bits()));
+        let mut view = Self {
+            kind: kind.label(),
+            metric: None,
+            severity: None,
+            bits: None,
+            text: None,
+        };
+        match kind {
+            RemediationKind::TightenPolicyThreshold { metric, delta } => {
+                view.metric = Some(*metric);
+                view.bits = bits(delta);
+            }
+            RemediationKind::IncreaseSamplingRate { new_rate } => view.bits = bits(new_rate),
+            RemediationKind::RaiseAlert { severity } => view.severity = Some(*severity),
+            RemediationKind::Quarantine { scope } => view.text = Some(scope),
+            RemediationKind::OpenTicket { subject } => view.text = Some(subject),
+            RemediationKind::TriggerIntegrityCheck | RemediationKind::NoOp => {}
+        }
+        view
+    }
+}
+
+#[derive(Serialize)]
+struct ActionView<'a> {
+    id: &'a Uuid,
+    rule_id: &'a str,
+    finding_id: &'a Uuid,
+    invariant_id: &'a str,
+    kind: KindView<'a>,
+    status: ActionStatus,
+    detail: &'a str,
+    planned_at: &'a DateTime<Utc>,
+    executed_at: Option<&'a DateTime<Utc>>,
+}
+
+impl<'a> From<&'a RemediationAction> for ActionView<'a> {
+    fn from(action: &'a RemediationAction) -> Self {
+        let RemediationAction {
+            id,
+            rule_id,
+            finding_id,
+            invariant_id,
+            kind,
+            status,
+            detail,
+            planned_at,
+            executed_at,
+        } = action;
+        Self {
+            id,
+            rule_id,
+            finding_id,
+            invariant_id,
+            kind: kind.into(),
+            status: *status,
+            detail,
+            planned_at,
+            executed_at: executed_at.as_ref(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct RecordView<'a> {
+    id: &'a Uuid,
+    mode: ExecutionMode,
+    actions: Vec<ActionView<'a>>,
+    findings_considered: usize,
+    generated_at: &'a DateTime<Utc>,
+    previous_hash: Option<&'a str>,
+}
+
 impl RemediationRecord {
-    /// Computes the SHA-256 fingerprint binding this record's content and its
-    /// predecessor.
-    fn compute_hash(&self) -> String {
+    /// The hash of this record: `sha256:<hex>`, the canonical digest under
+    /// [`REMEDIATION_HASH_DOMAIN`] of every field (times in full precision)
+    /// except `record_hash`.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::AuditError::InvalidRecord`] when the record cannot be
+    /// encoded.
+    pub fn try_compute_hash(&self) -> AuditResult<String> {
+        let Self {
+            id,
+            mode,
+            actions,
+            findings_considered,
+            generated_at,
+            previous_hash,
+            record_hash: _,
+        } = self;
+        let view = RecordView {
+            id,
+            mode: *mode,
+            actions: actions.iter().map(ActionView::from).collect(),
+            findings_considered: *findings_considered,
+            generated_at,
+            previous_hash: previous_hash.as_deref(),
+        };
+        canonical_digest_with(HashAlgorithm::Sha256, REMEDIATION_HASH_DOMAIN, &view)
+            .map(|d| d.to_string())
+            .map_err(|e| {
+                AuditError::InvalidRecord(format!("remediation record cannot be hashed: {e}"))
+            })
+    }
+
+    /// The hash 0.1.6 wrote.
+    fn legacy_v016_hash(&self) -> String {
         let mut buf = Vec::new();
         buf.extend_from_slice(self.id.as_bytes());
         buf.extend_from_slice(&self.generated_at.timestamp().to_le_bytes());
@@ -296,9 +453,22 @@ impl RemediationRecord {
         to_hex(&sha256(&buf))
     }
 
-    /// Verifies this record's own fingerprint.
+    /// Verifies this record's own hash ([`Self::try_compute_hash`]). It is
+    /// not a signature: someone who can replace the record can also replace
+    /// its hash, so keep the hash of the last record elsewhere. Records of
+    /// 0.1.6 (a hash without the `sha256:` prefix) never verify; see
+    /// [`Self::verify_legacy_v016`].
     pub fn verify(&self) -> bool {
-        self.compute_hash() == self.record_hash
+        self.try_compute_hash()
+            .is_ok_and(|hash| hash == self.record_hash)
+    }
+
+    /// Whether `record_hash` is what 0.1.6 wrote for this record. That hash
+    /// does not cover the finding, the invariant, the values of the action,
+    /// its detail and its times, so those may have been changed.
+    #[must_use]
+    pub fn verify_legacy_v016(&self) -> bool {
+        self.legacy_v016_hash() == self.record_hash
     }
 
     /// Count of actions in a given status.
@@ -461,14 +631,18 @@ impl RemediationEngine {
                             action.status = ActionStatus::Skipped;
                             action.detail = "skipped: already applied this session".to_string();
                         } else {
-                            match executor.execute(&action) {
-                                Ok(detail) => {
+                            match executor.execute_outcome(&action) {
+                                ActionOutcome::Applied(detail) => {
                                     action.status = ActionStatus::Applied;
                                     action.detail = detail;
                                     action.executed_at = Some(Utc::now());
                                     self.applied_keys.insert(key);
                                 }
-                                Err(err) => {
+                                ActionOutcome::Declined(detail) => {
+                                    action.status = ActionStatus::Skipped;
+                                    action.detail = detail;
+                                }
+                                ActionOutcome::Failed(err) => {
                                     action.status = ActionStatus::Failed;
                                     action.detail = format!("error: {err}");
                                     action.executed_at = Some(Utc::now());
@@ -490,7 +664,11 @@ impl RemediationEngine {
             previous_hash: self.last_hash.clone(),
             record_hash: String::new(),
         };
-        record.record_hash = record.compute_hash();
+        match record.try_compute_hash() {
+            Ok(hash) => record.record_hash = hash,
+            // An empty hash never verifies.
+            Err(e) => tracing::error!(error = %e, "remediation record without a hash"),
+        }
         self.last_hash = Some(record.record_hash.clone());
         record
     }
@@ -567,6 +745,15 @@ mod tests {
         assert!(record.verify());
     }
 
+    #[derive(Default)]
+    struct Succeeding(usize);
+    impl RemediationExecutor for Succeeding {
+        fn execute(&mut self, _action: &RemediationAction) -> Result<String, String> {
+            self.0 += 1;
+            Ok("done".to_string())
+        }
+    }
+
     #[test]
     fn test_apply_executes() {
         let mut engine = RemediationEngine::with_defaults().with_mode(ExecutionMode::Apply);
@@ -575,10 +762,10 @@ mod tests {
             MonitoredMetric::OverrideRate,
             MonitorSeverity::Warning,
         )];
-        let mut exec = RecordingExecutor::default();
+        let mut exec = Succeeding::default();
         let record = engine.remediate(&findings, &mut exec);
         assert_eq!(record.actions[0].status, ActionStatus::Applied);
-        assert_eq!(exec.executed.len(), 1);
+        assert_eq!(exec.0, 1);
         assert!(record.actions[0].executed_at.is_some());
     }
 
@@ -590,14 +777,14 @@ mod tests {
             MonitoredMetric::OverrideRate,
             MonitorSeverity::Warning,
         );
-        let mut exec = RecordingExecutor::default();
+        let mut exec = Succeeding::default();
         let first = engine.remediate(std::slice::from_ref(&f), &mut exec);
         assert_eq!(first.actions[0].status, ActionStatus::Applied);
         // Second pass with the same invariant => skipped.
         let second = engine.remediate(std::slice::from_ref(&f), &mut exec);
         assert_eq!(second.actions[0].status, ActionStatus::Skipped);
         // Executor only called once.
-        assert_eq!(exec.executed.len(), 1);
+        assert_eq!(exec.0, 1);
     }
 
     #[test]

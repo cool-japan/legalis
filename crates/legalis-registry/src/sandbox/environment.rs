@@ -13,7 +13,6 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::{
@@ -133,6 +132,24 @@ impl SandboxDiff {
     }
 }
 
+/// `value` with the members of every object in the order of their names
+/// (whether or not `serde_json` keeps insertion order in this build).
+fn sorted(value: serde_json::Value) -> serde_json::Value {
+    use serde_json::Value;
+    match value {
+        Value::Object(map) => {
+            let mut members: Vec<(String, Value)> = map.into_iter().collect();
+            members.sort_by(|a, b| a.0.cmp(&b.0));
+            Value::Object(members.into_iter().map(|(k, v)| (k, sorted(v))).collect())
+        }
+        Value::Array(items) => Value::Array(items.into_iter().map(sorted).collect()),
+        other => other,
+    }
+}
+
+/// Marks digests over the sorted form of the state.
+const DIGEST_PREFIX: &str = "v2:";
+
 /// A restorable snapshot of a sandbox's mutable state.
 ///
 /// Because the base layer is immutable, a checkpoint only needs to capture the
@@ -146,7 +163,8 @@ pub struct SandboxCheckpoint {
     pub environment_id: Uuid,
     /// When the checkpoint was captured.
     pub created_at: DateTime<Utc>,
-    /// SHA-256 digest of the effective state at checkpoint time.
+    /// Digest of the effective state at checkpoint time (see
+    /// [`SandboxEnvironment::integrity_digest`]).
     pub digest: String,
     /// Captured overlay (added/modified statutes).
     overlay: HashMap<String, StatuteEntry>,
@@ -464,25 +482,39 @@ impl SandboxEnvironment {
         Ok(registry)
     }
 
-    /// Produces a deterministic, canonical byte representation of the effective state.
-    fn canonical_state(&self) -> RegistryResult<Vec<u8>> {
-        let entries = self.effective_entries();
-        serde_json::to_vec(&entries).map_err(|err| {
-            RegistryError::InvalidOperation(format!("failed to serialize sandbox state: {err}"))
-        })
-    }
-
-    /// Computes a SHA-256 integrity digest over the sandbox's effective state.
+    /// Computes a SHA-256 integrity digest over the sandbox's effective
+    /// state: `v2:<hex>`, over the JSON text of the entries in the order of
+    /// their ids, every object with its members sorted by name. The digest depends on the content alone, not on
+    /// the order in which maps happen to iterate (0.1.6 digests, plain hex,
+    /// did and could not be reproduced after a checkpoint was stored).
     ///
     /// # Errors
     ///
     /// Returns [`RegistryError::InvalidOperation`] if the state cannot be
     /// canonicalized for hashing.
     pub fn integrity_digest(&self) -> RegistryResult<String> {
-        let bytes = self.canonical_state()?;
-        let mut hasher = Sha256::new();
-        hasher.update(&bytes);
-        Ok(hex::encode(hasher.finalize()))
+        let entries = self.effective_entries();
+        // Not RFC 8785: it refuses integers beyond 2^53, which conditions of
+        // a statute may contain. The digest is compared within this crate
+        // only.
+        let bytes = serde_json::to_value(&entries)
+            .and_then(|value| serde_json::to_vec(&sorted(value)))
+            .map_err(|err| {
+                RegistryError::InvalidOperation(format!("failed to serialize sandbox state: {err}"))
+            })?;
+        Ok(format!(
+            "{DIGEST_PREFIX}{}",
+            legalis_crypto::hash::sha256(&bytes).to_hex()
+        ))
+    }
+
+    /// The digest as 0.1.6 computed it: over the JSON text with its maps in
+    /// iteration order.
+    fn legacy_digest(&self) -> RegistryResult<String> {
+        let bytes = serde_json::to_vec(&self.effective_entries()).map_err(|err| {
+            RegistryError::InvalidOperation(format!("failed to serialize sandbox state: {err}"))
+        })?;
+        Ok(legalis_crypto::hash::sha256(&bytes).to_hex())
     }
 
     /// Captures a restorable checkpoint of the sandbox's mutable state.
@@ -504,14 +536,17 @@ impl SandboxEnvironment {
 
     /// Restores the sandbox to a previously captured checkpoint.
     ///
-    /// After restoring, the integrity digest of the effective state is
-    /// recomputed and compared against the checkpoint's digest to guarantee an
-    /// exact, byte-identical restoration.
+    /// The integrity digest of the state the checkpoint leads to is computed
+    /// and compared with the checkpoint's digest first; the sandbox changes
+    /// only when they agree. A checkpoint of 0.1.6 (a digest without `v2:`)
+    /// is checked with the digest of 0.1.6, which can be reproduced only
+    /// when no statute has several metadata entries.
     ///
     /// # Errors
     ///
     /// Returns [`RegistryError::InvalidOperation`] if the checkpoint belongs to
-    /// a different environment or if the post-restore integrity check fails.
+    /// a different environment or if the integrity check fails; the sandbox is
+    /// then unchanged.
     pub fn restore(&mut self, checkpoint: &SandboxCheckpoint) -> RegistryResult<()> {
         if checkpoint.environment_id != self.id {
             return Err(RegistryError::InvalidOperation(format!(
@@ -519,14 +554,21 @@ impl SandboxEnvironment {
                 checkpoint.checkpoint_id, self.id
             )));
         }
-        self.overlay = checkpoint.overlay.clone();
-        self.tombstones = checkpoint.tombstones.clone();
-        let digest = self.integrity_digest()?;
+        let mut restored = self.clone();
+        restored.overlay = checkpoint.overlay.clone();
+        restored.tombstones = checkpoint.tombstones.clone();
+        let digest = if checkpoint.digest.starts_with(DIGEST_PREFIX) {
+            restored.integrity_digest()?
+        } else {
+            restored.legacy_digest()?
+        };
         if digest != checkpoint.digest {
             return Err(RegistryError::InvalidOperation(
-                "sandbox integrity verification failed after restore".to_string(),
+                "the checkpoint does not match its integrity digest".to_string(),
             ));
         }
+        self.overlay = restored.overlay;
+        self.tombstones = restored.tombstones;
         Ok(())
     }
 
@@ -703,6 +745,49 @@ mod tests {
         assert_eq!(env.count(), 3);
         assert!(!env.contains("statute-new"));
         assert!(env.contains("statute-0"));
+    }
+
+    #[test]
+    fn test_a_checkpoint_of_0_1_6_is_still_restored() {
+        let registry = sample_registry();
+        let mut env =
+            SandboxEnvironment::from_registry("exp", &registry, IsolationLevel::CopyOnWrite);
+        env.stage(candidate("statute-new")).expect("stage");
+        let mut checkpoint = env.checkpoint().expect("checkpoint");
+        checkpoint.digest = env.legacy_digest().expect("digest");
+        assert_eq!(checkpoint.digest.len(), 64);
+        env.remove("statute-new").expect("remove");
+        env.restore(&checkpoint).expect("restore");
+        assert!(env.contains("statute-new"));
+        // The state itself is still checked.
+        checkpoint.overlay.clear();
+        assert!(env.restore(&checkpoint).is_err());
+        assert!(env.contains("statute-new"));
+    }
+
+    #[test]
+    fn test_statutes_with_large_numbers_have_a_checkpoint() {
+        let registry = sample_registry();
+        let mut env =
+            SandboxEnvironment::from_registry("exp", &registry, IsolationLevel::CopyOnWrite);
+        let mut entry = candidate("statute-new");
+        entry
+            .statute
+            .preconditions
+            .push(legalis_core::Condition::AttributeEquals {
+                key: "n".into(),
+                value: i64::MAX.to_string(),
+            });
+        entry
+            .statute
+            .preconditions
+            .push(legalis_core::Condition::Income {
+                operator: legalis_core::ComparisonOp::GreaterThan,
+                value: u64::MAX,
+            });
+        env.stage(entry).expect("stage");
+        let checkpoint = env.checkpoint().expect("checkpoint");
+        env.restore(&checkpoint).expect("restore");
     }
 
     #[test]

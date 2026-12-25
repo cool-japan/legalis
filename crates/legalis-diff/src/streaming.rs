@@ -106,6 +106,14 @@ impl StreamingDiffer {
             &mut impact,
         );
 
+        // Process exception changes
+        crate::exceptions::diff_exceptions(
+            &old.exceptions,
+            &new.exceptions,
+            &mut changes,
+            &mut impact,
+        );
+
         // Process effect change
         if old.effect != new.effect {
             changes.push(Change {

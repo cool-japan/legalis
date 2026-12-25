@@ -17,31 +17,18 @@ use super::types_5::{
     TimedTransition, VerificationResult,
 };
 
-/// Trusted Execution Environment (TEE) configuration
+/// A trusted execution environment (TEE) and its attestation evidence (see
+/// [`crate::tee`]).
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct TeeConfig {
     /// TEE type (e.g., "SGX", "SEV", "TrustZone")
     pub tee_type: String,
-    /// Attestation data proving code integrity
+    /// Attestation evidence (an SGX quote, an SEV-SNP report); empty when
+    /// none was produced. Bytes prove nothing until verified with
+    /// [`TeeConfig::verify_attestation_with`].
     pub attestation: Vec<u8>,
     /// Enclave configuration
     pub enclave_config: HashMap<String, String>,
-}
-impl TeeConfig {
-    /// Creates a new TEE configuration
-    pub fn new(tee_type: impl Into<String>) -> Self {
-        use rand::RngExt;
-        let mut rng = rand::rng();
-        Self {
-            tee_type: tee_type.into(),
-            attestation: (0..64).map(|_| rng.random()).collect(),
-            enclave_config: HashMap::new(),
-        }
-    }
-    /// Verifies the TEE attestation
-    pub fn verify_attestation(&self) -> bool {
-        !self.attestation.is_empty()
-    }
 }
 /// Result of sequence constraint verification.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -541,73 +528,25 @@ pub struct ExecutiveSummary {
     /// Risk level (Low, Medium, High, Critical)
     pub risk_level: String,
 }
-/// Zero-knowledge proof for statute verification
-/// Allows proving that a statute satisfies certain properties without revealing the statute details
+/// A zero-knowledge proof of knowledge of a committed statute, bound to a
+/// statement text. It proves that the prover knew the hidden statute, not
+/// that the statement about it is true (see [`crate::zero_knowledge`]).
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ZeroKnowledgeProof {
     /// Unique identifier for this proof
     pub proof_id: String,
     /// Statement being proven (e.g., "statute satisfies constitutional requirements")
     pub statement: String,
-    /// Commitment to the hidden data (cryptographic hash)
+    /// Pedersen commitment to the statute's canonical digest (`zkc1:<hex>`)
     pub commitment: String,
-    /// Challenge value from verifier
+    /// The verifier's nonce the proof was made for (empty: none)
     pub challenge: Vec<u8>,
-    /// Response to the challenge
+    /// The encoded sigma proof of knowledge of the commitment's opening
     pub response: Vec<u8>,
     /// Timestamp when proof was created
     pub timestamp: chrono::DateTime<chrono::Utc>,
     /// Additional metadata
     pub metadata: HashMap<String, String>,
-}
-impl ZeroKnowledgeProof {
-    /// Creates a new zero-knowledge proof
-    pub fn new(statement: impl Into<String>, statute: &Statute) -> Self {
-        use rand::RngExt;
-        let mut rng = rand::rng();
-        let commitment = crate::content_hash::statute_content_hash(statute);
-        let challenge: Vec<u8> = (0..32).map(|_| rng.random()).collect();
-        let response: Vec<u8> = (0..32).map(|_| rng.random()).collect();
-        Self {
-            proof_id: format!("zkp-{}", uuid::Uuid::new_v4()),
-            statement: statement.into(),
-            commitment,
-            challenge,
-            response,
-            timestamp: chrono::Utc::now(),
-            metadata: HashMap::new(),
-        }
-    }
-    /// Adds metadata to the proof
-    pub fn with_metadata(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
-        self.metadata.insert(key.into(), value.into());
-        self
-    }
-    /// Verifies the zero-knowledge proof without revealing underlying data
-    pub fn verify(&self) -> bool {
-        !self.commitment.is_empty() && !self.challenge.is_empty() && !self.response.is_empty()
-    }
-    /// Generates a report for this proof
-    pub fn report(&self) -> String {
-        format!(
-            "Zero-Knowledge Proof Report\n\
-             ==========================\n\
-             Proof ID: {}\n\
-             Statement: {}\n\
-             Commitment: {}\n\
-             Challenge Length: {} bytes\n\
-             Response Length: {} bytes\n\
-             Timestamp: {}\n\
-             Valid: {}\n",
-            self.proof_id,
-            self.statement,
-            &self.commitment[..16.min(self.commitment.len())],
-            self.challenge.len(),
-            self.response.len(),
-            self.timestamp.format("%Y-%m-%d %H:%M:%S UTC"),
-            self.verify()
-        )
-    }
 }
 /// A location (state) in a timed automaton.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -640,33 +579,49 @@ impl TimedLocation {
     }
 }
 /// Types of constitutional checks.
+///
+/// What [`crate::StatuteVerifier`] does with each kind is decided by
+/// [`crate::checks::principles::assess_principle`]: the kinds with a stated
+/// rule there (equality, due process, retroactivity, privacy) are checked by
+/// that rule; the others are reported as **not checked** (the verification
+/// does not pass) unless a predicate is registered for the principle with
+/// [`crate::StatuteVerifier::with_principle_predicate`].
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum PrincipleCheck {
-    /// No discrimination based on protected attributes
+    /// No discrimination based on protected attributes (checked: no
+    /// condition on a protected characteristic without a justification).
     NoDiscrimination,
-    /// Requires procedural safeguards
+    /// Requires procedural safeguards (checked: an adverse effect needs
+    /// discretion or a procedure parameter).
     RequiresProcedure,
-    /// Must not be retroactive
+    /// Must not be retroactive (checked against the retroactivity
+    /// parameters).
     NoRetroactivity,
-    /// Comprehensive equality check
+    /// Equality: the same rule as [`Self::NoDiscrimination`].
     EqualityCheck,
-    /// Due process verification
+    /// Due process: the same rule as [`Self::RequiresProcedure`].
     DueProcess,
-    /// Privacy impact assessment
+    /// Privacy: special-category data needs a legal basis.
     PrivacyImpact,
-    /// Proportionality checking
+    /// Proportionality (needs judgement: not checked without a registered
+    /// predicate).
     Proportionality,
-    /// Accessibility verification
+    /// Accessibility (needs judgement: not checked without a registered
+    /// predicate).
     Accessibility,
-    /// Freedom of expression analysis
+    /// Freedom of expression (needs judgement: not checked without a
+    /// registered predicate).
     FreedomOfExpression,
-    /// Property rights verification
+    /// Property rights (needs judgement: not checked without a registered
+    /// predicate).
     PropertyRights,
-    /// Procedural due process (detailed)
+    /// Procedural due process (checked: an adverse effect needs notice and
+    /// a hearing or appeal).
     ProceduralDueProcess,
-    /// Equal protection analysis (comprehensive)
+    /// Equal protection: the same rule as [`Self::NoDiscrimination`].
     EqualProtection,
-    /// Custom check with description and implementation
+    /// A check described in words only; not checked without a registered
+    /// predicate.
     Custom {
         /// Description of the custom check
         description: String,
@@ -836,7 +791,9 @@ pub struct GraphMetrics {
     /// Maximum path length in the graph
     pub diameter: usize,
 }
-/// Proof certificate for formal verification
+/// A proof certificate: an issuer's signed statement of a claim about a
+/// statute, with the proof and the method that produced it (see
+/// [`crate::proof_certificate`]).
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ProofCertificate {
     /// Certificate ID
@@ -855,71 +812,9 @@ pub struct ProofCertificate {
     pub issued_at: String,
     /// Validity period in days
     pub valid_for_days: Option<u32>,
-    /// Digital signature (placeholder for actual signature)
+    /// The issuer's signature (base64url legalis-crypto signature, see
+    /// [`crate::proof_certificate`]); `None` for an unsigned certificate.
     pub signature: Option<String>,
-}
-impl ProofCertificate {
-    /// Creates a new proof certificate
-    pub fn new(
-        statute_id: impl Into<String>,
-        claim: impl Into<String>,
-        proof: VerificationProof,
-    ) -> Self {
-        use std::collections::hash_map::DefaultHasher;
-        use std::hash::{Hash, Hasher};
-        let statute_id = statute_id.into();
-        let claim = claim.into();
-        let mut hasher = DefaultHasher::new();
-        statute_id.hash(&mut hasher);
-        chrono::Utc::now().timestamp().hash(&mut hasher);
-        let certificate_id = format!("CERT-{:016x}", hasher.finish());
-        Self {
-            certificate_id,
-            statute_id,
-            claim,
-            proof_method: "SMT-based formal verification".to_string(),
-            proof,
-            issuer: "Legalis Verifier".to_string(),
-            issued_at: chrono::Utc::now().to_rfc3339(),
-            valid_for_days: Some(365),
-            signature: None,
-        }
-    }
-    /// Exports certificate to JSON
-    pub fn to_json(&self) -> Result<String, serde_json::Error> {
-        serde_json::to_string_pretty(self)
-    }
-    /// Exports certificate to human-readable format
-    pub fn to_human_readable(&self) -> String {
-        let mut output = String::new();
-        output.push_str("╔════════════════════════════════════════════════════════════════╗\n");
-        output.push_str("║          FORMAL VERIFICATION CERTIFICATE                       ║\n");
-        output.push_str("╚════════════════════════════════════════════════════════════════╝\n\n");
-        output.push_str(&format!("Certificate ID: {}\n", self.certificate_id));
-        output.push_str(&format!("Statute: {}\n", self.statute_id));
-        output.push_str(&format!("Claim: {}\n", self.claim));
-        output.push_str(&format!("Proof Method: {}\n", self.proof_method));
-        output.push_str(&format!("Issued By: {}\n", self.issuer));
-        output.push_str(&format!("Issued At: {}\n", self.issued_at));
-        if let Some(days) = self.valid_for_days {
-            output.push_str(&format!("Valid For: {} days\n", days));
-        }
-        output.push_str(&format!(
-            "\nProof Status: {}\n",
-            if self.proof.is_complete {
-                "✓ Complete"
-            } else {
-                "✗ Incomplete"
-            }
-        ));
-        output.push_str(&format!("Proof Steps: {}\n\n", self.proof.steps.len()));
-        output.push_str(&self.proof.to_human_readable());
-        output.push_str("\n╔════════════════════════════════════════════════════════════════╗\n");
-        output.push_str("║  This certificate attests that the statute has been formally   ║\n");
-        output.push_str("║  verified using automated theorem proving techniques.          ║\n");
-        output.push_str("╚════════════════════════════════════════════════════════════════╝\n");
-        output
-    }
 }
 /// Types of ambiguities that can be detected in statutes.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -1084,49 +979,18 @@ impl PrincipleCheckResult {
         self
     }
 }
-/// TEE-based verification result
+/// A verification result with the TEE evidence it was produced under (see
+/// [`crate::tee::try_tee_verification`]).
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct TeeVerificationResult {
     /// Verification result
     pub result: VerificationResult,
     /// TEE configuration used
     pub tee_config: TeeConfig,
-    /// Remote attestation proof
+    /// Summary of the verified attestation; empty when none was verified
     pub attestation_proof: String,
     /// Timestamp
     pub timestamp: chrono::DateTime<chrono::Utc>,
-}
-impl TeeVerificationResult {
-    /// Creates a new TEE verification result
-    pub fn new(result: VerificationResult, tee_config: TeeConfig) -> Self {
-        Self {
-            result,
-            tee_config,
-            attestation_proof: format!("tee-attestation-{}", uuid::Uuid::new_v4()),
-            timestamp: chrono::Utc::now(),
-        }
-    }
-    /// Generates a report
-    pub fn report(&self) -> String {
-        format!(
-            "TEE Verification Report\n\
-             ======================\n\
-             TEE Type: {}\n\
-             Attestation Valid: {}\n\
-             Verification Passed: {}\n\
-             Errors: {}\n\
-             Warnings: {}\n\
-             Attestation Proof: {}\n\
-             Timestamp: {}\n",
-            self.tee_config.tee_type,
-            self.tee_config.verify_attestation(),
-            self.result.passed,
-            self.result.errors.len(),
-            self.result.warnings.len(),
-            self.attestation_proof,
-            self.timestamp.format("%Y-%m-%d %H:%M:%S UTC")
-        )
-    }
 }
 /// Proof cache statistics
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]

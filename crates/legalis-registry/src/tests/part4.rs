@@ -47,9 +47,27 @@ fn test_calculate_similarity() {
 fn test_calculate_similarity_different() {
     let registry = StatuteRegistry::new();
 
-    let entry1 = StatuteEntry::new(test_statute("completely-different-1"), "US").with_tag("civil");
+    // Different titles, effects and tags (0.1.6 rated equal effect types
+    // 0.5 whatever the text; the content is now compared word by word).
+    let entry1 = StatuteEntry::new(
+        Statute::new(
+            "completely-different-1",
+            "Test completely-different-1",
+            Effect::new(EffectType::Grant, "housing allowance"),
+        ),
+        "US",
+    )
+    .with_tag("civil");
 
-    let entry2 = StatuteEntry::new(test_statute("another-thing-2"), "UK").with_tag("criminal");
+    let entry2 = StatuteEntry::new(
+        Statute::new(
+            "another-thing-2",
+            "Test another-thing-2",
+            Effect::new(EffectType::Prohibition, "smoking in stations"),
+        ),
+        "UK",
+    )
+    .with_tag("criminal");
 
     let similarity = registry.calculate_similarity(&entry1, &entry2);
 
@@ -138,15 +156,25 @@ fn test_detect_duplicates() {
 fn test_detect_duplicates_no_duplicates() {
     let mut registry = StatuteRegistry::new();
 
-    registry
-        .register(StatuteEntry::new(test_statute("very-unique-1"), "US"))
-        .unwrap();
-    registry
-        .register(StatuteEntry::new(test_statute("totally-different-2"), "UK"))
-        .unwrap();
-    registry
-        .register(StatuteEntry::new(test_statute("another-one-3"), "JP"))
-        .unwrap();
+    // Different titles and different bodies (three statutes that differ
+    // only in their titles share their whole content and are possible
+    // duplicates).
+    for (id, effect, jurisdiction) in [
+        ("very-unique-1", "housing allowance", "US"),
+        ("totally-different-2", "smoking ban in stations", "UK"),
+        ("another-one-3", "fishing licence fees", "JP"),
+    ] {
+        registry
+            .register(StatuteEntry::new(
+                Statute::new(
+                    id,
+                    format!("Test {id}"),
+                    Effect::new(EffectType::Grant, effect),
+                ),
+                jurisdiction,
+            ))
+            .unwrap();
+    }
 
     let result = registry.detect_duplicates(0.9);
 
@@ -1223,9 +1251,17 @@ fn test_scan_for_pii_not_found() {
 
 #[test]
 fn test_check_sovereignty_access() {
-    let registry = StatuteRegistry::new();
+    let mut registry = StatuteRegistry::new();
     let config =
         DataSovereigntyConfig::new(GeographicRegion::EU).allow_region(GeographicRegion::UK);
+
+    // An unregistered statute has no residency and is never accessible.
+    assert!(!registry.check_sovereignty_access("statute-1", &GeographicRegion::UK, &config));
+
+    // A statute of the French jurisdiction resides in the EU.
+    registry
+        .register(StatuteEntry::new(test_statute("statute-1"), "FR"))
+        .unwrap();
 
     // Check access from UK (allowed)
     assert!(registry.check_sovereignty_access("statute-1", &GeographicRegion::UK, &config));

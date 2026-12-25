@@ -14,8 +14,11 @@
 //!   using the hash-based [`MerkleSigner`].
 //!
 //! Verification re-derives the trail from a fresh event slice and reports exactly
-//! which sequence numbers diverged, plus whether the Merkle root, head hash and
-//! post-quantum signature still hold.
+//! which sequence numbers diverged, plus whether the Merkle root and head hash
+//! still hold. An unsigned trail detects changes only as long as the trail
+//! itself is kept where the log's writer cannot replace it: whoever can
+//! rewrite both rebuilds a consistent chain. [`SignedAuditTrail::verify_with_key`]
+//! closes that gap with the signer's public key.
 
 use super::hash_sig::{MerklePublicKey, MerkleSignature, MerkleSigner, merkle_verify};
 use super::hashing::QuantumHashAlgorithm;
@@ -198,7 +201,8 @@ pub struct AuditVerification {
     pub merkle_root_matches: bool,
     /// Whether the head (latest link) hash still matches.
     pub head_hash_matches: bool,
-    /// Whether the post-quantum signature verified (`None` when unsigned).
+    /// Whether the post-quantum signature verified under a trusted key
+    /// (`None` when unsigned, or when no trusted key was given).
     pub signature_valid: Option<bool>,
     /// Sequence numbers at which the stored and recomputed chains diverged.
     pub tampered_sequences: Vec<u64>,
@@ -223,20 +227,57 @@ pub struct SignedAuditTrail {
 
 impl SignedAuditTrail {
     /// Verifies the embedded trail against `events` *and* the post-quantum
-    /// signature over its Merkle root.
+    /// signature over its Merkle root under `trusted_key`, the signer's
+    /// public key obtained over a trusted channel.
+    ///
+    /// `signature_valid` is `Some(true)` only when the trail was signed by
+    /// that key; `verified` requires it.
     ///
     /// # Errors
     ///
     /// Propagates canonicalization failures.
-    pub fn verify(&self, events: &[&RegistryEvent]) -> RegistryResult<AuditVerification> {
+    pub fn verify_with_key(
+        &self,
+        events: &[&RegistryEvent],
+        trusted_key: &MerklePublicKey,
+    ) -> RegistryResult<AuditVerification> {
         let mut verification = self.trail.verify(events)?;
-        let signature_valid = match from_hex_array::<SHA256_BYTES>(&self.trail.merkle_root) {
-            Ok(root) => merkle_verify(&root, &self.signature, &self.public_key),
-            Err(_) => false,
-        };
+        let signature_valid = &self.public_key == trusted_key && self.is_self_consistent();
         verification.signature_valid = Some(signature_valid);
         verification.verified = verification.verified && signature_valid;
         Ok(verification)
+    }
+
+    /// Former verification against the key the record carries, which accepted
+    /// a rewritten log signed by anyone.
+    ///
+    /// The chain is still compared with `events`, but `verified` is always
+    /// `false`: `signature_valid` is `Some(false)` for an invalid signature
+    /// and `None` for one that is consistent only with the carried key.
+    ///
+    /// # Errors
+    ///
+    /// Propagates canonicalization failures.
+    #[deprecated(
+        since = "0.1.7",
+        note = "checks the signature only against the key it carries, so it never reports \
+                verified; use verify_with_key"
+    )]
+    pub fn verify(&self, events: &[&RegistryEvent]) -> RegistryResult<AuditVerification> {
+        let mut verification = self.trail.verify(events)?;
+        verification.signature_valid = if self.is_self_consistent() {
+            None
+        } else {
+            Some(false)
+        };
+        verification.verified = false;
+        Ok(verification)
+    }
+
+    /// Whether the signature fits the carried key (whoever's key that is).
+    fn is_self_consistent(&self) -> bool {
+        from_hex_array::<SHA256_BYTES>(&self.trail.merkle_root)
+            .is_ok_and(|root| merkle_verify(&root, &self.signature, &self.public_key))
     }
 }
 
@@ -329,7 +370,8 @@ mod tests {
         let signed = trail.sign(&mut signer, 0).expect("sign");
 
         let events = registry.all_events();
-        let ok = signed.verify(&events).expect("verify");
+        let key = signer.public_key();
+        let ok = signed.verify_with_key(&events, &key).expect("verify");
         assert_eq!(ok.signature_valid, Some(true));
         assert!(ok.verified);
 
@@ -337,14 +379,58 @@ mod tests {
         // the now-mismatched stored root, but the overall verdict is false).
         let mut tampered = events.clone();
         tampered.swap(0, 2);
-        let bad = signed.verify(&tampered).expect("verify");
+        let bad = signed.verify_with_key(&tampered, &key).expect("verify");
         assert!(!bad.chain_intact);
         assert!(!bad.verified);
 
         // Serde roundtrip preserves verifiability.
         let json = serde_json::to_string(&signed).expect("ser");
         let back: SignedAuditTrail = serde_json::from_str(&json).expect("de");
-        assert!(back.verify(&events).expect("verify back").verified);
+        assert!(
+            back.verify_with_key(&events, &key)
+                .expect("verify back")
+                .verified
+        );
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn a_rewritten_log_signed_by_another_key_is_rejected() {
+        let registry = registry_with_events();
+        let genuine = MerkleSigner::from_seed([21u8; 32], 2).expect("signer");
+        // The attacker drops the last event, rebuilds the chain over the
+        // rest and signs it.
+        let mut rewritten = registry.all_events();
+        rewritten.pop();
+        let trail =
+            QuantumAuditTrail::from_events(&rewritten, QuantumHashAlgorithm::Sha512).expect("t");
+        let mut attacker = MerkleSigner::from_seed([99u8; 32], 2).expect("attacker");
+        let forged = trail.sign(&mut attacker, 0).expect("sign");
+
+        let verdict = forged
+            .verify_with_key(&rewritten, &genuine.public_key())
+            .expect("verify");
+        assert!(verdict.chain_intact);
+        assert_eq!(verdict.signature_valid, Some(false));
+        assert!(!verdict.verified);
+
+        // Relabelled with the genuine key it fails as well.
+        let mut relabelled = forged.clone();
+        relabelled.public_key = genuine.public_key();
+        assert!(
+            !relabelled
+                .verify_with_key(&rewritten, &genuine.public_key())
+                .expect("verify")
+                .verified
+        );
+        // The old entry point no longer vouches for it.
+        let old = forged.verify(&rewritten).expect("verify");
+        assert_eq!(old.signature_valid, None);
+        assert!(!old.verified);
+        assert_eq!(
+            relabelled.verify(&rewritten).expect("v").signature_valid,
+            Some(false)
+        );
     }
 
     #[test]

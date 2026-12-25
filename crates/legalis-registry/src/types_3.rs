@@ -153,10 +153,10 @@ pub struct BulkConfig {
     pub max_parallelism: usize,
 }
 impl BulkConfig {
-    /// Creates a new bulk config.
+    /// Creates a new bulk config (a batch size of 0 is taken as 1).
     pub fn new(batch_size: usize) -> Self {
         Self {
-            batch_size,
+            batch_size: batch_size.max(1),
             ..Default::default()
         }
     }
@@ -345,7 +345,7 @@ impl CircuitBreaker {
             CircuitState::Open => {
                 if let Some(last_failure) = self.last_failure_time {
                     let now = Utc::now();
-                    let timeout = chrono::Duration::seconds(self.config.timeout_secs);
+                    let timeout = crate::time_util::seconds(self.config.timeout_secs);
                     if now - last_failure >= timeout {
                         self.state = CircuitState::HalfOpen;
                         self.success_count = 0;

@@ -2,33 +2,233 @@
 
 ## Status Summary
 
-Version: 0.3.4 | Status: Stable | Tests: 925 passing (931 with --all-features) | Warnings: 0
+Version: 0.1.7 (in development)
 
-All v0.1.x series features complete including multi-format export/import, database backends (SQLite, PostgreSQL), diff/merge, validation framework, metrics, and advanced features. Event sourcing, webhooks, multi-tenant support all complete.
+The sections below were written ahead of the code: their version numbers
+(v0.2.x, v0.3.x) are roadmap labels, not releases, and a `[x]` in a dated
+session log records that types and functions were added, not that they do
+what the bullets describe. The 0.1.7 release replaces every function that
+returned fabricated success or canned data with a real implementation or a
+typed error; until that work is finished, the list below is the authority.
+Statements such as "production-ready" or "100% complete" in the session
+logs further down are historical and are superseded by this summary;
+section headings marked "API PRESENT" have their types and functions in the
+crate, not necessarily everything their bullets describe.
 
-All v0.2.x series features complete (Distributed Registry, Vector Search, Blockchain Integration, Graph Database, Multi-Tenant Architecture, AI-Powered Features, Event Sourcing 2.0, Federation Protocol, Real-Time Collaboration, Enterprise Security).
+### Real in 0.1.7
 
-**NEW: Quantum-Safe Registry (v0.3.4) complete** - Post-quantum hardening in `src/quantum_safe/` (pure Rust, no new deps): hash-based Lamport/Merkle signatures over statute entries and versions, quantum-resistant content hashing with a Merkle store manifest, a deterministic BB84-style QKD key-agreement model, hybrid classical (HMAC-SHA-256) + post-quantum signature envelopes with configurable acceptance policy, a cryptographic-agility algorithm registry (lattice ML-DSA/ML-KEM deferred as Planned), and tamper-evident quantum-safe audit-trail verification over the registry event log. Implemented with 48 new tests (crate total 877 -> 925 passing).
+- Core registry: `update` keeps status, registry ID, dates, links, metadata
+  and creation time (and refuses a statute filed under another key);
+  pagination cannot panic (per-page 0 counts as 1, offsets saturate);
+  archiving keeps the version history and unarchiving restores it without
+  ever losing the entry; dependency walks are iterative; an injected clock
+  (`StatuteRegistry::with_clock`).
+- Collaborative-editing locks: durations past the representable range
+  saturate (`exclusive` / `shared` / `extend`) or are refused (`try_*`).
+- Storage: SQLite and PostgreSQL on oxisql (Pure Rust). PostgreSQL connects
+  over TLS (`sslmode=require`, certificates verified through
+  `legalis_net::TlsOptions`) unless clear text is explicitly allowed
+  (`PostgresOptions::allow_clear_text` or an `sslmode=disable` URL).
+- `enterprise_security`:
+  - `LdapClient` speaks LDAPv3 through `legalis_net::ldap` (StartTLS / LDAPS
+    with verified certificates, service bind, RFC 4515-escaped searches,
+    bind as the user, groups by filter or `memberOf`; clear-text binds only
+    with `allow_cleartext_bind`); `try_*` and `_async` siblings.
+  - `SsoManager`: OpenID Connect code flow with PKCE (`begin_login` /
+    `complete_login`, the session binding kept by the caller) and SAML 2.0
+    with pinned identity-provider certificates (feature `saml`,
+    `complete_saml_login`); OAuth 2.0 alone is `Unsupported`.
+    `initiate_login` / `handle_callback` are deprecated and return errors.
+  - `HsmClient` on a legalis-crypto `KeyBackend`: memory, passphrase-wrapped
+    software store, AWS KMS (`kms-aws`), Azure Key Vault (`kms-azure`), or a
+    caller's back end (`with_backend`); PKCS#11 and AWS CloudHSM are
+    `Unsupported`. RSA-PSS / ECDSA signatures, AES-256-GCM envelopes,
+    RSA-OAEP with the associated data as label. RSA encryption is refused
+    when the back end could not decrypt the result (AWS KMS and Azure Key
+    Vault keep a generated RSA key for signing).
+  - Tamper-proof log tags are HMAC-SHA256 (`hmac-sha256:v1:`) over every
+    field; `verify_chain` rejects stripped tags and a chain that does not
+    start at genesis.
+    0.1.6 `sig_<key>_<hash>` values contained the key in clear: such keys
+    are disclosed and must be replaced; those entries no longer verify.
+  - `FieldEncryptionManager` seals with AEAD envelopes bound to field name
+    and key id (key ring with rotation, or an HSM data key);
+    `decrypt_field_for` replaces the deprecated `decrypt_field`.
+- `graph_db`: `Neo4jBackend` speaks the Neo4j HTTP API through
+  `legalis_net::neo4j` (credentials checked on `connect`, parameterised
+  `MERGE` writes committed only when the server returned the written row,
+  rows from `execute_cypher`, `try_*` / `*_async` with typed errors; Bolt is
+  `Unsupported`). `GraphQuery::to_cypher` / `QueryFilter::to_cypher` quote
+  every value and name and honour edge types and variable-length paths;
+  `try_to_statement` keeps values in parameters.
+- `blockchain`:
+  - `EthereumAnchorManager`: `anchor` / `anchor_entry` send the digest on
+    chain; `verify_anchor` / `try_verify_anchor` check the recorded anchor
+    against the chain (network, calldata, block, confirmations) and are false
+    / `NotConfigured` without a node; `matches_local_record` is the 0.1.6
+    local comparison.
+  - `NftOwnershipManager`: `transfer_nft` refuses a sender who is not the
+    owner on record; with a connection the transfer must be the ERC-721
+    `Transfer` / ERC-1155 `TransferSingle` event of the receipt
+    (`record_verified_transfer`); `TransferBatch` is `Unsupported`.
+  - OpenTimestamps (feature `opentimestamps`): `BitcoinTimestampManager::stamp`
+    / `upgrade`, `BitcoinTimestamp::verify_ots_proof` against block headers.
+  - `ZkProofManager::verify_proof` checks inclusion proofs over a
+    `RegistrySnapshot` and zero-knowledge statement proofs against keys the
+    verifier registered; anything else is rejected.
+- Groundwork: `ServiceError` (NotConfigured / Unsupported / ...) and its
+  bridge to `RegistryError`; `runtime::block_on_dedicated`;
+  `crypto_contexts` (one context per purpose, `statute_content_digest` from
+  legalis-core's canonical digest); `model_provider` (completion and
+  embedding over HTTP for OpenAI-compatible, local, Anthropic and Cohere
+  endpoints, NotConfigured without credentials). Hashing, HMAC and hex go
+  through legalis-crypto.
 
-**Regulatory Sandbox (v0.3.3) complete** - Isolated statute simulation environments with copy-on-write overlay over a shared immutable base (production never mutated), an impact-prediction sandbox that scores candidate statutes against synthetic/supplied entity samples via the legalis-core condition engine, A/B testing of statute variants with deterministic cohort assignment plus two-proportion z-test and Cohen's d statistics, regulatory experiment tracking with hypotheses, a guarded status lifecycle, metrics, and an append-only audit log, and rollback-safe testing (apply-then-discard / transactional commit) with SHA-256 integrity verification. Implemented in `src/sandbox/` with 48 new tests.
+- `ai_features`: summaries are extractive (TextRank, confidence = word
+  coverage) for `Mock` and come from the configured provider otherwise
+  (OpenAI, Anthropic, Cohere, a local OpenAI-compatible server or a local
+  command; GGUF files are `Unsupported`; no key is `NotConfigured`). Tags:
+  metadata plus a trained multinomial naive Bayes model, or zero-shot from a
+  model. Query expansion: SKOS thesaurus (feature `skos`), PPMI
+  co-occurrence, optional model terms. Duplicates: Exact by canonical
+  digest, NearExact / Partial by MinHash shingle resemblance with LSH
+  banding, Semantic only with an embedding model.
+- `distributed`: Raft per Ongaro and Ousterhout (counted votes,
+  `become_leader` deprecated, AppendEntries receiver rules, commit only for
+  current-term entries, persistence before replies, `raft::RaftNode` over
+  authenticated legalis-core transports), CRDT merges that converge on equal
+  timestamps, signed cross-datacenter anti-entropy (`dc_sync`). A node
+  whose state could not be saved sends nothing until it is; operations
+  committed through Raft are passed on by `dc_sync`; full nonce caches
+  refuse new requests instead of forgetting nonces.
+- `federation`: `FederatedQueryEngine::with_federation` sends signed
+  search requests (`crypto_contexts::FEDERATION_REQUEST` / `_RESPONSE`,
+  nonce, clock skew, request digest) over verified HTTPS to every peer at
+  once; `FederatedSearchServer::handle` answers them with BM25 over title
+  and text. Without a client every registry is reported as failed
+  ("not configured"). `FederatedSearchAggregator::aggregate_response`
+  ranks by relevance normalised per registry, trust from a
+  `TrustFramework` or the registry's level, and recency with a half-life;
+  the 0.1.6 `aggregate` no longer invents relevance 1.0 or trust 50.
+- `api_extensions`:
+  - `SubscriptionManager::publish` delivers to bounded channels
+    (`subscribe_channel`), filters by event type, statute, jurisdiction and
+    tag (jurisdiction and tag need a `StatuteAttributeSource`), counts drops.
+  - `EventStreamManager::try_publish` publishes to Kafka (`stream-kafka`,
+    idempotent `acks=all`), NATS JetStream (`stream-nats`, PubAck, message
+    id de-duplication), Kinesis (`stream-kinesis`) or a signed webhook;
+    the count grows only after an acknowledgement, a lost acknowledgement
+    is `OutcomeUnknown`, a missing feature `Unsupported`, missing secrets
+    `NotConfigured`. `StreamConfig`'s `Debug` hides credentials.
+  - `grpc` (feature `grpc`): a tonic server for `proto/registry.proto`,
+    read-only unless a `GrpcAuthenticator` (e.g. `BearerTokenAuthenticator`)
+    accepts the caller; TLS with `serve_tls` (`serve` is clear-text HTTP/2).
+  - `sdk_gen::SdkGenerator` generates the eight clients from OpenAPI
+    operations (legalis-api's `/api/v1/statutes` operations by default, or
+    `generate_from_openapi`), sends the API key or bearer token, unwraps the
+    `data` envelope, honours `async_support` / `type_definitions` /
+    `include_docs`, and refuses package names, URLs and documents that could
+    inject code.
+- `graphql`: `setStatus`, `addTag` and `removeTag` report a missing statute
+  or an unknown status as errors; tag mutations say whether anything
+  changed.
+- `autonomous`:
+  - `SelfHealingManager::try_heal_nodes` carries actions out through a
+    `RecoveryExecutor` (`CommandRecoveryExecutor` runs configured programs
+    with a deadline); without one nothing is marked `Recovering`
+    (`heal_nodes` is deprecated).
+  - `AutoScaler::try_apply_scaling` scales through a `ScalingBackend`
+    (`KubernetesScaling`: the scale subresource of a Deployment or
+    StatefulSet) and records the count the platform reports; injected clock
+    for the cooldown; `apply_scaling` is deprecated.
+  - `CapacityPlanner::forecast`: least squares with a t prediction interval
+    and a slope t-test over the timestamps.
+  - `IntrusionDetector`: per-user baselines (hour-of-day histogram, robust
+    z-scores of access gaps) instead of fixed office hours.
+  - `BackupVerifier::verify_backup_bytes` checks size, checksum, restores
+    the backup into a fresh registry and compares every statute's digest
+    with a `BackupManifest`; `verify_backup` cannot test restoration and is
+    deprecated.
 
-**Legal Knowledge Base (v0.3.2) complete** - Comprehensive knowledge management with statute-to-concept linking for semantic organization, legal ontology integration with hierarchical concepts, case law cross-references with judicial precedent tracking, knowledge graph visualization with DOT export, and AI-powered legal research with intelligent querying fully implemented with 30 new tests.
+- `vector_search`: `HnswIndex` is Malkov and Yashunin's HNSW (arXiv
+  1603.09320, Algorithms 1, 2, 4, 5; levels from a seeded hash, `M_max0 =
+  2M`), serialized with its graph (format 2; 0.1.6 indexes are rebuilt);
+  `EmbeddingGenerator` embeds through `model_provider` in batches and
+  checks counts, finiteness and dimensions.
+- `version_control`: `Commit` hashes are `sha256:` transcripts over the
+  canonical snapshot, metadata and parent hashes (0.1.6 hashes recognised
+  by `verify_legacy_v016_hash`); `sign_with` / `verify_signature_with`
+  (legalis-crypto, commit-signature context), `sign_commit` refuses strings that
+  are not signatures and is deprecated; `merge_branch` is a three-way merge
+  against the best common ancestor, writes merge commits with both parents,
+  reports already-merged sources as up to date; a branch created from a
+  parent starts at the parent's head.
+- `event_sourcing_v2`: `EventReplayEngine` replays from `StatuteSnapshots`
+  (`from_registry`) and refuses missing content; `NotificationManager`
+  delivers through a `NotificationDispatcher` (signed webhook, SMTP, SMS
+  gateway contract, in-app inbox) and counts acknowledged deliveries only;
+  `EventArchiver` writes `<uuid>.lgea` files (magic, version, digest,
+  optional gzip) atomically and reads them back after a restart.
+- `StatuteRegistry`: `metrics` (atomic counters), `health_check` (index and
+  cache consistency, hit rate, serialized size), `calculate_similarity`
+  (word-set cosine, reference and tag Jaccard), `record_lineage` with
+  `lineage_of` / `lineage_by_operation`, `generate_audit_report` (computed
+  numbers, RFC 4180 CSV, escaped HTML), `generate_compliance_dashboard_with`
+  and `sovereignty_decision` (residency from metadata or jurisdiction,
+  unknown denied).
+- `government_import`: `BulkImporter::import_from` with `SourceReader` (file,
+  https) and `parse_source` (JSON, CSV/DSV, statute XML, Akoma Ntoso);
+  `Update` and `NewVersion` differ and skip unchanged statutes; atomic
+  batches; tags from titles.
+- `notifications`: sent only when every channel acknowledged; `deliveries`,
+  `retry`, custom transports.
+- `transaction::commit` is atomic; `multi_tenant` measures and enforces
+  quotas; `global_network` uses measured latency and checks encryption.
+- Backups and comparison (`incremental`): increments hold every difference
+  from the snapshot's contents (statutes, version records, deletions,
+  events) and restoring them invents no events; `merge_backup` leaves
+  present statutes and their history alone; `compare_with` compares the
+  statute's whole content and all recorded relations.
+- Retention (`retention`): one outcome per statute from all rules; a statute
+  is superseded only by one that took effect.
+- Enrichment stores suggested values only, never the text of a remark, and
+  category confidence is measured on the registry.
+- Approvals count once per assigned approver, never from the submitter; a
+  pull request is not approved by its author.
+- `blockchain::NftToken` names a token by network, contract and id.
+- `enterprise_security`: signed audit-log checkpoints
+  (`TamperProofLog::checkpoint`), `upgrade_legacy_field`.
+- `PiiDetector`: spans, check digits, context rules, keyed pseudonyms.
+- `quantum_safe`: ML-DSA-65, SLH-DSA-SHA2-128s, ML-KEM-768
+  (`pq_schemes`), durable one-time leaves (`leaf_state`), verification
+  against trusted keys only.
 
-**Previous v0.3.x Features:**
-- Autonomous Registry Management (v0.3.1) - Self-healing registry nodes, auto-scaling, predictive capacity planning, automated backup verification, intrusion detection
-- Global Registry Network (v0.3.0) - Geo-distributed mesh, jurisdiction routing, data sovereignty, global namespace, latency-optimized replication
+### Known gaps (being replaced in 0.1.7)
 
-**Previous v0.2.x Features:**
-- Distributed Registry (v0.2.0) - Raft consensus, CRDTs, vector clocks, cross-datacenter sync, leader election
-- Vector Search & Embeddings (v0.2.1) - HNSW index, hybrid search, deduplication, clustering
-- Blockchain Integration (v0.2.2) - Ethereum anchoring, Bitcoin timestamping, NFT ownership, ZK proofs
-- Graph Database Backend (v0.2.3) - Neo4j integration, dependency analysis, impact analysis
-- Multi-Tenant Architecture (v0.2.4) - Tenant isolation, cross-tenant sharing, usage metering
-- AI-Powered Features (v0.2.5) - AI summaries, automated tagging, duplicate detection
-- Event Sourcing 2.0 (v0.2.6) - Time-travel queries, event projections, event archiving
-- Federation Protocol (v0.2.7) - Multi-registry federation, cross-registry queries, trust frameworks
-- Real-Time Collaboration (v0.2.8) - WebSocket updates, collaborative editing, presence indicators
-- Enterprise Security (v0.2.9) - LDAP/AD integration, SSO, HSM support, tamper-proof audit logs
+- The SMS channel of `event_sourcing_v2` speaks one JSON gateway contract
+  (legalis-net has no SMS client); vendor APIs need an adapter.
+- PDF reports with a supplied font embed the whole font (fop-render does not
+  subset), and text outside the Basic Multilingual Plane is unsupported.
+- Akoma Ntoso acts of other producers import as text, not as computable
+  conditions. (Exports of 0.1.7 were checked once against the OASIS
+  `akomantoso30.xsd`; the test suite does not carry the schema.)
+- `federation::FederatedSearchServer` answers requests but runs no listener;
+  serve it from an HTTP server behind `legalis_net::tls::TlsListener`.
+- `HsmClient` does not encrypt with EC keys: they are ECDSA signing keys, and
+  one key is not used for both signatures and key agreement.
+- `PiiDetector` does not detect names or postal addresses (both need a
+  language model or a directory).
+- `quantum_safe::MerkleSigner::from_seed` keeps its used one-time leaves in
+  memory only; a key that outlives the process needs `create` / `open`.
+- `government_import` reads UTF-8 only; `sync::SyncManager` schedules jobs
+  but does not run them.
+- `blockchain`: OpenTimestamps records created from a proof have an empty
+  `txid` (a proof attests a block, not a transaction); `DecentralizedNodeManager`
+  is a directory only.
+- Increments of 0.1.6 (`IncrementalBackup`) hold only the current state of a
+  changed statute; versions in between are not in them.
+- `RegistryBackup` does not contain archived statutes or retention settings.
+- Other placeholder items of the crate are tracked by the 0.1.7 release plan.
 
 ---
 
@@ -164,7 +364,7 @@ All v0.2.x series features complete (Distributed Registry, Vector Search, Blockc
   - `cache_hit_rate()` - Calculate cache efficiency (0.0-1.0)
   - `total_operations()` - Sum of all operations
   - `reset()` - Reset all counters to zero
-- [x] Added `metrics()` method to `StatuteRegistry` (placeholder for now)
+- [x] Added `metrics()` method to `StatuteRegistry` (placeholder for now; real counters since 0.1.7)
 
 #### Merge Functionality
 - [x] Added `MergeStrategy` enum for conflict resolution:
@@ -1243,7 +1443,7 @@ All features are production-ready with comprehensive testing, zero warnings, and
   - Summary, Detailed, Compliance, AuditTrail
   - Custom(String) for user-defined templates
 - [x] Added `ExportFormat` enum with 5 formats:
-  - JSON, CSV, HTML, Markdown, PDF (placeholder)
+  - JSON, CSV, HTML, Markdown, PDF (0.1.7, feature `pdf`)
 - [x] Added `ReportTemplate` struct:
   - Template name and type
   - Export format
@@ -1423,7 +1623,7 @@ The Workflow Integration (v0.1.7) milestone is now **100% complete** with all fi
   - `SemanticSearch` placeholder for future ML integration
   - Configurable embedding dimensions (default 384 for BERT)
   - Enable/disable toggle for semantic search
-  - Architecture ready for vector database integration
+  - Embedding search over an HNSW index (0.1.7)
 
 #### Search Query Enhancement
 - [x] Added `Serialize` and `Deserialize` derives to `SearchQuery` for saved search support
@@ -1462,7 +1662,7 @@ Session 16 completed the Advanced Search (v0.1.2) milestone by implementing five
 2. **Autocomplete** - Intelligent search suggestions with relevance scoring across IDs, titles, tags, and jurisdictions
 3. **Saved Searches** - Persistent queries with configurable alerts and execution tracking
 4. **Search Analytics** - Query frequency analysis, result statistics, and optimization insights
-5. **Semantic Search** - Infrastructure placeholder ready for future ML/embedding integration
+5. **Semantic Search** - Embedding search with a configured model (real since 0.1.7)
 
 The Advanced Search (v0.1.2) milestone is now **100% complete** with all five planned features fully implemented, tested, and production-ready with comprehensive testing (379 total tests), zero warnings, and full documentation.
 
@@ -1817,63 +2017,63 @@ The API Extensions (v0.1.7) milestone is now **100% complete** with all five pla
 
 ## Roadmap for 0.1.0 Series
 
-### Distributed Registry (v0.1.1) - COMPLETED (superseded by v0.2.0)
+### Distributed Registry (v0.1.1) - API PRESENT (superseded by v0.2.0)
 - [x] Add multi-node replication
 - [x] Add Raft consensus for distributed updates
 - [x] Add conflict-free replicated data types (CRDTs)
 - [x] Add partition tolerance handling
 - [x] Add cross-datacenter synchronization
 
-### Advanced Search (v0.1.2) - COMPLETED ✅
-- [x] Add semantic search using embeddings (infrastructure placeholder)
+### Advanced Search (v0.1.2) - API PRESENT
+- [x] Add semantic search using embeddings (real since 0.1.7)
 - [x] Add faceted search with aggregations
 - [x] Add search suggestions and autocomplete
 - [x] Add saved searches and alerts
 - [x] Add search analytics and insights
 
-### Version Control (v0.1.3) - COMPLETED ✅
+### Version Control (v0.1.3) - API PRESENT
 - [x] Add Git-like branching for statutes
 - [x] Add branch merging with conflict resolution
 - [x] Add pull request workflow for changes
 - [x] Add commit signing and verification
 - [x] Add blame/history for each field
 
-### Access Control (v0.1.4) - COMPLETED ✅
+### Access Control (v0.1.4) - API PRESENT
 - [x] Add fine-grained permissions per statute
 - [x] Add role hierarchy (admin → editor → viewer)
 - [x] Add attribute-based access control (ABAC)
 - [x] Add jurisdiction-based access restrictions
 - [x] Add temporary access grants
 
-### Import/Export Extensions (v0.1.5) - COMPLETED ✅
+### Import/Export Extensions (v0.1.5) - API PRESENT
 - [x] Add bulk import from government databases
 - [x] Add scheduled synchronization
 - [x] Add format migration utilities
 - [x] Add export templates for reporting
 - [x] Add selective export by criteria
 
-### Workflow Integration (v0.1.7) - COMPLETED ✅
+### Workflow Integration (v0.1.7) - API PRESENT
 - [x] Add approval workflows for statute changes
 - [x] Add notification system for stakeholders
 - [x] Add task assignment for reviews
 - [x] Add SLA tracking for approvals
 - [x] Add escalation rules
 
-### API Extensions (v0.1.7) - COMPLETED ✅
+### API Extensions (v0.1.7) - API PRESENT
 - [x] Add GraphQL subscriptions for real-time updates
 - [x] Add gRPC API for high-performance clients
 - [x] Add event streaming (Kafka, NATS)
 - [x] Add bulk operations API
 - [x] Add SDK generators for multiple languages
 
-### Data Quality (v0.1.8) - COMPLETED ✅
+### Data Quality (v0.1.8) - API PRESENT
 - [x] Add data quality scoring
 - [x] Add duplicate detection and merging
 - [x] Add data profiling and statistics
 - [x] Add automatic data enrichment
 - [x] Add data lineage tracking
 
-### Compliance (v0.1.9) - COMPLETED ✅
+### Compliance (v0.1.9) - API PRESENT
 - [x] Add data retention automation
 - [x] Add PII detection and handling
 - [x] Add audit report generation
@@ -2224,7 +2424,7 @@ The Access Control (v0.1.4) milestone is now **100% complete** with all five pla
 
 ## Recent Enhancements (2026-01-01 - Session 14)
 
-### Distributed Registry (v0.2.0) - COMPLETED
+### Distributed Registry (v0.2.0) - API PRESENT
 
 #### Vector Clocks for Partition Tolerance
 - [x] Implemented `VectorClock` struct for causality tracking
@@ -2336,7 +2536,7 @@ The Distributed Registry (v0.2.0) milestone is now **100% complete** with all fi
 
 ## Recent Enhancements (2026-01-01 - Session 15)
 
-### Vector Search & Embeddings (v0.2.1) - COMPLETED
+### Vector Search & Embeddings (v0.2.1) - API PRESENT
 
 #### Embedding Infrastructure
 - [x] Implemented `Embedding` struct for vector representations:
@@ -2433,7 +2633,7 @@ The Vector Search & Embeddings (v0.2.1) milestone is now **100% complete** with 
 
 ## Recent Enhancements (2026-01-02 - Session 16)
 
-### Blockchain Integration (v0.2.2) - COMPLETE
+### Blockchain Integration (v0.2.2) - API PRESENT (see "Real in 0.1.7")
 
 #### Ethereum Hash Anchoring
 - [x] Added `EthereumNetwork` enum for network selection (Mainnet, Sepolia, Goerli, Local)
@@ -2553,7 +2753,7 @@ The Blockchain Integration (v0.2.2) milestone is now **100% complete** with all 
 
 ## Recent Enhancements (2026-01-02 - Session 17)
 
-### Graph Database Backend (v0.2.3) - COMPLETE
+### Graph Database Backend (v0.2.3) - API PRESENT (see "Real in 0.1.7")
 
 #### Graph Data Structures
 - [x] Added `GraphNodeType` enum (Statute, Jurisdiction, Tag, Concept, Section)
@@ -2693,7 +2893,7 @@ The Graph Database Backend (v0.2.3) milestone is now **100% complete** with all 
 
 ## Recent Enhancements (2026-01-03 - Session 18)
 
-### Multi-Tenant Architecture (v0.2.4) - COMPLETED
+### Multi-Tenant Architecture (v0.2.4) - API PRESENT
 
 #### Tenant Identity & Metadata
 - [x] Added `TenantId` type for unique tenant identification
@@ -2815,7 +3015,7 @@ The Multi-Tenant Architecture (v0.2.4) milestone is now **100% complete** with a
 
 ## Recent Enhancements (2026-01-03 - Session 19)
 
-### AI-Powered Features (v0.2.5) - COMPLETED
+### AI-Powered Features (v0.2.5) - API PRESENT
 
 #### AI Service Configuration
 - [x] Added `AiProvider` enum for multiple AI backends (OpenAI, Anthropic, Cohere, Local, Mock)
@@ -2929,7 +3129,7 @@ The AI-Powered Features (v0.2.5) milestone is now **100% complete** with all fiv
 
 ## Recent Enhancements (2026-01-04 - Session 20)
 
-### Real-Time Collaboration (v0.2.8) - COMPLETED
+### Real-Time Collaboration (v0.2.8) - API PRESENT
 
 #### WebSocket-Based Live Updates
 - [x] Implemented `WebSocketMessage` enum with comprehensive message types:
@@ -3076,7 +3276,11 @@ The Real-Time Collaboration (v0.2.8) milestone is now **100% complete** with all
 
 ## Recent Enhancements (2026-01-04 - Session 21)
 
-### Enterprise Security (v0.2.9) - COMPLETED
+### Enterprise Security (v0.2.9) - API PRESENT
+
+(0.1.7: the "placeholder implementations" recorded below were replaced by
+real ones or typed errors; see "Real in 0.1.7" at the top. AWS CloudHSM and
+PKCS#11 are not supported providers.)
 
 #### LDAP/Active Directory Integration
 - [x] Implemented `LdapConfig` configuration struct:
@@ -3236,7 +3440,7 @@ The Enterprise Security (v0.2.9) milestone is now **100% complete** with all fiv
 
 ## Recent Enhancements (2026-01-06 - Session 22)
 
-### Global Registry Network (v0.3.0) - COMPLETED
+### Global Registry Network (v0.3.0) - API PRESENT
 
 #### Geo-Distributed Registry Mesh
 - [x] Implemented `GeographicRegion` enum for multi-region support:
@@ -3361,7 +3565,7 @@ The Global Registry Network (v0.3.0) milestone is now **100% complete** with all
 
 ## Recent Enhancements (2026-01-06 - Session 23)
 
-### Autonomous Registry Management (v0.3.1) - COMPLETED
+### Autonomous Registry Management (v0.3.1) - API PRESENT
 
 #### Self-Healing Registry Nodes
 - [x] Implemented `HealableNode` for autonomous health management:
@@ -3514,7 +3718,7 @@ The Autonomous Registry Management (v0.3.1) milestone is now **100% complete** w
 
 ## Recent Enhancements (2026-01-27 - Session 24)
 
-### Legal Knowledge Base (v0.3.2) - COMPLETED
+### Legal Knowledge Base (v0.3.2) - API PRESENT
 
 #### Statute-to-Concept Linking System
 - [x] Implemented `LegalConcept` for semantic legal concept management:
@@ -3606,7 +3810,7 @@ The Autonomous Registry Management (v0.3.1) milestone is now **100% complete** w
   - Subgraph extraction centered on nodes
   - Neighbor discovery for relationship exploration
 
-#### AI-Powered Legal Research
+#### Legal Research
 - [x] Implemented `LegalResearchQuery` for intelligent querying:
   - Free-text query support
   - Jurisdiction filtering
@@ -3622,7 +3826,7 @@ The Autonomous Registry Management (v0.3.1) milestone is now **100% complete** w
   - Related query suggestions
   - Query understanding insights
   - Methods: `empty()`, `total_results()`, `has_results()`
-- [x] Semantic search capabilities:
+- [x] Ranked keyword research (BM25, since 0.1.7):
   - Keyword-based concept matching
   - Case law search with summary analysis
   - Relevance scoring for result ranking
@@ -3642,7 +3846,7 @@ The Autonomous Registry Management (v0.3.1) milestone is now **100% complete** w
   - Concept link integration with ontologies
   - Case link integration with references
   - Complete relationship graph generation
-- [x] AI-powered research with knowledge base integration:
+- [x] Research with knowledge base integration:
   - Multi-domain search (concepts, cases)
   - Relevance-based filtering
   - Result aggregation and ranking
@@ -3695,76 +3899,76 @@ Session 24 completed the **Legal Knowledge Base (v0.3.2)** milestone with five m
 2. **Legal Ontology Integration** - Standardized terminology with jurisdiction-specific ontologies
 3. **Case Law Cross-References** - Judicial precedent tracking with relationship classification
 4. **Knowledge Graph Visualization** - Relationship mapping with DOT export for Graphviz
-5. **AI-Powered Legal Research** - Intelligent querying with relevance ranking and insights
+5. **Legal Research** - BM25 relevance ranking with filters and insights
 
 The Legal Knowledge Base (v0.3.2) milestone is now **100% complete** with all five planned features fully implemented and production-ready with comprehensive testing (748 total tests), zero warnings, and full documentation in dedicated `knowledge_base` module.
 
 ## Roadmap for 0.2.0 Series
 
-### Distributed Registry (v0.2.0) - COMPLETED ✓
+### Distributed Registry (v0.2.0) - API PRESENT ✓
 - [x] Add multi-node registry replication with Raft consensus
 - [x] Implement CRDTs for conflict-free statute updates
 - [x] Add partition tolerance with vector clocks
 - [x] Create cross-datacenter synchronization
 - [x] Add leader election for write coordination
 
-### Vector Search & Embeddings (v0.2.1) - COMPLETED ✓
+### Vector Search & Embeddings (v0.2.1) - API PRESENT ✓
 - [x] Add statute embedding generation (OpenAI, Cohere, local models)
 - [x] Implement vector similarity search with HNSW index
 - [x] Add hybrid search (keyword + vector)
 - [x] Create embedding-based deduplication
 - [x] Add semantic clustering of statutes
 
-### Blockchain Integration (v0.2.2) - COMPLETED ✓
+### Blockchain Integration (v0.2.2) - API PRESENT ✓
 - [x] Add statute hash anchoring to Ethereum
 - [x] Implement Bitcoin timestamping for audit trails
 - [x] Add NFT-based statute ownership tracking
 - [x] Create decentralized registry nodes
 - [x] Add zero-knowledge proofs for privacy
 
-### Graph Database Backend (v0.2.3) - COMPLETED ✓
+### Graph Database Backend (v0.2.3) - API PRESENT ✓
 - [x] Add Neo4j storage backend
 - [x] Implement statute relationship graph queries
 - [x] Add path-based dependency analysis
 - [x] Create graph-based impact analysis
 - [x] Add visual graph exploration API
 
-### Multi-Tenant Architecture (v0.2.4) - COMPLETED ✓
+### Multi-Tenant Architecture (v0.2.4) - API PRESENT ✓
 - [x] Add tenant isolation with separate schemas
 - [x] Implement cross-tenant statute sharing
 - [x] Add tenant-specific customization
 - [x] Create tenant usage metering
 - [x] Add white-label registry support
 
-### AI-Powered Features (v0.2.5) - COMPLETED ✓
+### AI-Powered Features (v0.2.5) - API PRESENT ✓
 - [x] Add AI-generated statute summaries
 - [x] Implement automated tagging with classification
 - [x] Add AI-powered search query expansion
 - [x] Create intelligent duplicate detection
 - [x] Add predictive statute recommendations
 
-### Event Sourcing 2.0 (v0.2.6) - COMPLETED ✓
+### Event Sourcing 2.0 (v0.2.6) - API PRESENT ✓
 - [x] Add event replay with time-travel queries
 - [x] Implement event projections for analytics
 - [x] Add event-driven notifications
 - [x] Create event archiving with cold storage
 - [x] Add event schema evolution support
 
-### Federation Protocol (v0.2.7) - COMPLETED ✓
+### Federation Protocol (v0.2.7) - API PRESENT ✓
 - [x] Add federated registry discovery
 - [x] Implement cross-registry statute queries
 - [x] Add registry peering agreements
 - [x] Create federated search aggregation
 - [x] Add trust frameworks for federation
 
-### Real-Time Collaboration (v0.2.8) - COMPLETED ✓
+### Real-Time Collaboration (v0.2.8) - API PRESENT ✓
 - [x] Add WebSocket-based live updates
 - [x] Implement collaborative editing locks
 - [x] Add real-time conflict notifications
 - [x] Create presence indicators
 - [x] Add change stream subscriptions
 
-### Enterprise Security (v0.2.9) - COMPLETED ✓
+### Enterprise Security (v0.2.9) - API PRESENT ✓
 - [x] Add LDAP/Active Directory integration
 - [x] Implement single sign-on (SAML, OIDC)
 - [x] Add hardware security module (HSM) support
@@ -3773,28 +3977,28 @@ The Legal Knowledge Base (v0.3.2) milestone is now **100% complete** with all fi
 
 ## Roadmap for 0.3.0 Series (Next-Gen Features)
 
-### Global Registry Network (v0.3.0) - COMPLETED ✓
+### Global Registry Network (v0.3.0) - API PRESENT ✓
 - [x] Add geo-distributed registry mesh
 - [x] Implement jurisdiction-aware routing
 - [x] Add cross-border data sovereignty compliance
 - [x] Create global statute namespace
 - [x] Add latency-optimized replication
 
-### Autonomous Registry Management (v0.3.1) - COMPLETED ✓
+### Autonomous Registry Management (v0.3.1) - API PRESENT ✓
 - [x] Add self-healing registry nodes
 - [x] Implement auto-scaling based on load
 - [x] Add predictive capacity planning
 - [x] Create automated backup verification
 - [x] Add anomaly-based intrusion detection
 
-### Legal Knowledge Base (v0.3.2) - COMPLETED ✓
+### Legal Knowledge Base (v0.3.2) - API PRESENT ✓
 - [x] Add statute-to-concept linking
 - [x] Implement legal ontology integration
 - [x] Add case law cross-references
 - [x] Create knowledge graph visualization
-- [x] Add AI-powered legal research
+- [x] Add legal research (BM25 ranking)
 
-### Regulatory Sandbox (v0.3.3) - COMPLETED ✓
+### Regulatory Sandbox (v0.3.3) - API PRESENT ✓
 - [x] Add statute simulation environments
 - [x] Implement impact prediction sandbox
 - [x] Add A/B testing for statute variants
@@ -3814,9 +4018,10 @@ and the `legalis-core` condition engine; no existing functionality duplicated.
   `StatuteRegistry`, and SHA-256 integrity digests.
 - `sandbox/impact.rs` - `ImpactPredictionSandbox`, `ImpactModel` (welfare +
   monetary scoring with optional attribute scaling), `SyntheticEntity`,
-  `EntityImpact`, `CohortImpact`, `ImpactReport`; evaluates statute
-  preconditions via `Condition::evaluate_simple` and aggregates effects,
-  coverage, cohorts, and indeterminate (missing-data) cases.
+  `EntityImpact`, `CohortImpact`, `ImpactReport`; decides whether the
+  statute applies with `legalis_core::applicability::assess` (period of
+  validity, preconditions, exceptions; preconditions alone before 0.1.7) and
+  aggregates effects, coverage, cohorts, and indeterminate cases.
 - `sandbox/ab_test.rs` - `AbTest`, `StatuteVariant`, `CohortArm`,
   `AbTestResult`; deterministic SHA-256 cohort assignment, plus real statistics:
   `erf` (Abramowitz-Stegun 7.1.26), `normal_cdf`, `two_proportion_z`,

@@ -12,10 +12,10 @@
 //!   only ever sees one tenant's data while maintaining a per-tenant chain.
 
 use super::{TenantContext, TenantId, tenant_of};
-use crate::storage::AuditStorage;
+use crate::storage::{AuditStorage, ChainScope};
 use crate::{AuditError, AuditRecord, AuditResult};
 use chrono::{DateTime, Utc};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::RwLock;
 use uuid::Uuid;
 
@@ -244,8 +244,11 @@ impl TenantStore {
 /// Writes are stamped with the active tenant and reads are filtered to it, so an
 /// [`crate::AuditTrail`] constructed over this wrapper behaves exactly like a
 /// single-tenant trail while transparently sharing a backend with other tenants.
-/// The wrapper maintains its own per-tenant chain head, recovered on
-/// construction from any records already present for the tenant.
+/// The tenant's chain head is found in the backend at every append, under the
+/// backend's lock ([`AuditStorage::append_linked_scoped`]), so several
+/// writers of one tenant form one chain. The wrapper remembers the last head
+/// it saw: when that record has vanished from the backend, appends and
+/// [`AuditStorage::get_last_hash`] fail with [`AuditError::TamperDetected`].
 pub struct TenantScopedStorage<S: AuditStorage> {
     inner: S,
     context: TenantContext,
@@ -259,12 +262,13 @@ impl<S: AuditStorage> TenantScopedStorage<S> {
     /// Propagates backend errors encountered while recovering the tenant's chain
     /// head.
     pub fn new(inner: S, context: TenantContext) -> AuditResult<Self> {
-        let last_hash = Self::recover_chain_head(&inner, &context)?;
-        Ok(Self {
+        let mut storage = Self {
             inner,
             context,
-            last_hash,
-        })
+            last_hash: None,
+        };
+        storage.last_hash = storage.inner.scoped_head(&storage.scope())?;
+        Ok(storage)
     }
 
     /// Returns the active tenant context.
@@ -277,51 +281,65 @@ impl<S: AuditStorage> TenantScopedStorage<S> {
         &self.inner
     }
 
-    /// Computes the chain head for the tenant: the record hash of the tenant's
-    /// record that is not referenced as any other tenant record's previous hash.
-    fn recover_chain_head(inner: &S, context: &TenantContext) -> AuditResult<Option<String>> {
-        let owned: Vec<AuditRecord> = inner
-            .get_all()?
-            .into_iter()
-            .filter(|r| context.owns(r))
-            .collect();
-        if owned.is_empty() {
-            return Ok(None);
-        }
-        let referenced: HashSet<String> = owned
-            .iter()
-            .filter_map(|r| r.previous_hash.clone())
-            .collect();
-        // The tail's hash is referenced by nobody. If several qualify (a forked
-        // or pre-existing chain), prefer the most recent by timestamp.
-        let mut tail: Option<&AuditRecord> = None;
-        for record in &owned {
-            if referenced.contains(&record.record_hash) {
-                continue;
+    /// The part of `scope` that is the tenant's.
+    fn within(&self, scope: &ChainScope) -> ChainScope {
+        let (context, outer) = (self.context.clone(), scope.clone());
+        ChainScope::new(move |r| context.owns(r) && outer.selects(r))
+            .with_known_head(scope.known_head().map(String::from))
+    }
+
+    /// The tenant's chain in the backend, which must still hold the last
+    /// head this wrapper saw.
+    fn scope(&self) -> ChainScope {
+        let context = self.context.clone();
+        ChainScope::new(move |r| context.owns(r)).with_known_head(self.last_hash.clone())
+    }
+}
+
+impl<S: AuditStorage> TenantScopedStorage<S> {
+    /// Binds `record` to the active tenant. The tenant id is part of the
+    /// record hash (so a record cannot be moved to another tenant unnoticed);
+    /// when stamping changes the record, its hash is recomputed over the same
+    /// predecessor.
+    fn bind(&self, record: &mut AuditRecord) -> AuditResult<()> {
+        if let Some(existing) = tenant_of(record) {
+            if existing != self.context.tenant_id {
+                return Err(AuditError::InvalidRecord(format!(
+                    "record {} is bound to tenant '{existing}' and cannot be stored under '{}'",
+                    record.id, self.context.tenant_id
+                )));
             }
-            tail = match tail {
-                Some(current) if current.timestamp >= record.timestamp => Some(current),
-                _ => Some(record),
-            };
+            return Ok(());
         }
-        Ok(tail
-            .or_else(|| owned.iter().max_by_key(|r| r.timestamp))
-            .map(|r| r.record_hash.clone()))
+        self.context.stamp(record);
+        record.try_relink(record.previous_hash.clone())
     }
 }
 
 impl<S: AuditStorage> AuditStorage for TenantScopedStorage<S> {
     fn store(&mut self, mut record: AuditRecord) -> AuditResult<()> {
-        if let Some(existing) = tenant_of(&record)
-            && existing != self.context.tenant_id
-        {
-            return Err(AuditError::InvalidRecord(format!(
-                "record {} is bound to tenant '{existing}' and cannot be stored under '{}'",
-                record.id, self.context.tenant_id
-            )));
-        }
-        self.context.stamp(&mut record);
+        self.bind(&mut record)?;
         self.inner.store(record)
+    }
+
+    fn append_linked(&mut self, mut record: AuditRecord) -> AuditResult<AuditRecord> {
+        self.bind(&mut record)?;
+        let record = self.inner.append_linked_scoped(record, &self.scope())?;
+        self.last_hash = Some(record.record_hash.clone());
+        Ok(record)
+    }
+
+    fn append_linked_scoped(
+        &mut self,
+        mut record: AuditRecord,
+        scope: &ChainScope,
+    ) -> AuditResult<AuditRecord> {
+        self.bind(&mut record)?;
+        self.inner.append_linked_scoped(record, &self.within(scope))
+    }
+
+    fn scoped_head(&self, scope: &ChainScope) -> AuditResult<Option<String>> {
+        self.inner.scoped_head(&self.within(scope))
     }
 
     fn get(&self, id: Uuid) -> AuditResult<AuditRecord> {
@@ -378,13 +396,21 @@ impl<S: AuditStorage> AuditStorage for TenantScopedStorage<S> {
         Ok(self.get_all()?.len())
     }
 
+    /// The hash of the tenant's last record in the backend.
     fn get_last_hash(&self) -> AuditResult<Option<String>> {
-        Ok(self.last_hash.clone())
+        self.inner.scoped_head(&self.scope())
     }
 
+    /// Sets the head that the backend must hold; `None` accepts the
+    /// tenant's records as they are.
     fn set_last_hash(&mut self, hash: Option<String>) -> AuditResult<()> {
         self.last_hash = hash;
         Ok(())
+    }
+
+    fn storage_faults(&self) -> AuditResult<Vec<crate::storage::StorageFault>> {
+        // A fault in the shared backend may hide records of this tenant.
+        self.inner.storage_faults()
     }
 }
 
@@ -517,8 +543,8 @@ mod tests {
         trail_a.record(sample_record("s-a2")).expect("record a2");
         let id_b = trail_b.record(sample_record("s-b")).expect("record b");
 
-        assert_eq!(trail_a.count(), 2);
-        assert_eq!(trail_b.count(), 1);
+        assert_eq!(trail_a.try_count().expect("count"), 2);
+        assert_eq!(trail_b.try_count().expect("count"), 1);
         // Each trail can fetch its own, but not the other's.
         assert!(trail_a.get(id_a).is_ok());
         assert!(trail_a.get(id_b).is_err());
@@ -547,7 +573,7 @@ mod tests {
             TenantScopedStorage::new(backend.clone(), ctx).expect("rewrap"),
         ));
         trail.record(sample_record("s-3")).expect("rec");
-        assert_eq!(trail.count(), 4);
+        assert_eq!(trail.try_count().expect("count"), 4);
         assert!(trail.verify_integrity().expect("verify"));
     }
 }

@@ -551,6 +551,10 @@ impl KeyBackend for KeyVaultKeyStore {
         Ok(())
     }
 
+    fn can_rsa_oaep_unwrap(&self, id: &PublicKeyId) -> Result<bool, CryptoError> {
+        Ok(self.index.get(id)?.kind == Kind::Wrapping)
+    }
+
     fn rsa_oaep_unwrap(
         &self,
         id: &PublicKeyId,

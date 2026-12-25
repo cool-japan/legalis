@@ -152,7 +152,8 @@ pub struct TemporaryAccess {
     pub granted_by: String,
 }
 impl TemporaryAccess {
-    /// Creates a new temporary access grant.
+    /// Creates a new temporary access grant, valid for `duration_hours` from
+    /// now (for more hours than the calendar has, to its last day).
     pub fn new(
         user_id: impl Into<String>,
         permissions: Vec<Permission>,
@@ -167,7 +168,7 @@ impl TemporaryAccess {
             statute_id: None,
             permissions,
             valid_from: now,
-            valid_until: now + chrono::Duration::hours(duration_hours),
+            valid_until: crate::time_util::add(now, crate::time_util::hours(duration_hours)),
             reason: reason.into(),
             granted_by: granted_by.into(),
         }
@@ -233,9 +234,9 @@ pub struct PiiDetection {
     pub field_type: PiiFieldType,
     /// Original value (potentially sensitive)
     pub value: String,
-    /// Position in text (char offset)
+    /// Position in the scanned text (byte offset)
     pub position: usize,
-    /// Length of the PII value
+    /// Length of the PII value in bytes
     pub length: usize,
     /// Confidence score (0.0-1.0)
     pub confidence: f64,
@@ -398,6 +399,10 @@ impl ObservabilityCollector {
 pub struct StatuteArchive {
     /// Archived statutes by ID
     pub(super) archived: HashMap<String, ArchivedStatute>,
+    /// Version history of each archived statute (absent in archives written
+    /// by 0.1.6, which dropped the history on archiving).
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub(super) history: HashMap<String, HashMap<u32, StatuteEntry>>,
 }
 impl StatuteArchive {
     /// Creates a new empty archive.
@@ -416,12 +421,54 @@ impl StatuteArchive {
             },
         );
     }
+    /// Archives a statute together with its version history, stamped with
+    /// `archived_at`.
+    pub fn archive_with_history(
+        &mut self,
+        entry: StatuteEntry,
+        reason: String,
+        history: HashMap<u32, StatuteEntry>,
+        archived_at: DateTime<Utc>,
+    ) {
+        let statute_id = entry.statute.id.clone();
+        if history.is_empty() {
+            self.history.remove(&statute_id);
+        } else {
+            self.history.insert(statute_id.clone(), history);
+        }
+        self.archived.insert(
+            statute_id,
+            ArchivedStatute {
+                entry,
+                reason,
+                archived_at,
+            },
+        );
+    }
+    /// The archived version history of a statute (empty when none was kept).
+    pub fn history(&self, statute_id: &str) -> Vec<&StatuteEntry> {
+        let mut versions: Vec<&StatuteEntry> = self
+            .history
+            .get(statute_id)
+            .map(|h| h.values().collect())
+            .unwrap_or_default();
+        versions.sort_by_key(|entry| entry.version);
+        versions
+    }
+    /// Removes and returns the archived version history of a statute.
+    pub(crate) fn take_history(&mut self, statute_id: &str) -> HashMap<u32, StatuteEntry> {
+        self.history.remove(statute_id).unwrap_or_default()
+    }
     /// Retrieves an archived statute.
     pub fn get(&self, statute_id: &str) -> Option<&ArchivedStatute> {
         self.archived.get(statute_id)
     }
     /// Removes a statute from the archive (unarchive).
+    ///
+    /// The statute's archived version history is dropped with it; use
+    /// [`crate::StatuteRegistry::unarchive_statute`] to restore both.
     pub fn unarchive(&mut self, statute_id: &str) -> Option<ArchivedStatute> {
+        self.history.remove(statute_id);
         self.archived.remove(statute_id)
     }
     /// Lists all archived statute IDs.
@@ -447,6 +494,7 @@ impl StatuteArchive {
     /// Clears all archived statutes.
     pub fn clear(&mut self) {
         self.archived.clear();
+        self.history.clear();
     }
 }
 /// Errors during registry operations.
@@ -630,19 +678,13 @@ impl WebhookManager {
             callback: Arc::new(callback),
             event_filter: filter,
         };
-        let mut subs = self
-            .subscriptions
-            .lock()
-            .expect("subscriptions mutex poisoned");
+        let mut subs = crate::sync_util::lock(&self.subscriptions);
         subs.push(subscription);
         id
     }
     /// Unsubscribes a webhook by ID.
     pub fn unsubscribe(&self, id: Uuid) -> bool {
-        let mut subs = self
-            .subscriptions
-            .lock()
-            .expect("subscriptions mutex poisoned");
+        let mut subs = crate::sync_util::lock(&self.subscriptions);
         if let Some(pos) = subs.iter().position(|s| s.id == id) {
             subs.remove(pos);
             true
@@ -652,10 +694,7 @@ impl WebhookManager {
     }
     /// Triggers all matching webhooks for an event.
     pub fn trigger(&self, event: &RegistryEvent) {
-        let subs = self
-            .subscriptions
-            .lock()
-            .expect("subscriptions mutex poisoned");
+        let subs = crate::sync_util::lock(&self.subscriptions);
         for subscription in subs.iter() {
             if subscription
                 .event_filter
@@ -668,23 +707,15 @@ impl WebhookManager {
     }
     /// Returns the count of active subscriptions.
     pub fn subscription_count(&self) -> usize {
-        self.subscriptions
-            .lock()
-            .expect("subscriptions mutex poisoned")
-            .len()
+        crate::sync_util::lock(&self.subscriptions).len()
     }
     /// Clears all subscriptions.
     pub fn clear(&self) {
-        self.subscriptions
-            .lock()
-            .expect("subscriptions mutex poisoned")
-            .clear();
+        crate::sync_util::lock(&self.subscriptions).clear();
     }
     /// Lists all subscription IDs and names.
     pub fn list_subscriptions(&self) -> Vec<(Uuid, Option<String>)> {
-        self.subscriptions
-            .lock()
-            .expect("subscriptions mutex poisoned")
+        crate::sync_util::lock(&self.subscriptions)
             .iter()
             .map(|s| (s.id, s.name.clone()))
             .collect()
@@ -979,7 +1010,7 @@ impl ActivityAnalytics {
     }
     /// Returns statutes modified within the last N days.
     pub fn modified_within_days(&self, days: i64) -> Vec<String> {
-        let threshold = Utc::now() - chrono::Duration::days(days);
+        let threshold = crate::time_util::sub(Utc::now(), crate::time_util::days(days));
         self.recently_modified
             .iter()
             .filter(|(_, date)| *date > threshold)

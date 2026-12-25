@@ -422,7 +422,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("   [OK] Audit trail integrity verified");
             println!(
                 "   Total compliance decisions recorded: {}",
-                audit_trail.count()
+                audit_trail.try_count()?
             );
         }
         Ok(false) => println!("   [FAIL] Audit trail integrity check failed"),
@@ -451,16 +451,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 /// Checks if an entity complies with a GDPR statute
 fn check_compliance(entity: &BasicEntity, statute: &Statute) -> bool {
-    if statute.preconditions.is_empty() {
-        return true;
-    }
-
     for condition in &statute.preconditions {
         if !evaluate_condition(entity, condition) {
             return false;
         }
     }
-    true
+    // An exception takes the case out of the statute.
+    !statute
+        .exceptions
+        .iter()
+        .any(|e| evaluate_condition(entity, &e.condition))
 }
 
 /// Evaluates a single condition against an entity

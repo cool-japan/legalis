@@ -3,6 +3,7 @@
 //! This module provides functionality for creating custom report templates
 //! with flexible layouts and formatting options.
 
+use crate::text::{csv_field, csv_text, html_escape};
 use crate::{AuditRecord, AuditResult};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -71,7 +72,7 @@ impl FieldFormat {
         self
     }
 
-    /// Sets truncation length.
+    /// Sets truncation length (in characters).
     pub fn with_truncate(mut self, length: usize) -> Self {
         self.truncate = Some(length);
         self
@@ -148,9 +149,10 @@ impl FieldFormat {
         };
 
         if let Some(len) = self.truncate
-            && value.len() > len
+            && value.chars().count() > len
         {
-            return format!("{}...", &value[..len.saturating_sub(3)]);
+            let kept: String = value.chars().take(len.saturating_sub(3)).collect();
+            return format!("{kept}...");
         }
 
         value
@@ -323,7 +325,8 @@ impl ReportTemplate {
         summary
     }
 
-    /// Renders the template to CSV format.
+    /// Renders the template to CSV format (RFC 4180 quoting; text that a
+    /// spreadsheet would evaluate as a formula gets a leading apostrophe).
     pub fn render_csv(&self, records: &[AuditRecord]) -> AuditResult<String> {
         let mut output = Vec::new();
 
@@ -332,13 +335,13 @@ impl ReportTemplate {
             let summary = self.generate_summary(records);
             output.push("# SUMMARY".to_string());
             for (key, value) in summary.iter() {
-                output.push(format!("# {}: {}", key, value));
+                output.push(csv_field(&format!("# {}: {}", key, value)));
             }
             output.push("".to_string());
         }
 
         // Add header
-        let headers: Vec<String> = self.fields.iter().map(|f| f.label.clone()).collect();
+        let headers: Vec<String> = self.fields.iter().map(|f| csv_text(&f.label)).collect();
         output.push(headers.join(","));
 
         // Sort records if requested
@@ -360,14 +363,19 @@ impl ReportTemplate {
 
         // Add rows
         for record in &sorted_records {
-            let values: Vec<String> = self.fields.iter().map(|f| f.extract(record)).collect();
+            let values: Vec<String> = self
+                .fields
+                .iter()
+                .map(|f| csv_text(&f.extract(record)))
+                .collect();
             output.push(values.join(","));
         }
 
         Ok(output.join("\n"))
     }
 
-    /// Renders the template to HTML table format.
+    /// Renders the template to HTML table format. Every name, label and
+    /// value is escaped.
     pub fn render_html(&self, records: &[AuditRecord]) -> AuditResult<String> {
         let mut html = String::from("<html><head><style>");
         html.push_str("table { border-collapse: collapse; width: 100%; margin-top: 20px; }");
@@ -378,10 +386,10 @@ impl ReportTemplate {
         html.push_str("</style></head><body>");
 
         if let Some(ref desc) = self.description {
-            html.push_str(&format!("<h1>{}</h1>", self.name));
-            html.push_str(&format!("<p>{}</p>", desc));
+            html.push_str(&format!("<h1>{}</h1>", html_escape(&self.name)));
+            html.push_str(&format!("<p>{}</p>", html_escape(desc)));
         } else {
-            html.push_str(&format!("<h1>{}</h1>", self.name));
+            html.push_str(&format!("<h1>{}</h1>", html_escape(&self.name)));
         }
 
         // Add summary if requested
@@ -390,7 +398,11 @@ impl ReportTemplate {
             html.push_str("<div class='summary'>");
             html.push_str("<h2>Summary</h2>");
             for (key, value) in summary.iter() {
-                html.push_str(&format!("<p><strong>{}:</strong> {}</p>", key, value));
+                html.push_str(&format!(
+                    "<p><strong>{}:</strong> {}</p>",
+                    html_escape(key),
+                    html_escape(value)
+                ));
             }
             html.push_str("</div>");
         }
@@ -418,7 +430,7 @@ impl ReportTemplate {
         // Add header
         html.push_str("<thead><tr>");
         for field in &self.fields {
-            html.push_str(&format!("<th>{}</th>", field.label));
+            html.push_str(&format!("<th>{}</th>", html_escape(&field.label)));
         }
         html.push_str("</tr></thead>");
 
@@ -427,7 +439,7 @@ impl ReportTemplate {
         for record in &sorted_records {
             html.push_str("<tr>");
             for field in &self.fields {
-                html.push_str(&format!("<td>{}</td>", field.extract(record)));
+                html.push_str(&format!("<td>{}</td>", html_escape(&field.extract(record))));
             }
             html.push_str("</tr>");
         }

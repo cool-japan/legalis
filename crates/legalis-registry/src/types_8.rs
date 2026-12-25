@@ -34,7 +34,8 @@ impl RateLimiter {
             return true;
         }
         let now = Utc::now();
-        let window_start = now - chrono::Duration::seconds(self.config.window_secs);
+        let window_start =
+            crate::time_util::sub(now, crate::time_util::seconds(self.config.window_secs));
         let history = self.requests.entry(key.to_string()).or_default();
         while let Some(&front) = history.front() {
             if front < window_start {
@@ -333,7 +334,8 @@ pub enum MaskingStrategy {
     Redacted,
     /// Replace with type marker (e.g., "John Doe" -> "\[NAME\]")
     TypeMarker,
-    /// Hash the value (one-way)
+    /// Replace with a keyed pseudonym, `[HASH:<32 hex digits>]` (HMAC-SHA-256;
+    /// needs [`PiiDetector::with_pseudonym_key`](crate::PiiDetector::with_pseudonym_key))
     Hash,
     /// Partial masking (e.g., "John Doe" -> "J*** D**")
     Partial,
@@ -410,8 +412,10 @@ pub struct PagedResult<T> {
     pub total_pages: usize,
 }
 impl<T> PagedResult<T> {
-    /// Creates a new paged result.
+    /// Creates a new paged result. A `per_page` of 0 is counted as 1 (as by
+    /// [`Pagination::limit`]), so the page count is always defined.
     pub fn new(items: Vec<T>, page: usize, per_page: usize, total: usize) -> Self {
+        let per_page = per_page.max(1);
         let total_pages = total.div_ceil(per_page);
         Self {
             items,
@@ -423,7 +427,7 @@ impl<T> PagedResult<T> {
     }
     /// Returns whether there is a next page.
     pub fn has_next(&self) -> bool {
-        self.page + 1 < self.total_pages
+        self.page.saturating_add(1) < self.total_pages
     }
     /// Returns whether there is a previous page.
     pub fn has_prev(&self) -> bool {
@@ -442,7 +446,7 @@ impl<T> PagedResult<T> {
         if self.is_empty() {
             0
         } else {
-            self.page * self.per_page + 1
+            self.page.saturating_mul(self.per_page).saturating_add(1)
         }
     }
     /// Returns the global index of the last item on this page (1-indexed).
@@ -450,13 +454,15 @@ impl<T> PagedResult<T> {
         if self.is_empty() {
             0
         } else {
-            self.page * self.per_page + self.items.len()
+            self.page
+                .saturating_mul(self.per_page)
+                .saturating_add(self.items.len())
         }
     }
     /// Returns pagination parameters for the next page.
     pub fn next_page(&self) -> Option<Pagination> {
         if self.has_next() {
-            Some(Pagination::new(self.page + 1, self.per_page))
+            Some(Pagination::new(self.page.saturating_add(1), self.per_page))
         } else {
             None
         }
@@ -464,7 +470,7 @@ impl<T> PagedResult<T> {
     /// Returns pagination parameters for the previous page.
     pub fn prev_page(&self) -> Option<Pagination> {
         if self.has_prev() {
-            Some(Pagination::new(self.page - 1, self.per_page))
+            Some(Pagination::new(self.page.saturating_sub(1), self.per_page))
         } else {
             None
         }

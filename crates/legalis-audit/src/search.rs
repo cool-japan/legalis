@@ -105,14 +105,12 @@ impl SearchQuery {
     /// Negates the query.
     #[allow(clippy::should_implement_trait)]
     pub fn not(mut self) -> Self {
-        let existing = if self.terms.len() == 1 {
-            // terms.len() == 1 is checked above
-            self.terms
-                .into_iter()
-                .next()
-                .expect("invariant: terms.len() == 1")
-        } else {
-            SearchTerm::And(self.terms)
+        let existing = match self.terms.pop() {
+            Some(only) if self.terms.is_empty() => only,
+            last => {
+                self.terms.extend(last);
+                SearchTerm::And(self.terms)
+            }
         };
         self.terms = vec![SearchTerm::Not(Box::new(existing))];
         self

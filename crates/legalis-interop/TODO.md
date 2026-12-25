@@ -558,8 +558,9 @@ deps (`serde`, `serde_json`, `sha2`); no new dependency, no `scirs2`.
     - `hash_sig.rs` — a self-contained **Lamport one-time signature** with a
       hash-committed public-key fingerprint (secret keys derived from a seed via
       a PRF, so no `rand` dependency), lifted to a many-time `MerkleSigner`
-      (XMSS-style Merkle tree) with one-time-use enforcement and authentication
-      paths. Documented as a hash-based OTS, **not** a standardized PQ scheme.
+      (XMSS-style Merkle tree) with one-time-use enforcement (shared by clones,
+      in memory only: across processes the caller keeps the used leaves) and
+      authentication paths. Documented as a hash-based OTS, **not** a standardized PQ scheme.
     - `agility.rs` — `AlgorithmRegistry` of digest/signature/KEM descriptors
       (classical & quantum security bits, life-cycle status) with `recommended`
       and `migration_target`; a versioned `CryptoEnvelope` with

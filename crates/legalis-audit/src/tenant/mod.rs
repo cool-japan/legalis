@@ -6,7 +6,7 @@
 //! to leak one tenant's records into another tenant's view.
 //!
 //! The design is deliberately *additive*: it reuses the existing
-//! [`AuditRecord`], [`crate::storage::AuditStorage`], [`crate::RetentionPolicy`],
+//! [`AuditRecord`], [`crate::storage::AuditStorage`], [`crate::retention::RetentionPolicy`],
 //! and [`crate::ComplianceReport`] types rather than re-modelling them.
 //!
 //! ## Tenant identity & context
@@ -29,7 +29,7 @@
 //!   isolation guarantee: the report exposes only per-tenant *statistics*, never
 //!   raw records.
 //! - [`retention::TenantRetentionManager`] maps each tenant to its own
-//!   [`crate::RetentionPolicy`].
+//!   [`crate::retention::RetentionPolicy`].
 //! - [`dashboard::TenantDashboard`] renders a tenant-scoped operational snapshot.
 //! - [`compliance::TenantComplianceReporter`] produces per-tenant compliance
 //!   reports.
@@ -427,13 +427,18 @@ mod tests {
     }
 
     #[test]
-    fn test_stamp_preserves_hash() {
+    fn test_stamp_is_covered_by_the_hash() {
         let ctx = TenantContext::new(tid("tenant-a"));
         let mut record = sample_record("s-1");
         let original_hash = record.record_hash.clone();
         ctx.stamp(&mut record);
-        // Metadata is not part of the record hash, so the chain stays valid.
-        assert_eq!(record.record_hash, original_hash);
+        // The tenant binding is part of the record hash: a stamp (or a
+        // changed stamp) shows until the record is sealed again.
+        assert!(!record.verify());
+        record
+            .try_relink(record.previous_hash.clone())
+            .expect("reseal");
+        assert_ne!(record.record_hash, original_hash);
         assert!(record.verify());
     }
 

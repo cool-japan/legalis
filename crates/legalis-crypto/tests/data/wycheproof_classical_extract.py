@@ -64,9 +64,8 @@ def main():
         for g in load("rsa_oaep_2048_sha256_mgf1sha256_test")["testGroups"]:
             f.write("G %s\n" % g["privateKeyPkcs8"])
             for t in g["tests"]:
-                if t["label"]:
-                    continue
-                f.write("T %d %s %s %s\n" % (t["tcId"], t["result"], h(t["msg"]), h(t["ct"])))
+                f.write("T %d %s %s %s" % (t["tcId"], t["result"], h(t["msg"]), h(t["ct"])))
+                f.write(" %s\n" % t["label"] if t["label"] else "\n")
 
 
 main()

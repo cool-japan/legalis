@@ -673,7 +673,11 @@ fn test_verify_with_budget() {
     assert!(!exceeded);
     let budget = VerificationBudget::with_max_statutes(1);
     let (result, verified, _checks, exceeded) = verifier.verify_with_budget(&statutes, budget);
-    assert!(result.passed);
+    // A verification stopped by its budget is not a pass: the statutes and
+    // checks that did not run are reported as not checked.
+    assert!(!result.passed);
+    assert!(result.errors.iter().all(crate::checks::is_unchecked));
+    assert!(!result.errors.is_empty());
     assert_eq!(verified, 1);
     assert!(exceeded);
     let budget = VerificationBudget::with_max_checks(5);

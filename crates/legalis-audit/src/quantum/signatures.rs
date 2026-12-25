@@ -7,13 +7,25 @@
 //!
 //! * [`LamportKeyPair`] — the classic Lamport **one-time** signature (OTS).
 //! * [`wots_keygen`]/[`wots_sign`]/[`wots_verify`] — the more compact
-//!   **Winternitz** OTS (WOTS), the building block of XMSS/SPHINCS+.
-//! * [`MerkleSignatureScheme`] — a **stateful many-time** signature (the Merkle
-//!   Signature Scheme / XMSS construction) that authenticates many WOTS leaves
-//!   under a single compact [`MerklePublicKey`] root via Merkle paths.
+//!   **Winternitz** OTS (WOTS).
+//! * [`MerkleSignatureScheme`] — a **stateful many-time** signature that
+//!   authenticates many WOTS leaves under a single compact
+//!   [`MerklePublicKey`] root via Merkle paths.
 //!
-//! One-time keys must never sign two different messages; reuse safety is the job
-//! of [`super::key_management`].
+//! # Not a standard
+//!
+//! These are this crate's own constructions after the textbook ideas of
+//! Lamport, Winternitz and Merkle. They are **not** XMSS (RFC 8391), LMS
+//! (RFC 8554) or SLH-DSA (FIPS 205): no published test vectors apply, no
+//! other software verifies the signatures and nobody has reviewed the
+//! constructions. They stay for the signatures already made with them. For
+//! new signatures use `legalis_crypto::sign`, whose SLH-DSA is the
+//! standardised hash-based signature: [`super::standard::SignedHybridProof`]
+//! and [`crate::autonomous::SignedAttestation`].
+//!
+//! One-time keys must never sign two different messages. A single
+//! [`super::key_management::QuantumKeyStore`] keeps to that; two copies of
+//! one do not, see there.
 
 use super::pq_hash::{PqHashAlgorithm, hash_pair, hash_tagged, pq_hash, prg, to_hex};
 use crate::{AuditError, AuditResult};
@@ -42,7 +54,7 @@ const WOTS_LOG_W: usize = 4;
 ///
 /// Holds `2 * digest_bits` secret values; signing a single message reveals half
 /// of them, so the key must be used exactly once.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct LamportSecretKey {
     /// Hash algorithm.
     pub algorithm: PqHashAlgorithm,
@@ -104,6 +116,15 @@ impl LamportKeyPair {
     }
 }
 
+impl std::fmt::Debug for LamportSecretKey {
+    /// Leaves the secret values out.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LamportSecretKey")
+            .field("algorithm", &self.algorithm)
+            .finish_non_exhaustive()
+    }
+}
+
 impl LamportSecretKey {
     /// Produces a one-time signature over `message`.
     pub fn sign(&self, message: &[u8]) -> LamportSignature {
@@ -162,12 +183,21 @@ impl LamportPublicKey {
 // ---------------------------------------------------------------------------
 
 /// A WOTS secret key (one secret per hash chain).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct WotsSecretKey {
     /// Hash algorithm.
     pub algorithm: PqHashAlgorithm,
     /// One secret start value per chain.
     values: Vec<Vec<u8>>,
+}
+
+impl std::fmt::Debug for WotsSecretKey {
+    /// Leaves the secret values out.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WotsSecretKey")
+            .field("algorithm", &self.algorithm)
+            .finish_non_exhaustive()
+    }
 }
 
 /// A WOTS signature (one chain value per base-`w` digit).
@@ -361,7 +391,8 @@ impl MerklePublicKey {
             };
             index >>= 1;
         }
-        node == self.root
+        // A leaf number with bits beyond the height names no leaf.
+        index == 0 && node == self.root
     }
 }
 
@@ -379,13 +410,22 @@ pub struct MerkleSignature {
 
 /// A stateful many-time signature scheme: a Merkle tree whose `2^height` leaves
 /// are WOTS public keys, all derived deterministically from a single seed.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct MerkleSignatureScheme {
     algorithm: PqHashAlgorithm,
     height: u32,
     seed: Vec<u8>,
     /// Tree levels, `levels[0]` = leaves, `levels[height]` = `[root]`.
     levels: Vec<Vec<Vec<u8>>>,
+}
+
+impl std::fmt::Debug for MerkleSignatureScheme {
+    /// Leaves the seed out.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MerkleSignatureScheme")
+            .field("public_key", &self.public_key())
+            .finish_non_exhaustive()
+    }
 }
 
 impl MerkleSignatureScheme {

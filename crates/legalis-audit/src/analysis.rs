@@ -182,21 +182,13 @@ impl DecisionAnalyzer {
 
     /// Generates temporal distribution with the specified number of buckets.
     fn temporal_distribution(records: &[AuditRecord], bucket_count: usize) -> Vec<TemporalBucket> {
-        if records.is_empty() || bucket_count == 0 {
+        let times = || records.iter().map(|r| r.timestamp);
+        let (Some(min_time), Some(max_time)) = (times().min(), times().max()) else {
+            return Vec::new();
+        };
+        if bucket_count == 0 {
             return Vec::new();
         }
-
-        // Safety: records is non-empty (checked above)
-        let min_time = records
-            .iter()
-            .map(|r| r.timestamp)
-            .min()
-            .expect("invariant: records is non-empty");
-        let max_time = records
-            .iter()
-            .map(|r| r.timestamp)
-            .max()
-            .expect("invariant: records is non-empty");
 
         let duration = max_time.signed_duration_since(min_time);
         let bucket_duration = duration / bucket_count as i32;

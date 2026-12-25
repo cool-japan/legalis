@@ -63,4 +63,6 @@ pub use error::EthereumError;
 pub use transaction::{
     AccessListItem, EIP1559_TX_TYPE, Eip1559Transaction, INTRINSIC_GAS, SignedTransaction,
 };
-pub use types::{BlockTag, CallRequest, FeeHistory, TransactionInfo, TransactionReceipt, TxHash};
+pub use types::{
+    BlockTag, CallRequest, FeeHistory, ReceiptLog, TransactionInfo, TransactionReceipt, TxHash,
+};

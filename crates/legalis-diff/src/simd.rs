@@ -112,6 +112,10 @@ pub fn simd_hash_statute(statute: &Statute) -> u64 {
         }
     }
 
+    for exception in &statute.exceptions {
+        format!("{:?}", exception).hash(&mut hasher);
+    }
+
     hasher.finish()
 }
 

@@ -3,11 +3,12 @@
 //! This module provides streaming analytics capabilities for processing
 //! audit records in real-time as they arrive.
 
-use crate::{AuditRecord, AuditResult, DecisionResult};
+use crate::stats::{Z_95, wilson_lower_bound};
+use crate::{AuditError, AuditRecord, AuditResult, DecisionResult};
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, PoisonError, RwLock};
 use uuid::Uuid;
 
 /// Streaming window configuration.
@@ -149,19 +150,25 @@ impl StreamingAnalyzer {
 
     /// Adds a pattern to detect.
     pub fn add_pattern(&self, pattern: StreamPattern) {
-        let mut patterns = self.patterns.write().expect("rwlock write poisoned");
+        let mut patterns = self
+            .patterns
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
         patterns.push(pattern);
     }
 
     /// Removes a pattern.
     pub fn remove_pattern(&self, name: &str) {
-        let mut patterns = self.patterns.write().expect("rwlock write poisoned");
+        let mut patterns = self
+            .patterns
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
         patterns.retain(|p| p.name != name);
     }
 
     /// Processes a new record.
     pub fn process(&self, record: AuditRecord) -> AuditResult<Vec<DetectedPattern>> {
-        let mut buffer = self.buffer.write().expect("rwlock write poisoned");
+        let mut buffer = self.buffer.write().unwrap_or_else(PoisonError::into_inner);
         buffer.push_back(record);
 
         // Trim old records based on window type
@@ -173,7 +180,10 @@ impl StreamingAnalyzer {
             }
             WindowType::Sliding => {
                 // Keep records within sliding window
-                let cutoff = Utc::now() - Duration::seconds(self.config.window_size_seconds);
+                let cutoff = crate::timespan::before(
+                    Utc::now(),
+                    crate::timespan::seconds(self.config.window_size_seconds),
+                );
                 while buffer.front().is_some_and(|r| r.timestamp < cutoff) {
                     buffer.pop_front();
                 }
@@ -198,7 +208,8 @@ impl StreamingAnalyzer {
     /// Calculates tumbling window start time.
     fn calculate_tumbling_window_start(&self) -> DateTime<Utc> {
         let now = Utc::now();
-        let window_seconds = self.config.window_size_seconds;
+        // A window is at least one second long.
+        let window_seconds = self.config.window_size_seconds.max(1);
         let timestamp_seconds = now.timestamp();
         let window_start_seconds = (timestamp_seconds / window_seconds) * window_seconds;
         DateTime::from_timestamp(window_start_seconds, 0).unwrap_or(now)
@@ -206,8 +217,8 @@ impl StreamingAnalyzer {
 
     /// Detects patterns in current buffer.
     fn detect_patterns(&self) -> AuditResult<Vec<DetectedPattern>> {
-        let buffer = self.buffer.read().expect("rwlock read poisoned");
-        let patterns = self.patterns.read().expect("rwlock read poisoned");
+        let buffer = self.buffer.read().unwrap_or_else(PoisonError::into_inner);
+        let patterns = self.patterns.read().unwrap_or_else(PoisonError::into_inner);
         let mut detected = Vec::new();
 
         for pattern in patterns.iter() {
@@ -217,7 +228,7 @@ impl StreamingAnalyzer {
                 let mut detected_patterns = self
                     .detected_patterns
                     .write()
-                    .expect("rwlock write poisoned");
+                    .unwrap_or_else(PoisonError::into_inner);
                 detected_patterns.push(detection);
 
                 // Keep only recent detections
@@ -238,7 +249,7 @@ impl StreamingAnalyzer {
         let cutoff = Utc::now() - Duration::seconds(pattern.within_seconds);
         let recent_records: Vec<_> = buffer.iter().filter(|r| r.timestamp >= cutoff).collect();
 
-        let (matched, related_ids) = match &pattern.pattern_type {
+        let (matched, related_ids): (bool, Vec<Uuid>) = match &pattern.pattern_type {
             PatternType::RepeatedOverrides => {
                 let override_records: Vec<_> = recent_records
                     .iter()
@@ -277,11 +288,14 @@ impl StreamingAnalyzer {
         };
 
         if matched {
+            // The evidence: the lower end of the 95 % Wilson interval of the
+            // share of recent records that match.
+            let score = wilson_lower_bound(related_ids.len(), recent_records.len(), Z_95);
             Some(DetectedPattern {
                 pattern: pattern.clone(),
                 detected_at: Utc::now(),
                 related_records: related_ids,
-                score: 1.0,
+                score,
             })
         } else {
             None
@@ -290,9 +304,12 @@ impl StreamingAnalyzer {
 
     /// Gets current window metrics.
     pub fn current_metrics(&self) -> StreamingMetrics {
-        let buffer = self.buffer.read().expect("rwlock read poisoned");
+        let buffer = self.buffer.read().unwrap_or_else(PoisonError::into_inner);
         let now = Utc::now();
-        let window_start = now - Duration::seconds(self.config.window_size_seconds);
+        let window_start = crate::timespan::before(
+            now,
+            crate::timespan::seconds(self.config.window_size_seconds),
+        );
 
         let count = buffer.len();
         let override_count = buffer
@@ -308,7 +325,7 @@ impl StreamingAnalyzer {
             .filter(|r| matches!(r.result, DecisionResult::Void { .. }))
             .count();
 
-        let rate = count as f64 / self.config.window_size_seconds as f64;
+        let rate = count as f64 / self.config.window_size_seconds.max(1) as f64;
         let override_pct = if count > 0 {
             (override_count as f64 / count as f64) * 100.0
         } else {
@@ -365,7 +382,7 @@ impl StreamingAnalyzer {
     pub fn get_detected_patterns(&self) -> Vec<DetectedPattern> {
         self.detected_patterns
             .read()
-            .expect("rwlock read poisoned")
+            .unwrap_or_else(PoisonError::into_inner)
             .clone()
     }
 
@@ -373,34 +390,82 @@ impl StreamingAnalyzer {
     pub fn clear_detected_patterns(&self) {
         self.detected_patterns
             .write()
-            .expect("rwlock write poisoned")
+            .unwrap_or_else(PoisonError::into_inner)
             .clear();
     }
 
-    /// Performs aggregation on the current window.
+    /// Performs an aggregation on the current window.
+    ///
+    /// `Sum`, `Average`, `Min` and `Max` read `field` as a number from the
+    /// context attributes of the records (then from the context metadata);
+    /// records without the field are left out. `DistinctCount` counts the
+    /// distinct values of `statute`, `subject`, `actor`, an attribute or a
+    /// metadata key. `Count` counts records.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::QueryError`] when no record has the field, when a value
+    /// is not a finite number, or (except for `Sum`) when the window is empty.
     pub fn aggregate(&self, op: AggregationOp, field: &str) -> AuditResult<f64> {
-        let buffer = self.buffer.read().expect("rwlock read poisoned");
+        let buffer = self.buffer.read().unwrap_or_else(PoisonError::into_inner);
 
         match op {
-            AggregationOp::Count => Ok(buffer.len() as f64),
-            AggregationOp::DistinctCount => match field {
-                "statute" => {
-                    let unique: std::collections::HashSet<_> =
-                        buffer.iter().map(|r| &r.statute_id).collect();
-                    Ok(unique.len() as f64)
+            AggregationOp::Count => return Ok(buffer.len() as f64),
+            AggregationOp::DistinctCount => {
+                if buffer.is_empty() {
+                    return Ok(0.0);
                 }
-                "subject" => {
-                    let unique: std::collections::HashSet<_> =
-                        buffer.iter().map(|r| r.subject_id).collect();
-                    Ok(unique.len() as f64)
+                let values: std::collections::HashSet<String> = buffer
+                    .iter()
+                    .filter_map(|r| match field {
+                        "statute" => Some(r.statute_id.clone()),
+                        "subject" => Some(r.subject_id.to_string()),
+                        "actor" => Some(actor_key(&r.actor)),
+                        _ => context_value(r, field).map(str::to_string),
+                    })
+                    .collect();
+                if values.is_empty() {
+                    return Err(unknown_field(field));
                 }
-                _ => Ok(buffer.len() as f64),
-            },
-            _ => {
-                // For other aggregations, return count as placeholder
-                Ok(buffer.len() as f64)
+                return Ok(values.len() as f64);
+            }
+            _ => {}
+        }
+
+        if buffer.is_empty() {
+            return match op {
+                AggregationOp::Sum => Ok(0.0),
+                _ => Err(AuditError::QueryError("the window is empty".to_string())),
+            };
+        }
+        let mut values = Vec::new();
+        for record in buffer.iter() {
+            if let Some(text) = context_value(record, field) {
+                let value: f64 = text
+                    .trim()
+                    .parse()
+                    .ok()
+                    .filter(|v: &f64| v.is_finite())
+                    .ok_or_else(|| {
+                        AuditError::QueryError(format!(
+                            "field '{field}' of record {} is not a number",
+                            record.id
+                        ))
+                    })?;
+                values.push(value);
             }
         }
+        if values.is_empty() {
+            return Err(unknown_field(field));
+        }
+        Ok(match op {
+            AggregationOp::Sum => values.iter().sum(),
+            AggregationOp::Average => values.iter().sum::<f64>() / values.len() as f64,
+            AggregationOp::Min => values.iter().copied().fold(f64::INFINITY, f64::min),
+            AggregationOp::Max => values.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+            // Handled above.
+            AggregationOp::Count | AggregationOp::DistinctCount => values.len() as f64,
+        })
     }
 
     /// Returns configuration.
@@ -410,8 +475,33 @@ impl StreamingAnalyzer {
 
     /// Returns current buffer size.
     pub fn buffer_size(&self) -> usize {
-        self.buffer.read().expect("rwlock read poisoned").len()
+        self.buffer
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
     }
+}
+
+/// The value of an attribute or metadata key of a record.
+fn context_value<'a>(record: &'a AuditRecord, field: &str) -> Option<&'a str> {
+    record
+        .context
+        .attributes
+        .get(field)
+        .or_else(|| record.context.metadata.get(field))
+        .map(String::as_str)
+}
+
+fn actor_key(actor: &crate::Actor) -> String {
+    match actor {
+        crate::Actor::System { component } => format!("system:{component}"),
+        crate::Actor::User { user_id, .. } => format!("user:{user_id}"),
+        crate::Actor::External { system_id } => format!("external:{system_id}"),
+    }
+}
+
+fn unknown_field(field: &str) -> AuditError {
+    AuditError::QueryError(format!("no record in the window has the field '{field}'"))
 }
 
 impl Default for StreamingAnalyzer {
@@ -576,5 +666,25 @@ mod tests {
 
         let detections = analyzer.get_detected_patterns();
         assert_eq!(detections.len(), 0);
+    }
+
+    #[test]
+    fn a_pattern_score_reflects_how_much_evidence_there_is() {
+        let analyzer = StreamingAnalyzer::new();
+        analyzer.add_pattern(StreamPattern {
+            name: "overrides".to_string(),
+            min_occurrences: 3,
+            within_seconds: 3600,
+            pattern_type: PatternType::RepeatedOverrides,
+        });
+        for _ in 0..7 {
+            analyzer.process(create_test_record()).expect("record");
+        }
+        let mut last = Vec::new();
+        for _ in 0..3 {
+            last = analyzer.process(create_override_record()).expect("record");
+        }
+        // Lower end of the 95 % Wilson interval of 3 in 10.
+        assert!((last[0].score - 0.107_79).abs() < 1e-4, "{}", last[0].score);
     }
 }

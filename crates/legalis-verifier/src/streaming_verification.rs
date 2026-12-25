@@ -41,14 +41,16 @@
 //! assert_eq!(outcome.corpus_size, 1);
 //! ```
 
+use crate::checks::graph::{find_reference_cycles, statute_references};
+use crate::checks::pipeline;
+use crate::content_hash::{NO_DIGEST, statute_content_hash};
 use crate::{
     ChangeImpact, ConflictType, Severity, Statute, StatuteConflict, StatuteVerifier,
     VerificationResult, analyze_change_impact, detect_statute_conflicts,
 };
+use legalis_core::contradiction::effects_conflict;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
+use std::collections::{HashMap, HashSet};
 
 /// The kind of mutation carried by a [`StreamEvent`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -133,8 +135,9 @@ pub struct StreamOutcome {
     /// Whether the event actually changed the corpus (a no-op modify of an
     /// identical statute, or a remove of an absent id, reports `false`).
     pub corpus_changed: bool,
-    /// Per-statute verification result for the targeted statute after the event.
-    /// `None` for removals (the statute no longer exists).
+    /// Verification result for the targeted statute after the event: its own
+    /// checks, and the reference cycles and contradictions of the corpus it
+    /// is part of. `None` for removals (the statute no longer exists).
     pub statute_result: Option<VerificationResult>,
     /// Conflicts that now involve the affected statute (incrementally computed).
     pub new_conflicts: Vec<StatuteConflict>,
@@ -146,7 +149,9 @@ pub struct StreamOutcome {
 }
 
 impl StreamOutcome {
-    /// Returns `true` if the affected statute passed verification (or was removed).
+    /// Returns `true` if the affected statute passed its own checks, is part
+    /// of no reference cycle, contradiction or undecided pair of the corpus,
+    /// and has no conflicts (or was removed).
     pub fn is_clean(&self) -> bool {
         self.statute_result
             .as_ref()
@@ -185,6 +190,13 @@ impl Default for StreamingConfig {
     }
 }
 
+/// A finding about several statutes of the corpus.
+struct CrossFinding {
+    members: Vec<String>,
+    is_cycle: bool,
+    result: VerificationResult,
+}
+
 /// Incremental, stream-driven statute verifier.
 ///
 /// Maintains an in-memory corpus keyed by statute id, the previous revision of
@@ -202,10 +214,17 @@ pub struct StreamingVerifier {
     order: Vec<String>,
     /// Previous revision of each statute (for impact diffing of modifications).
     previous: HashMap<String, Statute>,
-    /// Cache of the last per-statute verification result.
+    /// The result of the checks of each statute on its own.
+    own_results: HashMap<String, VerificationResult>,
+    /// The reference cycles and contradictions of the corpus, each with the
+    /// ids of the statutes it involves.
+    cross_findings: Vec<CrossFinding>,
+    /// The own result of each statute merged with the cross findings that
+    /// involve it.
     statute_results: HashMap<String, VerificationResult>,
-    /// Content hash of each statute, used to short-circuit no-op modifications.
-    hashes: HashMap<String, u64>,
+    /// Canonical content digest of each statute, used to short-circuit no-op
+    /// modifications.
+    hashes: HashMap<String, String>,
     /// All conflicts currently known in the corpus.
     conflicts: Vec<StatuteConflict>,
     /// Number of events processed.
@@ -232,6 +251,8 @@ impl StreamingVerifier {
             corpus: HashMap::new(),
             order: Vec::new(),
             previous: HashMap::new(),
+            own_results: HashMap::new(),
+            cross_findings: Vec::new(),
             statute_results: HashMap::new(),
             hashes: HashMap::new(),
             conflicts: Vec::new(),
@@ -262,27 +283,98 @@ impl StreamingVerifier {
         &self.conflicts
     }
 
-    /// Returns the most recent per-statute verification result for `id`.
+    /// Returns the current verification result for `id`: its own checks and
+    /// the reference cycles and contradictions that involve it.
     pub fn statute_result(&self, id: &str) -> Option<&VerificationResult> {
         self.statute_results.get(id)
     }
 
-    /// Computes a content hash for a statute, capturing the fields that affect
-    /// verification semantics (id, title, effect, preconditions, jurisdiction,
-    /// discretion logic).
-    fn content_hash(statute: &Statute) -> u64 {
-        let mut hasher = DefaultHasher::new();
-        statute.id.hash(&mut hasher);
-        statute.title.hash(&mut hasher);
-        statute.effect.effect_type.hash(&mut hasher);
-        statute.effect.description.hash(&mut hasher);
-        statute.preconditions.len().hash(&mut hasher);
-        for cond in &statute.preconditions {
-            format!("{:?}", cond).hash(&mut hasher);
+    /// The canonical content digest of a statute, over every field. `None`
+    /// when it has none; such a statute always counts as changed.
+    fn content_hash(statute: &Statute) -> Option<String> {
+        let digest = statute_content_hash(statute);
+        (digest != NO_DIGEST).then_some(digest)
+    }
+
+    fn remember_hash(&mut self, statute: &Statute) {
+        match Self::content_hash(statute) {
+            Some(hash) => self.hashes.insert(statute.id.clone(), hash),
+            None => self.hashes.remove(&statute.id),
+        };
+    }
+
+    /// Brings the cross findings and the merged results up to date after the
+    /// statute `id` was added, modified or removed: its contradictions are
+    /// decided against every other statute, the reference cycles over the
+    /// whole corpus (a change of one statute can split or join them).
+    fn refresh_cross_findings(&mut self, id: &str) {
+        let mut touched: HashSet<String> = HashSet::from([id.to_string()]);
+        self.cross_findings.retain(|f| {
+            let stale = f.is_cycle || f.members.iter().any(|m| m == id);
+            if stale {
+                touched.extend(f.members.iter().cloned());
+            }
+            !stale
+        });
+
+        let mut found = Vec::new();
+        if self
+            .corpus
+            .values()
+            .any(|s| !statute_references(s).is_empty())
+        {
+            for cycle in find_reference_cycles(&self.snapshot()) {
+                found.push(CrossFinding {
+                    result: pipeline::cycle_report(&cycle).into_result(),
+                    members: cycle.members,
+                    is_cycle: true,
+                });
+            }
         }
-        statute.jurisdiction.hash(&mut hasher);
-        statute.discretion_logic.hash(&mut hasher);
-        hasher.finish()
+        if let Some(changed) = self.corpus.get(id) {
+            let mut before = true;
+            for other in self.order.iter().filter_map(|o| self.corpus.get(o)) {
+                if other.id == id {
+                    before = false;
+                    continue;
+                }
+                if !effects_conflict(&changed.effect, &other.effect) {
+                    continue;
+                }
+                // In corpus order, as verify_full sees them.
+                let pair = if before {
+                    [other.clone(), changed.clone()]
+                } else {
+                    [changed.clone(), other.clone()]
+                };
+                let result = pipeline::contradictions(&pair).into_result();
+                if !result.passed || !result.warnings.is_empty() || !result.suggestions.is_empty() {
+                    found.push(CrossFinding {
+                        members: vec![pair[0].id.clone(), pair[1].id.clone()],
+                        is_cycle: false,
+                        result,
+                    });
+                }
+            }
+        }
+        for finding in found {
+            touched.extend(finding.members.iter().cloned());
+            self.cross_findings.push(finding);
+        }
+
+        for id in touched {
+            let Some(own) = self.own_results.get(&id) else {
+                self.statute_results.remove(&id);
+                continue;
+            };
+            let mut merged = own.clone();
+            for finding in &self.cross_findings {
+                if finding.members.contains(&id) {
+                    merged.merge(finding.result.clone());
+                }
+            }
+            self.statute_results.insert(id, merged);
+        }
     }
 
     /// Applies a single stream event, updating the verification state and
@@ -314,10 +406,12 @@ impl StreamingVerifier {
         }
 
         let result = self.verifier.verify_single(&statute);
-        self.statute_results.insert(id.clone(), result.clone());
-        self.hashes.insert(id.clone(), Self::content_hash(&statute));
+        self.own_results.insert(id.clone(), result);
+        self.remember_hash(&statute);
         self.corpus.insert(id.clone(), statute);
         self.order.push(id.clone());
+        self.refresh_cross_findings(&id);
+        let result = self.statute_results.get(&id).cloned();
 
         let new_conflicts = self.recompute_conflicts_for(&id);
 
@@ -325,7 +419,7 @@ impl StreamingVerifier {
             statute_id: id,
             kind: StreamEventKind::Add,
             corpus_changed: true,
-            statute_result: Some(result),
+            statute_result: result,
             new_conflicts,
             impact: None,
             corpus_size: self.corpus.len(),
@@ -334,10 +428,12 @@ impl StreamingVerifier {
 
     fn apply_modify(&mut self, statute: Statute) -> StreamOutcome {
         let id = statute.id.clone();
-        let new_hash = Self::content_hash(&statute);
 
         // No-op detection: identical content means no recomputation required.
-        if self.hashes.get(&id) == Some(&new_hash) && self.corpus.contains_key(&id) {
+        // The stored result follows every change of the rest of the corpus.
+        if Self::content_hash(&statute).is_some_and(|h| self.hashes.get(&id) == Some(&h))
+            && self.corpus.contains_key(&id)
+        {
             let result = self.statute_results.get(&id).cloned();
             return StreamOutcome {
                 statute_id: id,
@@ -370,13 +466,15 @@ impl StreamingVerifier {
         }
 
         let result = self.verifier.verify_single(&statute);
-        self.statute_results.insert(id.clone(), result.clone());
-        self.hashes.insert(id.clone(), new_hash);
+        self.own_results.insert(id.clone(), result);
+        self.remember_hash(&statute);
 
         let existed = self.corpus.insert(id.clone(), statute).is_some();
         if !existed {
             self.order.push(id.clone());
         }
+        self.refresh_cross_findings(&id);
+        let result = self.statute_results.get(&id).cloned();
 
         let new_conflicts = self.recompute_conflicts_for(&id);
 
@@ -384,7 +482,7 @@ impl StreamingVerifier {
             statute_id: id,
             kind: StreamEventKind::Modify,
             corpus_changed: true,
-            statute_result: Some(result),
+            statute_result: result,
             new_conflicts,
             impact,
             corpus_size: self.corpus.len(),
@@ -393,12 +491,13 @@ impl StreamingVerifier {
 
     fn apply_remove(&mut self, id: &str) -> StreamOutcome {
         let existed = self.corpus.remove(id).is_some();
-        self.statute_results.remove(id);
+        self.own_results.remove(id);
         self.hashes.remove(id);
         self.previous.remove(id);
         if existed {
             self.order.retain(|sid| sid != id);
         }
+        self.refresh_cross_findings(id);
         // Drop conflicts that referenced the removed statute.
         self.conflicts
             .retain(|c| !c.statute_ids.iter().any(|sid| sid == id));
@@ -475,7 +574,7 @@ impl StreamingVerifier {
     fn conflicts_involving(&self, id: &str) -> Vec<StatuteConflict> {
         self.conflicts
             .iter()
-            .filter(|c| c.statute_ids.iter().any(|sid| sid.contains(id)))
+            .filter(|c| c.statute_ids.iter().any(|sid| sid == id))
             .cloned()
             .collect()
     }
@@ -774,7 +873,7 @@ impl IncrementalConflictDetector {
             self.order.retain(|sid| sid != id);
         }
         self.conflicts
-            .retain(|c| !c.statute_ids.iter().any(|sid| sid.contains(id)));
+            .retain(|c| !c.statute_ids.iter().any(|sid| sid == id));
     }
 
     /// All conflicts currently known.
@@ -798,7 +897,7 @@ impl IncrementalConflictDetector {
     fn recheck(&mut self, id: &str) -> Vec<StatuteConflict> {
         // Remove stale conflicts mentioning this id.
         self.conflicts
-            .retain(|c| !c.statute_ids.iter().any(|sid| sid.contains(id)));
+            .retain(|c| !c.statute_ids.iter().any(|sid| sid == id));
 
         let Some(changed) = self.corpus.get(id).cloned() else {
             return Vec::new();

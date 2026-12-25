@@ -369,6 +369,13 @@ impl AuditStorage for MultiTierStore {
         Ok(())
     }
 
+    fn storage_faults(&self) -> AuditResult<Vec<crate::storage::StorageFault>> {
+        let mut faults = self.hot.storage_faults()?;
+        faults.extend(self.warm.storage_faults()?);
+        faults.extend(self.cold.storage_faults()?);
+        Ok(faults)
+    }
+
     fn remove(&mut self, id: Uuid) -> AuditResult<bool> {
         if let Some(placement) = self.placement.remove(&id) {
             self.remove_from(placement.tier, id)
@@ -553,7 +560,7 @@ mod tests {
             let r = record_at(&format!("statute-{}", i % 2), Utc::now());
             trail.record(r).expect("record");
         }
-        assert_eq!(trail.count(), 6);
+        assert_eq!(trail.try_count().expect("count"), 6);
         // Chain order is preserved across tiers, so integrity verifies.
         assert!(trail.verify_integrity().expect("verify"));
     }

@@ -2,23 +2,27 @@
 
 ## Status Summary
 
-Version: 0.2.9 (+ v0.3.1, v0.3.3, partial v0.3.4) | Status: Stable | Tests: 861 passing | Warnings: 0
+Version: 0.1.7 (the v0.2.x and v0.3.x headings below name feature milestones, not releases) | Status: Stable | Tests: 1355 passing with default features, 1355 with all features | Warnings: 0
 
-All v0.1.x series features complete (through v0.1.9 Forensic Features). Hash chain integrity, Merkle trees, storage backends (SQLite, PostgreSQL, S3), GDPR/SOX/HIPAA compliance, SIEM integration, blockchain anchoring, and forensic features all complete.
+All v0.1.x series features complete (through v0.1.9 Forensic Features). Hash chain integrity, Merkle trees, storage backends (SQLite, PostgreSQL, S3), GDPR/SOX/HIPAA compliance, SIEM integration, blockchain anchoring, and forensic features all complete. (The 0.1.7 audit found that report delivery and blockchain anchoring were simulated before 0.1.7; they are real now, see below. It also found that the HIPAA, SOX and ISO 27001 reports assumed their answers - every record PHI access, statutes classified by the words "financial"/"payment" in their id, integrity and retention always true, controls always implemented; since 0.1.7 they classify by record metadata and caller policies and check the hash chain and a retention policy.)
 
-**v0.2.0 Advanced Analytics COMPLETE**: ML-based anomaly detection, predictive analytics for violations, behavioral pattern recognition, risk scoring models, and trend forecasting all implemented with comprehensive testing.
+**0.1.7 groundwork (record integrity and storage)**: the record hash is SHA-256 over a canonical encoding of every field (`sha256:` prefix, `chain` module); 0.1.6 records (a 31-multiplier polynomial, not cryptographic, and earlier releases claimed tamper detection on it) verify only through `verify_integrity_legacy_v016` and are re-sealed with `chain::migrate_chain` / `migrate_jsonl_file`. Encryption at rest is a legalis-crypto XChaCha20-Poly1305 envelope bound to the record id (0.1.6 AES-256-GCM records stay readable). JSONL appends are locked, single-write and fsynced, with `repair_jsonl` and line-numbered faults. SQLite and PostgreSQL keep a versioned schema with a sequence column, exact timestamps and transactional appends, run on a dedicated thread (no runtime-in-runtime panic); PostgreSQL uses oxisql-postgres with TLS required by default. The tenant stamp is now covered by the record hash. Report delivery now does real I/O (SMTP, S3, webhooks, Slack, Teams; passphrase encryption) and blockchain anchoring is real (RFC 6962 batches with inclusion proofs, OpenTimestamps and Ethereum anchorers, on-chain verification). Zero-knowledge proofs, evidence packages, chain of custody, forensic image verification, evidence export and archive integrity are real as well (see the v0.2.3 and v0.2.6 notes). Multi-party approval (legalis-crypto quorum shares), RFC 3161 time-stamps (legalis-net TSA client and verifier), majority voting with signed votes and Raft replication are real too; Paxos and PBFT consensus remain unimplemented (refused with a not-implemented error). Sealed logs, forensic packages (signatures, witnesses, RFC 3161 time-stamps), Paillier aggregation, the async batch writer and multi-node replication are real as well. Still open for later 0.1.7 owners: signatures and metrics in the modules of their slices.
 
-**v0.2.1 Real-Time Monitoring COMPLETE**: Live audit dashboard with metrics and alerts, real-time alerting system with rules and throttling, streaming audit analysis with pattern detection and multiple window types (tumbling, sliding, session), incident response automation with playbooks and escalation policies, and watchdog process integration with health monitoring and auto-recovery all implemented with comprehensive testing.
+**0.1.7 slice 06 (custody, witnesses, selective disclosure, S3, partition tolerance, Datadog, Elasticsearch)**: custody records hash every field with SHA-256 (0.1.6: an h*31 hash without location and notes) and carry legalis-crypto signatures checked against registered custodian keys (0.1.6 stored any string); witness signatures are real signatures over the record id and hash (0.1.6: base64 text, and `verify` accepted any non-empty strings); selective disclosure uses keyed, salted SHA-256 commitments and checks the openings (0.1.6: unsalted djb2, proofs ignored); `S3Storage` talks to S3 through legalis-net (0.1.6: an in-memory map); `PartitionTolerantStorage` replicates over an authenticated transport with a heartbeat failure detector and converges after a partition (0.1.6: one map and a manual flag; `quorum_reads` / `quorum_writes` are refused as unsupported); Datadog and Elasticsearch send over HTTPS and report per-item results (0.1.6: formatting only).
 
-**v0.2.2 Distributed Audit Trails COMPLETE**: Multi-node audit synchronization with vector clocks and sync protocols, distributed consensus for records with multiple algorithms (Majority/Raft/Paxos/PBFT), cross-region audit aggregation with global statistics, partition-tolerant storage with conflict resolution, and comprehensive testing (forest module pending MerkleTree API refactor).
+**v0.2.0 Advanced Analytics COMPLETE**: ML-based anomaly detection (before 0.1.7 the "Isolation Forest" and "LOF" were mean-distance heuristics and the one-class SVM flag did nothing; since 0.1.7 `ml_anomaly` has a real Isolation Forest, Local Outlier Factor and LIBSVM-style nu-OCSVM, fitted in `train` and checked against scikit-learn values), predictive analytics for violations, behavioral pattern recognition, risk scoring models, and trend forecasting all implemented with comprehensive testing.
 
-**v0.2.3 Privacy-Preserving Audit COMPLETE**: Zero-knowledge audit proofs for verification without data disclosure, differential privacy with Laplace noise for statistical queries, homomorphic encryption for computation on encrypted data, selective disclosure with cryptographic commitments, and privacy budget tracking all implemented with comprehensive testing (33 new tests).
+**v0.2.1 Real-Time Monitoring COMPLETE**: Live audit dashboard with metrics and alerts, real-time alerting system with rules and throttling, streaming audit analysis with pattern detection and multiple window types (tumbling, sliding, session), incident response automation with playbooks and escalation policies, and watchdog process integration with health monitoring and auto-recovery all implemented with comprehensive testing. (Before 0.1.7 playbook steps and escalations were recorded as done without being carried out, the watchdog reported constant figures and its recovery did nothing, and the dashboard cache hit rate and memory were constants. Since 0.1.7 steps need a `ResponseExecutor`, recovery a `RecoveryHandler`, host figures come from `/proc` on Linux or your `SystemMetricsSource`, and an unmeasured figure is absent.)
 
-**v0.2.4 Regulatory Automation COMPLETE**: Automated compliance reporting with scheduled generation for GDPR/SOX/HIPAA, regulatory submission APIs (XBRL, XML, JSON, CSV), multi-regulation tracking across 6 frameworks (GDPR, SOX, HIPAA, CCPA, PCI-DSS, ISO27001), compliance dashboard with metrics and alerts, and deadline management system with reminders and statistics all implemented with comprehensive testing (42 new tests).
+**v0.2.2 Distributed Audit Trails COMPLETE**: Multi-node audit synchronization (0.1.7: verified pull replication over authenticated transports in `distributed::replication`; 0.1.6 did no I/O) with vector clocks and sync protocols, distributed consensus for records (0.1.7: majority voting with signed member votes and Raft in `distributed::raft`; Paxos and PBFT are not implemented and are refused with a not-implemented error - 0.1.6 ran one unsigned tally for all four names), cross-region audit aggregation with global statistics, partition-tolerant storage with conflict resolution, and comprehensive testing (`integrity::forest` was not compiled until 0.1.7; it is now).
+
+**v0.2.3 Privacy-Preserving Audit COMPLETE**: Audit proofs for verification without data disclosure (before 0.1.7 these were unkeyed 64-bit hashes that proved nothing; since 0.1.7 count-range, membership and compliance proofs are `legalis_crypto::zk` zero-knowledge proofs and integrity / existence proofs are signed attestations over blinded Merkle leaves), differential privacy with Laplace noise for statistical queries, Paillier encryption for adding encrypted counts and sums (a fixed toy key before 0.1.7), selective disclosure with cryptographic commitments, and privacy budget tracking all implemented with comprehensive testing (33 new tests). (Before 0.1.7 results carried the true value and the noise was floating-point Laplace; it now comes from `legalis_crypto::dp`.)
+
+**v0.2.4 Regulatory Automation COMPLETE**: Automated compliance reporting with scheduled generation for GDPR/SOX/HIPAA, regulatory submission APIs (XBRL, XML, JSON, CSV; before 0.1.7 `submit` sent nothing and made up a REC- receipt, `confirm_submission` confirmed without any acknowledgement and the XBRL had a fixed CIK 0000000000 and undeclared namespaces; since 0.1.7 delivery goes through a `SubmissionTransport` - an HTTPS gateway protocol in `HttpSubmissionTransport`, not configured by default - confirmation needs the regulator's accepted status, and XBRL is an XBRL 2.1 instance over a bundled private taxonomy that SEC EDGAR does not accept), multi-regulation tracking across 6 frameworks (GDPR, SOX, HIPAA, CCPA, PCI-DSS, ISO27001), compliance dashboard with metrics and alerts, and deadline management system with reminders and statistics all implemented with comprehensive testing (42 new tests).
 
 **v0.2.5 Integration Hub COMPLETE**: Splunk integration with HTTP Event Collector (HEC), Datadog connector with logs and metrics API, New Relic integration with Events and Logs API, ServiceNow connector for incidents and table API, and Jira audit integration for issue tracking all implemented with comprehensive testing (49 new tests).
 
-**v0.2.6 Evidence Management COMPLETE**: Digital evidence chain of custody tracking with custodian management, forensic imaging with multiple format support (DD, E01, AFF, EWF), evidence search and discovery with flexible filtering, legal hold management with custodian and scope tracking, and evidence export workflows with multiple formats (JSON, Legal Text, PDF, ZIP) all implemented with comprehensive testing (25 new tests).
+**v0.2.6 Evidence Management COMPLETE**: Digital evidence chain of custody tracking with custodian management, forensic imaging with multiple format support (DD, E01, AFF, EWF), evidence search and discovery with flexible filtering, legal hold management with custodian and scope tracking, and evidence export workflows with multiple formats (JSON, Legal Text, PDF, ZIP) all implemented with comprehensive testing (25 new tests). Before 0.1.7 the package hash and archive checksum were 64-bit polynomials, seals were free text, custody validation checked only timestamps, image verification read nothing and PDF / ZIP exports were placeholder strings; since 0.1.7 they are SHA-256, signatures, linked and signable custody entries, file hashing and real PDF / ZIP output with optional encryption to a hybrid post-quantum key.
 
 **v0.2.7 Audit Intelligence COMPLETE (2026-06-14)**: AI-powered audit insights delivered as a pure-Rust `insights/` submodule. Robust stream anomaly detection (median/MAD modified z-score, Tukey IQR fences, rare-event and frequency-spike detection, baseline-drift / regime-change detection), pattern-based outcome prediction (Laplace-smoothed first-order Markov transition model with next-outcome forecasting, improbable-transition and outcome-drift detection via total-variation distance), root-cause analysis (hash-chain backtracking plus weighted event-correlation with recency decay), finding prioritization (severity x likelihood x blast-radius weighted geometric-mean risk model with triage tiers), a remediation template catalogue keyed by finding kind with placeholder substitution, continuous-improvement tracking (period-over-period health-score trends via OLS), and an `InsightsEngine` that orchestrates the pipeline and synthesises higher-level recommendations. Complements (does not duplicate) the existing `ml_anomaly` per-record detector and `predictive` violation forecaster. 51 new tests.
 
@@ -32,7 +36,7 @@ All v0.1.x series features complete (through v0.1.9 Forensic Features). Hash cha
 
 ### Core Features
 - [x] Audit record structure with UUID, timestamp, actor
-- [x] Hash chain integrity for tamper detection
+- [x] Hash chain integrity for tamper detection (cryptographic since 0.1.7: SHA-256 over every field)
 - [x] Decision context and result recording
 - [x] In-memory audit trail storage
 - [x] Basic integrity verification
@@ -40,12 +44,12 @@ All v0.1.x series features complete (through v0.1.9 Forensic Features). Hash cha
 ### Storage System
 - [x] Storage abstraction trait (AuditStorage)
 - [x] In-memory storage backend (MemoryStorage)
-- [x] JSONL file-based storage backend with persistence
-- [x] SQLite storage backend with full indexing and transactions
-- [x] PostgreSQL storage backend
-- [x] Append-only log storage with forensic guarantees
+- [x] JSONL file-based storage backend with persistence (atomic locked appends, repair, 0.1.7)
+- [x] SQLite storage backend with full indexing and transactions (sequence column and transactional appends since 0.1.7)
+- [x] PostgreSQL storage backend (oxisql-postgres, TLS required by default, 0.1.7)
+- [x] Append-only log storage (verified on open, shared by several writers, signed checkpoints since 0.1.7; 0.1.6 verified nothing and overwrote rotated segments after a restart)
 - [x] Log rotation support for storage backends
-- [x] Encrypted storage wrapper with AES-256-GCM
+- [x] Encrypted storage wrapper (legalis-crypto XChaCha20-Poly1305 envelope since 0.1.7; AES-256-GCM records of 0.1.6 still decrypt)
 - [x] Cached storage with LRU cache and TTL
 - [x] Flexible storage backend selection
 
@@ -83,7 +87,7 @@ All v0.1.x series features complete (through v0.1.9 Forensic Features). Hash cha
 ### Integrity & Security
 - [x] Hash chain integrity verification
 - [x] Merkle tree for efficient O(log n) verification
-- [x] Merkle proof generation and validation
+- [x] Merkle proof generation and validation (RFC 6962 with SHA-256 since 0.1.7; 0.1.6 used a 64-bit checksum and accepted any path)
 - [x] Batch verification support
 - [x] Parallel integrity verification for performance
 - [x] Sampling-based verification for large datasets
@@ -91,9 +95,9 @@ All v0.1.x series features complete (through v0.1.9 Forensic Features). Hash cha
 - [x] Witness signatures for external notarization
 - [x] Multi-witness support with notarization policies
 - [x] RFC 3161 timestamping authority integration
-- [x] Blockchain anchoring (Bitcoin, Ethereum)
-- [x] Batch blockchain anchoring with Merkle roots
-- [x] AES-256-GCM encryption at rest
+- [x] Blockchain anchoring (Bitcoin through OpenTimestamps, Ethereum calldata; real in 0.1.7 - 0.1.6 fabricated transaction hashes)
+- [x] Batch blockchain anchoring with RFC 6962 Merkle roots and per-record inclusion proofs (0.1.7)
+- [x] Encryption at rest (legalis-crypto AEAD envelope; 0.1.6 AES-256-GCM read path)
 - [x] Secure key management and derivation
 - [x] Record compression with DEFLATE (multiple levels)
 
@@ -104,21 +108,21 @@ All v0.1.x series features complete (through v0.1.9 Forensic Features). Hash cha
 - [x] Erasure analysis (right to be forgotten)
 
 ### Integration & Export
-- [x] Webhook notifications (async, retry support, event filtering)
-- [x] SIEM integration (Syslog RFC 5424, CEF, LEEF formats)
-- [x] Elasticsearch export (bulk API, NDJSON, query builder, index templates)
-- [x] OpenTelemetry tracing (span attributes, metrics, W3C trace context)
+- [x] Webhook notifications (async, retry support, event filtering; signed HTTP requests since 0.1.7 - 0.1.6 sent nothing and reported 200)
+- [x] SIEM integration (Syslog RFC 5424, CEF, LEEF formats; sent over UDP, TCP or TLS since 0.1.7)
+- [x] Elasticsearch export (bulk API, NDJSON, query builder, index templates; sending to a cluster with per-item results since 0.1.7)
+- [x] OpenTelemetry tracing (span attributes, metrics, W3C trace context; OTLP/HTTP export since 0.1.7)
 - [x] Regulatory compliance exports (GDPR, SOX, HIPAA, XML, CSV, JSON)
 
 ### Testing
-- [x] Comprehensive unit tests for all modules (150 tests)
+- [x] Comprehensive unit tests for all modules
 - [x] Storage backend tests (memory, JSONL, SQLite, PostgreSQL, encrypted, cached, append-only)
 - [x] Query builder tests
 - [x] Export functionality tests (CSV, JSON, JSON-LD, Excel, PDF, HTML, Elasticsearch, SIEM)
 - [x] Integrity verification tests (hash chain, Merkle tree, parallel, sampling, cached)
 - [x] Witness signature tests (multi-witness, policies, verification)
-- [x] Timestamping authority tests (TSA tokens, verification, batch timestamping)
-- [x] Blockchain anchoring tests (Bitcoin, Ethereum, batch anchoring, confirmations)
+- [x] Timestamping authority tests (against legalis-net's mock TSA since 0.1.7: wrong nonce, imprint, signature, untrusted or expired signer, edited records and 0.1.6 tokens rejected)
+- [x] Blockchain anchoring tests (against mock OpenTimestamps calendars, Esplora and an Ethereum node since 0.1.7; rejected tampering and lying headers)
 - [x] Analysis tests
 - [x] Replay tests
 - [x] Retention policy tests
@@ -143,18 +147,18 @@ All v0.1.x series features complete (through v0.1.9 Forensic Features). Hash cha
 
 ### Features
 - [x] Add retention policy support (with exemptions)
-- [x] Add storage encryption at rest (AES-256-GCM)
+- [x] Add storage encryption at rest (legalis-crypto AEAD envelope)
 - [x] Implement record compression (DEFLATE with multiple compression levels)
-- [x] Create archival functionality (with compression, time-based policies, and integrity verification)
+- [x] Create archival functionality (with compression, time-based policies, and integrity verification: SHA-256 per archive and an optionally signed index since 0.1.7)
 - [x] Support log rotation
 
 ## Integrity
 
 - [x] Add Merkle tree for efficient verification
 - [x] Implement witness signatures (external notarization, multi-witness support, policies)
-- [x] Add timestamping authority integration (RFC 3161, TSA tokens, verification)
-- [x] Create blockchain anchoring option (Bitcoin, Ethereum, batch anchoring, Merkle roots)
-- [x] Implement multi-party verification
+- [x] Add timestamping authority integration (RFC 3161, TSA tokens, verification; real since 0.1.7 - 0.1.6 self-issued tokens and accepted any; TSA certificate revocation by CRL when the verifier has a policy, no OCSP)
+- [x] Create blockchain anchoring option (Bitcoin, Ethereum, batch anchoring, Merkle roots; real since 0.1.7)
+- [x] Implement multi-party verification (real since 0.1.7: legalis-crypto quorum shares; 0.1.6 signatures were format strings)
 
 ## Querying
 
@@ -189,7 +193,7 @@ All v0.1.x series features complete (through v0.1.9 Forensic Features). Hash cha
 - [x] Add erasure analysis (right to be forgotten)
 - [x] Implement retention policies with exemptions
 - [x] Add audit log export for regulators (StandardCSV, DetailedJSON, XML, GDPR, SOX, HIPAA formats)
-- [x] Implement data minimization options (Redact, Pseudonymize, Remove strategies with auto-policies)
+- [x] Implement data minimization options (Redact, Pseudonymize, Remove strategies with auto-policies; keyed pseudonyms since 0.1.7)
 
 ## Decision Replay
 
@@ -224,9 +228,9 @@ All v0.1.x series features complete (through v0.1.9 Forensic Features). Hash cha
 ## Roadmap for 0.1.0 Series
 
 ### Storage Enhancements (v0.1.1)
-- [x] Add S3-compatible object storage backend
+- [x] Add S3-compatible object storage backend (real S3 I/O since 0.1.7; 0.1.6 kept records in memory)
 - [x] Add append-only log storage for forensic analysis
-- [x] Add partitioned storage by date/jurisdiction
+- [x] Add partitioned storage by date/jurisdiction (one global chain with positions, manifest, lock and crash recovery since 0.1.7)
 - [x] Add automatic tier migration (hot → warm → cold)
 - [x] Add storage compression with configurable algorithms
 
@@ -238,21 +242,21 @@ All v0.1.x series features complete (through v0.1.9 Forensic Features). Hash cha
 - [x] Add query plan explanation
 
 ### Integrity Features (v0.1.3)
-- [x] Add witness signatures (external notarization)
+- [x] Add witness signatures (external notarization; real signatures since 0.1.7)
 - [x] Add timestamping authority integration (RFC 3161)
-- [x] Add blockchain anchoring (Bitcoin, Ethereum)
-- [x] Add multi-party verification (threshold signatures)
-- [x] Add tamper-evident sealed audit logs
+- [x] Add blockchain anchoring (Bitcoin, Ethereum; real since 0.1.7)
+- [x] Add multi-party verification (k-of-n quorum of independent signatures, not a threshold signature scheme)
+- [x] Add tamper-evident sealed audit logs (signed with a legalis-crypto key over an RFC 6962 root since 0.1.7; 0.1.6 stored the private key as the "public key" and a formatted string as the signature)
 
 ### Compliance Extensions (v0.1.4)
 - [x] Add CCPA compliance features
-- [x] Add HIPAA audit requirements
-- [x] Add SOX compliance reporting
-- [x] Add ISO 27001 audit trail requirements
+- [x] Add HIPAA audit requirements (PHI and purposes from record metadata / `HipaaPolicy` since 0.1.7; TPO disclosures left out of the accounting)
+- [x] Add SOX compliance reporting (financial decisions from `SoxPolicy` / metadata since 0.1.7)
+- [x] Add ISO 27001 audit trail requirements (integrity from the hash chain, retention from a `RetentionPolicy`, controls from evidence since 0.1.7)
 - [x] Add configurable retention policies per regulation
 
 ### Analysis & Intelligence (v0.1.5)
-- [x] Add ML-based anomaly detection
+- [x] Add ML-based anomaly detection (real Isolation Forest, LOF and one-class SVM since 0.1.7)
 - [x] Add decision clustering analysis
 - [x] Add bias detection in decisions
 - [x] Add outcome prediction based on patterns
@@ -263,17 +267,17 @@ All v0.1.x series features complete (through v0.1.9 Forensic Features). Hash cha
 - [x] Add SIEM integration (syslog, CEF, LEEF)
 - [x] Add Elasticsearch export for analytics
 - [x] Add OpenTelemetry tracing integration
-- [x] Add Slack/Teams notifications for anomalies
+- [x] Add Slack/Teams notifications for anomalies (posted since 0.1.7; 0.1.6 only logged)
 
 ### Reporting Enhancements (v0.1.7)
 - [x] Add scheduled report generation
 - [x] Add custom report templates
-- [x] Add report delivery (email, S3, webhook)
+- [x] Add report delivery (email, S3, webhook, Slack, Teams; real I/O since 0.1.7 - 0.1.6 only logged and returned success)
 - [x] Add interactive HTML reports with filters
 - [x] Add comparison reports (month-over-month)
 
 ### Performance (v0.1.8)
-- [x] Add async write batching
+- [x] Add async write batching (`AsyncBatchWriter::with_storage` writes to storage since 0.1.7; 0.1.6 discarded every batch)
 - [x] Add read caching with invalidation (query-result `scale::ReadCache` with explicit tag-based invalidation; see v0.2.9)
 - [x] Add parallel integrity verification
 - [x] Add background integrity checking daemon
@@ -282,14 +286,14 @@ All v0.1.x series features complete (through v0.1.9 Forensic Features). Hash cha
 ### Forensic Features (v0.1.9)
 - [x] Add chain-of-custody tracking
 - [x] Add digital evidence packaging
-- [x] Add court-admissible export format
+- [x] Add court-admissible export format (`forensic`: RFC 6962 root, real chain check, signatures, witness signatures and RFC 3161 time-stamps since 0.1.7; 0.1.6 had a polynomial "root", no signature and invented metadata)
 - [x] Add timeline reconstruction tools
 - [x] Add decision lineage visualization
 
 ## Roadmap for 0.2.0 Series
 
 ### Advanced Analytics (v0.2.0)
-- [x] Add ML-based anomaly detection
+- [x] Add ML-based anomaly detection (real Isolation Forest, LOF and one-class SVM since 0.1.7)
 - [x] Implement predictive analytics for violations
 - [x] Add behavioral pattern recognition
 - [x] Create risk scoring models
@@ -297,45 +301,45 @@ All v0.1.x series features complete (through v0.1.9 Forensic Features). Hash cha
 
 ### Real-Time Monitoring (v0.2.1)
 - [x] Add live audit dashboard
-- [x] Implement real-time alerting
+- [x] Implement real-time alerting (delivery to e-mail, webhook, Slack and custom channels since 0.1.7)
 - [x] Add streaming audit analysis
 - [x] Create incident response automation
 - [x] Add watchdog process integration
 
 ### Distributed Audit Trails (v0.2.2)
-- [x] Add multi-node audit synchronization
-- [x] Implement distributed consensus for records
+- [x] Add multi-node audit synchronization (`distributed::sync` verifies and stores what it acknowledges since 0.1.7; `distributed::replication`: verified pull replication over authenticated transports since 0.1.7; 0.1.6 performed no I/O)
+- [x] Implement distributed consensus for records (majority voting and Raft; Paxos / PBFT not implemented)
 - [x] Add cross-region audit aggregation
-- [x] Create partition-tolerant storage
+- [x] Create partition-tolerant storage (replicates between nodes since 0.1.7; quorum options are refused as unsupported)
 - [x] Add merkle tree forest for scale
 
 ### Privacy-Preserving Audit (v0.2.3)
-- [x] Add zero-knowledge audit proofs
+- [x] Add zero-knowledge audit proofs (real since 0.1.7; integrity and existence proofs are signed attestations, not zero-knowledge)
 - [x] Implement differential privacy
-- [x] Add homomorphic aggregation
-- [x] Create selective disclosure
+- [x] Add homomorphic aggregation (Paillier from legalis-crypto, 3072-bit, since 0.1.7; 0.1.6 used the fixed primes 67 and 71 and decrypted wrongly)
+- [x] Create selective disclosure (keyed salted commitments with checked openings since 0.1.7)
 - [x] Add privacy-preserving analytics
 
 ### Regulatory Automation (v0.2.4)
 - [x] Add automated compliance reporting
-- [x] Implement regulatory submission APIs
+- [x] Implement regulatory submission APIs (real delivery through `SubmissionTransport` since 0.1.7; no regulator's own filing system is implemented - EDGARLink, DPA and HHS portals need a gateway)
 - [x] Add multi-regulation tracking
 - [x] Create compliance dashboard
-- [x] Add deadline management
+- [x] Add deadline management (each reminder once, on-time rate from completion dates since 0.1.7)
 
 ### Integration Hub (v0.2.5)
-- [x] Add Splunk integration
-- [x] Implement Datadog connector
-- [x] Add New Relic integration
-- [x] Create ServiceNow connector
-- [x] Add Jira audit integration
+- [x] Add Splunk integration (sends to HEC since 0.1.7; 0.1.6 only formatted events)
+- [x] Implement Datadog connector (sends logs and metrics since 0.1.7; 0.1.6 only formatted JSON)
+- [x] Add New Relic integration (sends events and logs since 0.1.7)
+- [x] Create ServiceNow connector (creates records since 0.1.7)
+- [x] Add Jira audit integration (creates issues since 0.1.7)
 
 ### Evidence Management (v0.2.6)
 - [x] Add digital evidence chain of custody
 - [x] Implement forensic imaging
 - [x] Add evidence search and discovery
 - [x] Create legal hold management
-- [x] Add evidence export workflows
+- [x] Add evidence export workflows (PDF needs the `pdf` feature; custom formats are refused)
 
 ### Audit Intelligence (v0.2.7) — COMPLETE (2026-06-14)
 - [x] Add AI-powered audit recommendations
@@ -375,7 +379,7 @@ and the `dashboard` alert types; one additive helper `AuditRecord::relink`.
 
 ### Performance at Scale (v0.2.9) — COMPLETE (2026-06-14)
 - [x] Add billion-record optimization
-- [x] Implement tiered storage
+- [x] Implement tiered storage (cold records compressed and chain order kept since 0.1.7)
 - [x] Add index optimization
 - [x] Create query acceleration
 - [x] Add compression optimization
@@ -410,13 +414,17 @@ SHA-512** (FIPS 180-4, validated against NIST vectors) and a crypto-agile
 post-quantum hash chain (`PqHashChain` over a `PqHashAlgorithm`, ~128/256-bit
 Grover-adjusted preimage security). Quantum-resistant signatures cover the
 classic **Lamport** one-time scheme, the compact **Winternitz** OTS (WOTS, with
-correct base-`w` digit + checksum encoding and public-key recovery), and an
-XMSS-style **Merkle Signature Scheme** (`MerkleSignatureScheme`) giving many-time
+correct base-`w` digit + checksum encoding and public-key recovery), and a
+**Merkle Signature Scheme** of this crate's own (`MerkleSignatureScheme`) giving many-time
 signatures under a single compact `MerklePublicKey` root via Merkle
-authentication paths. A `QuantumKeyStore` enforces the safety-critical
-one-time-leaf reuse protection (monotonic leaf counter, exhaustion detection)
+authentication paths. (It is neither XMSS nor LMS and interoperates with
+nothing; since 0.1.7 `SignedHybridProof` and `SignedAttestation` sign with
+SLH-DSA or ML-DSA of legalis-crypto and are the recommended path.) A
+`QuantumKeyStore` gives each one-time leaf out once (monotonic leaf counter,
+exhaustion detection; an older copy of the store reuses leaves, so
+`sign_next_with` saves the advanced counter before it signs, since 0.1.7)
 plus key lifecycle (generation, rotation with successor linkage, revocation);
-secret material is a compact seed and the full Merkle tree is rebuilt lazily on
+secret material is a compact seed, serialised in clear, and the full Merkle tree is rebuilt lazily on
 demand (serde round-trips carrying only seeds/roots/counters). `HybridProof`
 binds a record set with *both* the classical Merkle root and a post-quantum
 chain head, signed by the Merkle scheme over a digest of both — verification
@@ -461,9 +469,11 @@ hash-chained, tamper-evident `RemediationRecord` ledger
 (`verify_remediation_chain`); (5) **continuous compliance attestation** — an
 `AttestationEngine` emitting hash-chained `ComplianceAttestation`s that pin the
 exact covered records via an order-independent `coverage_digest`, carry per-check
-outcomes + an overall `AttestationVerdict`, and are optionally signed with the
-crate's quantum-resistant `MerkleSignatureScheme`
-(`verify_attestation_chain`). Risk assessment blends finding-pressure, peak
+outcomes + an overall `AttestationVerdict`, and are optionally signed with a
+post-quantum legalis-crypto key (`attest_records_signed`, since 0.1.7) or the
+crate's own hash-based `MerkleSignatureScheme`
+(`verify_attestation_chain_with_keys`; without trusted keys a signature proves
+nothing, so `verify_attestation_chain` is deprecated and never succeeds). Risk assessment blends finding-pressure, peak
 severity (with a severity floor so a lone critical finding is intrinsically high
 risk), and forecast pressure. Reuses `AuditRecord`/`relink`/`DecisionResult` and
 `quantum::{sha256, to_hex, QuantumKeyStore, MerklePublicKey, MerkleSignature}`.
@@ -521,13 +531,14 @@ full crate suite passes (861 tests; +76 new).
 
 Implemented in `src/quantum/` (mod.rs, pq_hash.rs, signatures.rs,
 key_management.rs, hybrid.rs, beacon.rs). Key types: `PqHashAlgorithm` /
-`PqHashChain` / `PqChainLink` (clean-room SHA-256 + SHA-512 + post-quantum hash
+`PqHashChain` / `PqChainLink` (SHA-256 + SHA-512 from legalis-crypto since 0.1.7 + post-quantum hash
 chain), `LamportKeyPair` / `LamportSignature`, `WotsSecretKey` / `WotsSignature`
 (+ `wots_keygen` / `wots_sign` / `wots_verify` / `wots_recover_public`),
-`MerkleSignatureScheme` / `MerklePublicKey` / `MerkleSignature` (XMSS-style
-many-time), `QuantumKeyStore` / `ManagedKey` / `KeyStatus` (one-time-leaf reuse
-protection + rotation/revocation/exhaustion), `HybridProof` (classical Merkle
-root + post-quantum chain head + hash-based signature), `QuantumRandomBeacon` /
+`MerkleSignatureScheme` / `MerklePublicKey` / `MerkleSignature` (many-time,
+own construction, not XMSS), `QuantumKeyStore` / `ManagedKey` / `KeyStatus` (each one-time leaf
+given out once per store, not per copy; + rotation/revocation/exhaustion), `HybridProof` (classical Merkle
+root + post-quantum chain head + hash-based signature), `SignedHybridProof` (the
+same over a post-quantum legalis-crypto signature, since 0.1.7), `QuantumRandomBeacon` /
 `BeaconRound` / `EntropySource` / `SystemEntropySource` / `SeededEntropySource`,
 and the `QuantumIntegrityEngine` orchestrator. Reuses `AuditRecord` /
 `integrity::MerkleTree` and the existing `rand` dep; wired into
@@ -577,8 +588,8 @@ recorded adjustment history); `AttestationEngine` / `ComplianceAttestation` /
 `AttestationCheck` / `CheckOutcome` / `AttestationVerdict` /
 `AttestationSignature` / `coverage_digest` / `verify_attestation_chain`
 (continuous compliance attestation — hash-chained, order-independent
-coverage-pinned, optionally signed with the crate's quantum-resistant
-`MerkleSignatureScheme`). Reuses `AuditRecord` / `AuditRecord::relink` /
+coverage-pinned, optionally signed with the crate's own hash-based
+`MerkleSignatureScheme`, or as `SignedAttestation` with a post-quantum legalis-crypto key). Reuses `AuditRecord` / `AuditRecord::relink` /
 `DecisionResult` / the existing `quantum::{sha256, to_hex, QuantumKeyStore,
 MerklePublicKey, MerkleSignature}` primitives. Wired into `AuditTrail`:
 `run_autonomous_cycle`, `monitor_compliance`, `forecast_compliance_drift`,

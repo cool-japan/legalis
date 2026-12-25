@@ -617,7 +617,9 @@ fn test_format_migrator() {
 
     let migrator = FormatMigrator::new();
 
-    let data = r#"{"test": "data"}"#;
+    let statute = test_statute("TEST-1");
+    let data = serde_json::to_string(&StatuteEntry::new(statute, "US")).expect("serializes");
+    let data = data.as_str();
     let result = migrator.migrate(
         MigrationFormat::JsonCurrent,
         MigrationFormat::JsonCurrent,

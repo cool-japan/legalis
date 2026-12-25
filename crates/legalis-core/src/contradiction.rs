@@ -156,7 +156,8 @@ pub fn analyze_contradictions(statutes: &[Statute]) -> ContradictionReport {
             }
             match joint_applicability(a, b) {
                 Ok(Some(witness)) => {
-                    let identical = a.preconditions == b.preconditions;
+                    let identical =
+                        a.preconditions == b.preconditions && a.exceptions == b.exceptions;
                     let contradiction_type = if identical {
                         ContradictionType::IdenticalConditionsConflictingEffects
                     } else {

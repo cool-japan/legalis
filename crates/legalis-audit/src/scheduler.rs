@@ -2,8 +2,10 @@
 //!
 //! This module provides functionality for scheduling periodic audit reports.
 
-use crate::{AuditError, AuditResult, AuditTrail};
-use chrono::{DateTime, Datelike, Duration, Timelike, Utc};
+use crate::export;
+use crate::timespan::{after, before, days, hours};
+use crate::{AuditError, AuditRecord, AuditResult, AuditTrail};
+use chrono::{DateTime, Datelike, Duration, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -24,60 +26,100 @@ pub enum ScheduleFrequency {
 
 impl ScheduleFrequency {
     /// Calculate the next scheduled time from a given reference time.
+    ///
+    /// Never panics: an hour above 23 counts as 23, a weekday is taken
+    /// modulo 7, a day of the month below 1 or above 28 counts as 1 or 28
+    /// (every month has it), and a result beyond the calendar saturates at
+    /// [`DateTime::<Utc>::MAX_UTC`]. [`ScheduleFrequency::try_next_run`]
+    /// refuses such settings instead.
     pub fn next_run(&self, from: DateTime<Utc>) -> DateTime<Utc> {
         match self {
             ScheduleFrequency::Daily { hour } => {
-                let mut next = from
-                    .date_naive()
-                    .and_hms_opt(*hour, 0, 0)
-                    .expect("invariant: ScheduleFrequency::Daily hour must be 0-23")
-                    .and_utc();
+                let next = at_hour(from.date_naive(), *hour);
                 if next <= from {
-                    next += Duration::days(1);
+                    after(next, Duration::days(1))
+                } else {
+                    next
                 }
-                next
             }
             ScheduleFrequency::Weekly { day, hour } => {
-                let mut next = from
-                    .date_naive()
-                    .and_hms_opt(*hour, 0, 0)
-                    .expect("invariant: ScheduleFrequency::Weekly hour must be 0-23")
-                    .and_utc();
-                let target_weekday = *day % 7;
-                let current_weekday = from.weekday().num_days_from_sunday();
-                let days_until_target = if target_weekday >= current_weekday {
-                    target_weekday - current_weekday
-                } else {
-                    7 - (current_weekday - target_weekday)
-                };
-                next += Duration::days(days_until_target as i64);
+                let current = from.weekday().num_days_from_sunday();
+                let wait = (day % 7 + 7 - current) % 7;
+                let next = after(
+                    at_hour(from.date_naive(), *hour),
+                    Duration::days(i64::from(wait)),
+                );
                 if next <= from {
-                    next += Duration::days(7);
+                    after(next, Duration::days(7))
+                } else {
+                    next
                 }
-                next
             }
             ScheduleFrequency::Monthly { day, hour } => {
-                let mut next = from
+                let day = (*day).clamp(1, 28);
+                let this_month = from
                     .date_naive()
-                    .and_hms_opt(*hour, 0, 0)
-                    .expect("invariant: ScheduleFrequency::Monthly hour must be 0-23")
-                    .and_utc();
-                let target_day = (*day).min(28); // Ensure valid day
-                if from.day() < target_day || (from.day() == target_day && from.hour() < *hour) {
-                    next = next
-                        .with_day(target_day)
-                        .unwrap_or(next + Duration::days(1));
-                } else {
-                    // Move to next month
-                    next = (next + Duration::days(32))
-                        .with_day(target_day)
-                        .unwrap_or(next + Duration::days(1));
+                    .with_day(day)
+                    .unwrap_or_else(|| from.date_naive());
+                let next = at_hour(this_month, *hour);
+                if next > from {
+                    return next;
                 }
-                next
+                match this_month.checked_add_months(chrono::Months::new(1)) {
+                    Some(date) => at_hour(date, *hour),
+                    None => DateTime::<Utc>::MAX_UTC,
+                }
             }
-            ScheduleFrequency::Interval { seconds } => from + Duration::seconds(*seconds as i64),
+            ScheduleFrequency::Interval { seconds } => {
+                let seconds = i64::try_from(*seconds).unwrap_or(i64::MAX);
+                after(from, crate::timespan::seconds(seconds))
+            }
         }
     }
+
+    /// [`ScheduleFrequency::next_run`] for a valid schedule only.
+    /// [`ReportScheduler::generate_report`] uses this.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::InvalidRecord`] for an hour above 23, a weekday above
+    /// 6, a day of the month outside 1 to 31 (29 to 31 run on the 28th), an
+    /// interval of zero seconds (it would always be due), or a next run that
+    /// is beyond the calendar.
+    pub fn try_next_run(&self, from: DateTime<Utc>) -> AuditResult<DateTime<Utc>> {
+        let invalid = |what: String| Err(AuditError::InvalidRecord(format!("schedule: {what}")));
+        match self {
+            ScheduleFrequency::Daily { hour }
+            | ScheduleFrequency::Weekly { hour, .. }
+            | ScheduleFrequency::Monthly { hour, .. }
+                if *hour > 23 =>
+            {
+                return invalid(format!("hour {hour} is not 0 to 23"));
+            }
+            ScheduleFrequency::Weekly { day, .. } if *day > 6 => {
+                return invalid(format!("weekday {day} is not 0 to 6"));
+            }
+            ScheduleFrequency::Monthly { day, .. } if !(1..=31).contains(day) => {
+                return invalid(format!("day of the month {day} is not 1 to 31"));
+            }
+            ScheduleFrequency::Interval { seconds: 0 } => {
+                return invalid("an interval of zero seconds is always due".to_string());
+            }
+            _ => {}
+        }
+        let next = self.next_run(from);
+        if next <= from || next == DateTime::<Utc>::MAX_UTC {
+            return invalid("the next run is beyond the calendar".to_string());
+        }
+        Ok(next)
+    }
+}
+
+/// `date` at `hour` o'clock UTC; an hour above 23 counts as 23.
+fn at_hour(date: NaiveDate, hour: u32) -> DateTime<Utc> {
+    date.and_hms_opt(hour.min(23), 0, 0)
+        .unwrap_or_default()
+        .and_utc()
 }
 
 /// Report format for scheduled reports.
@@ -212,6 +254,17 @@ impl ScheduledReportConfig {
         self.enabled && Utc::now() >= self.next_run
     }
 
+    /// Whether the scope of this schedule selects `record` at time `now`.
+    fn selects(&self, record: &AuditRecord, now: DateTime<Utc>) -> bool {
+        match &self.scope {
+            ReportScope::All => true,
+            ReportScope::LastDays(n) => record.timestamp >= before(now, days(*n)),
+            ReportScope::LastHours(n) => record.timestamp >= before(now, hours(*n)),
+            ReportScope::SinceLastReport => self.last_run.is_none_or(|t| record.timestamp > t),
+            ReportScope::TimeRange { start, end } => (*start..=*end).contains(&record.timestamp),
+        }
+    }
+
     /// Updates the schedule after a run.
     pub fn mark_completed(&mut self) {
         self.last_run = Some(Utc::now());
@@ -271,11 +324,40 @@ impl ReportScheduler {
             .collect()
     }
 
-    /// Generates a scheduled report.
+    /// Generates a scheduled report over the records its
+    /// [`ReportScope`] selects ([`ReportScope::SinceLastReport`]: every
+    /// record after [`ScheduledReportConfig::last_run`], or all of them the
+    /// first time).
+    ///
+    /// The file is a direct child of the output directory, named
+    /// `<name>_<time>.<extension>`. Characters of the schedule name outside
+    /// `[A-Za-z0-9._-]` are written as `%XX`.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::InvalidRecord`] for an unknown or disabled schedule, an
+    /// invalid frequency ([`ScheduleFrequency::try_next_run`]), or a name
+    /// that is empty or consists of dots (nothing is written then); export
+    /// and I/O errors.
     pub fn generate_report(
         &mut self,
         schedule_id: Uuid,
         trail: &AuditTrail,
+    ) -> AuditResult<PathBuf> {
+        self.generate_report_at(schedule_id, trail, Utc::now())
+    }
+
+    /// [`ReportScheduler::generate_report`] at time `now` instead of the
+    /// wall clock.
+    ///
+    /// # Errors
+    ///
+    /// As [`ReportScheduler::generate_report`].
+    pub fn generate_report_at(
+        &mut self,
+        schedule_id: Uuid,
+        trail: &AuditTrail,
+        now: DateTime<Utc>,
     ) -> AuditResult<PathBuf> {
         let schedule = self.get_schedule_mut(schedule_id).ok_or_else(|| {
             AuditError::InvalidRecord(format!("Schedule not found: {}", schedule_id))
@@ -287,9 +369,10 @@ impl ReportScheduler {
                 schedule_id
             )));
         }
+        let next_run = schedule.frequency.try_next_run(now)?;
 
         // Determine output filename
-        let timestamp = Utc::now().format("%Y%m%d_%H%M%S");
+        let timestamp = now.format("%Y%m%d_%H%M%S");
         let ext = match &schedule.format {
             ReportFormat::Csv => "csv",
             ReportFormat::Json => "json",
@@ -298,8 +381,31 @@ impl ReportScheduler {
             ReportFormat::Pdf => "pdf",
             ReportFormat::Html => "html",
         };
-        let filename = format!("{}_{}.{}", schedule.name, timestamp, ext);
-        let output_path = schedule.output_dir.join(&filename);
+        let stem = crate::text::file_stem(&schedule.name, &schedule.id.to_string())?;
+        let output_path = schedule
+            .output_dir
+            .join(format!("{stem}_{timestamp}.{ext}"));
+        if output_path.parent() != Some(schedule.output_dir.as_path()) {
+            return Err(AuditError::InvalidRecord(format!(
+                "the report name {stem} leaves the output directory"
+            )));
+        }
+
+        let mut records = trail.all_records()?;
+        let total = records.len();
+        records.retain(|r| schedule.selects(r, now));
+        // The integrity statement is about the whole trail; the figures are
+        // about the selected records.
+        let summary = |records: &[AuditRecord]| -> AuditResult<crate::ComplianceReport> {
+            if records.len() == total {
+                return trail.generate_report();
+            }
+            Ok(crate::ComplianceReport::of_records(
+                records,
+                trail.verify_integrity().is_ok(),
+                now,
+            ))
+        };
 
         // Create output directory if it doesn't exist
         std::fs::create_dir_all(&schedule.output_dir)?;
@@ -313,30 +419,31 @@ impl ReportScheduler {
         match &schedule.format {
             ReportFormat::Csv => {
                 let mut file = std::fs::File::create(&output_path)?;
-                trail.export_csv(&mut file)?;
+                export::to_csv(&records, &mut file)?;
             }
             ReportFormat::Json => {
-                let json = trail.export_json()?;
+                let json = export::to_json(&records)?;
                 std::fs::write(&output_path, serde_json::to_string_pretty(&json)?)?;
             }
             ReportFormat::JsonLd => {
-                let jsonld = trail.export_jsonld()?;
+                let jsonld = export::to_jsonld(&records)?;
                 std::fs::write(&output_path, serde_json::to_string_pretty(&jsonld)?)?;
             }
             ReportFormat::Excel => {
-                trail.export_excel(&output_path)?;
+                export::to_excel(&records, &output_path)?;
             }
             ReportFormat::Pdf => {
-                trail.export_pdf(&output_path, &title)?;
+                export::to_pdf(&records, &summary(&records)?, &output_path, &title)?;
             }
             ReportFormat::Html => {
-                let html = trail.export_html(&title)?;
+                let html = export::to_html(&records, &summary(&records)?, &title)?;
                 std::fs::write(&output_path, html)?;
             }
         }
 
         // Mark schedule as completed
-        schedule.mark_completed();
+        schedule.last_run = Some(now);
+        schedule.next_run = next_run;
 
         tracing::info!(
             "Generated scheduled report: {} -> {:?}",
@@ -366,7 +473,8 @@ impl Default for ReportScheduler {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Actor, AuditRecord, DecisionContext, DecisionResult, EventType};
+    use crate::{Actor, DecisionContext, DecisionResult, EventType};
+    use chrono::Timelike;
     use std::collections::HashMap;
 
     #[test]
@@ -389,11 +497,12 @@ mod tests {
 
     #[test]
     fn test_scheduled_report_config() {
+        let reports_dir = tempfile::tempdir().expect("tempdir");
         let config = ScheduledReportConfig::new(
             "Daily Audit Report".to_string(),
             ScheduleFrequency::Daily { hour: 9 },
             ReportFormat::Pdf,
-            std::env::temp_dir().join("legalis-audit-scheduler-reports"),
+            reports_dir.path().to_path_buf(),
         )
         .with_description("Daily compliance report".to_string())
         .with_scope(ReportScope::LastDays(1));
@@ -405,12 +514,13 @@ mod tests {
 
     #[test]
     fn test_report_scheduler() {
+        let reports_dir = tempfile::tempdir().expect("tempdir");
         let mut scheduler = ReportScheduler::new();
         let config = ScheduledReportConfig::new(
             "Test Report".to_string(),
             ScheduleFrequency::Interval { seconds: 60 },
             ReportFormat::Json,
-            std::env::temp_dir().join("legalis-audit-scheduler-reports"),
+            reports_dir.path().to_path_buf(),
         );
         let id = config.id;
 
@@ -426,11 +536,12 @@ mod tests {
 
     #[test]
     fn test_is_due() {
+        let reports_dir = tempfile::tempdir().expect("tempdir");
         let mut config = ScheduledReportConfig::new(
             "Test Report".to_string(),
             ScheduleFrequency::Interval { seconds: 1 },
             ReportFormat::Json,
-            std::env::temp_dir().join("legalis-audit-scheduler-reports"),
+            reports_dir.path().to_path_buf(),
         );
         config.next_run = Utc::now() - Duration::seconds(10);
         assert!(config.is_due());
@@ -441,11 +552,12 @@ mod tests {
 
     #[test]
     fn test_mark_completed() {
+        let reports_dir = tempfile::tempdir().expect("tempdir");
         let mut config = ScheduledReportConfig::new(
             "Test Report".to_string(),
             ScheduleFrequency::Interval { seconds: 60 },
             ReportFormat::Json,
-            std::env::temp_dir().join("legalis-audit-scheduler-reports"),
+            reports_dir.path().to_path_buf(),
         );
         let original_next = config.next_run;
         config.mark_completed();

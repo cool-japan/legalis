@@ -17,15 +17,20 @@
 //! # Threat model note
 //!
 //! The classical layer here is a *symmetric* MAC (a shared secret authenticates
-//! and verifies). A classical *asymmetric* signature (RSA / ECDSA) is **not**
-//! bundled, because no audited pure-Rust implementation is available without a
-//! new heavy dependency; it is catalogued as deprecated/deferred in
-//! [`super::agility`]. The PQ layer supplies the asymmetric, publicly verifiable
-//! guarantee, while the QKD-derivable classical key (see [`super::qkd`]) supplies
-//! an information-theoretically keyed integrity layer.
+//! and verifies), so the holder of the shared key can also make tags. The PQ
+//! layer supplies the publicly verifiable guarantee, and only against a
+//! public key the verifier trusts: a verification without one never counts
+//! the PQ layer as passed. For a hybrid of two *asymmetric* signatures
+//! (Ed25519 + ML-DSA-65) use [`super::pq_schemes::PqStatuteSigner`] with a
+//! legalis-crypto hybrid key.
+//!
+//! The envelope's own `policy` field is not covered by either layer. A
+//! verifier that has a requirement states it with
+//! [`HybridSignatureEnvelope::verify_with_policy`].
 
+use super::hash_sig::MerklePublicKey;
 use super::signatures::{SignedStatute, content_digest};
-use super::{constant_time_eq, hmac_sha256, now_rfc3339, to_hex};
+use super::{constant_time_eq, hmac_sha256, now_rfc3339, to_hex, try_hmac_sha256};
 use crate::{RegistryResult, StatuteEntry};
 use serde::{Deserialize, Serialize};
 
@@ -127,31 +132,87 @@ impl HybridSignatureEnvelope {
         }
         let digest = content_digest(entry)?;
         let message = classical_message(&self.statute_id, self.version, &to_hex(&digest));
-        let expected = to_hex(&hmac_sha256(classical_key, &message));
+        let expected = to_hex(&try_hmac_sha256(classical_key, &message)?);
         Ok(constant_time_eq(
             expected.as_bytes(),
             self.classical_tag.as_bytes(),
         ))
     }
 
-    /// Verifies both layers and resolves acceptance under the embedded policy.
+    /// Former verification of both layers, with the post-quantum layer
+    /// checked only against the key the envelope carries.
+    ///
+    /// No trusted key is given, so `quantum_ok` is always `false`: policies
+    /// that need the post-quantum layer reject, and the others are decided
+    /// by the classical layer.
     ///
     /// # Errors
     ///
     /// Propagates canonicalization failures.
+    #[deprecated(
+        since = "0.1.7",
+        note = "has no trusted public key, so the post-quantum layer never passes; use \
+                verify_with_key or verify_with_policy"
+    )]
     pub fn verify(
         &self,
         entry: &StatuteEntry,
         classical_key: &[u8],
     ) -> RegistryResult<HybridVerification> {
         let classical_ok = self.verify_classical(entry, classical_key)?;
-        let quantum_ok = self.quantum.verify(entry)?;
-        Ok(HybridVerification {
+        Ok(self.outcome(classical_ok, false, self.policy))
+    }
+
+    /// Verifies both layers, the post-quantum one under `trusted_key`, and
+    /// resolves acceptance under the **embedded** policy.
+    ///
+    /// Whoever handles the envelope can change its policy field; use
+    /// [`HybridSignatureEnvelope::verify_with_policy`] for an envelope from
+    /// elsewhere.
+    ///
+    /// # Errors
+    ///
+    /// Propagates canonicalization failures.
+    pub fn verify_with_key(
+        &self,
+        entry: &StatuteEntry,
+        classical_key: &[u8],
+        trusted_key: &MerklePublicKey,
+    ) -> RegistryResult<HybridVerification> {
+        self.verify_with_policy(entry, classical_key, trusted_key, self.policy)
+    }
+
+    /// Verifies both layers, the post-quantum one under `trusted_key`, and
+    /// accepts according to the verifier's `required` policy, ignoring the
+    /// embedded one.
+    ///
+    /// # Errors
+    ///
+    /// Propagates canonicalization failures.
+    pub fn verify_with_policy(
+        &self,
+        entry: &StatuteEntry,
+        classical_key: &[u8],
+        trusted_key: &MerklePublicKey,
+        required: HybridPolicy,
+    ) -> RegistryResult<HybridVerification> {
+        let classical_ok = self.verify_classical(entry, classical_key)?;
+        let quantum_ok = self.quantum.verify_with_key(entry, trusted_key)?;
+        Ok(self.outcome(classical_ok, quantum_ok, required))
+    }
+
+    fn outcome(
+        &self,
+        classical_ok: bool,
+        quantum_ok: bool,
+        policy: HybridPolicy,
+    ) -> HybridVerification {
+        HybridVerification {
             classical_ok,
             quantum_ok,
-            policy: self.policy,
-            accepted: self.policy.accepts(classical_ok, quantum_ok),
-        })
+            policy,
+            accepted: policy.accepts(classical_ok, quantum_ok),
+        }
     }
 
     /// Whether the post-quantum layer alone makes this envelope quantum-safe.
@@ -185,6 +246,12 @@ mod tests {
         StatuteEntry::new(statute, "US")
     }
 
+    fn trusted() -> MerklePublicKey {
+        StatuteSigner::from_seed([8u8; 32], 3)
+            .expect("signer")
+            .public_key()
+    }
+
     fn sealed(policy: HybridPolicy, key: &[u8]) -> (HybridSignatureEnvelope, StatuteEntry) {
         let mut signer = StatuteSigner::from_seed([8u8; 32], 3).expect("signer");
         let item = entry("act-1", "An Act");
@@ -208,7 +275,9 @@ mod tests {
         let key = [0x11u8; 32];
         let (envelope, item) = sealed(HybridPolicy::RequireBoth, &key);
         assert_eq!(envelope.classical_algorithm, CLASSICAL_ALGORITHM_ID);
-        let verification = envelope.verify(&item, &key).expect("verify");
+        let verification = envelope
+            .verify_with_key(&item, &key, &trusted())
+            .expect("verify");
         assert!(verification.classical_ok);
         assert!(verification.quantum_ok);
         assert!(verification.accepted);
@@ -219,7 +288,9 @@ mod tests {
     fn test_wrong_classical_key_fails_under_require_both() {
         let key = [0x11u8; 32];
         let (envelope, item) = sealed(HybridPolicy::RequireBoth, &key);
-        let verification = envelope.verify(&item, &[0x22u8; 32]).expect("verify");
+        let verification = envelope
+            .verify_with_key(&item, &[0x22u8; 32], &trusted())
+            .expect("verify");
         assert!(!verification.classical_ok);
         assert!(verification.quantum_ok);
         // RequireBoth rejects when the classical layer fails.
@@ -231,7 +302,9 @@ mod tests {
         let key = [0x11u8; 32];
         let (envelope, item) = sealed(HybridPolicy::RequireQuantum, &key);
         // Even with the wrong classical key, the PQ layer carries acceptance.
-        let verification = envelope.verify(&item, &[0x22u8; 32]).expect("verify");
+        let verification = envelope
+            .verify_with_key(&item, &[0x22u8; 32], &trusted())
+            .expect("verify");
         assert!(!verification.classical_ok);
         assert!(verification.quantum_ok);
         assert!(verification.accepted);
@@ -243,7 +316,9 @@ mod tests {
         let (envelope, item) = sealed(HybridPolicy::RequireEither, &key);
         let mut tampered = item.clone();
         tampered.statute.title = "Tampered".to_string();
-        let verification = envelope.verify(&tampered, &key).expect("verify");
+        let verification = envelope
+            .verify_with_key(&tampered, &key, &trusted())
+            .expect("verify");
         assert!(!verification.classical_ok);
         assert!(!verification.quantum_ok);
         assert!(!verification.accepted);
@@ -256,6 +331,36 @@ mod tests {
         let json = serde_json::to_string(&envelope).expect("ser");
         let back: HybridSignatureEnvelope = serde_json::from_str(&json).expect("de");
         assert_eq!(envelope, back);
-        assert!(back.verify(&item, &key).expect("verify").accepted);
+        assert!(
+            back.verify_with_key(&item, &key, &trusted())
+                .expect("verify")
+                .accepted
+        );
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn a_forged_quantum_layer_is_rejected_whatever_the_envelope_says() {
+        let key = [0x11u8; 32];
+        let item = entry("act-1", "Altered");
+        let mut attacker = StatuteSigner::from_seed([99u8; 32], 2).expect("attacker");
+        let signed = attacker.sign_entry(0, &item).expect("sign");
+        // The attacker does not know the MAC key.
+        let forged =
+            HybridSignatureEnvelope::seal(signed, &[0u8; 32], HybridPolicy::RequireQuantum);
+        let verdict = forged
+            .verify_with_key(&item, &key, &trusted())
+            .expect("verify");
+        assert!(!verdict.quantum_ok && !verdict.accepted);
+        assert!(!forged.verify(&item, &key).expect("old").accepted);
+
+        // A genuine envelope whose policy was weakened in transit still has
+        // to meet the verifier's policy.
+        let (mut weakened, genuine) = sealed(HybridPolicy::RequireBoth, &key);
+        weakened.policy = HybridPolicy::RequireEither;
+        let verdict = weakened
+            .verify_with_policy(&genuine, &[0x22; 32], &trusted(), HybridPolicy::RequireBoth)
+            .expect("verify");
+        assert!(verdict.quantum_ok && !verdict.classical_ok && !verdict.accepted);
     }
 }

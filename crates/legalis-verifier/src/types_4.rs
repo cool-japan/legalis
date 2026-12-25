@@ -5,19 +5,13 @@
 use legalis_core::Statute;
 use std::collections::{HashMap, HashSet};
 
-use super::functions::{
-    check_accessibility, check_due_process, check_equal_protection, check_equality,
-    check_freedom_of_expression, check_privacy_impact, check_procedural_due_process,
-    check_property_rights, check_proportionality, check_retroactivity,
-};
-use super::functions_4::execute_scheduled_report;
 use super::types::{
     MarkovTransition, ProofStep, ScheduledReportResult, StatuteEvolution, Strategy,
     VerificationProof, VerificationSummary,
 };
 use super::types_3::{
     AmbiguityType, DependencyNode, EvolutionMetrics, GapType, JurisdictionalRuleSet,
-    PrincipleCheck, PrincipleCheckResult, PrivacyBudget, ReportOutputFormat,
+    PrincipleCheck, PrivacyBudget, ReportOutputFormat,
 };
 use super::types_5::{
     ComplexityLevel, GameOutcome, MarkovState, PatternType, ReportTemplate, StatuteChange,
@@ -510,92 +504,37 @@ impl PrincipleRegistry {
         self.jurisdictions.get(jurisdiction)
     }
     /// Verifies a statute against a specific jurisdiction's rules.
+    ///
+    /// The same as [`PrincipleRegistry::verify_for_jurisdiction_report`]
+    /// without registered predicates, as a 0.1.x result: what was not
+    /// decided (an unknown jurisdiction, a `Custom` check, a check that needs
+    /// legal judgement, a composite over such principles or over principles
+    /// the rule set does not define) is a [`crate::checks::is_unchecked`]
+    /// error, never a pass.
     pub fn verify_for_jurisdiction(
         &self,
         statute: &Statute,
         jurisdiction: &str,
     ) -> VerificationResult {
-        let mut result = VerificationResult::pass();
-        if let Some(rule_set) = self.get_jurisdiction(jurisdiction) {
-            for principle_def in rule_set.principles_by_priority() {
-                for check in &principle_def.checks {
-                    let check_result = match check {
-                        PrincipleCheck::NoDiscrimination => check_equality(statute),
-                        PrincipleCheck::RequiresProcedure => check_due_process(statute),
-                        PrincipleCheck::NoRetroactivity => check_retroactivity(statute),
-                        PrincipleCheck::EqualityCheck => check_equality(statute),
-                        PrincipleCheck::DueProcess => check_due_process(statute),
-                        PrincipleCheck::PrivacyImpact => check_privacy_impact(statute),
-                        PrincipleCheck::Proportionality => check_proportionality(statute),
-                        PrincipleCheck::Accessibility => check_accessibility(statute),
-                        PrincipleCheck::FreedomOfExpression => check_freedom_of_expression(statute),
-                        PrincipleCheck::PropertyRights => check_property_rights(statute),
-                        PrincipleCheck::ProceduralDueProcess => {
-                            check_procedural_due_process(statute)
-                        }
-                        PrincipleCheck::EqualProtection => check_equal_protection(statute),
-                        PrincipleCheck::Custom { .. } => PrincipleCheckResult::pass(),
-                    };
-                    if !check_result.passed {
-                        result.merge(VerificationResult::fail(vec![
-                            VerificationError::ConstitutionalConflict {
-                                statute_id: statute.id.clone(),
-                                principle: principle_def.name.clone(),
-                            },
-                        ]));
-                    }
-                }
-            }
-            for composite in &rule_set.composites {
-                let component_results: Vec<bool> = composite
-                    .components
-                    .iter()
-                    .filter_map(|comp_id| rule_set.principles.iter().find(|p| &p.id == comp_id))
-                    .map(|principle_def| {
-                        principle_def.checks.iter().all(|check| match check {
-                            PrincipleCheck::NoDiscrimination => check_equality(statute).passed,
-                            PrincipleCheck::RequiresProcedure => check_due_process(statute).passed,
-                            PrincipleCheck::NoRetroactivity => check_retroactivity(statute).passed,
-                            PrincipleCheck::EqualityCheck => check_equality(statute).passed,
-                            PrincipleCheck::DueProcess => check_due_process(statute).passed,
-                            PrincipleCheck::PrivacyImpact => check_privacy_impact(statute).passed,
-                            PrincipleCheck::Proportionality => {
-                                check_proportionality(statute).passed
-                            }
-                            PrincipleCheck::Accessibility => check_accessibility(statute).passed,
-                            PrincipleCheck::FreedomOfExpression => {
-                                check_freedom_of_expression(statute).passed
-                            }
-                            PrincipleCheck::PropertyRights => check_property_rights(statute).passed,
-                            PrincipleCheck::ProceduralDueProcess => {
-                                check_procedural_due_process(statute).passed
-                            }
-                            PrincipleCheck::EqualProtection => {
-                                check_equal_protection(statute).passed
-                            }
-                            PrincipleCheck::Custom { .. } => true,
-                        })
-                    })
-                    .collect();
-                let composite_passed = match composite.combination_mode {
-                    CombinationMode::All => component_results.iter().all(|&x| x),
-                    CombinationMode::Any => component_results.iter().any(|&x| x),
-                    CombinationMode::Majority => {
-                        let passed_count = component_results.iter().filter(|&&x| x).count();
-                        passed_count * 2 > component_results.len()
-                    }
-                };
-                if !composite_passed {
-                    result.merge(VerificationResult::fail(vec![
-                        VerificationError::ConstitutionalConflict {
-                            statute_id: statute.id.clone(),
-                            principle: composite.name.clone(),
-                        },
-                    ]));
-                }
-            }
-        }
-        result
+        self.verify_for_jurisdiction_report(statute, jurisdiction, &HashMap::new())
+            .into_result()
+    }
+    /// Verifies a statute against a jurisdiction's rules, with `predicates`
+    /// deciding the principles of the same id (see
+    /// [`crate::checks::jurisdiction`]); what was not decided is kept apart
+    /// in the report.
+    pub fn verify_for_jurisdiction_report(
+        &self,
+        statute: &Statute,
+        jurisdiction: &str,
+        predicates: &HashMap<String, crate::checks::principles::PrinciplePredicate>,
+    ) -> crate::checks::VerificationReport {
+        crate::checks::jurisdiction::verify_for_jurisdiction(
+            self,
+            statute,
+            jurisdiction,
+            predicates,
+        )
     }
 }
 /// Represents a game-theoretic model
@@ -1212,10 +1151,20 @@ pub enum Severity {
     Critical,
 }
 /// Incremental verification state for tracking statute changes.
+///
+/// A statute counts as unchanged only when its canonical content digest
+/// (the canonical statute digest of legalis-core) is the one recorded with
+/// its result, so any edit (a precondition, the effect, a parameter, an
+/// exception) makes it be verified again. States saved by 0.1.6 (which
+/// recorded a hash of the id, title and precondition count only) load with
+/// no digests, so every statute is verified again once. The recorded
+/// results are those of the verifier that produced them: use one state per
+/// verifier configuration.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct IncrementalState {
-    /// Hashes of previously verified statutes
-    statute_hashes: HashMap<String, u64>,
+    /// Content digests of previously verified statutes, by statute id.
+    #[serde(default)]
+    statute_digests: HashMap<String, String>,
     /// Previous verification results
     previous_results: HashMap<String, VerificationResult>,
 }
@@ -1223,32 +1172,36 @@ impl IncrementalState {
     /// Creates a new incremental state.
     pub fn new() -> Self {
         Self {
-            statute_hashes: HashMap::new(),
+            statute_digests: HashMap::new(),
             previous_results: HashMap::new(),
         }
     }
-    /// Computes a hash for a statute.
-    fn compute_hash(statute: &Statute) -> u64 {
-        use std::collections::hash_map::DefaultHasher;
-        use std::hash::{Hash, Hasher};
-        let mut hasher = DefaultHasher::new();
-        statute.id.hash(&mut hasher);
-        statute.title.hash(&mut hasher);
-        statute.preconditions.len().hash(&mut hasher);
-        hasher.finish()
+    /// The canonical content digest of a statute (`None` when it has none:
+    /// such a statute always counts as changed).
+    fn compute_digest(statute: &Statute) -> Option<String> {
+        let digest = crate::content_hash::statute_content_hash(statute);
+        (digest != crate::content_hash::NO_DIGEST).then_some(digest)
     }
     /// Checks if a statute has changed since last verification.
     pub fn has_changed(&self, statute: &Statute) -> bool {
-        let current_hash = Self::compute_hash(statute);
-        match self.statute_hashes.get(&statute.id) {
-            Some(&previous_hash) => previous_hash != current_hash,
-            None => true,
+        match (
+            Self::compute_digest(statute),
+            self.statute_digests.get(&statute.id),
+        ) {
+            (Some(current), Some(previous)) => &current != previous,
+            _ => true,
         }
     }
     /// Updates the state with a verified statute.
     pub fn update(&mut self, statute: &Statute, result: VerificationResult) {
-        let hash = Self::compute_hash(statute);
-        self.statute_hashes.insert(statute.id.clone(), hash);
+        match Self::compute_digest(statute) {
+            Some(digest) => {
+                self.statute_digests.insert(statute.id.clone(), digest);
+            }
+            None => {
+                self.statute_digests.remove(&statute.id);
+            }
+        }
         self.previous_results.insert(statute.id.clone(), result);
     }
     /// Gets the previous result for a statute if available.
@@ -1633,10 +1586,10 @@ impl ReportScheduler {
     pub fn list_enabled_schedules(&self) -> Vec<&ReportSchedule> {
         self.schedules.iter().filter(|s| s.enabled).collect()
     }
-    /// Executes all enabled schedules that are due
-    ///
-    /// This checks each enabled schedule and executes it if it's time.
-    /// Returns the list of execution results.
+    /// Executes all enabled schedules that are due at the system clock's
+    /// current time: [`ReportScheduler::execute_due_schedules_at`] with
+    /// [`legalis_core::clock::SystemClock`] (cron expressions in UTC; see
+    /// [`crate::report_scheduling`]). A schedule that is not due is not run.
     ///
     /// # Arguments
     /// * `statutes` - The statutes to include in the report
@@ -1646,15 +1599,7 @@ impl ReportScheduler {
         statutes: &[Statute],
         result: &VerificationResult,
     ) -> Vec<ScheduledReportResult> {
-        let mut execution_results = Vec::new();
-        for schedule in &self.schedules {
-            if schedule.enabled {
-                let exec_result = execute_scheduled_report(schedule, statutes, result);
-                execution_results.push(exec_result);
-            }
-        }
-        self.history.extend(execution_results.clone());
-        execution_results
+        self.execute_due_schedules_at(statutes, result, &legalis_core::clock::SystemClock)
     }
     /// Gets the execution history
     pub fn get_history(&self) -> &[ScheduledReportResult] {

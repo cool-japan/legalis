@@ -1,19 +1,64 @@
-//! Forensic and court-admissible export formats.
+//! Forensic export packages of audit records.
 //!
-//! This module provides functionality to export audit trails in formats
-//! that meet legal standards for evidence admissibility in court proceedings.
+//! [`ForensicExporter`] builds a [`CourtAdmissiblePackage`]: the records, the
+//! caller's evidence metadata and chain of custody, and an
+//! [`IntegrityProof`]:
 //!
-//! ## Standards Compliance
-//! - RFC 3161 timestamping for non-repudiation
-//! - Digital signatures for authenticity
-//! - Chain of custody tracking
-//! - Tamper-evident packaging
-//! - Standardized metadata formats
+//! * `merkle_root`: `sha256:<hex>`, the RFC 6962 Merkle tree hash over one
+//!   leaf per record (record id and stored `record_hash`, domain
+//!   [`crate::contexts::FORENSIC_RECORDS_DOMAIN`]), in order;
+//! * `chain_verified`: whether every record's hash recomputes and every
+//!   link holds, from a first record without a predecessor (or the
+//!   predecessor hash given with [`ForensicExporter::continuing_after`]).
+//!   A package of tampered records is still exported, with
+//!   `chain_verified = false`;
+//! * `timestamps`: RFC 3161 time-stamp tokens over the package content,
+//!   from a [`PackageTimestamper`] (with feature `net`:
+//!   [`Rfc3161PackageTimestamper`], checked against trust anchors you
+//!   configure);
+//! * `witness_signatures`: signatures of witnesses over the package content.
+//!
+//! The package `signature` is the exporter's `legalis_crypto::sign`
+//! signature (hybrid post-quantum by default) over the package content
+//! digest ([`CourtAdmissiblePackage::content_digest`]). Signing,
+//! time-stamping and witnessing happen in [`ForensicExporter::export_with`];
+//! [`ForensicExporter::export`] produces an UNSIGNED package without
+//! time-stamps or witnesses (its `signature` is `None`). Check a package
+//! with [`CourtAdmissiblePackage::verify_signature`],
+//! [`CourtAdmissiblePackage::verify_witnesses`] and (feature `net`)
+//! [`CourtAdmissiblePackage::verify_timestamps`].
+//!
+//! `exported_at` and every time in the metadata and custody events are the
+//! exporter's claims, covered by the signature; only a verified time-stamp
+//! is evidence of time. Revocation of the time-stamp authority's
+//! certificate is not checked (see [`crate::integrity::timestamp::rfc3161`]).
+//! Whether such a package is admissible is for the court and the
+//! applicable rules of evidence to decide; this module supplies integrity
+//! and origin evidence only.
 
 use crate::{AuditError, AuditRecord, AuditResult, ComplianceReport};
 use chrono::{DateTime, Utc};
+use legalis_core::clock::{Clock, SystemClock};
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 use uuid::Uuid;
+
+mod package;
+mod render;
+#[cfg(feature = "net")]
+mod tsa;
+
+pub use package::{
+    FORENSIC_PACKAGE_FORMAT, ForensicExportOptions, PACKAGE_SIGNATURE_PREFIX, PackageTimestamper,
+    TIMESTAMP_TOKEN_PREFIX, WITNESS_SIGNATURE_PREFIX, forensic_records_root,
+    forensic_timestamp_data,
+};
+pub use render::{export_forensic_json_package, export_forensic_xml_package};
+#[cfg(feature = "net")]
+pub use tsa::Rfc3161PackageTimestamper;
+
+/// The `format_version` written by [`EvidenceMetadata::for_records`].
+pub const EVIDENCE_METADATA_FORMAT_VERSION: &str = "2.0";
 
 /// Court-admissible evidence package format.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -26,9 +71,10 @@ pub struct CourtAdmissiblePackage {
     pub chain_of_custody: Vec<CustodyEvent>,
     /// Integrity verification information
     pub integrity: IntegrityProof,
-    /// Export timestamp
+    /// Export timestamp (the exporter's claim)
     pub exported_at: DateTime<Utc>,
-    /// Digital signature of the entire package
+    /// The exporter's signature over the package content
+    /// (`lgfp1.<legalis-crypto signature>`), `None` when unsigned
     pub signature: Option<String>,
 }
 
@@ -57,6 +103,106 @@ pub struct EvidenceMetadata {
     pub format_version: String,
 }
 
+impl EvidenceMetadata {
+    /// Metadata for `records` with the given descriptive fields: a fresh
+    /// package id, the time range and count taken from the records, and
+    /// [`EVIDENCE_METADATA_FORMAT_VERSION`].
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::ExportError`] for an empty record set or an empty
+    /// descriptive field.
+    pub fn for_records(
+        records: &[AuditRecord],
+        jurisdiction: impl Into<String>,
+        purpose: impl Into<String>,
+        authority: impl Into<String>,
+        contact: impl Into<String>,
+        legal_basis: impl Into<String>,
+    ) -> AuditResult<Self> {
+        let (Some(start), Some(end)) = (
+            records.iter().map(|r| r.timestamp).min(),
+            records.iter().map(|r| r.timestamp).max(),
+        ) else {
+            return Err(AuditError::ExportError(
+                "evidence metadata: a forensic package needs at least one record".into(),
+            ));
+        };
+        let metadata = Self {
+            package_id: Uuid::new_v4(),
+            case_reference: None,
+            jurisdiction: jurisdiction.into(),
+            purpose: purpose.into(),
+            authority: authority.into(),
+            contact: contact.into(),
+            legal_basis: legal_basis.into(),
+            time_range: TimeRange { start, end },
+            record_count: records.len(),
+            format_version: EVIDENCE_METADATA_FORMAT_VERSION.into(),
+        };
+        metadata.check_descriptive()?;
+        Ok(metadata)
+    }
+
+    /// Sets the case reference.
+    #[must_use]
+    pub fn with_case_reference(mut self, reference: impl Into<String>) -> Self {
+        self.case_reference = Some(reference.into());
+        self
+    }
+
+    fn check_descriptive(&self) -> AuditResult<()> {
+        for (name, value) in [
+            ("jurisdiction", &self.jurisdiction),
+            ("purpose", &self.purpose),
+            ("authority", &self.authority),
+            ("contact", &self.contact),
+            ("legal_basis", &self.legal_basis),
+            ("format_version", &self.format_version),
+        ] {
+            if value.trim().is_empty() {
+                return Err(AuditError::ExportError(format!(
+                    "evidence metadata: {name} must be supplied"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Checks the metadata against the records it describes: every
+    /// descriptive field present, the record count, and a time range that
+    /// contains every record.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::ExportError`] naming the first mismatch.
+    pub fn check_against(&self, records: &[AuditRecord]) -> AuditResult<()> {
+        self.check_descriptive()?;
+        if self.record_count != records.len() {
+            return Err(AuditError::ExportError(format!(
+                "evidence metadata: record_count is {} but the package holds {} records",
+                self.record_count,
+                records.len()
+            )));
+        }
+        if self.time_range.start > self.time_range.end {
+            return Err(AuditError::ExportError(
+                "evidence metadata: the time range ends before it starts".into(),
+            ));
+        }
+        if let Some(outside) = records
+            .iter()
+            .find(|r| r.timestamp < self.time_range.start || r.timestamp > self.time_range.end)
+        {
+            return Err(AuditError::ExportError(format!(
+                "evidence metadata: record {} lies outside the time range",
+                outside.id
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// Time range for evidence.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TimeRange {
@@ -77,8 +223,36 @@ pub struct CustodyEvent {
     pub role: String,
     /// Description of the action taken
     pub description: String,
-    /// Hash of the evidence at this point
+    /// Hash of the evidence at this point (for events made by
+    /// [`CustodyEvent::for_records`]: the package's Merkle root)
     pub evidence_hash: String,
+}
+
+impl CustodyEvent {
+    /// An event whose `evidence_hash` is the forensic Merkle root of
+    /// `records` ([`forensic_records_root`]), the value a package of these
+    /// records carries as its `merkle_root`.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::InvalidRecord`] for an empty record set.
+    pub fn for_records(
+        records: &[AuditRecord],
+        timestamp: DateTime<Utc>,
+        event_type: CustodyEventType,
+        actor: impl Into<String>,
+        role: impl Into<String>,
+        description: impl Into<String>,
+    ) -> AuditResult<Self> {
+        Ok(Self {
+            timestamp,
+            event_type,
+            actor: actor.into(),
+            role: role.into(),
+            description: description.into(),
+            evidence_hash: forensic_records_root(records)?,
+        })
+    }
 }
 
 /// Type of chain of custody event.
@@ -101,13 +275,13 @@ pub enum CustodyEventType {
 /// Integrity proof for the evidence.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IntegrityProof {
-    /// Merkle root hash of all records
+    /// RFC 6962 Merkle root of all records (`sha256:<hex>`)
     pub merkle_root: String,
-    /// Hash chain verification
+    /// Whether every record hash and chain link verified at export
     pub chain_verified: bool,
-    /// Timestamp authority tokens (RFC 3161)
+    /// RFC 3161 time-stamp tokens over the package content
     pub timestamps: Vec<TimestampToken>,
-    /// Witness signatures
+    /// Witness signatures over the package content
     pub witness_signatures: Vec<WitnessSignature>,
 }
 
@@ -116,9 +290,10 @@ pub struct IntegrityProof {
 pub struct TimestampToken {
     /// Timestamp authority that issued this token
     pub authority: String,
-    /// Token data (simplified)
+    /// The token: `rfc3161.` followed by the base64 DER of the RFC 3161
+    /// `TimeStampToken`
     pub token: String,
-    /// When the timestamp was issued
+    /// When the timestamp was issued (the verified `genTime`)
     pub issued_at: DateTime<Utc>,
 }
 
@@ -129,9 +304,10 @@ pub struct WitnessSignature {
     pub witness_id: String,
     /// Witness name/organization
     pub witness_name: String,
-    /// Digital signature
+    /// Signature (`lgfw1.<legalis-crypto signature>`) over the package
+    /// content digest, the witness id and name and `signed_at`
     pub signature: String,
-    /// When the signature was created
+    /// When the signature was created (the witness's claim, signed)
     pub signed_at: DateTime<Utc>,
 }
 
@@ -140,6 +316,19 @@ pub struct ForensicExporter {
     records: Vec<AuditRecord>,
     metadata: Option<EvidenceMetadata>,
     custody_chain: Vec<CustodyEvent>,
+    chain_start: Option<String>,
+    clock: Arc<dyn Clock>,
+}
+
+impl std::fmt::Debug for ForensicExporter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ForensicExporter")
+            .field("records", &self.records.len())
+            .field("metadata", &self.metadata)
+            .field("custody_chain", &self.custody_chain.len())
+            .field("chain_start", &self.chain_start)
+            .finish_non_exhaustive()
+    }
 }
 
 impl ForensicExporter {
@@ -149,6 +338,8 @@ impl ForensicExporter {
             records,
             metadata: None,
             custody_chain: Vec::new(),
+            chain_start: None,
+            clock: Arc::new(SystemClock),
         }
     }
 
@@ -158,7 +349,7 @@ impl ForensicExporter {
         self
     }
 
-    /// Sets the case reference.
+    /// Sets the case reference (only once metadata is set).
     pub fn with_case_reference(mut self, reference: String) -> Self {
         if let Some(ref mut meta) = self.metadata {
             meta.case_reference = Some(reference);
@@ -166,11 +357,28 @@ impl ForensicExporter {
         self
     }
 
-    /// Sets the jurisdiction.
+    /// Sets the jurisdiction (only once metadata is set).
     pub fn with_jurisdiction(mut self, jurisdiction: String) -> Self {
         if let Some(ref mut meta) = self.metadata {
             meta.jurisdiction = jurisdiction;
         }
+        self
+    }
+
+    /// The records continue a chain: the first record's `previous_hash`
+    /// must be `previous_hash` (the record hash of the record before them,
+    /// obtained from a source you trust) for `chain_verified`. Without it,
+    /// the first record must start a chain.
+    #[must_use]
+    pub fn continuing_after(mut self, previous_hash: impl Into<String>) -> Self {
+        self.chain_start = Some(previous_hash.into());
+        self
+    }
+
+    /// Uses `clock` for `exported_at` and witness signing times.
+    #[must_use]
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
         self
     }
 
@@ -180,415 +388,100 @@ impl ForensicExporter {
         self
     }
 
-    /// Exports the evidence package.
+    /// Exports an UNSIGNED package: real Merkle root and chain check, no
+    /// signature, no time-stamps, no witnesses. Use
+    /// [`ForensicExporter::export_with`] to sign it.
+    ///
+    /// # Errors
+    ///
+    /// As [`ForensicExporter::export_with`].
     pub fn export(self) -> AuditResult<CourtAdmissiblePackage> {
-        // Compute Merkle root
-        let merkle_root = self.compute_merkle_root();
+        self.export_with(&ForensicExportOptions::new())
+    }
 
-        // Verify hash chain
-        let chain_verified = self.verify_chain();
-
-        let records = self.records;
-        let custody_chain = self.custody_chain;
-
+    /// Exports the package, then time-stamps, signs and witnesses it as
+    /// `options` say, in that order (see the module documentation).
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::ExportError`] when metadata is missing or does not
+    /// match the records ([`EvidenceMetadata::check_against`]) or the
+    /// record set is empty; the errors of the time-stamp source and the
+    /// signers (a time-stamp or signature that cannot be obtained fails the
+    /// export: a package never claims one it does not have).
+    pub fn export_with(
+        self,
+        options: &ForensicExportOptions<'_>,
+    ) -> AuditResult<CourtAdmissiblePackage> {
         let metadata = self
             .metadata
             .ok_or_else(|| AuditError::ExportError("Evidence metadata not provided".to_string()))?;
-
-        let integrity = IntegrityProof {
-            merkle_root,
-            chain_verified,
-            timestamps: Vec::new(), // Would be populated with actual TSA tokens
-            witness_signatures: Vec::new(), // Would be populated with actual signatures
-        };
-
-        let package = CourtAdmissiblePackage {
+        metadata.check_against(&self.records)?;
+        let merkle_root = forensic_records_root(&self.records)?;
+        let chain_verified = package::chain_verifies(&self.records, self.chain_start.as_deref());
+        let mut package = CourtAdmissiblePackage {
             metadata,
-            records,
-            chain_of_custody: custody_chain,
-            integrity,
-            exported_at: Utc::now(),
-            signature: None, // Would be computed over the entire package
+            records: self.records,
+            chain_of_custody: self.custody_chain,
+            integrity: IntegrityProof {
+                merkle_root,
+                chain_verified,
+                timestamps: Vec::new(),
+                witness_signatures: Vec::new(),
+            },
+            exported_at: self.clock.now(),
+            signature: None,
         };
-
+        options.apply(&mut package, self.clock.as_ref())?;
         Ok(package)
     }
-
-    /// Computes Merkle root of records.
-    fn compute_merkle_root(&self) -> String {
-        let mut hash: u64 = 0;
-        for record in &self.records {
-            for byte in record.record_hash.bytes() {
-                hash = hash.wrapping_mul(31).wrapping_add(byte as u64);
-            }
-        }
-        format!("{:x}", hash)
-    }
-
-    /// Verifies the hash chain.
-    fn verify_chain(&self) -> bool {
-        let mut expected_prev_hash: Option<String> = None;
-
-        for record in &self.records {
-            if record.previous_hash != expected_prev_hash {
-                return false;
-            }
-            expected_prev_hash = Some(record.record_hash.clone());
-        }
-
-        true
-    }
 }
 
-/// Exports records to a standardized forensic format (JSON).
+/// 0.1.6 entry point. Its arguments carry no authority, contact, purpose
+/// or legal basis, and 0.1.6 filled them with made-up values; it now
+/// returns an error.
+///
+/// # Errors
+///
+/// Always a not-configured error ([`AuditError::is_not_configured`])
+/// naming the replacement.
+#[deprecated(
+    since = "0.1.7",
+    note = "build the package with ForensicExporter and EvidenceMetadata::for_records, then render it with export_forensic_json_package"
+)]
 pub fn export_forensic_json(
-    records: &[AuditRecord],
-    report: &ComplianceReport,
-    case_reference: Option<String>,
-    jurisdiction: String,
+    _records: &[AuditRecord],
+    _report: &ComplianceReport,
+    _case_reference: Option<String>,
+    _jurisdiction: String,
 ) -> AuditResult<String> {
-    let time_range = if let (Some(first), Some(last)) = (records.first(), records.last()) {
-        TimeRange {
-            start: first.timestamp,
-            end: last.timestamp,
-        }
-    } else {
-        TimeRange {
-            start: Utc::now(),
-            end: Utc::now(),
-        }
-    };
-
-    let metadata = EvidenceMetadata {
-        package_id: Uuid::new_v4(),
-        case_reference,
-        jurisdiction,
-        purpose: "Legal audit trail evidence".to_string(),
-        authority: "System Generated".to_string(),
-        contact: "audit@example.com".to_string(),
-        legal_basis: "Statutory audit requirement".to_string(),
-        time_range,
-        record_count: records.len(),
-        format_version: "1.0".to_string(),
-    };
-
-    // Create collection custody event
-    let collection_event = CustodyEvent {
-        timestamp: Utc::now(),
-        event_type: CustodyEventType::Collection,
-        actor: "System".to_string(),
-        role: "Audit System".to_string(),
-        description: "Audit trail records collected for export".to_string(),
-        evidence_hash: compute_evidence_hash(records),
-    };
-
-    // Create export custody event
-    let export_event = CustodyEvent {
-        timestamp: Utc::now(),
-        event_type: CustodyEventType::Export,
-        actor: "System".to_string(),
-        role: "Audit System".to_string(),
-        description: "Evidence package exported for legal proceedings".to_string(),
-        evidence_hash: compute_evidence_hash(records),
-    };
-
-    let exporter = ForensicExporter::new(records.to_vec())
-        .with_metadata(metadata)
-        .add_custody_event(collection_event)
-        .add_custody_event(export_event);
-
-    let package = exporter.export()?;
-
-    // Create comprehensive export with report
-    let export_data = serde_json::json!({
-        "forensic_package": package,
-        "compliance_report": report,
-        "export_certification": {
-            "certified_by": "Audit System",
-            "certification_date": Utc::now(),
-            "integrity_verified": package.integrity.chain_verified,
-            "format_standard": "FORENSIC-JSON-1.0",
-        }
-    });
-
-    serde_json::to_string_pretty(&export_data).map_err(AuditError::SerializationError)
+    Err(AuditError::not_configured(
+        "evidence metadata (authority, contact, purpose, legal basis): build the package \
+         with ForensicExporter and render it with export_forensic_json_package",
+    ))
 }
 
-/// Exports records to XML format (common in legal proceedings).
+/// 0.1.6 entry point; as [`export_forensic_json`] it returns an error.
+///
+/// # Errors
+///
+/// Always a not-configured error ([`AuditError::is_not_configured`])
+/// naming the replacement.
+#[deprecated(
+    since = "0.1.7",
+    note = "build the package with ForensicExporter and EvidenceMetadata::for_records, then render it with export_forensic_xml_package"
+)]
 pub fn export_forensic_xml(
-    records: &[AuditRecord],
-    report: &ComplianceReport,
-    case_reference: Option<String>,
-    jurisdiction: String,
+    _records: &[AuditRecord],
+    _report: &ComplianceReport,
+    _case_reference: Option<String>,
+    _jurisdiction: String,
 ) -> AuditResult<String> {
-    let mut xml = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
-    xml.push_str("<ForensicAuditEvidence version=\"1.0\">\n");
-
-    // Metadata
-    xml.push_str("  <Metadata>\n");
-    xml.push_str(&format!("    <PackageID>{}</PackageID>\n", Uuid::new_v4()));
-    if let Some(ref case_ref) = case_reference {
-        xml.push_str(&format!(
-            "    <CaseReference>{}</CaseReference>\n",
-            escape_xml(case_ref)
-        ));
-    }
-    xml.push_str(&format!(
-        "    <Jurisdiction>{}</Jurisdiction>\n",
-        escape_xml(&jurisdiction)
-    ));
-    xml.push_str(&format!(
-        "    <RecordCount>{}</RecordCount>\n",
-        records.len()
-    ));
-    xml.push_str(&format!(
-        "    <ExportTimestamp>{}</ExportTimestamp>\n",
-        Utc::now().to_rfc3339()
-    ));
-    xml.push_str("  </Metadata>\n");
-
-    // Compliance Report Summary
-    xml.push_str("  <ComplianceSummary>\n");
-    xml.push_str(&format!(
-        "    <TotalDecisions>{}</TotalDecisions>\n",
-        report.total_decisions
-    ));
-    xml.push_str(&format!(
-        "    <AutomaticDecisions>{}</AutomaticDecisions>\n",
-        report.automatic_decisions
-    ));
-    xml.push_str(&format!(
-        "    <IntegrityVerified>{}</IntegrityVerified>\n",
-        report.integrity_verified
-    ));
-    xml.push_str("  </ComplianceSummary>\n");
-
-    // Records
-    xml.push_str("  <AuditRecords>\n");
-    for record in records {
-        xml.push_str("    <Record>\n");
-        xml.push_str(&format!("      <ID>{}</ID>\n", record.id));
-        xml.push_str(&format!(
-            "      <Timestamp>{}</Timestamp>\n",
-            record.timestamp.to_rfc3339()
-        ));
-        xml.push_str(&format!(
-            "      <StatuteID>{}</StatuteID>\n",
-            escape_xml(&record.statute_id)
-        ));
-        xml.push_str(&format!(
-            "      <SubjectID>{}</SubjectID>\n",
-            record.subject_id
-        ));
-        xml.push_str(&format!(
-            "      <RecordHash>{}</RecordHash>\n",
-            escape_xml(&record.record_hash)
-        ));
-        xml.push_str("    </Record>\n");
-    }
-    xml.push_str("  </AuditRecords>\n");
-
-    // Chain of Custody
-    xml.push_str("  <ChainOfCustody>\n");
-    xml.push_str("    <Event>\n");
-    xml.push_str(&format!(
-        "      <Timestamp>{}</Timestamp>\n",
-        Utc::now().to_rfc3339()
-    ));
-    xml.push_str("      <Type>Export</Type>\n");
-    xml.push_str("      <Actor>System</Actor>\n");
-    xml.push_str("      <Description>Forensic export for legal proceedings</Description>\n");
-    xml.push_str("    </Event>\n");
-    xml.push_str("  </ChainOfCustody>\n");
-
-    xml.push_str("</ForensicAuditEvidence>\n");
-
-    Ok(xml)
-}
-
-/// Computes a hash of the evidence for chain of custody.
-fn compute_evidence_hash(records: &[AuditRecord]) -> String {
-    let mut hash: u64 = 0;
-    for record in records {
-        for byte in record.record_hash.bytes() {
-            hash = hash.wrapping_mul(31).wrapping_add(byte as u64);
-        }
-    }
-    format!("{:x}", hash)
-}
-
-/// Escapes XML special characters.
-fn escape_xml(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
+    Err(AuditError::not_configured(
+        "evidence metadata (authority, contact, purpose, legal basis): build the package \
+         with ForensicExporter and render it with export_forensic_xml_package",
+    ))
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{Actor, DecisionContext, DecisionResult, EventType};
-    use std::collections::HashMap as StdHashMap;
-
-    fn create_test_record() -> AuditRecord {
-        AuditRecord::new(
-            EventType::AutomaticDecision,
-            Actor::System {
-                component: "test".to_string(),
-            },
-            "statute-1".to_string(),
-            Uuid::new_v4(),
-            DecisionContext::default(),
-            DecisionResult::Deterministic {
-                effect_applied: "test".to_string(),
-                parameters: StdHashMap::new(),
-            },
-            None,
-        )
-    }
-
-    fn create_test_report() -> ComplianceReport {
-        ComplianceReport {
-            total_decisions: 1,
-            automatic_decisions: 1,
-            discretionary_decisions: 0,
-            human_overrides: 0,
-            integrity_verified: true,
-            generated_at: Utc::now(),
-        }
-    }
-
-    #[test]
-    fn test_forensic_exporter_creation() {
-        let records = vec![create_test_record()];
-        let exporter = ForensicExporter::new(records);
-        assert_eq!(exporter.records.len(), 1);
-    }
-
-    #[test]
-    fn test_evidence_metadata() {
-        let metadata = EvidenceMetadata {
-            package_id: Uuid::new_v4(),
-            case_reference: Some("CASE-2025-001".to_string()),
-            jurisdiction: "US-CA".to_string(),
-            purpose: "Legal evidence".to_string(),
-            authority: "Court".to_string(),
-            contact: "legal@example.com".to_string(),
-            legal_basis: "Court order".to_string(),
-            time_range: TimeRange {
-                start: Utc::now(),
-                end: Utc::now(),
-            },
-            record_count: 1,
-            format_version: "1.0".to_string(),
-        };
-
-        assert_eq!(metadata.jurisdiction, "US-CA");
-        assert!(metadata.case_reference.is_some());
-    }
-
-    #[test]
-    fn test_custody_event() {
-        let event = CustodyEvent {
-            timestamp: Utc::now(),
-            event_type: CustodyEventType::Collection,
-            actor: "System".to_string(),
-            role: "Auditor".to_string(),
-            description: "Test collection".to_string(),
-            evidence_hash: "hash123".to_string(),
-        };
-
-        assert_eq!(event.actor, "System");
-    }
-
-    #[test]
-    fn test_forensic_export() {
-        let records = vec![create_test_record()];
-        let time_range = TimeRange {
-            start: Utc::now(),
-            end: Utc::now(),
-        };
-
-        let metadata = EvidenceMetadata {
-            package_id: Uuid::new_v4(),
-            case_reference: None,
-            jurisdiction: "US".to_string(),
-            purpose: "Test".to_string(),
-            authority: "System".to_string(),
-            contact: "test@example.com".to_string(),
-            legal_basis: "Testing".to_string(),
-            time_range,
-            record_count: 1,
-            format_version: "1.0".to_string(),
-        };
-
-        let exporter = ForensicExporter::new(records).with_metadata(metadata);
-        let package = exporter.export().unwrap();
-
-        assert_eq!(package.records.len(), 1);
-        assert!(package.integrity.chain_verified);
-    }
-
-    #[test]
-    fn test_forensic_json_export() {
-        let records = vec![create_test_record()];
-        let report = create_test_report();
-
-        let json = export_forensic_json(
-            &records,
-            &report,
-            Some("CASE-123".to_string()),
-            "US-NY".to_string(),
-        )
-        .unwrap();
-
-        assert!(json.contains("forensic_package"));
-        assert!(json.contains("compliance_report"));
-        assert!(json.contains("CASE-123"));
-    }
-
-    #[test]
-    fn test_forensic_xml_export() {
-        let records = vec![create_test_record()];
-        let report = create_test_report();
-
-        let xml = export_forensic_xml(
-            &records,
-            &report,
-            Some("CASE-456".to_string()),
-            "US-TX".to_string(),
-        )
-        .unwrap();
-
-        assert!(xml.contains("<?xml"));
-        assert!(xml.contains("ForensicAuditEvidence"));
-        assert!(xml.contains("CASE-456"));
-        assert!(xml.contains("ChainOfCustody"));
-    }
-
-    #[test]
-    fn test_xml_escaping() {
-        let input = "Test <tag> & \"quote\"";
-        let escaped = escape_xml(input);
-        assert!(escaped.contains("&lt;"));
-        assert!(escaped.contains("&gt;"));
-        assert!(escaped.contains("&amp;"));
-        assert!(escaped.contains("&quot;"));
-    }
-
-    #[test]
-    fn test_chain_verification() {
-        let mut record1 = create_test_record();
-        record1.previous_hash = None;
-
-        let mut record2 = create_test_record();
-        record2.previous_hash = Some(record1.record_hash.clone());
-
-        let records = vec![record1, record2];
-        let exporter = ForensicExporter::new(records);
-
-        assert!(exporter.verify_chain());
-    }
-}
+mod tests;

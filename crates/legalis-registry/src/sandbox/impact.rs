@@ -1,15 +1,19 @@
 //! Impact prediction sandbox.
 //!
 //! Given a candidate statute and a sample of (synthetic or supplied) entities,
-//! the [`ImpactPredictionSandbox`] evaluates the statute's preconditions
-//! against each entity using the `legalis-core` condition engine and aggregates
-//! the predicted legal effects into an [`ImpactReport`]. The candidate statute
-//! is normally staged inside a [`SandboxEnvironment`] first, so prediction
-//! never touches the production registry.
+//! the [`ImpactPredictionSandbox`] decides for each entity whether the statute
+//! applies to it ([`legalis_core::applicability::assess`]: period of validity,
+//! preconditions and exceptions) and aggregates the predicted legal effects
+//! into an [`ImpactReport`]. The candidate statute is normally staged inside a
+//! [`SandboxEnvironment`] first, so prediction never touches the production
+//! registry.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
+use legalis_core::applicability::{Applicability, assess};
+use legalis_core::clock::{Clock, SystemClock};
 use legalis_core::{AttributeBasedContext, Effect, EffectType, Statute};
 use serde::{Deserialize, Serialize};
 
@@ -67,9 +71,19 @@ impl SyntheticEntity {
         self.attributes.get(key).and_then(|v| v.parse::<f64>().ok())
     }
 
-    /// Builds an evaluation context for `legalis-core` condition evaluation.
-    fn context(&self) -> AttributeBasedContext {
-        AttributeBasedContext::new(self.attributes.clone())
+    /// The evaluation context of this entity at `now`. An entity that brings
+    /// a `current_date` or `current_timestamp` of its own keeps its time.
+    fn context(&self, now: DateTime<Utc>) -> AttributeBasedContext {
+        let mut attributes = self.attributes.clone();
+        if !attributes.contains_key("current_date") && !attributes.contains_key("current_timestamp")
+        {
+            attributes.insert(
+                "current_date".to_string(),
+                now.date_naive().format("%Y-%m-%d").to_string(),
+            );
+            attributes.insert("current_timestamp".to_string(), now.timestamp().to_string());
+        }
+        AttributeBasedContext::new(attributes)
     }
 }
 
@@ -173,9 +187,14 @@ impl Default for ImpactModel {
 pub struct EntityImpact {
     /// Entity identifier.
     pub entity_id: String,
-    /// Whether all preconditions were satisfied and the statute applies.
+    /// Whether the statute applies to the entity: it is in force, every
+    /// precondition holds and no exception does.
     pub affected: bool,
-    /// Whether at least one precondition could not be evaluated (missing data).
+    /// Whether the facts do not decide if the statute applies (missing data
+    /// or a condition only a person can judge, in a precondition, an
+    /// exception or the period of validity). A statute that is ruled out in
+    /// any case, by a precondition that is false or an exception that holds,
+    /// is not indeterminate.
     pub indeterminate: bool,
     /// The effect type that would apply (only set when affected), as a label.
     pub effect_type: Option<String>,
@@ -183,9 +202,10 @@ pub struct EntityImpact {
     pub monetary_delta: f64,
     /// Estimated welfare delta (only non-zero when affected).
     pub welfare_delta: f64,
-    /// Number of preconditions satisfied.
+    /// Number of preconditions satisfied (an entity that satisfies them all
+    /// may still be exempt, see [`Self::affected`]).
     pub satisfied_conditions: usize,
-    /// Total number of preconditions evaluated.
+    /// Total number of preconditions of the statute.
     pub total_conditions: usize,
 }
 
@@ -264,21 +284,35 @@ impl ImpactReport {
 #[derive(Debug, Clone)]
 pub struct ImpactPredictionSandbox {
     model: ImpactModel,
+    clock: Arc<dyn Clock>,
 }
 
 impl ImpactPredictionSandbox {
     /// Creates a prediction sandbox with the given impact model.
     #[must_use]
     pub fn new(model: ImpactModel) -> Self {
-        Self { model }
+        Self {
+            model,
+            clock: Arc::new(SystemClock),
+        }
+    }
+
+    /// Uses `clock` as the sandbox's time (the system's clock by default).
+    ///
+    /// A statute with a period of validity is judged on the clock's date, so
+    /// a statute that takes effect later affects nobody today. Give a
+    /// [`legalis_core::clock::FixedClock`] to predict its impact as of
+    /// another day.
+    #[must_use]
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
     }
 
     /// Creates a prediction sandbox with the default impact model.
     #[must_use]
     pub fn with_default_model() -> Self {
-        Self {
-            model: ImpactModel::new(),
-        }
+        Self::new(ImpactModel::new())
     }
 
     /// Returns the impact model in use.
@@ -288,6 +322,10 @@ impl ImpactPredictionSandbox {
     }
 
     /// Predicts the impact of a statute that has been staged in a sandbox.
+    ///
+    /// The effective and expiry dates of its registry entry count as well as
+    /// those of the statute itself: outside them, at the sandbox's time, the
+    /// statute affects nobody. The entry's status (a draft, say) does not.
     ///
     /// # Errors
     ///
@@ -303,10 +341,16 @@ impl ImpactPredictionSandbox {
         let entry = env
             .effective(statute_id)
             .ok_or_else(|| RegistryError::StatuteNotFound(statute_id.to_string()))?;
-        Ok(self.predict_statute(&entry.statute, entities, cohort_attribute))
+        let now = self.clock.now();
+        let in_force = entry.effective_date.is_none_or(|d| d <= now)
+            && entry.expiry_date.is_none_or(|d| d > now);
+        Ok(self.report(&entry.statute, entities, cohort_attribute, now, in_force))
     }
 
     /// Predicts the impact of a statute directly against an entity sample.
+    ///
+    /// A statute with a period of validity is judged on the sandbox's date
+    /// ([`Self::with_clock`]), or on an entity's own `current_date`.
     #[must_use]
     pub fn predict_statute(
         &self,
@@ -314,9 +358,20 @@ impl ImpactPredictionSandbox {
         entities: &[SyntheticEntity],
         cohort_attribute: Option<&str>,
     ) -> ImpactReport {
+        self.report(statute, entities, cohort_attribute, self.clock.now(), true)
+    }
+
+    fn report(
+        &self,
+        statute: &Statute,
+        entities: &[SyntheticEntity],
+        cohort_attribute: Option<&str>,
+        now: DateTime<Utc>,
+        in_force: bool,
+    ) -> ImpactReport {
         let per_entity: Vec<EntityImpact> = entities
             .iter()
-            .map(|entity| self.evaluate_entity(statute, entity))
+            .map(|entity| self.evaluate_entity(statute, entity, now, in_force))
             .collect();
 
         let mut affected_count = 0;
@@ -373,29 +428,35 @@ impl ImpactPredictionSandbox {
             mean_welfare_delta: mean_welfare,
             cohort_breakdown,
             per_entity,
-            generated_at: Utc::now(),
+            generated_at: now,
         }
     }
 
-    /// Evaluates a single entity against the statute's preconditions and effect.
-    fn evaluate_entity(&self, statute: &Statute, entity: &SyntheticEntity) -> EntityImpact {
-        let context = entity.context();
-        let total_conditions = statute.preconditions.len();
-        let mut satisfied = 0;
-        let mut indeterminate = false;
-
-        for condition in &statute.preconditions {
-            match condition.evaluate_simple(&context) {
-                Ok(true) => satisfied += 1,
-                Ok(false) => {}
-                Err(_) => indeterminate = true,
+    /// Evaluates a single entity against the statute and its effect.
+    /// `in_force` is false when the registry entry's dates rule the statute
+    /// out.
+    fn evaluate_entity(
+        &self,
+        statute: &Statute,
+        entity: &SyntheticEntity,
+        now: DateTime<Utc>,
+        in_force: bool,
+    ) -> EntityImpact {
+        let context = entity.context(now);
+        let satisfied = statute
+            .preconditions
+            .iter()
+            .filter(|condition| matches!(condition.evaluate(&context), Ok(true)))
+            .count();
+        let (affected, indeterminate) = if in_force {
+            match assess(statute, &context) {
+                Applicability::Applies => (true, false),
+                Applicability::DoesNotApply(_) => (false, false),
+                Applicability::Undetermined(_) => (false, true),
             }
-        }
-
-        // The statute applies when every precondition was satisfied and no
-        // precondition was left indeterminate. An empty precondition set means
-        // the statute applies universally.
-        let affected = !indeterminate && satisfied == total_conditions;
+        } else {
+            (false, false)
+        };
 
         let (effect_type, monetary_delta, welfare_delta) = if affected {
             (
@@ -410,12 +471,12 @@ impl ImpactPredictionSandbox {
         EntityImpact {
             entity_id: entity.id.clone(),
             affected,
-            indeterminate: indeterminate && !affected,
+            indeterminate,
             effect_type,
             monetary_delta,
             welfare_delta,
             satisfied_conditions: satisfied,
-            total_conditions,
+            total_conditions: statute.preconditions.len(),
         }
     }
 
@@ -475,7 +536,9 @@ mod tests {
     use super::*;
     use crate::sandbox::environment::{IsolationLevel, SandboxEnvironment};
     use crate::{StatuteEntry, StatuteRegistry};
-    use legalis_core::{ComparisonOp, Condition, Effect, EffectType, Statute};
+    use chrono::{NaiveDate, TimeZone};
+    use legalis_core::clock::FixedClock;
+    use legalis_core::{ComparisonOp, Condition, Effect, EffectType, Statute, StatuteException};
 
     fn eligibility_statute() -> Statute {
         Statute::new(
@@ -623,5 +686,129 @@ mod tests {
         assert_eq!(report.affected_count, 1);
         // Missing candidate yields an error.
         assert!(predictor.predict(&env, "missing", &entities, None).is_err());
+    }
+
+    /// A levy of 1000 on adults, except those of 65 and over.
+    fn levy() -> Statute {
+        Statute::new(
+            "levy",
+            "Levy",
+            Effect::new(EffectType::MonetaryTransfer, "levy").with_parameter("amount", "1000"),
+        )
+        .with_precondition(Condition::age(ComparisonOp::GreaterOrEqual, 18))
+        .with_exception(StatuteException::new(
+            "seniors",
+            "seniors are exempt",
+            Condition::age(ComparisonOp::GreaterOrEqual, 65),
+        ))
+    }
+
+    fn counts(report: &ImpactReport) -> (usize, usize, usize) {
+        (
+            report.affected_count,
+            report.unaffected_count,
+            report.indeterminate_count,
+        )
+    }
+
+    #[test]
+    fn test_exempt_entity_is_not_affected() {
+        let predictor = ImpactPredictionSandbox::with_default_model();
+        let entities = [entity("adult", 40, 1, "n"), entity("senior", 70, 1, "s")];
+        let report = predictor.predict_statute(&levy(), &entities, Some("region"));
+        assert_eq!(counts(&report), (1, 1, 0));
+        assert_eq!(report.total_monetary_delta, 1000.0);
+        assert_eq!(report.mean_monetary_delta, 1000.0);
+        assert_eq!(report.total_welfare_delta, 1.0);
+        assert_eq!(report.coverage, 0.5);
+        assert_eq!(report.cohort_breakdown["s"].affected, 0);
+        assert_eq!(report.cohort_breakdown["s"].total_monetary_delta, 0.0);
+        let senior = &report.per_entity[1];
+        assert!(!senior.affected && !senior.indeterminate);
+        assert_eq!(senior.effect_type, None);
+        // Its preconditions hold all the same.
+        assert_eq!(
+            (senior.satisfied_conditions, senior.total_conditions),
+            (1, 1)
+        );
+    }
+
+    #[test]
+    fn test_undecidable_exception_is_indeterminate() {
+        let predictor = ImpactPredictionSandbox::with_default_model();
+        let statute = levy().with_exception(StatuteException::new(
+            "hardship",
+            "",
+            Condition::Custom {
+                description: "undue hardship".to_string(),
+            },
+        ));
+        let entities = [
+            entity("adult", 40, 1, "n"),
+            // Exempt or not by hardship, the senior is exempt.
+            entity("senior", 70, 1, "n"),
+            // Not reached by the levy at all.
+            entity("minor", 10, 1, "n"),
+        ];
+        let report = predictor.predict_statute(&statute, &entities, None);
+        assert_eq!(counts(&report), (0, 2, 1));
+        assert!(report.per_entity[0].indeterminate);
+        assert_eq!(report.total_monetary_delta, 0.0);
+        assert_eq!(report.total_welfare_delta, 0.0);
+    }
+
+    fn at(year: i32, month: u32, day: u32) -> Arc<FixedClock> {
+        let date = Utc.with_ymd_and_hms(year, month, day, 12, 0, 0);
+        Arc::new(FixedClock::new(date.single().expect("date")))
+    }
+
+    fn day(year: i32, month: u32, day: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(year, month, day).expect("date")
+    }
+
+    #[test]
+    fn test_statute_not_in_force_affects_nobody() {
+        let mut statute = levy();
+        statute.temporal_validity.effective_date = Some(day(2026, 4, 1));
+        statute.temporal_validity.expiry_date = Some(day(2027, 3, 31));
+        let entities = [entity("adult", 40, 1, "n")];
+        for (clock, expected, total) in [
+            (at(2026, 3, 31), (0, 1, 0), 0.0),
+            (at(2026, 4, 1), (1, 0, 0), 1000.0),
+            (at(2027, 4, 1), (0, 1, 0), 0.0),
+        ] {
+            let predictor = ImpactPredictionSandbox::with_default_model().with_clock(clock);
+            let report = predictor.predict_statute(&statute, &entities, None);
+            assert_eq!(counts(&report), expected);
+            assert_eq!(report.total_monetary_delta, total);
+            assert_eq!(report.total_welfare_delta, total / 1000.0);
+        }
+        // An entity's own date wins; one that is no date decides nothing.
+        let dated = |date: &str| [entity("a", 40, 1, "n").with_attribute("current_date", date)];
+        let predictor = ImpactPredictionSandbox::with_default_model().with_clock(at(2026, 3, 31));
+        let report = predictor.predict_statute(&statute, &dated("2026-05-01"), None);
+        assert_eq!(counts(&report), (1, 0, 0));
+        let report = predictor.predict_statute(&statute, &dated("next May"), None);
+        assert_eq!(counts(&report), (0, 0, 1));
+    }
+
+    #[test]
+    fn test_dates_of_the_registry_entry_count() {
+        let registry = StatuteRegistry::new();
+        let mut env =
+            SandboxEnvironment::from_registry("exp", &registry, IsolationLevel::CopyOnWrite);
+        let from = at(2026, 4, 1).now();
+        env.stage(StatuteEntry::new(levy(), "JP").with_effective_date(from))
+            .expect("stage");
+        let entities = [entity("adult", 40, 1, "n")];
+        let affected = |clock: Arc<FixedClock>| {
+            ImpactPredictionSandbox::with_default_model()
+                .with_clock(clock)
+                .predict(&env, "levy", &entities, None)
+                .expect("predict")
+                .affected_count
+        };
+        assert_eq!(affected(at(2026, 3, 31)), 0);
+        assert_eq!(affected(at(2026, 4, 1)), 1);
     }
 }

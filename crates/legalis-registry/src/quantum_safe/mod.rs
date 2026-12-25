@@ -1,19 +1,24 @@
 //! Quantum-Safe Registry (v0.3.4): post-quantum cryptography for statute records.
 //!
 //! This module hardens the registry against a future with cryptographically
-//! relevant quantum computers. It is fully pure-Rust and `scirs2`-free, reusing
-//! only the workspace's audited [`sha2`] and [`hex`] crates for the underlying
-//! hash primitives. Concretely it provides:
+//! relevant quantum computers. It is fully pure-Rust: every hash, MAC,
+//! standardized signature and key encapsulation comes from `legalis-crypto`.
+//! Concretely it provides:
 //!
 //! - **Quantum-resistant content hashing** ([`hashing`]): large-output digests
 //!   ([`QuantumHashAlgorithm`]) over canonicalized [`StatuteEntry`] records and a
 //!   Merkle commitment over the whole registry store ([`StoreHashManifest`]).
 //!   Grover's algorithm only halves pre-image security, so a 512-bit digest still
 //!   offers ~256-bit post-quantum pre-image resistance.
-//! - **Post-quantum signatures** ([`hash_sig`], [`signatures`]): a self-contained
+//! - **Standardized post-quantum schemes** ([`pq_schemes`]): ML-DSA-65
+//!   (FIPS 204) and SLH-DSA-SHA2-128s (FIPS 205) signatures over statute
+//!   entries ([`PqStatuteSigner`]) and ML-KEM-768 (FIPS 203) key encapsulation
+//!   ([`KemScheme`]). Stateless; the recommended choice for new records.
+//! - **Stateful hash-based signatures** ([`hash_sig`], [`signatures`]): a self-contained
 //!   hash-based Lamport one-time signature lifted to a many-time
 //!   [`MerkleSigner`] (XMSS-style), used to sign individual statute entries and
-//!   specific versions ([`SignedStatute`]). Hash-based schemes rely only on the
+//!   specific versions ([`SignedStatute`]), with the consumed one-time leaves
+//!   recorded durably ([`leaf_state`]). Hash-based schemes rely only on the
 //!   pre-image / collision resistance of a hash, which Shor's algorithm does
 //!   **not** break.
 //! - **Cryptographic agility** ([`agility`]): a [`PqAlgorithmRegistry`] of hash,
@@ -29,24 +34,24 @@
 //!   sifting, QBER estimation, intercept-resend eavesdropping), able to derive
 //!   shared key material that keys the hybrid envelope's classical layer.
 //! - **Quantum-safe audit-trail verification** ([`audit`]): a tamper-evident
-//!   hash-chain plus Merkle commitment over the registry's [`RegistryEvent`] log
+//!   hash-chain plus Merkle commitment over the registry's [`RegistryEvent`](crate::RegistryEvent) log
 //!   ([`QuantumAuditTrail`]), optionally signed with the post-quantum signer
 //!   ([`SignedAuditTrail`]).
 //!
-//! # Deferred: standardized lattice schemes
+//! # Trust
 //!
-//! True lattice schemes (ML-DSA / ML-KEM, FIPS 203/204) and stateless hash-based
-//! SLH-DSA (FIPS 205) are intentionally **deferred**: bundling them would pull in
-//! heavy, non-pure-Rust dependencies, violating the workspace's pure-Rust policy.
-//! They are catalogued in the [`PqAlgorithmRegistry`] with
-//! [`agility::AlgorithmStatus::Planned`]; the implemented post-quantum option is
-//! the hash-based scheme in [`hash_sig`], which is fully realized here.
+//! A signed record carries the signer's public key as a claim. Every
+//! verification that can say "verified" takes the public key (or keys) the
+//! verifier trusts: [`SignedStatute::verify_with_key`],
+//! [`SignedAuditTrail::verify_with_key`],
+//! [`HybridSignatureEnvelope::verify_with_policy`], [`PqSignedStatute::verify`].
+//!
+//! # Determinism
 //!
 //! All hashing is domain-separated (see [`DOMAIN_SEP`]) to avoid cross-protocol
-//! collisions, and every algorithm is deterministic, so signed and hashed
-//! artifacts are byte-for-byte reproducible (signing keys are derived from a
-//! caller-supplied seed rather than ambient randomness, keeping the crate
-//! `rand`-free).
+//! collisions. Digests, the hash-based signatures and their keys (derived from
+//! a caller-supplied seed) are deterministic; ML-DSA and SLH-DSA signatures
+//! mix in fresh randomness, and the records carry the time they were made.
 //!
 //! # Example
 //!
@@ -65,7 +70,9 @@
 //!
 //! // Post-quantum sign the statute and verify it.
 //! let signed = qsr.sign_entry(0, entry).expect("sign");
-//! assert!(signed.verify(entry).expect("verify"));
+//! // against the signer's public key, obtained over a trusted channel.
+//! let trusted = qsr.public_key();
+//! assert!(signed.verify_with_key(entry, &trusted).expect("verify"));
 //!
 //! // Hybrid (classical MAC + PQ signature) envelope with defence-in-depth.
 //! let envelope = qsr
@@ -80,8 +87,15 @@ pub mod audit;
 pub mod hash_sig;
 pub mod hashing;
 pub mod hybrid;
+pub mod leaf_state;
+pub mod pq_schemes;
 pub mod qkd;
 pub mod signatures;
+
+#[cfg(test)]
+mod tests_leaf_state;
+#[cfg(test)]
+mod tests_pq_schemes;
 
 pub use agility::{
     AlgorithmDescriptor, AlgorithmKind, AlgorithmStatus, CryptoSuite, PqAlgorithmRegistry,
@@ -97,11 +111,12 @@ pub use hashing::{
     verify_registry_store,
 };
 pub use hybrid::{HybridPolicy, HybridSignatureEnvelope, HybridVerification};
+pub use leaf_state::{FileLeafStateStore, LeafStateStore, MemoryLeafStateStore};
+pub use pq_schemes::{KemScheme, PQ_SIGNED_STATUTE_VERSION, PqSignedStatute, PqStatuteSigner};
 pub use qkd::{Basis, Bb84Config, Bb84Session, EavesdropAssessment};
 pub use signatures::{SignedStatute, StatuteSigner};
 
-use sha2::{Digest, Sha256, Sha512, Sha512_256};
-
+use crate::error::ServiceResult;
 use crate::{RegistryError, RegistryResult, StatuteEntry};
 
 /// Domain-separation tag prefixed (with a context label) to all hashing in this
@@ -114,41 +129,26 @@ pub const SHA256_BYTES: usize = 32;
 /// Length, in bytes, of a SHA-512 digest.
 pub const SHA512_BYTES: usize = 64;
 
-/// SHA-256 (and SHA-512/256) block size in bytes, used by HMAC.
-const HMAC_BLOCK_BYTES: usize = 64;
-
 const CTX_MERKLE_EMPTY: &[u8] = b"content-merkle-empty";
 const CTX_MERKLE_NODE: &[u8] = b"content-merkle-node";
 
 /// Computes the 32-byte SHA-256 digest of `data`.
 #[must_use]
 pub fn sha256(data: &[u8]) -> [u8; SHA256_BYTES] {
-    let mut hasher = Sha256::new();
-    hasher.update(data);
-    let mut bytes = [0u8; SHA256_BYTES];
-    bytes.copy_from_slice(hasher.finalize().as_ref());
-    bytes
+    legalis_crypto::hash::sha256(data).into_bytes()
 }
 
 /// Computes the 64-byte SHA-512 digest of `data`.
 #[must_use]
 pub fn sha512(data: &[u8]) -> [u8; SHA512_BYTES] {
-    let mut hasher = Sha512::new();
-    hasher.update(data);
-    let mut bytes = [0u8; SHA512_BYTES];
-    bytes.copy_from_slice(hasher.finalize().as_ref());
-    bytes
+    legalis_crypto::hash::sha512(data).into_bytes()
 }
 
-/// Computes the 32-byte SHA-512/256 digest of `data` (a truncated SHA-512 with a
-/// distinct initialization vector; fast on 64-bit hardware).
+/// The 32-byte SHA-512/256 digest of `data` (a truncated SHA-512 with a
+/// distinct initialization vector, FIPS 180-4).
 #[must_use]
 pub fn sha512_256(data: &[u8]) -> [u8; SHA256_BYTES] {
-    let mut hasher = Sha512_256::new();
-    hasher.update(data);
-    let mut bytes = [0u8; SHA256_BYTES];
-    bytes.copy_from_slice(hasher.finalize().as_ref());
-    bytes
+    legalis_crypto::hash::sha512_256(data).into_bytes()
 }
 
 /// Computes a domain-separated SHA-256 over a context label and one or more byte
@@ -156,24 +156,28 @@ pub fn sha512_256(data: &[u8]) -> [u8; SHA256_BYTES] {
 /// unambiguous regardless of segment boundaries.
 #[must_use]
 pub fn tagged_hash(context: &[u8], segments: &[&[u8]]) -> [u8; SHA256_BYTES] {
-    let mut hasher = Sha256::new();
-    hasher.update((DOMAIN_SEP.len() as u64).to_be_bytes());
-    hasher.update(DOMAIN_SEP);
-    hasher.update((context.len() as u64).to_be_bytes());
-    hasher.update(context);
-    for segment in segments {
-        hasher.update((segment.len() as u64).to_be_bytes());
-        hasher.update(segment);
+    let total = DOMAIN_SEP.len()
+        + context.len()
+        + segments
+            .iter()
+            .map(|segment| segment.len() + 8)
+            .sum::<usize>()
+        + 16;
+    let mut framed = Vec::with_capacity(total);
+    for part in [DOMAIN_SEP, context]
+        .into_iter()
+        .chain(segments.iter().copied())
+    {
+        framed.extend_from_slice(&(part.len() as u64).to_be_bytes());
+        framed.extend_from_slice(part);
     }
-    let mut bytes = [0u8; SHA256_BYTES];
-    bytes.copy_from_slice(hasher.finalize().as_ref());
-    bytes
+    sha256(&framed)
 }
 
 /// Encodes bytes as a lowercase hex string.
 #[must_use]
 pub fn to_hex(bytes: &[u8]) -> String {
-    hex::encode(bytes)
+    legalis_crypto::encoding::hex_encode(bytes)
 }
 
 /// Decodes a hex string into a fixed-size `[u8; N]`, erroring on invalid digits
@@ -184,7 +188,7 @@ pub fn to_hex(bytes: &[u8]) -> String {
 /// Returns [`RegistryError::InvalidOperation`] if `text` is not valid hex or does
 /// not decode to exactly `N` bytes.
 pub fn from_hex_array<const N: usize>(text: &str) -> RegistryResult<[u8; N]> {
-    let bytes = hex::decode(text.trim())
+    let bytes = legalis_crypto::encoding::hex_decode(text.trim())
         .map_err(|err| RegistryError::InvalidOperation(format!("invalid hex string: {err}")))?;
     if bytes.len() != N {
         return Err(RegistryError::InvalidOperation(format!(
@@ -214,38 +218,35 @@ pub fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     difference == 0
 }
 
-/// Computes an HMAC-SHA-256 tag (RFC 2104) over `message` keyed by `key`.
+/// Computes an HMAC-SHA-256 tag (RFC 2104) over `message` keyed by `key`,
+/// through legalis-crypto.
 ///
 /// This is the *classical*, symmetric authentication primitive used by the
-/// [`hybrid`] envelopes. It is implemented from the SHA-256 primitive directly to
-/// avoid pulling in a new dependency.
+/// [`hybrid`] envelopes. legalis-crypto refuses an empty key; RFC 2104 pads a
+/// short key with zero bytes to the block size, so the empty key is the same
+/// HMAC key as the single byte `0x00`, which is what is passed instead (the
+/// tag is unchanged).
+///
+/// # Errors
+///
+/// [`RegistryError::InvalidOperation`] when legalis-crypto refuses the key.
+pub fn try_hmac_sha256(key: &[u8], message: &[u8]) -> RegistryResult<[u8; SHA256_BYTES]> {
+    let key = if key.is_empty() { &[0u8][..] } else { key };
+    legalis_crypto::mac::hmac_sha256(key, message)
+        .map(legalis_crypto::Digest::into_bytes)
+        .map_err(|err| RegistryError::InvalidOperation(format!("HMAC-SHA-256: {err}")))
+}
+
+/// Computes an HMAC-SHA-256 tag; see [`try_hmac_sha256`].
+///
+/// legalis-crypto refuses only an empty key, which [`try_hmac_sha256`] maps
+/// to its zero-byte equivalent, so the error branch cannot be reached; if it
+/// ever were, the result is the all-zero array, which no verification of
+/// this crate accepts: they compute the expected tag with
+/// [`try_hmac_sha256`] and fail on its error.
 #[must_use]
 pub fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; SHA256_BYTES] {
-    let mut key_block = [0u8; HMAC_BLOCK_BYTES];
-    if key.len() > HMAC_BLOCK_BYTES {
-        let hashed = sha256(key);
-        key_block[..SHA256_BYTES].copy_from_slice(&hashed);
-    } else {
-        key_block[..key.len()].copy_from_slice(key);
-    }
-    let mut ipad = [0x36u8; HMAC_BLOCK_BYTES];
-    let mut opad = [0x5cu8; HMAC_BLOCK_BYTES];
-    for ((inner_byte, outer_byte), key_byte) in
-        ipad.iter_mut().zip(opad.iter_mut()).zip(key_block.iter())
-    {
-        *inner_byte ^= *key_byte;
-        *outer_byte ^= *key_byte;
-    }
-    let mut inner = Sha256::new();
-    inner.update(ipad);
-    inner.update(message);
-    let inner_digest = inner.finalize();
-    let mut outer = Sha256::new();
-    outer.update(opad);
-    outer.update(inner_digest);
-    let mut bytes = [0u8; SHA256_BYTES];
-    bytes.copy_from_slice(outer.finalize().as_ref());
-    bytes
+    try_hmac_sha256(key, message).unwrap_or([0u8; SHA256_BYTES])
 }
 
 /// Computes a binary Merkle root over a slice of 32-byte leaves.
@@ -328,14 +329,24 @@ pub fn now_rfc3339() -> String {
 /// The facade owns a post-quantum [`StatuteSigner`], a classical HMAC key, a
 /// chosen [`QuantumHashAlgorithm`] and a populated [`PqAlgorithmRegistry`]. It is
 /// stateful (the signer enforces one-time use of each Merkle leaf), so signing
-/// methods take `&mut self`. The signing seed and classical key are secret and
-/// therefore never serialized.
-#[derive(Debug, Clone)]
+/// methods take `&mut self`; clones share the consumed-leaf state. The signing
+/// seed and classical key are secret and therefore never serialized or printed.
+#[derive(Clone)]
 pub struct QuantumSafeRegistry {
     algorithm: QuantumHashAlgorithm,
     algorithms: PqAlgorithmRegistry,
     signer: StatuteSigner,
     classical_key: [u8; SHA256_BYTES],
+}
+
+impl std::fmt::Debug for QuantumSafeRegistry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QuantumSafeRegistry")
+            .field("algorithm", &self.algorithm)
+            .field("signer", &self.signer)
+            .field("classical_key", &"<redacted>")
+            .finish_non_exhaustive()
+    }
 }
 
 impl QuantumSafeRegistry {
@@ -344,7 +355,9 @@ impl QuantumSafeRegistry {
     /// content-hash algorithm.
     ///
     /// The classical HMAC key is derived deterministically from the seed so a
-    /// single seed bootstraps both layers.
+    /// single seed bootstraps both layers. The consumed one-time leaves are
+    /// kept in memory only; for a key that outlives the process open a
+    /// durable signer and use [`QuantumSafeRegistry::with_signer`].
     ///
     /// # Errors
     ///
@@ -365,12 +378,63 @@ impl QuantumSafeRegistry {
     ) -> RegistryResult<Self> {
         let signer = StatuteSigner::from_seed(seed, height)?;
         let classical_key = tagged_hash(b"hybrid-classical-key", &[&seed]);
-        Ok(Self {
+        Ok(Self::with_signer(signer, classical_key, algorithm))
+    }
+
+    /// Builds a facade around an existing signer, such as a durable one from
+    /// [`StatuteSigner::create`] or [`StatuteSigner::open`].
+    #[must_use]
+    pub fn with_signer(
+        signer: StatuteSigner,
+        classical_key: [u8; SHA256_BYTES],
+        algorithm: QuantumHashAlgorithm,
+    ) -> Self {
+        Self {
             algorithm,
             algorithms: PqAlgorithmRegistry::with_defaults(),
             signer,
             classical_key,
-        })
+        }
+    }
+
+    /// Starts a new signing key whose consumed leaves are recorded in
+    /// `store`; the classical key is derived from `seed` as in
+    /// [`QuantumSafeRegistry::new`].
+    ///
+    /// # Errors
+    ///
+    /// As [`MerkleSigner::create`].
+    pub fn create(
+        seed: [u8; SHA256_BYTES],
+        height: u8,
+        store: impl LeafStateStore + 'static,
+    ) -> ServiceResult<Self> {
+        let signer = StatuteSigner::create(seed, height, store)?;
+        let classical_key = tagged_hash(b"hybrid-classical-key", &[&seed]);
+        Ok(Self::with_signer(
+            signer,
+            classical_key,
+            QuantumHashAlgorithm::default(),
+        ))
+    }
+
+    /// Resumes a key started with [`QuantumSafeRegistry::create`].
+    ///
+    /// # Errors
+    ///
+    /// As [`MerkleSigner::open`].
+    pub fn open(
+        seed: [u8; SHA256_BYTES],
+        height: u8,
+        store: impl LeafStateStore + 'static,
+    ) -> ServiceResult<Self> {
+        let signer = StatuteSigner::open(seed, height, store)?;
+        let classical_key = tagged_hash(b"hybrid-classical-key", &[&seed]);
+        Ok(Self::with_signer(
+            signer,
+            classical_key,
+            QuantumHashAlgorithm::default(),
+        ))
     }
 
     /// The content-hash algorithm in effect.
@@ -477,7 +541,10 @@ impl QuantumSafeRegistry {
         ))
     }
 
-    /// Verifies a hybrid envelope against an entry under its embedded policy.
+    /// Verifies a hybrid envelope made with this facade's keys against an
+    /// entry, under the envelope's embedded policy (which its bearer can
+    /// change: [`QuantumSafeRegistry::verify_hybrid_with_policy`] takes the
+    /// verifier's own).
     ///
     /// # Errors
     ///
@@ -487,7 +554,22 @@ impl QuantumSafeRegistry {
         envelope: &HybridSignatureEnvelope,
         entry: &StatuteEntry,
     ) -> RegistryResult<HybridVerification> {
-        envelope.verify(entry, &self.classical_key)
+        envelope.verify_with_key(entry, &self.classical_key, &self.public_key())
+    }
+
+    /// Verifies a hybrid envelope made with this facade's keys, accepting it
+    /// according to `required` whatever policy the envelope names.
+    ///
+    /// # Errors
+    ///
+    /// Propagates canonicalization failures.
+    pub fn verify_hybrid_with_policy(
+        &self,
+        envelope: &HybridSignatureEnvelope,
+        entry: &StatuteEntry,
+        required: HybridPolicy,
+    ) -> RegistryResult<HybridVerification> {
+        envelope.verify_with_policy(entry, &self.classical_key, &self.public_key(), required)
     }
 
     /// Builds a tamper-evident, quantum-safe audit trail over a registry's event
@@ -534,7 +616,10 @@ mod tests {
             "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a\
              2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"
         );
-        assert_ne!(sha512_256(b"abc"), sha256(b"abc"));
+        assert_eq!(
+            to_hex(&sha512_256(b"abc")),
+            "53048e2681941ef99b2e29b76b4c7dabe4c2d0c634fc6d46e0e2f13107e7af23"
+        );
     }
 
     #[test]
@@ -579,6 +664,23 @@ mod tests {
         let long_key = [0x42u8; 100];
         assert_eq!(hmac_sha256(&long_key, b"x"), hmac_sha256(&long_key, b"x"));
         assert_ne!(hmac_sha256(&long_key, b"x"), hmac_sha256(&long_key, b"y"));
+        // The empty key (refused by legalis-crypto) gives the RFC 2104 value.
+        assert_eq!(
+            to_hex(&hmac_sha256(b"", b"")),
+            "b613679a0814d9ec772f95d778c35fc5ff1697c493715653c6c712144292c5ad"
+        );
+        assert_eq!(try_hmac_sha256(&key, b"Hi There").ok(), Some(tag));
+    }
+
+    #[test]
+    fn tagged_hash_matches_an_independent_computation() {
+        // Python: sha256(b"".join(struct.pack(">Q", len(p)) + p for p in
+        // [DOMAIN_SEP, b"ctx", b"a", b"bc"])), unchanged by the move onto
+        // legalis-crypto.
+        assert_eq!(
+            to_hex(&tagged_hash(b"ctx", &[b"a", b"bc"])),
+            "9742ce58b0eb2f035a027bcba2eafc067d615f6e0960d38605572cbf3a84bfc4"
+        );
     }
 
     #[test]

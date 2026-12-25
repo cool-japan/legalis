@@ -1938,3 +1938,24 @@ fn test_graph_to_video_frames() {
     assert_eq!(frames.len(), 2);
     assert!(frames[0].contains("<svg"));
 }
+
+#[test]
+fn exceptions_are_branches_of_the_decision_tree() {
+    let statute = Statute::new(
+        "dismissal",
+        "Unfair dismissal",
+        Effect::new(EffectType::Grant, "Remedy"),
+    )
+    .with_precondition(Condition::has_attribute("employee"))
+    .with_exception(legalis_core::StatuteException::new(
+        "exception-1",
+        "Conduct",
+        Condition::has_attribute("gross_misconduct"),
+    ));
+    let tree = DecisionTree::from_statute(&statute).unwrap();
+    // Root, condition and its "not met", exception and its "applies", effect.
+    assert_eq!(tree.node_count(), 6);
+    let ascii = tree.to_ascii();
+    assert!(ascii.contains("gross_misconduct"), "{ascii}");
+    assert!(ascii.contains("Exception 'exception-1' applies"), "{ascii}");
+}

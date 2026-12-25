@@ -19,10 +19,27 @@
 //!          result.total_statutes, result.worker_count);
 //! ```
 
-use crate::{Statute, StatuteVerifier, VerificationResult};
+use crate::{Statute, VerificationError, VerificationResult};
+use legalis_core::clock::{Clock, SystemClock};
+use legalis_core::sim_rng::SimRng;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::time::Instant;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+#[cfg(test)]
+mod tests_real;
+mod worker;
+
+use worker::{Job, run_lanes};
+pub use worker::{LocalWorker, VerificationWorker, WorkerFailure};
+
+/// The key under which [`DistributedVerificationResult::results`] holds the
+/// result of the checks that look at the statutes together (circular
+/// references, contradictions, duplicate ids). It is present only when those
+/// checks found something, is not a statute id and is not counted in the
+/// success and failure totals.
+pub const CROSS_STATUTE_KEY: &str = "#cross-statute";
 
 /// Configuration for distributed verification
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -234,57 +251,275 @@ pub struct DistributedVerificationResult {
     pub strategy_used: LoadBalancingStrategy,
 }
 
+/// Whether a failed attempt is worth another try: transient failures
+/// (lost connections, timeouts, crashed workers) are; a worker that says it
+/// cannot do the job is not.
+fn should_retry(failure: &WorkerFailure) -> bool {
+    failure.is_retryable()
+}
+
+impl DistributedVerificationResult {
+    /// The result of the checks over the whole set (see
+    /// [`CROSS_STATUTE_KEY`]).
+    #[must_use]
+    pub fn cross_statute_result(&self) -> Option<&VerificationResult> {
+        self.results.get(CROSS_STATUTE_KEY)
+    }
+
+    /// Whether every statute passed and the checks over the whole set found
+    /// nothing.
+    #[must_use]
+    pub fn all_passed(&self) -> bool {
+        self.failed_verifications == 0
+            && self
+                .cross_statute_result()
+                .is_none_or(|r| r.errors.is_empty())
+    }
+}
+
 /// Distributed verification coordinator
+///
+/// Statutes are split into jobs, one per statute (and per replica when
+/// fault tolerance asks for redundancy), assigned to workers by the
+/// configured strategy and run on one thread per worker. After the per-statute
+/// jobs, the checks that need the whole set (circular references,
+/// contradictions) run once over all statutes, so no cross-statute finding is
+/// lost by splitting the work.
+///
+/// * **Retries.** A transient failure ([`WorkerFailure::Transient`], a
+///   timeout, a panicked worker) is retried up to
+///   [`DistributedConfig::max_retries`] times.
+/// * **Timeout.** [`DistributedConfig::worker_timeout_ms`] bounds one attempt;
+///   0 disables the bound. A worker that does not answer in time is
+///   abandoned: its thread finishes in the background and the answer is
+///   dropped.
+/// * **Redundancy.** With fault tolerance enabled, each statute is verified
+///   on `min(redundancy_factor, worker_count)` different workers. One
+///   surviving replica is enough; replicas that answer differently make the
+///   statute fail with an `undecided` error rather than pick one.
+/// * **Caching.** With caching enabled, a result is remembered by the
+///   statute's canonical digest and reused by later calls of this
+///   coordinator.
+/// * **Strategies.** `RoundRobin`: statute `i` to worker `i mod n`.
+///   `LeastLoaded`: to the worker with the fewest jobs so far.
+///   `Random`: a seeded draw ([`with_seed`](DistributedCoordinator::with_seed),
+///   default seed 0, so runs are reproducible). `ComplexityWeighted`:
+///   longest-processing-time-first on the number of condition nodes of a
+///   statute (heaviest statute first, to the worker with the least weight).
+///
+/// At least one worker exists even if `worker_count` is 0.
 pub struct DistributedCoordinator {
     config: DistributedConfig,
     workers: Vec<WorkerNode>,
+    backend: Arc<dyn VerificationWorker>,
+    clock: Arc<dyn Clock>,
+    seed: u64,
+    cache: HashMap<String, VerificationResult>,
+    cache_hits: usize,
 }
 
 impl DistributedCoordinator {
-    /// Create a new distributed coordinator
+    /// Create a new distributed coordinator running [`LocalWorker`]s.
     pub fn new(config: DistributedConfig) -> Self {
-        let workers = (0..config.worker_count)
+        let workers = (0..config.worker_count.max(1))
             .map(|i| WorkerNode::new(format!("worker-{}", i)))
             .collect();
 
-        Self { config, workers }
+        Self {
+            config,
+            workers,
+            backend: Arc::new(LocalWorker),
+            clock: Arc::new(SystemClock),
+            seed: 0,
+            cache: HashMap::new(),
+            cache_hits: 0,
+        }
     }
 
-    /// Verify statutes in a distributed manner
-    pub fn verify_distributed(&mut self, statutes: &[Statute]) -> DistributedVerificationResult {
-        let start_time = Instant::now();
+    /// Use another worker implementation (a remote node, a fault-injecting
+    /// test worker).
+    #[must_use]
+    pub fn with_worker(mut self, backend: Arc<dyn VerificationWorker>) -> Self {
+        self.backend = backend;
+        self
+    }
 
-        // Create verification tasks
+    /// Take task timestamps from this clock.
+    #[must_use]
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    /// Seed the `Random` strategy.
+    #[must_use]
+    pub fn with_seed(mut self, seed: u64) -> Self {
+        self.seed = seed;
+        self
+    }
+
+    /// How many statutes were answered from the cache so far.
+    #[must_use]
+    pub fn cache_hits(&self) -> usize {
+        self.cache_hits
+    }
+
+    /// Forget the cached results.
+    pub fn clear_cache(&mut self) {
+        self.cache.clear();
+    }
+
+    /// Verify statutes in a distributed manner, returning the tasks as well.
+    ///
+    /// A statute id that occurs more than once is verified each time: the
+    /// first result is keyed by the id, later ones by `id#2`, `id#3`, and the
+    /// duplication is reported in the [`CROSS_STATUTE_KEY`] result. That key is
+    /// reserved: a statute whose id is `#cross-statute` is keyed
+    /// `#cross-statute#1`.
+    pub fn verify_distributed(&mut self, statutes: &[Statute]) -> DistributedVerificationResult {
+        self.verify_distributed_with_tasks(statutes).0
+    }
+
+    /// As [`verify_distributed`](Self::verify_distributed), with the task
+    /// records (status, worker, retries, timestamps).
+    pub fn verify_distributed_with_tasks(
+        &mut self,
+        statutes: &[Statute],
+    ) -> (DistributedVerificationResult, Vec<VerificationTask>) {
+        let start_time = Instant::now();
+        let keys = result_keys(statutes);
         let mut tasks = self.create_tasks(statutes);
 
-        // Assign tasks to workers using load balancing
-        self.assign_tasks(&mut tasks);
+        // Cached statutes skip the workers.
+        let mut results: HashMap<String, VerificationResult> = HashMap::new();
+        let mut cache_keys: Vec<Option<String>> = vec![None; statutes.len()];
+        let mut pending: Vec<usize> = Vec::new();
+        for (i, statute) in statutes.iter().enumerate() {
+            if self.config.enable_caching {
+                cache_keys[i] = legalis_core::digest::statute_digest(statute)
+                    .ok()
+                    .map(|d| d.to_hex());
+                if let Some(hit) = cache_keys[i].as_ref().and_then(|k| self.cache.get(k)) {
+                    self.cache_hits += 1;
+                    tasks[i].status = TaskStatus::Completed;
+                    tasks[i].worker_id = "cache".to_string();
+                    tasks[i].completed_at = Some(self.clock.now().to_rfc3339());
+                    tasks[i].result = Some(hit.clone());
+                    results.insert(keys[i].clone(), hit.clone());
+                    continue;
+                }
+            }
+            pending.push(i);
+        }
 
-        // Execute tasks (simulated parallel execution)
-        let results = self.execute_tasks(&mut tasks, statutes);
+        let primaries = self.assign_tasks(&mut tasks, statutes, &pending);
+        let replicas = if self.config.enable_fault_tolerance {
+            self.config.redundancy_factor.clamp(1, self.workers.len())
+        } else {
+            1
+        };
+        let mut lanes: Vec<Vec<Job>> = vec![Vec::new(); self.workers.len()];
+        for (&task, &primary) in pending.iter().zip(&primaries) {
+            for replica in 0..replicas {
+                let lane = (primary + replica) % self.workers.len();
+                lanes[lane].push(Job { task, lane });
+                self.workers[lane].assigned_tasks += 1;
+                self.workers[lane].status = WorkerStatus::Busy;
+            }
+        }
 
-        // Calculate statistics
-        let total_time_ms = start_time.elapsed().as_millis() as u64;
+        let shared: Vec<Arc<Statute>> = statutes.iter().cloned().map(Arc::new).collect();
+        let worker_ids: Vec<String> = self.workers.iter().map(|w| w.id.clone()).collect();
+        let timeout = (self.config.worker_timeout_ms > 0)
+            .then(|| Duration::from_millis(self.config.worker_timeout_ms));
+        let outcomes = run_lanes(
+            &self.backend,
+            &worker_ids,
+            &lanes,
+            &shared,
+            self.config.max_retries,
+            timeout,
+        );
+
+        // Worker statistics.
+        for outcome in &outcomes {
+            let worker = &mut self.workers[outcome.job.lane];
+            worker.total_verification_time_ms += outcome.elapsed_ms;
+            if outcome.result.is_ok() {
+                worker.completed_tasks += 1;
+            } else {
+                worker.failed_tasks += 1;
+            }
+        }
+        for worker in &mut self.workers {
+            worker.status = if worker.assigned_tasks > 0 && worker.completed_tasks == 0 {
+                WorkerStatus::Failed
+            } else {
+                WorkerStatus::Idle
+            };
+        }
+
+        // Aggregate the replicas of each task.
+        for &task_idx in &pending {
+            let mine: Vec<&worker::JobOutcome> =
+                outcomes.iter().filter(|o| o.job.task == task_idx).collect();
+            let task = &mut tasks[task_idx];
+            task.retry_count = mine.iter().map(|o| o.retries).sum();
+            task.status = TaskStatus::InProgress;
+            let answers: Vec<&VerificationResult> =
+                mine.iter().filter_map(|o| o.result.as_ref().ok()).collect();
+            let (status, result) = aggregate(&task.statute_id, &mine, &answers);
+            task.status = status;
+            task.completed_at = Some(self.clock.now().to_rfc3339());
+            if status == TaskStatus::Completed
+                && let Some(key) = cache_keys[task_idx].as_ref()
+                && answers.len() == mine.len()
+            {
+                self.cache.insert(key.clone(), result.clone());
+            }
+            task.result = Some(result.clone());
+            results.insert(keys[task_idx].clone(), result);
+        }
+
+        // Statistics over the statutes.
         let successful = results.values().filter(|r| r.errors.is_empty()).count();
         let failed = results.len() - successful;
 
+        // The checks that look at the statutes together.
+        let mut cross = crate::checks::pipeline::circular_references(statutes);
+        cross.merge(crate::checks::pipeline::contradictions(statutes));
+        let mut cross = cross.into_result();
+        for (id, count) in duplicate_ids(statutes) {
+            cross.merge(VerificationResult::fail(vec![
+                VerificationError::LogicalContradiction {
+                    message: format!(
+                        "statute id {id:?} occurs {count} times; the results are keyed {id:?}, \"{id}#2\", ..."
+                    ),
+                },
+            ]));
+        }
+        // A clean set keeps the shape of 0.1.6: one entry per statute.
+        if !cross.errors.is_empty() || !cross.warnings.is_empty() || !cross.suggestions.is_empty() {
+            results.insert(CROSS_STATUTE_KEY.to_string(), cross);
+        }
+
+        let total_time_ms = u64::try_from(start_time.elapsed().as_millis()).unwrap_or(u64::MAX);
         let worker_utilization = self
             .workers
             .iter()
             .map(|w| (w.id.clone(), w.get_load()))
             .collect();
-
         let retried_tasks = tasks
             .iter()
             .filter(|t| t.retry_count > 0)
             .map(|t| t.task_id.clone())
             .collect();
 
-        DistributedVerificationResult {
+        let result = DistributedVerificationResult {
             total_statutes: statutes.len(),
             successful_verifications: successful,
             failed_verifications: failed,
-            worker_count: self.config.worker_count,
+            worker_count: self.workers.len(),
             total_time_ms,
             avg_time_per_statute_ms: if statutes.is_empty() {
                 0.0
@@ -295,11 +530,13 @@ impl DistributedCoordinator {
             results,
             retried_tasks,
             strategy_used: self.config.load_balancing_strategy,
-        }
+        };
+        (result, tasks)
     }
 
     /// Create verification tasks from statutes
     fn create_tasks(&self, statutes: &[Statute]) -> Vec<VerificationTask> {
+        let created = self.clock.now().to_rfc3339();
         statutes
             .iter()
             .enumerate()
@@ -309,131 +546,63 @@ impl DistributedCoordinator {
                 worker_id: String::new(),
                 status: TaskStatus::Pending,
                 retry_count: 0,
-                created_at: chrono::Utc::now().to_rfc3339(),
+                created_at: created.clone(),
                 completed_at: None,
                 result: None,
             })
             .collect()
     }
 
-    /// Assign tasks to workers based on load balancing strategy
-    fn assign_tasks(&mut self, tasks: &mut [VerificationTask]) {
+    /// Choose the primary worker of each pending task by the configured
+    /// strategy. Returns one worker index per entry of `pending`.
+    fn assign_tasks(
+        &self,
+        tasks: &mut [VerificationTask],
+        statutes: &[Statute],
+        pending: &[usize],
+    ) -> Vec<usize> {
+        let n = self.workers.len();
+        let mut chosen = vec![0usize; pending.len()];
         match self.config.load_balancing_strategy {
             LoadBalancingStrategy::RoundRobin => {
-                for (i, task) in tasks.iter_mut().enumerate() {
-                    let worker_idx = i % self.workers.len();
-                    task.worker_id = self.workers[worker_idx].id.clone();
-                    task.status = TaskStatus::Assigned;
-                    self.workers[worker_idx].assigned_tasks += 1;
+                for (k, slot) in chosen.iter_mut().enumerate() {
+                    *slot = k % n;
                 }
             }
             LoadBalancingStrategy::LeastLoaded => {
-                for task in tasks.iter_mut() {
-                    let worker_idx = self
-                        .workers
-                        .iter()
-                        .enumerate()
-                        .min_by(|(_, a), (_, b)| {
-                            a.get_load()
-                                .partial_cmp(&b.get_load())
-                                .unwrap_or(std::cmp::Ordering::Equal)
-                        })
-                        .map(|(idx, _)| idx)
-                        .unwrap_or(0);
-
-                    task.worker_id = self.workers[worker_idx].id.clone();
-                    task.status = TaskStatus::Assigned;
-                    self.workers[worker_idx].assigned_tasks += 1;
+                let mut jobs = vec![0usize; n];
+                for slot in &mut chosen {
+                    let idx = least(&jobs);
+                    *slot = idx;
+                    jobs[idx] += 1;
                 }
             }
             LoadBalancingStrategy::Random => {
-                use std::collections::hash_map::RandomState;
-                use std::hash::BuildHasher;
-
-                for task in tasks.iter_mut() {
-                    let hash = RandomState::new().hash_one(&task.task_id);
-                    let worker_idx = (hash as usize) % self.workers.len();
-
-                    task.worker_id = self.workers[worker_idx].id.clone();
-                    task.status = TaskStatus::Assigned;
-                    self.workers[worker_idx].assigned_tasks += 1;
+                let mut rng = SimRng::seed_from_u64(self.seed);
+                for slot in &mut chosen {
+                    *slot = rng.gen_index(n).unwrap_or(0);
                 }
             }
             LoadBalancingStrategy::ComplexityWeighted => {
-                // For now, use round-robin as complexity calculation would need statute analysis
-                // In a real implementation, calculate complexity and assign complex tasks to less loaded workers
-                for (i, task) in tasks.iter_mut().enumerate() {
-                    let worker_idx = i % self.workers.len();
-                    task.worker_id = self.workers[worker_idx].id.clone();
-                    task.status = TaskStatus::Assigned;
-                    self.workers[worker_idx].assigned_tasks += 1;
+                // Longest processing time first: the heaviest statute goes
+                // to the worker with the least weight so far. A statute
+                // weighs one plus its condition nodes.
+                let weight = |k: usize| 1 + node_count(&statutes[pending[k]]);
+                let mut order: Vec<usize> = (0..pending.len()).collect();
+                order.sort_by(|&a, &b| weight(b).cmp(&weight(a)).then(a.cmp(&b)));
+                let mut load = vec![0usize; n];
+                for k in order {
+                    let idx = least(&load);
+                    chosen[k] = idx;
+                    load[idx] += weight(k);
                 }
             }
         }
-    }
-
-    /// Execute verification tasks (simulated parallel execution)
-    fn execute_tasks(
-        &mut self,
-        tasks: &mut [VerificationTask],
-        statutes: &[Statute],
-    ) -> HashMap<String, VerificationResult> {
-        let mut results = HashMap::new();
-        let statute_map: HashMap<String, &Statute> =
-            statutes.iter().map(|s| (s.id.clone(), s)).collect();
-
-        // Create verifier for this batch
-        let verifier = StatuteVerifier::default();
-
-        for task in tasks.iter_mut() {
-            task.status = TaskStatus::InProgress;
-
-            if let Some(statute) = statute_map.get(&task.statute_id) {
-                let start = Instant::now();
-
-                // Simulate verification with potential retries
-                let mut verification_result = verifier.verify(std::slice::from_ref(statute));
-                let mut attempts = 0;
-
-                // Simulate occasional failures that need retry
-                while self.should_retry(&verification_result) && attempts < self.config.max_retries
-                {
-                    task.retry_count += 1;
-                    task.status = TaskStatus::Retried;
-                    attempts += 1;
-                    verification_result = verifier.verify(std::slice::from_ref(statute));
-                }
-
-                let elapsed = start.elapsed().as_millis() as u64;
-
-                // Update worker statistics
-                if let Some(worker) = self.workers.iter_mut().find(|w| w.id == task.worker_id) {
-                    worker.completed_tasks += 1;
-                    worker.total_verification_time_ms += elapsed;
-
-                    if !verification_result.errors.is_empty() {
-                        worker.failed_tasks += 1;
-                    }
-                }
-
-                task.status = TaskStatus::Completed;
-                task.completed_at = Some(chrono::Utc::now().to_rfc3339());
-                task.result = Some(verification_result.clone());
-
-                results.insert(task.statute_id.clone(), verification_result);
-            } else {
-                task.status = TaskStatus::Failed;
-            }
+        for (&task, &worker) in pending.iter().zip(&chosen) {
+            tasks[task].worker_id = self.workers[worker].id.clone();
+            tasks[task].status = TaskStatus::Assigned;
         }
-
-        results
-    }
-
-    /// Determine if a verification should be retried
-    fn should_retry(&self, _result: &VerificationResult) -> bool {
-        // In a real implementation, check for transient errors
-        // For now, no automatic retries
-        false
+        chosen
     }
 
     /// Get worker statistics
@@ -469,6 +638,107 @@ impl DistributedCoordinator {
     }
 }
 
+/// The index of the smallest value (the first of equals).
+fn least(values: &[usize]) -> usize {
+    let mut best = 0;
+    for (i, v) in values.iter().enumerate() {
+        if *v < values[best] {
+            best = i;
+        }
+    }
+    best
+}
+
+fn node_count(statute: &Statute) -> usize {
+    let mut count = 0usize;
+    crate::checks::walk::for_each_node(crate::checks::walk::statute_roots(statute), |_| {
+        count += 1;
+    });
+    count
+}
+
+/// A unique result key for every statute: the id, then `id#2`, `id#3`, ...
+/// [`CROSS_STATUTE_KEY`] is reserved: statutes with that id are keyed
+/// `#cross-statute#1`, `#cross-statute#2`, ...
+fn result_keys(statutes: &[Statute]) -> Vec<String> {
+    let mut used: HashSet<String> = statutes.iter().map(|s| s.id.clone()).collect();
+    used.insert(CROSS_STATUTE_KEY.to_string());
+    let mut seen: HashMap<&str, usize> = HashMap::new();
+    statutes
+        .iter()
+        .map(|s| {
+            let count = seen.entry(s.id.as_str()).or_insert(0);
+            *count += 1;
+            if *count == 1 && s.id != CROSS_STATUTE_KEY {
+                return s.id.clone();
+            }
+            let mut n = *count;
+            loop {
+                let key = format!("{}#{n}", s.id);
+                if used.insert(key.clone()) {
+                    return key;
+                }
+                n += 1;
+            }
+        })
+        .collect()
+}
+
+/// The statute ids that occur more than once, with their counts, sorted.
+fn duplicate_ids(statutes: &[Statute]) -> Vec<(String, usize)> {
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    for s in statutes {
+        *counts.entry(s.id.as_str()).or_insert(0) += 1;
+    }
+    let mut dup: Vec<(String, usize)> = counts
+        .into_iter()
+        .filter(|(_, c)| *c > 1)
+        .map(|(id, c)| (id.to_string(), c))
+        .collect();
+    dup.sort();
+    dup
+}
+
+/// Combine the replicas of one task into one result.
+fn aggregate(
+    statute_id: &str,
+    outcomes: &[&worker::JobOutcome],
+    answers: &[&VerificationResult],
+) -> (TaskStatus, VerificationResult) {
+    let Some(first) = answers.first() else {
+        let reasons: Vec<String> = outcomes
+            .iter()
+            .filter_map(|o| o.result.as_ref().err().map(|f| f.reason().to_string()))
+            .collect();
+        return (
+            TaskStatus::Failed,
+            VerificationResult::fail(vec![VerificationError::Ambiguity {
+                message: format!(
+                    "{}distributed verification for {statute_id:?}: all {} worker(s) failed: {}",
+                    crate::checks::outcome::NOT_CHECKED_PREFIX,
+                    outcomes.len(),
+                    reasons.join("; ")
+                ),
+            }]),
+        );
+    };
+    let fingerprint = |r: &VerificationResult| serde_json::to_string(r).unwrap_or_default();
+    let reference = fingerprint(first);
+    if answers.iter().any(|a| fingerprint(a) != reference) {
+        return (
+            TaskStatus::Failed,
+            VerificationResult::fail(vec![VerificationError::Ambiguity {
+                message: format!(
+                    "{}distributed verification for {statute_id:?}: {} workers answered differently",
+                    crate::checks::outcome::UNDECIDED_PREFIX,
+                    answers.len()
+                ),
+            }]),
+        );
+    }
+    (TaskStatus::Completed, (*first).clone())
+}
+
 /// Worker statistics
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkerStats {
@@ -492,12 +762,18 @@ pub struct WorkerStats {
 
 /// Generate distributed verification report
 pub fn distributed_verification_report(result: &DistributedVerificationResult) -> String {
+    distributed_verification_report_at(result, &SystemClock)
+}
+
+/// As [`distributed_verification_report`], with the generation time taken
+/// from `clock`.
+pub fn distributed_verification_report_at(
+    result: &DistributedVerificationResult,
+    clock: &dyn Clock,
+) -> String {
     let mut report = String::new();
     report.push_str("# Distributed Verification Report\n\n");
-    report.push_str(&format!(
-        "Generated: {}\n\n",
-        chrono::Utc::now().to_rfc3339()
-    ));
+    report.push_str(&format!("Generated: {}\n\n", clock.now().to_rfc3339()));
     report.push_str("---\n\n");
 
     // Summary section
@@ -697,6 +973,8 @@ mod tests {
         let config = DistributedConfig {
             worker_count: 3,
             load_balancing_strategy: LoadBalancingStrategy::RoundRobin,
+            // Every replica is a job of its own.
+            enable_fault_tolerance: false,
             ..Default::default()
         };
         let mut coordinator = DistributedCoordinator::new(config);

@@ -44,6 +44,7 @@ use indexmap::IndexMap;
 use lru::LruCache;
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
+use std::sync::Arc;
 
 use super::functions_2::{ValidationResult, ValidationRule};
 use super::types::{
@@ -219,6 +220,7 @@ impl Default for PiiDetector {
             enabled: true,
             min_confidence: 0.7,
             masking_strategy: MaskingStrategy::Redacted,
+            pseudonym_key: None,
         }
     }
 }
@@ -295,6 +297,12 @@ impl std::fmt::Debug for StatuteRegistry {
     }
 }
 
+/// Capacity of the statute LRU cache of a default registry.
+const DEFAULT_CACHE_SIZE: NonZeroUsize = match NonZeroUsize::new(1000) {
+    Some(size) => size,
+    None => NonZeroUsize::MIN,
+};
+
 impl Default for StatuteRegistry {
     fn default() -> Self {
         Self {
@@ -302,13 +310,16 @@ impl Default for StatuteRegistry {
             versions: HashMap::new(),
             tag_index: HashMap::new(),
             jurisdiction_index: HashMap::new(),
-            cache: LruCache::new(NonZeroUsize::new(1000).expect("invariant: 1000 is non-zero")),
+            cache: LruCache::new(DEFAULT_CACHE_SIZE),
             fuzzy_matcher: SkimMatcherV2::default(),
             event_store: EventStore::new(),
             webhook_manager: WebhookManager::new(),
             archive: StatuteArchive::new(),
             retention_policy: RetentionPolicy::new(),
             analytics_cache: CachedAnalytics::new(300),
+            clock: Arc::new(legalis_core::clock::SystemClock),
+            op_metrics: crate::registry_insights::OperationRecorder::default(),
+            lineage: crate::DataLineage::new(crate::registry_insights::DEFAULT_LINEAGE_CAPACITY),
         }
     }
 }

@@ -1,6 +1,14 @@
 use super::*;
-use sha2::{Digest, Sha256};
 use std::fmt;
+
+pub mod commit_crypto;
+pub mod merge;
+
+pub use commit_crypto::{
+    COMMIT_HASH_PREFIX, COMMIT_PUBLIC_KEY_PREFIX, COMMIT_SIGNATURE_PREFIX,
+    decode_commit_public_key, encode_commit_public_key,
+};
+pub use merge::{MERGE_FIELDS, merge_entries};
 
 /// Branch in the version control system.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -88,14 +96,22 @@ pub struct Commit {
     pub author: String,
     /// When the commit was made
     pub timestamp: DateTime<Utc>,
-    /// Commit signature (for verification)
+    /// Commit signature (`lgcs1:...`, see [`commit_crypto`])
     pub signature: Option<String>,
-    /// Commit hash (SHA-256 of content)
+    /// Commit hash: `sha256:<hex>` over the snapshot, the commit's
+    /// metadata and the parents' hashes (see [`commit_crypto`]); bare hex
+    /// in commits written by 0.1.6.
     pub commit_hash: String,
 }
 
 impl Commit {
-    /// Creates a new commit.
+    /// Creates a new commit, timestamped now, with its format-2 content hash
+    /// (see [`commit_crypto`]).
+    ///
+    /// When the snapshot cannot be encoded canonically (a condition nested
+    /// deeper than `legalis_core::MAX_CONDITION_DEPTH`) `commit_hash` is
+    /// left empty and the commit never verifies; [`Commit::try_new_at`]
+    /// reports that case as an error.
     pub fn new(
         branch_name: impl Into<String>,
         statute_id: impl Into<String>,
@@ -103,21 +119,52 @@ impl Commit {
         message: impl Into<String>,
         author: impl Into<String>,
     ) -> Self {
-        let branch_name = branch_name.into();
-        let statute_id = statute_id.into();
-        let message = message.into();
-        let author = author.into();
-        let timestamp = Utc::now();
+        let mut commit = Self::unhashed(
+            branch_name.into(),
+            statute_id.into(),
+            statute_entry,
+            message.into(),
+            author.into(),
+            Utc::now(),
+        );
+        commit.commit_hash = commit_crypto::commit_hash(&commit, &[]).unwrap_or_default();
+        commit
+    }
 
-        // Calculate commit hash
-        let mut hasher = Sha256::new();
-        hasher.update(branch_name.as_bytes());
-        hasher.update(statute_id.as_bytes());
-        hasher.update(message.as_bytes());
-        hasher.update(author.as_bytes());
-        hasher.update(timestamp.to_rfc3339().as_bytes());
-        let commit_hash = hex::encode(hasher.finalize());
+    /// Creates a commit made at `timestamp`, without parents.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::ServiceError::InvalidInput`] when the snapshot cannot be
+    /// encoded canonically.
+    pub fn try_new_at(
+        branch_name: impl Into<String>,
+        statute_id: impl Into<String>,
+        statute_entry: StatuteEntry,
+        message: impl Into<String>,
+        author: impl Into<String>,
+        timestamp: DateTime<Utc>,
+    ) -> crate::ServiceResult<Self> {
+        let mut commit = Self::unhashed(
+            branch_name.into(),
+            statute_id.into(),
+            statute_entry,
+            message.into(),
+            author.into(),
+            timestamp,
+        );
+        commit.commit_hash = commit_crypto::commit_hash(&commit, &[])?;
+        Ok(commit)
+    }
 
+    fn unhashed(
+        branch_name: String,
+        statute_id: String,
+        statute_entry: StatuteEntry,
+        message: String,
+        author: String,
+        timestamp: DateTime<Utc>,
+    ) -> Self {
         Self {
             commit_id: Uuid::new_v4(),
             branch_name,
@@ -128,36 +175,66 @@ impl Commit {
             author,
             timestamp,
             signature: None,
-            commit_hash,
+            commit_hash: String::new(),
         }
     }
 
-    /// Adds a parent commit.
+    /// Adds a parent commit by id and recomputes the hash.
+    ///
+    /// The id alone does not say what the parent contains, so every parent
+    /// enters the hash with an empty parent hash: the result never verifies
+    /// inside a [`VersionControlManager`]. Use [`Commit::rehash`] with the
+    /// parents' hashes (as [`VersionControlManager::commit`] does) to bind
+    /// the history.
     pub fn with_parent(mut self, parent_id: Uuid) -> Self {
         self.parent_commits.push(parent_id);
+        let unknown = vec![""; self.parent_commits.len()];
+        self.commit_hash = commit_crypto::commit_hash(&self, &unknown).unwrap_or_default();
         self
     }
 
-    /// Signs the commit with a signature.
+    /// Recomputes `commit_hash` from the content and `parent_hashes` (one
+    /// per parent, in the order of `parent_commits`).
+    ///
+    /// # Errors
+    ///
+    /// [`crate::ServiceError::Internal`] when the number of hashes differs
+    /// from the number of parents; [`crate::ServiceError::InvalidInput`]
+    /// when the snapshot cannot be encoded canonically.
+    pub fn rehash(&mut self, parent_hashes: &[&str]) -> crate::ServiceResult<()> {
+        self.commit_hash = commit_crypto::commit_hash(self, parent_hashes)?;
+        Ok(())
+    }
+
+    /// Stores an already encoded signature (`lgcs1:...`, as
+    /// [`Commit::sign_with`] writes). It is not checked here; the verify
+    /// methods check it.
     pub fn with_signature(mut self, signature: impl Into<String>) -> Self {
         self.signature = Some(signature.into());
         self
     }
 
-    /// Verifies the commit signature.
+    /// Verifies the commit signature against `public_key`, the text form of
+    /// a legalis-crypto public key
+    /// ([`commit_crypto::encode_commit_public_key`]).
+    ///
+    /// `false` for an unsigned commit, a key or signature in another form,
+    /// a signature by another key, and a commit whose content was changed
+    /// after signing. [`Commit::verify_signature_with`] says why.
     pub fn verify_signature(&self, public_key: &str) -> bool {
-        if let Some(signature) = &self.signature {
-            // Placeholder: In production, use proper cryptographic verification
-            // e.g., ed25519_dalek, RSA, ECDSA
-            signature.starts_with("SIG:") && signature.contains(public_key)
-        } else {
-            false
-        }
+        commit_crypto::decode_commit_public_key(public_key)
+            .and_then(|key| self.verify_signature_with(&key))
+            .is_ok()
     }
 
-    /// Gets a short commit hash (first 8 characters).
+    /// Gets a short commit hash (the first 8 hex digits).
     pub fn short_hash(&self) -> String {
-        self.commit_hash.chars().take(8).collect()
+        self.commit_hash
+            .strip_prefix(commit_crypto::COMMIT_HASH_PREFIX)
+            .unwrap_or(&self.commit_hash)
+            .chars()
+            .take(8)
+            .collect()
     }
 }
 
@@ -338,26 +415,30 @@ impl PullRequest {
         self.update_status();
     }
 
-    /// Updates the status based on reviews.
+    /// Updates the status based on the latest review of each reviewer. The
+    /// author's own approval does not count (their other reviews do).
     fn update_status(&mut self) {
         if self.status == PullRequestStatus::Merged || self.status == PullRequestStatus::Closed {
             return;
         }
 
-        let approvals = self
-            .reviews
+        // A comment neither approves nor takes back an earlier decision.
+        let mut decisions: HashMap<&str, ReviewDecision> = HashMap::new();
+        for review in &self.reviews {
+            if review.decision != ReviewDecision::Comment {
+                decisions.insert(&review.reviewer, review.decision);
+            }
+        }
+        let approved = decisions
             .iter()
-            .filter(|r| r.decision == ReviewDecision::Approve)
-            .count();
-        let changes_requested = self
-            .reviews
-            .iter()
-            .filter(|r| r.decision == ReviewDecision::RequestChanges)
-            .count();
+            .any(|(who, d)| *d == ReviewDecision::Approve && *who != self.author);
+        let changes_requested = decisions
+            .values()
+            .any(|d| *d == ReviewDecision::RequestChanges);
 
-        if changes_requested > 0 {
+        if changes_requested {
             self.status = PullRequestStatus::ChangesRequested;
-        } else if approvals > 0 {
+        } else if approved {
             self.status = PullRequestStatus::Approved;
         } else if !self.reviews.is_empty() {
             self.status = PullRequestStatus::InReview;
@@ -485,6 +566,20 @@ pub struct VersionControlManager {
     next_pr_number: u32,
     /// Field-level blame tracking
     field_blame: HashMap<String, HashMap<String, FieldBlame>>, // statute_id -> field_name -> blame
+    /// Source of commit timestamps (not serialized: the system clock after
+    /// deserialization).
+    #[serde(skip)]
+    clock: ClockSlot,
+}
+
+/// The clock of a [`VersionControlManager`].
+#[derive(Debug, Clone)]
+struct ClockSlot(Arc<dyn legalis_core::clock::Clock>);
+
+impl Default for ClockSlot {
+    fn default() -> Self {
+        Self(Arc::new(legalis_core::clock::SystemClock))
+    }
 }
 
 impl VersionControlManager {
@@ -496,6 +591,7 @@ impl VersionControlManager {
             pull_requests: HashMap::new(),
             next_pr_number: 1,
             field_blame: HashMap::new(),
+            clock: ClockSlot::default(),
         };
 
         // Create the main branch
@@ -505,7 +601,17 @@ impl VersionControlManager {
         manager
     }
 
+    /// Takes commit timestamps from `clock` instead of the system clock.
+    pub fn with_clock(mut self, clock: Arc<dyn legalis_core::clock::Clock>) -> Self {
+        self.clock = ClockSlot(clock);
+        self
+    }
+
     /// Creates a new branch.
+    ///
+    /// A branch created from `parent` starts at the parent's head commit
+    /// (as `git branch new parent` does), so later merges find their
+    /// common history.
     pub fn create_branch(
         &mut self,
         name: impl Into<String>,
@@ -521,16 +627,15 @@ impl VersionControlManager {
             if !self.branches.contains_key(&parent_name) {
                 return Err(format!("Parent branch '{}' does not exist", parent_name));
             }
-            Branch::from_parent(name.clone(), parent_name, created_by)
+            let head = self.branches.get(&parent_name).and_then(|b| b.head_commit);
+            let mut branch = Branch::from_parent(name.clone(), parent_name, created_by);
+            branch.head_commit = head;
+            branch
         } else {
             Branch::new(name.clone(), created_by)
         };
 
-        self.branches.insert(name.clone(), branch);
-        Ok(self
-            .branches
-            .get(&name)
-            .expect("invariant: branch was just inserted"))
+        Ok(self.branches.entry(name).or_insert(branch))
     }
 
     /// Deletes a branch.
@@ -566,7 +671,8 @@ impl VersionControlManager {
         self.branches.values().collect()
     }
 
-    /// Creates a commit.
+    /// Creates a commit on `branch_name` whose parent is the branch head,
+    /// with a hash that binds the parent's hash (see [`commit_crypto`]).
     pub fn commit(
         &mut self,
         branch_name: impl Into<String>,
@@ -576,52 +682,206 @@ impl VersionControlManager {
         author: impl Into<String>,
     ) -> Result<Uuid, String> {
         let branch_name = branch_name.into();
-        if !self.branches.contains_key(&branch_name) {
-            return Err(format!("Branch '{}' does not exist", branch_name));
-        }
+        let head = self
+            .branches
+            .get(&branch_name)
+            .ok_or_else(|| format!("Branch '{}' does not exist", branch_name))?
+            .head_commit;
+        let parents: Vec<Uuid> = head.into_iter().collect();
+        self.insert_commit(
+            &branch_name,
+            statute_id.into(),
+            statute_entry,
+            message.into(),
+            author.into(),
+            &parents,
+        )
+        .map_err(|e| e.to_string())
+    }
 
-        let statute_id = statute_id.into();
-        let mut commit = Commit::new(
-            branch_name.clone(),
-            statute_id.clone(),
+    /// Builds, hashes and stores a commit with `parents` (which must be in
+    /// the store), moves the branch head to it and records blame.
+    pub(super) fn insert_commit(
+        &mut self,
+        branch_name: &str,
+        statute_id: String,
+        statute_entry: StatuteEntry,
+        message: String,
+        author: String,
+        parents: &[Uuid],
+    ) -> crate::ServiceResult<Uuid> {
+        let mut commit = Commit::try_new_at(
+            branch_name,
+            statute_id,
             statute_entry,
             message,
             author,
-        );
-
-        // Set parent to current head
-        if let Some(branch) = self.branches.get(&branch_name)
-            && let Some(head) = branch.head_commit
-        {
-            commit = commit.with_parent(head);
+            self.clock.0.now(),
+        )?;
+        let mut parent_hashes = Vec::with_capacity(parents.len());
+        for parent in parents {
+            let hash = self
+                .commits
+                .get(parent)
+                .map(|c| c.commit_hash.clone())
+                .ok_or_else(|| crate::ServiceError::invalid(format!("unknown parent {parent}")))?;
+            parent_hashes.push(hash);
+            commit.parent_commits.push(*parent);
         }
-
+        let refs: Vec<&str> = parent_hashes.iter().map(String::as_str).collect();
+        commit.rehash(&refs)?;
         let commit_id = commit.commit_id;
         self.commits.insert(commit_id, commit);
-
-        // Update branch head
-        if let Some(branch) = self.branches.get_mut(&branch_name) {
+        if let Some(branch) = self.branches.get_mut(branch_name) {
             branch.head_commit = Some(commit_id);
         }
-
-        // Track field-level changes for blame
         self.track_field_changes(commit_id);
-
         Ok(commit_id)
     }
 
-    /// Signs a commit.
+    /// Attaches an already encoded signature (`lgcs1:...`) to a commit.
+    ///
+    /// The text must be an encoded commit signature; whether it verifies
+    /// is decided by [`Commit::verify_signature`] /
+    /// [`VersionControlManager::verify_commit_signature`]. Strings in any
+    /// other form (0.1.6 accepted any string) are refused.
+    #[deprecated(
+        since = "0.1.7",
+        note = "use sign_commit_with, which computes the signature with a signing key"
+    )]
     pub fn sign_commit(
         &mut self,
         commit_id: Uuid,
         signature: impl Into<String>,
     ) -> Result<(), String> {
+        let signature = signature.into();
+        commit_crypto::check_signature_encoding(&signature).map_err(|e| e.to_string())?;
         if let Some(commit) = self.commits.get_mut(&commit_id) {
-            commit.signature = Some(signature.into());
+            commit.signature = Some(signature);
             Ok(())
         } else {
             Err("Commit not found".to_string())
         }
+    }
+
+    /// Signs a stored commit with `signer` (see [`commit_crypto`]).
+    ///
+    /// # Errors
+    ///
+    /// [`crate::ServiceError::InvalidInput`] for an unknown commit; the
+    /// signer's errors.
+    pub fn sign_commit_with(
+        &mut self,
+        commit_id: Uuid,
+        signer: &dyn legalis_crypto::sign::Signer,
+    ) -> crate::ServiceResult<()> {
+        let commit = self
+            .commits
+            .get_mut(&commit_id)
+            .ok_or_else(|| crate::ServiceError::invalid(format!("unknown commit {commit_id}")))?;
+        commit.sign_with(signer)
+    }
+
+    /// Recomputes the hash of a stored commit from its content and its
+    /// parents' stored hashes.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::ServiceError::InvalidInput`] for an unknown commit or
+    /// parent; [`crate::ServiceError::Integrity`] when the hash does not
+    /// match (the commit or its history was changed, or it is a 0.1.6
+    /// commit: see [`Commit::verify_legacy_v016_hash`]).
+    pub fn verify_commit(&self, commit_id: Uuid) -> crate::ServiceResult<()> {
+        let commit = self
+            .commits
+            .get(&commit_id)
+            .ok_or_else(|| crate::ServiceError::invalid(format!("unknown commit {commit_id}")))?;
+        let mut parent_hashes = Vec::with_capacity(commit.parent_commits.len());
+        for parent in &commit.parent_commits {
+            let parent_commit = self.commits.get(parent).ok_or_else(|| {
+                crate::ServiceError::invalid(format!(
+                    "commit {commit_id} names unknown parent {parent}"
+                ))
+            })?;
+            parent_hashes.push(parent_commit.commit_hash.as_str());
+        }
+        if commit.verify_hash(&parent_hashes) {
+            Ok(())
+        } else if commit.verify_legacy_v016_hash() {
+            Err(crate::ServiceError::Integrity(format!(
+                "commit {commit_id} carries a 0.1.6 hash, which covers neither its snapshot nor its parents"
+            )))
+        } else {
+            Err(crate::ServiceError::Integrity(format!(
+                "hash of commit {commit_id} does not match its content and parents"
+            )))
+        }
+    }
+
+    /// Verifies a stored commit's hash and its signature with `verifier`;
+    /// returns the id of the key that signed it.
+    ///
+    /// # Errors
+    ///
+    /// As [`VersionControlManager::verify_commit`] and
+    /// [`Commit::verify_signature_with`].
+    pub fn verify_commit_signature(
+        &self,
+        commit_id: Uuid,
+        verifier: &dyn legalis_crypto::sign::Verifier,
+    ) -> crate::ServiceResult<legalis_crypto::sign::PublicKeyId> {
+        self.verify_commit(commit_id)?;
+        let commit = self
+            .commits
+            .get(&commit_id)
+            .ok_or_else(|| crate::ServiceError::invalid(format!("unknown commit {commit_id}")))?;
+        commit.verify_signature_with(verifier)
+    }
+
+    /// Verifies the hash of every commit reachable from the head of
+    /// `branch_name`; returns the number of commits checked.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::ServiceError::InvalidInput`] for an unknown branch; the
+    /// first failure of [`VersionControlManager::verify_commit`].
+    pub fn verify_branch(&self, branch_name: &str) -> crate::ServiceResult<usize> {
+        let branch = self
+            .branches
+            .get(branch_name)
+            .ok_or_else(|| crate::ServiceError::invalid(format!("unknown branch {branch_name}")))?;
+        let ancestors = self.ancestors(branch.head_commit);
+        for id in &ancestors {
+            self.verify_commit(*id)?;
+        }
+        Ok(ancestors.len())
+    }
+
+    /// Every commit reachable from `head` (inclusive), parents before
+    /// children, each once.
+    pub(super) fn ancestors(&self, head: Option<Uuid>) -> Vec<Uuid> {
+        let mut order = Vec::new();
+        let mut done = HashSet::new();
+        let mut stack: Vec<(Uuid, bool)> = head.into_iter().map(|h| (h, false)).collect();
+        while let Some((id, expanded)) = stack.pop() {
+            if expanded {
+                order.push(id);
+                continue;
+            }
+            if !done.insert(id) {
+                continue;
+            }
+            let Some(commit) = self.commits.get(&id) else {
+                continue;
+            };
+            stack.push((id, true));
+            for parent in commit.parent_commits.iter().rev() {
+                if !done.contains(parent) {
+                    stack.push((*parent, false));
+                }
+            }
+        }
+        order
     }
 
     /// Gets a commit.
@@ -637,159 +897,35 @@ impl VersionControlManager {
             .collect()
     }
 
-    /// Gets commit history for a branch (following parent chain).
-    /// Returns commits in chronological order (oldest first).
+    /// Gets commit history for a branch (every commit reachable from its
+    /// head through the parent links, each once), parents before children.
     pub fn get_commit_history(&self, branch_name: &str) -> Vec<&Commit> {
-        let mut history = Vec::new();
-        if let Some(branch) = self.branches.get(branch_name)
-            && let Some(head) = branch.head_commit
-        {
-            self.collect_commit_history(head, &mut history);
-        }
-        // History is collected in reverse order (newest first from recursion),
-        // but we want chronological order (oldest first)
-        history
+        let head = self.branches.get(branch_name).and_then(|b| b.head_commit);
+        self.ancestors(head)
+            .into_iter()
+            .filter_map(|id| self.commits.get(&id))
+            .collect()
     }
 
-    fn collect_commit_history<'a>(&'a self, commit_id: Uuid, history: &mut Vec<&'a Commit>) {
-        if let Some(commit) = self.commits.get(&commit_id) {
-            for parent_id in &commit.parent_commits {
-                self.collect_commit_history(*parent_id, history);
-            }
-            history.push(commit);
-        }
-    }
-
-    /// Merges a source branch into a target branch.
+    /// Merges a source branch into a target branch: a three-way merge per
+    /// statute against the merge base (see [`merge`](self::merge_entries)).
+    ///
+    /// Every statute changed on the source since the merge base is merged
+    /// field by field with its state on the target. Without conflicts one
+    /// merge commit per statute is written on the target, in statute-id
+    /// order (the first one has the source head as its second parent, so
+    /// every merge commit descends from both histories) and
+    /// `merge_commit_id` names the last; with conflicts nothing is
+    /// written and every conflict is reported with its base value. A
+    /// source whose head is already in the target's history is reported as
+    /// up to date (success, no commit).
     pub fn merge_branch(
         &mut self,
         source_branch: &str,
         target_branch: &str,
         author: impl Into<String>,
     ) -> MergeBranchResult {
-        // Check if branches exist
-        if !self.branches.contains_key(source_branch) {
-            return MergeBranchResult {
-                merge_commit_id: None,
-                conflicts: Vec::new(),
-                success: false,
-                message: format!("Source branch '{}' does not exist", source_branch),
-            };
-        }
-        if !self.branches.contains_key(target_branch) {
-            return MergeBranchResult {
-                merge_commit_id: None,
-                conflicts: Vec::new(),
-                success: false,
-                message: format!("Target branch '{}' does not exist", target_branch),
-            };
-        }
-
-        // Get head commits
-        let source_head = self.branches.get(source_branch).and_then(|b| b.head_commit);
-        let target_head = self.branches.get(target_branch).and_then(|b| b.head_commit);
-
-        if source_head.is_none() {
-            return MergeBranchResult {
-                merge_commit_id: None,
-                conflicts: Vec::new(),
-                success: false,
-                message: "Source branch has no commits".to_string(),
-            };
-        }
-
-        // Get commits
-        let source_head_id =
-            source_head.expect("invariant: source_head was checked non-None above");
-        let source_commit = self
-            .commits
-            .get(&source_head_id)
-            .expect("invariant: source_head refers to existing commit");
-        let target_commit = target_head.and_then(|id| self.commits.get(&id));
-
-        // Detect conflicts
-        let conflicts = if let Some(target_commit) = target_commit {
-            self.detect_conflicts(&source_commit.statute_entry, &target_commit.statute_entry)
-        } else {
-            Vec::new()
-        };
-
-        if !conflicts.is_empty() {
-            return MergeBranchResult {
-                merge_commit_id: None,
-                conflicts,
-                success: false,
-                message: "Merge conflicts detected".to_string(),
-            };
-        }
-
-        // Create merge commit
-        let message = format!("Merge branch '{}' into '{}'", source_branch, target_branch);
-        let statute_id = source_commit.statute_id.clone();
-        let statute_entry = source_commit.statute_entry.clone();
-
-        match self.commit(target_branch, statute_id, statute_entry, message, author) {
-            Ok(merge_commit_id) => {
-                // Add source branch head as second parent to the merge commit
-                // (First parent is already set by commit() to the target branch head)
-                if let Some(commit) = self.commits.get_mut(&merge_commit_id) {
-                    commit.parent_commits.push(source_head_id);
-                }
-
-                MergeBranchResult {
-                    merge_commit_id: Some(merge_commit_id),
-                    conflicts: Vec::new(),
-                    success: true,
-                    message: "Merge successful".to_string(),
-                }
-            }
-            Err(e) => MergeBranchResult {
-                merge_commit_id: None,
-                conflicts: Vec::new(),
-                success: false,
-                message: format!("Failed to create merge commit: {}", e),
-            },
-        }
-    }
-
-    fn detect_conflicts(
-        &self,
-        source_entry: &StatuteEntry,
-        target_entry: &StatuteEntry,
-    ) -> Vec<BranchMergeConflict> {
-        let mut conflicts = Vec::new();
-
-        // Check title
-        if source_entry.statute.title != target_entry.statute.title {
-            conflicts.push(BranchMergeConflict {
-                field_name: "title".to_string(),
-                source_value: source_entry.statute.title.clone(),
-                target_value: target_entry.statute.title.clone(),
-                base_value: None,
-            });
-        }
-
-        // Check status
-        if source_entry.status != target_entry.status {
-            conflicts.push(BranchMergeConflict {
-                field_name: "status".to_string(),
-                source_value: format!("{:?}", source_entry.status),
-                target_value: format!("{:?}", target_entry.status),
-                base_value: None,
-            });
-        }
-
-        // Check jurisdiction
-        if source_entry.jurisdiction != target_entry.jurisdiction {
-            conflicts.push(BranchMergeConflict {
-                field_name: "jurisdiction".to_string(),
-                source_value: source_entry.jurisdiction.clone(),
-                target_value: target_entry.jurisdiction.clone(),
-                base_value: None,
-            });
-        }
-
-        conflicts
+        merge::merge_branch(self, source_branch, target_branch, author.into())
     }
 
     /// Creates a pull request.
@@ -1001,3 +1137,6 @@ impl Default for VersionControlManager {
         Self::new()
     }
 }
+
+#[cfg(test)]
+mod tests;

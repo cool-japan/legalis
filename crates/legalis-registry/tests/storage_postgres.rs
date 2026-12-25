@@ -2,6 +2,9 @@
 //!
 //! Runs only when `LEGALIS_TEST_POSTGRES_URL` points at a disposable
 //! database, e.g. `postgres://postgres:secret@127.0.0.1:55432/postgres`.
+//! The backend requires TLS unless the URL says `sslmode=disable`; a local
+//! test server without TLS therefore needs
+//! `postgres://postgres:secret@127.0.0.1:55432/postgres?sslmode=disable`.
 //! The test DROPS the registry tables in that database first. Without the
 //! variable it prints a notice and returns.
 //!

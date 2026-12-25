@@ -1,9 +1,3 @@
-//! Auto-generated module
-//!
-//! 🤖 Generated with [SplitRS](https://github.com/cool-japan/splitrs)
-
-#![allow(dead_code)]
-
 use std::sync::Arc;
 
 use super::types::RegistryError;

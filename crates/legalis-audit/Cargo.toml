@@ -6,13 +6,15 @@ rust-version.workspace = true
 license.workspace = true
 description = "Audit trail and decision logging for Legalis-RS"
 categories = ["cryptography", "database"]
-keywords = ["legalis", "audit-trail", "compliance", "hash-chain", "tamper-proof"]
+keywords = ["legalis", "audit-trail", "compliance", "hash-chain", "tamper-evident"]
 repository.workspace = true
 homepage.workspace = true
 documentation = "https://docs.rs/legalis-audit"
 
 [dependencies]
 legalis-core.workspace = true
+legalis-crypto.workspace = true
+legalis-net = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -21,23 +23,45 @@ chrono.workspace = true
 tracing.workspace = true
 oxisql-core.workspace = true
 oxisql-sqlite-compat.workspace = true
-tokio-postgres = { workspace = true, features = ["with-chrono-0_4", "with-uuid-1", "with-serde_json-1"] }
+oxisql-postgres = { workspace = true, optional = true }
 tokio.workspace = true
-aes-gcm.workspace = true
 base64.workspace = true
 rand.workspace = true
+rayon.workspace = true
 fop-render = { workspace = true, optional = true }
 oxiarc-archive.workspace = true
 oxiarc-deflate.workspace = true
 hostname.workspace = true
+# XBRL instances of regulatory submissions (Pure Rust, oxixml).
+quick-xml.workspace = true
 
 [features]
-default = []
+default = ["net", "postgres", "blob-s3", "opentimestamps"]
+# Outbound integrations (delivery, webhooks, SIEM, notifications, ticketing,
+# object storage, anchoring) through legalis-net. On by default because the
+# public modules that send data need it.
+net = ["dep:legalis-net"]
+# PostgreSQL storage (storage::postgres) on oxisql-postgres, with TLS through
+# legalis-net's TlsOptions. On by default: storage::postgres is public.
+postgres = ["dep:oxisql-postgres", "net"]
+# S3 report delivery (delivery::ReportDeliverer) and OpenTimestamps
+# anchoring (integrity::blockchain) are on by default: public modules use
+# them, and neither adds a dependency (both are implemented in legalis-net).
+# Message streams and network services of legalis-net, each off by default.
+kafka = ["net", "legalis-net/kafka"]
+kinesis = ["net", "legalis-net/kinesis"]
+nats = ["net", "legalis-net/nats"]
+mqtt = ["net", "legalis-net/mqtt"]
+blob-s3 = ["net", "legalis-net/blob-s3"]
+opentimestamps = ["net", "legalis-net/opentimestamps"]
+ipfs = ["net", "legalis-net/ipfs"]
 # PDF export via the fop-render backend (pulls png/image; off by default).
 pdf = ["dep:fop-render"]
 
 [dev-dependencies]
-quick-xml.workspace = true
+legalis-crypto = { workspace = true, features = ["test-util"] }
+legalis-net = { workspace = true, features = ["test-util"] }
+proptest.workspace = true
 criterion = { workspace = true, features = ["html_reports"] }
 tempfile.workspace = true
 

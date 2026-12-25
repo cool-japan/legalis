@@ -178,10 +178,10 @@ fn check_incomplete_changes(diff: &StatuteDiff) -> Vec<Recommendation> {
         .iter()
         .any(|c| matches!(c.target, ChangeTarget::Title));
 
-    let has_metadata_update = diff
-        .changes
-        .iter()
-        .any(|c| matches!(c.target, ChangeTarget::Metadata { .. }));
+    let has_metadata_update = diff.changes.iter().any(|c| {
+        matches!(c.target, ChangeTarget::Metadata { .. })
+            && !crate::exceptions::is_exception(&c.target)
+    });
 
     if has_title_change && !has_metadata_update {
         recommendations.push(

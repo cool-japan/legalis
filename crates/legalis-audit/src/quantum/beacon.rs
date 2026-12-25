@@ -49,15 +49,7 @@ pub struct SystemEntropySource;
 
 impl EntropySource for SystemEntropySource {
     fn fill_entropy(&mut self, out: &mut [u8]) -> AuditResult<()> {
-        let mut offset = 0;
-        while offset < out.len() {
-            let block = rand::random::<[u8; 32]>();
-            let take = (out.len() - offset).min(block.len());
-            if let Some(slot) = out.get_mut(offset..offset + take) {
-                slot.copy_from_slice(&block[..take]);
-            }
-            offset += take;
-        }
+        legalis_crypto::rand::fill_random(out)?;
         Ok(())
     }
 

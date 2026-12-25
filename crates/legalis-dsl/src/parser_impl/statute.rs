@@ -11,7 +11,7 @@
 use chrono::NaiveDate;
 use legalis_core::{
     Condition, DurationUnit, Effect, EffectType, RegionType, RelationshipType, Statute,
-    TemporalValidity,
+    StatuteException, TemporalValidity,
 };
 
 use super::LegalDslParser;
@@ -64,6 +64,7 @@ impl LegalDslParser {
         }
 
         let mut conditions = Vec::new();
+        let mut exceptions = Vec::new();
         let mut effect = None;
         let mut discretion = None;
         let mut effective_date = None;
@@ -78,6 +79,26 @@ impl LegalDslParser {
                     if let Some(cond) = self.parse_condition(&mut iter)? {
                         conditions.push(cond);
                     }
+                }
+                Token::Unless => {
+                    // UNLESS is equivalent to WHEN NOT.
+                    if let Some(cond) = self.parse_condition(&mut iter)? {
+                        conditions.push(Condition::Not(Box::new(cond)));
+                    }
+                }
+                Token::Exception => {
+                    let id = format!("exception-{}", exceptions.len() + 1);
+                    exceptions.push(self.parse_exception(id, &mut iter)?);
+                }
+                Token::Amendment => {
+                    // Speaks about another statute. Read as a whole, so that its
+                    // version and date are not taken for this statute's own.
+                    self.parse_amendment_node(&mut iter)?;
+                }
+                Token::Delegate => {
+                    // Its WHEN says when the power is delegated, not when this
+                    // statute applies. A Statute has no place for either.
+                    self.parse_delegate_node(&mut iter)?;
                 }
                 Token::Then => {
                     effect = Some(self.parse_effect(&mut iter)?);
@@ -116,6 +137,7 @@ impl LegalDslParser {
 
         let mut statute = Statute::new(id, title, effect);
         statute.preconditions = conditions;
+        statute.exceptions = exceptions;
         statute.discretion_logic = discretion;
 
         // Set temporal validity if any dates were specified
@@ -137,6 +159,63 @@ impl LegalDslParser {
         }
 
         Ok(statute)
+    }
+
+    /// Parses the rest of an `EXCEPTION [WHEN condition] ["description"]`
+    /// clause.
+    ///
+    /// Without `WHEN` the exception is known only by its text. It then becomes
+    /// a [`Condition::Custom`], which no evaluator can decide by itself, so
+    /// that the statute is not applied as if there were no exception.
+    fn parse_exception<'a, I>(
+        &self,
+        id: String,
+        iter: &mut std::iter::Peekable<I>,
+    ) -> DslResult<StatuteException>
+    where
+        I: Iterator<Item = &'a Token>,
+    {
+        let condition = if matches!(iter.peek(), Some(Token::When)) {
+            iter.next(); // consume WHEN
+            Some(self.parse_condition(iter)?.ok_or_else(|| {
+                DslError::parse_error("Expected a condition after 'EXCEPTION WHEN'")
+            })?)
+        } else {
+            None
+        };
+        let description = Self::parse_optional_text(iter);
+        let condition = match (condition, &description) {
+            (Some(condition), _) => condition,
+            (None, Some(text)) => Condition::Custom {
+                description: text.clone(),
+            },
+            (None, None) => {
+                return Err(DslError::parse_error(
+                    "Expected 'WHEN' or a description after 'EXCEPTION'",
+                ));
+            }
+        };
+        Ok(StatuteException::new(
+            id,
+            description.unwrap_or_default(),
+            condition,
+        ))
+    }
+
+    /// Consumes a string or identifier if it comes next; leaves anything else
+    /// (the next clause, or the closing brace) in the stream.
+    pub(super) fn parse_optional_text<'a, I>(iter: &mut std::iter::Peekable<I>) -> Option<String>
+    where
+        I: Iterator<Item = &'a Token>,
+    {
+        match iter.peek() {
+            Some(Token::StringLit(s) | Token::Ident(s)) => {
+                let text = s.clone();
+                iter.next();
+                Some(text)
+            }
+            _ => None,
+        }
     }
 
     /// Parses a condition expression (handles OR at lowest precedence).

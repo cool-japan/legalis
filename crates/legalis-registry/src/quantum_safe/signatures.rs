@@ -8,11 +8,15 @@
 //! Merkle leaf.
 //!
 //! The produced [`SignedStatute`] is a self-contained, serializable record
-//! carrying the signature, the public key and the content digest that was
-//! committed, so a verifier needs only the original entry to re-check it.
+//! carrying the signature, the signer's public key and the content digest that
+//! was committed. The carried key says who *claims* to have signed; a verifier
+//! needs the original entry **and** the signer's public key obtained over a
+//! trusted channel ([`SignedStatute::verify_with_key`]).
 
 use super::hash_sig::{MerklePublicKey, MerkleSignature, MerkleSigner, merkle_verify};
+use super::leaf_state::LeafStateStore;
 use super::{canonical_json_bytes, constant_time_eq, now_rfc3339, sha256, tagged_hash, to_hex};
+use crate::error::{ServiceError, ServiceResult};
 use crate::{RegistryError, RegistryResult, StatuteEntry, StatuteRegistry};
 use serde::{Deserialize, Serialize};
 
@@ -53,16 +57,17 @@ pub struct SignedStatute {
 }
 
 impl SignedStatute {
-    /// Verifies the signature against `entry`.
+    /// Whether the record is consistent with `entry` and with **the public
+    /// key it carries itself**. This proves only that somebody signed the
+    /// entry: anyone can sign altered content with a key of their own.
     ///
-    /// Returns `Ok(false)` (never an error) for any cryptographic mismatch — a
-    /// wrong id/version, altered content, or a forged signature. Errors are
-    /// reserved for canonicalization failures of the supplied entry.
+    /// Returns `Ok(false)` for a wrong id/version, altered content or an
+    /// invalid signature.
     ///
     /// # Errors
     ///
     /// Propagates canonicalization failures.
-    pub fn verify(&self, entry: &StatuteEntry) -> RegistryResult<bool> {
+    pub fn is_self_consistent(&self, entry: &StatuteEntry) -> RegistryResult<bool> {
         if entry.statute.id != self.statute_id || entry.version != self.version {
             return Ok(false);
         }
@@ -79,9 +84,35 @@ impl SignedStatute {
         ))
     }
 
-    /// Verifies the signature against the public key it carries *and* an
-    /// externally trusted public key, guarding against an attacker who re-signs
-    /// tampered content under their own key.
+    /// Former verification against the key the record carries, which accepted
+    /// altered content re-signed by anyone.
+    ///
+    /// `Ok(false)` still reports a mismatch; a record that is consistent
+    /// with itself is an error, because nothing says whose key it is.
+    ///
+    /// # Errors
+    ///
+    /// A "not configured" error
+    /// ([`RegistryError::is_not_configured`]) naming the missing trusted key
+    /// when the record is self-consistent; canonicalization failures.
+    #[deprecated(
+        since = "0.1.7",
+        note = "checks the signature only against the key it carries; use verify_with_key"
+    )]
+    pub fn verify(&self, entry: &StatuteEntry) -> RegistryResult<bool> {
+        if self.is_self_consistent(entry)? {
+            Err(untrusted_key())
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// Verifies the signature against `entry` and the signer's public key
+    /// `trusted_key`, which the caller obtained over a trusted channel.
+    ///
+    /// Returns `Ok(false)` (never an error) for any cryptographic mismatch: a
+    /// record signed by another key, a wrong id/version, altered content, or
+    /// a forged signature.
     ///
     /// # Errors
     ///
@@ -91,14 +122,38 @@ impl SignedStatute {
         entry: &StatuteEntry,
         trusted_key: &MerklePublicKey,
     ) -> RegistryResult<bool> {
-        if &self.public_key != trusted_key {
+        self.verify_with_keys(entry, std::slice::from_ref(trusted_key))
+    }
+
+    /// [`SignedStatute::verify_with_key`] with several trusted keys: the
+    /// record must be signed by one of them.
+    ///
+    /// # Errors
+    ///
+    /// Propagates canonicalization failures.
+    pub fn verify_with_keys(
+        &self,
+        entry: &StatuteEntry,
+        trusted_keys: &[MerklePublicKey],
+    ) -> RegistryResult<bool> {
+        if !trusted_keys.contains(&self.public_key) {
             return Ok(false);
         }
-        self.verify(entry)
+        self.is_self_consistent(entry)
     }
 }
 
+/// The error of a check that has no key to trust.
+pub(crate) fn untrusted_key() -> RegistryError {
+    ServiceError::not_configured(
+        "trusted public key of the signer (the record is only consistent with the key it carries)",
+    )
+    .into()
+}
+
 /// A stateful post-quantum signer for statute records.
+///
+/// Clones share the consumed-leaf state (see [`MerkleSigner`]).
 #[derive(Debug, Clone)]
 pub struct StatuteSigner {
     signer: MerkleSigner,
@@ -106,7 +161,8 @@ pub struct StatuteSigner {
 
 impl StatuteSigner {
     /// Builds a signer from a 32-byte master seed and a Merkle tree height
-    /// (`2^height` one-time signatures).
+    /// (`2^height` one-time signatures), with the consumed leaves kept in
+    /// memory only: see [`MerkleSigner::from_seed`] for when that is safe.
     ///
     /// # Errors
     ///
@@ -114,6 +170,37 @@ impl StatuteSigner {
     pub fn from_seed(seed: [u8; 32], height: u8) -> RegistryResult<Self> {
         Ok(Self {
             signer: MerkleSigner::from_seed(seed, height)?,
+        })
+    }
+
+    /// Starts a new key whose consumed leaves are recorded in `store`
+    /// ([`MerkleSigner::create`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`MerkleSigner::create`].
+    pub fn create(
+        seed: [u8; 32],
+        height: u8,
+        store: impl LeafStateStore + 'static,
+    ) -> ServiceResult<Self> {
+        Ok(Self {
+            signer: MerkleSigner::create(seed, height, store)?,
+        })
+    }
+
+    /// Resumes a key from its leaf-state record ([`MerkleSigner::open`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`MerkleSigner::open`].
+    pub fn open(
+        seed: [u8; 32],
+        height: u8,
+        store: impl LeafStateStore + 'static,
+    ) -> ServiceResult<Self> {
+        Ok(Self {
+            signer: MerkleSigner::open(seed, height, store)?,
         })
     }
 
@@ -225,7 +312,11 @@ mod tests {
         let signed = signer.sign_entry(0, &item).expect("sign");
         assert_eq!(signed.statute_id, "act-1");
         assert_eq!(signed.version, 1);
-        assert!(signed.verify(&item).expect("verify"));
+        assert!(
+            signed
+                .verify_with_key(&item, &signer.public_key())
+                .expect("verify")
+        );
         assert_eq!(signer.remaining(), 7);
     }
 
@@ -238,11 +329,12 @@ mod tests {
         // A different title (content) must fail.
         let mut tampered = item.clone();
         tampered.statute.title = "Tampered".to_string();
-        assert!(!signed.verify(&tampered).expect("verify tampered"));
+        let key = signer.public_key();
+        assert!(!signed.verify_with_key(&tampered, &key).expect("tampered"));
 
         // A different id must fail.
         let other = entry("act-2", "Original");
-        assert!(!signed.verify(&other).expect("verify other"));
+        assert!(!signed.verify_with_key(&other, &key).expect("other"));
     }
 
     #[test]
@@ -290,7 +382,10 @@ mod tests {
 
         // The v1 signature verifies against the v1 entry, not the latest.
         let v1_entry = registry.get_version("act-1", 1).expect("v1 entry").clone();
-        assert!(v1.verify(&v1_entry).expect("verify v1"));
+        assert!(
+            v1.verify_with_key(&v1_entry, &signer.public_key())
+                .expect("verify v1")
+        );
         assert!(signer.sign_statute(2, &registry, "missing").is_err());
     }
 
@@ -302,6 +397,33 @@ mod tests {
         let json = serde_json::to_string(&signed).expect("ser");
         let back: SignedStatute = serde_json::from_str(&json).expect("de");
         assert_eq!(signed, back);
-        assert!(back.verify(&item).expect("verify"));
+        assert!(
+            back.verify_with_key(&item, &signer.public_key())
+                .expect("verify")
+        );
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn a_record_that_brings_its_own_key_is_never_verified() {
+        let mut attacker = StatuteSigner::from_seed([66u8; 32], 2).expect("attacker");
+        let item = entry("act-1", "Altered");
+        let forged = attacker.sign_entry(0, &item).expect("forge");
+        assert!(forged.is_self_consistent(&item).expect("consistent"));
+        let err = forged.verify(&item).expect_err("no key to trust");
+        assert!(err.is_not_configured(), "{err}");
+        // A visible mismatch is still a plain "no".
+        assert!(!forged.verify(&entry("act-1", "Other")).expect("mismatch"));
+
+        // Putting the genuine public key into the forged record fails too.
+        let genuine = StatuteSigner::from_seed([5u8; 32], 2).expect("signer");
+        let mut relabelled = forged.clone();
+        relabelled.public_key = genuine.public_key();
+        assert!(
+            !relabelled
+                .verify_with_keys(&item, &[genuine.public_key()])
+                .expect("verify")
+        );
+        assert!(!forged.verify_with_keys(&item, &[]).expect("verify"));
     }
 }

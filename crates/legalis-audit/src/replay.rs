@@ -40,24 +40,13 @@ impl DecisionReplayer {
             .cloned()
             .collect();
 
-        if subject_records.is_empty() {
+        let times = || subject_records.iter().map(|r| r.timestamp);
+        let (Some(first_seen), Some(last_seen)) = (times().min(), times().max()) else {
             return Err(AuditError::QueryError(format!(
                 "No records found for subject {}",
                 subject_id
             )));
-        }
-
-        // subject_records is non-empty (checked above)
-        let first_seen = subject_records
-            .iter()
-            .map(|r| r.timestamp)
-            .min()
-            .expect("invariant: subject_records is non-empty");
-        let last_seen = subject_records
-            .iter()
-            .map(|r| r.timestamp)
-            .max()
-            .expect("invariant: subject_records is non-empty");
+        };
 
         Ok(SubjectHistory {
             subject_id,
@@ -79,24 +68,13 @@ impl DecisionReplayer {
             .cloned()
             .collect();
 
-        if statute_records.is_empty() {
+        let times = || statute_records.iter().map(|r| r.timestamp);
+        let (Some(first_applied), Some(last_applied)) = (times().min(), times().max()) else {
             return Err(AuditError::QueryError(format!(
                 "No records found for statute {}",
                 statute_id
             )));
-        }
-
-        // statute_records is non-empty (checked above)
-        let first_applied = statute_records
-            .iter()
-            .map(|r| r.timestamp)
-            .min()
-            .expect("invariant: statute_records is non-empty");
-        let last_applied = statute_records
-            .iter()
-            .map(|r| r.timestamp)
-            .max()
-            .expect("invariant: statute_records is non-empty");
+        };
 
         let subjects_affected = Self::count_unique_subjects(&statute_records);
 
@@ -119,7 +97,7 @@ impl DecisionReplayer {
         let state1 = Self::reconstruct_at_time(records, time1);
         let state2 = Self::reconstruct_at_time(records, time2);
 
-        let decisions_added = state2.record_count - state1.record_count;
+        let decisions_added = state2.record_count.saturating_sub(state1.record_count);
         let new_subjects = state2.subjects_affected as i64 - state1.subjects_affected as i64;
         let new_statutes = state2.statutes_applied as i64 - state1.statutes_applied as i64;
 
@@ -215,6 +193,7 @@ pub struct TimelineComparison {
     pub time2: DateTime<Utc>,
     pub state1: TimelineState,
     pub state2: TimelineState,
+    /// 0 when the second time is before the first.
     pub decisions_added: usize,
     pub new_subjects: i64,
     pub new_statutes: i64,

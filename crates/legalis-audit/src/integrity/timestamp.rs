@@ -1,13 +1,64 @@
-//! RFC 3161 Timestamping Authority integration.
+//! RFC 3161 time-stamps of audit records.
 //!
-//! This module provides integration with Time Stamping Authorities (TSA)
-//! to provide cryptographic proof that audit records existed at a specific time.
+//! A time-stamp authority (TSA) signs the hash of a record together with
+//! the time, which proves that the record existed at that time. With the
+//! `net` feature (default), [`TsaTimestamper`] obtains such tokens from an
+//! authority and [`TimestampToken::verify_with`] /
+//! [`TimestampRegistry::verify_record_with`] verify stored tokens against
+//! the trust anchors you configure (see [`rfc3161`] for what is checked;
+//! revocation of the TSA's certificates only when the verifier has a
+//! policy for it).
+//!
+//! What is time-stamped for a record is the hash of
+//! [`record_timestamp_data`] (record id and record hash under
+//! [`crate::contexts::RECORD_TIMESTAMP_DOMAIN`]).
+//!
+//! Only a verified token is evidence of time: the `timestamp` field of a
+//! [`TimestampToken`] is a stored claim until [`TimestampToken::verify_with`]
+//! has checked it against the token.
+//!
+//! # 0.1.6
+//!
+//! 0.1.6 never contacted an authority: `SimpleTimestampAuthority` encoded
+//! `hash:time:tsa_id` in base64 and `TimestampToken::verify` accepted any
+//! non-empty token. Such tokens carry no [`TIMESTAMP_FORMAT_KEY`] and never
+//! verify.
+
+#[cfg(feature = "net")]
+pub mod rfc3161;
+
+#[cfg(feature = "net")]
+pub use legalis_net::x509::RevocationStatus;
+pub use rfc3161::{TsaTimestamper, VerifiedRecordTimestamp, parse_hash_algorithm};
 
 use crate::AuditRecord;
+use crate::contexts::RECORD_TIMESTAMP_DOMAIN;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use uuid::Uuid;
+
+/// Metadata key of a [`TimestampToken`]: the token format. Tokens obtained
+/// from an RFC 3161 authority carry [`TIMESTAMP_FORMAT_RFC3161`]; 0.1.6
+/// tokens have no such entry.
+pub const TIMESTAMP_FORMAT_KEY: &str = "legalis.timestamp.format";
+
+/// [`TIMESTAMP_FORMAT_KEY`] value of a token that holds a DER RFC 3161
+/// `TimeStampToken` (standard base64) in [`TimestampToken::token`].
+pub const TIMESTAMP_FORMAT_RFC3161: &str = "rfc3161/1";
+
+/// The data whose hash is time-stamped for `record`:
+/// `RECORD_TIMESTAMP_DOMAIN || 0x00 || record id (16 bytes) || record_hash (UTF-8)`.
+#[must_use]
+pub fn record_timestamp_data(record: &AuditRecord) -> Vec<u8> {
+    let mut data =
+        Vec::with_capacity(RECORD_TIMESTAMP_DOMAIN.len() + 17 + record.record_hash.len());
+    data.extend_from_slice(RECORD_TIMESTAMP_DOMAIN.as_bytes());
+    data.push(0);
+    data.extend_from_slice(record.id.as_bytes());
+    data.extend_from_slice(record.record_hash.as_bytes());
+    data
+}
 
 /// A timestamp token from a Time Stamping Authority.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -20,13 +71,15 @@ pub struct TimestampToken {
     pub tsa_id: String,
     /// TSA name or URL
     pub tsa_name: String,
-    /// Time when the token was issued
+    /// Time when the token was issued. A stored claim: only the `genTime`
+    /// returned by [`TimestampToken::verify_with`] is evidence of time.
     pub timestamp: DateTime<Utc>,
     /// Hash algorithm used (e.g., "SHA-256")
     pub hash_algorithm: String,
     /// Hash of the record being timestamped
     pub record_hash: String,
-    /// The timestamp token (base64 encoded)
+    /// The DER RFC 3161 `TimeStampToken`, standard base64 (when
+    /// [`TIMESTAMP_FORMAT_KEY`] is [`TIMESTAMP_FORMAT_RFC3161`]).
     pub token: String,
     /// Serial number from TSA
     pub serial_number: Option<String>,
@@ -39,7 +92,9 @@ pub struct TimestampToken {
 }
 
 impl TimestampToken {
-    /// Creates a new timestamp token.
+    /// Creates a new timestamp token record. This stores what it is given
+    /// and verifies nothing; tokens obtained from an authority come from
+    /// [`TsaTimestamper`].
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         record_id: Uuid,
@@ -90,14 +145,20 @@ impl TimestampToken {
     }
 
     /// Verifies this timestamp token against a record.
+    ///
+    /// A token can only be verified against trust anchors, which this
+    /// method does not have: it always returns `false`. 0.1.6 accepted any
+    /// non-empty token whose stored hash string matched.
+    #[deprecated(
+        since = "0.1.7",
+        note = "it cannot verify without trust anchors; use TimestampToken::verify_with and a legalis_net::tsa::TimeStampVerifier"
+    )]
     pub fn verify(&self, record: &AuditRecord) -> bool {
-        if record.id != self.record_id {
-            return false;
-        }
-
-        // In a real implementation, this would verify the cryptographic signature
-        // and parse the ASN.1 structure of the timestamp token
-        self.record_hash == record.record_hash && !self.token.is_empty()
+        tracing::warn!(
+            record = %record.id,
+            "TimestampToken::verify has no trust anchors and verifies nothing; use verify_with"
+        );
+        false
     }
 }
 
@@ -139,13 +200,20 @@ impl TimestampRegistry {
     }
 
     /// Verifies all tokens for a specific record.
+    ///
+    /// Without trust anchors nothing can be verified: always `false`
+    /// (0.1.6 returned `true` for a record without tokens and accepted any
+    /// non-empty token).
+    #[deprecated(
+        since = "0.1.7",
+        note = "it cannot verify without trust anchors; use TimestampRegistry::verify_record_with"
+    )]
     pub fn verify_record(&self, record: &AuditRecord) -> bool {
-        let tokens = self.get_tokens(record.id);
-        if tokens.is_empty() {
-            return true; // No tokens to verify
-        }
-
-        tokens.iter().all(|token| token.verify(record))
+        tracing::warn!(
+            record = %record.id,
+            "TimestampRegistry::verify_record has no trust anchors and verifies nothing; use verify_record_with"
+        );
+        false
     }
 
     /// Gets the total number of tokens.
@@ -166,7 +234,9 @@ impl TimestampRegistry {
         tsas.len()
     }
 
-    /// Gets the earliest timestamp for a record.
+    /// Gets the earliest stored timestamp for a record. These are stored
+    /// claims, not verified times: see
+    /// [`TimestampRegistry::earliest_verified_timestamp`].
     pub fn earliest_timestamp(&self, record_id: Uuid) -> Option<DateTime<Utc>> {
         self.tokens
             .get(&record_id)?
@@ -183,9 +253,12 @@ pub struct TsaConfig {
     pub tsa_id: String,
     /// TSA name
     pub tsa_name: String,
-    /// TSA URL
+    /// TSA URL (where `application/timestamp-query` requests are POSTed).
+    /// Empty by default: a [`TsaTimestamper`] then reports that the
+    /// authority is not configured.
     pub tsa_url: String,
-    /// Hash algorithm to use
+    /// Hash algorithm of the message imprint: SHA-256 (default), SHA-384
+    /// or SHA-512.
     pub hash_algorithm: String,
     /// Policy OID (if required by TSA)
     pub policy_oid: Option<String>,
@@ -198,7 +271,7 @@ impl Default for TsaConfig {
         Self {
             tsa_id: "default-tsa".to_string(),
             tsa_name: "Default TSA".to_string(),
-            tsa_url: "https://tsa.example.com".to_string(),
+            tsa_url: String::new(),
             hash_algorithm: "SHA-256".to_string(),
             policy_oid: None,
             timeout_seconds: 30,
@@ -236,7 +309,9 @@ impl TsaConfig {
     }
 }
 
-/// Simple timestamp token generator for testing (not cryptographically secure).
+/// The 0.1.6 self-issuing "authority". It never contacted an authority;
+/// it now produces only unsubmitted tokens (empty `token`, no serial,
+/// policy or accuracy), which never verify. Use [`TsaTimestamper`].
 pub struct SimpleTimestampAuthority {
     config: TsaConfig,
 }
@@ -247,34 +322,38 @@ impl SimpleTimestampAuthority {
         Self { config }
     }
 
-    /// Generates a timestamp token for an audit record.
+    /// Returns an unsubmitted token for an audit record: no authority is
+    /// contacted, `token` is empty and the token never verifies. 0.1.6
+    /// returned a self-issued token with an invented serial number and
+    /// accuracy.
+    #[deprecated(
+        since = "0.1.7",
+        note = "it issues nothing; use TsaTimestamper (RFC 3161) with the authority's trust anchors"
+    )]
     pub fn timestamp(&self, record: &AuditRecord) -> TimestampToken {
-        use base64::Engine;
-
-        // Simple token: base64 encoded hash + timestamp
-        let data = format!(
-            "{}:{}:{}",
-            record.record_hash,
-            Utc::now().timestamp(),
-            self.config.tsa_id
+        tracing::warn!(
+            record = %record.id,
+            tsa = %self.config.tsa_id,
+            "SimpleTimestampAuthority contacts no authority; the token is unsubmitted"
         );
-        let token = base64::engine::general_purpose::STANDARD.encode(&data);
-
         TimestampToken::new(
             record.id,
             self.config.tsa_id.clone(),
             self.config.tsa_name.clone(),
             self.config.hash_algorithm.clone(),
             record.record_hash.clone(),
-            token,
+            String::new(),
         )
-        .with_serial_number(Uuid::new_v4().to_string())
-        .with_policy_oid(self.config.policy_oid.clone().unwrap_or_default())
-        .with_accuracy(1000) // 1ms accuracy
     }
 
-    /// Batch timestamps multiple records.
+    /// Unsubmitted tokens for several records (see
+    /// [`SimpleTimestampAuthority::timestamp`]).
+    #[deprecated(
+        since = "0.1.7",
+        note = "it issues nothing; use TsaTimestamper::timestamp_batch"
+    )]
     pub fn timestamp_batch(&self, records: &[AuditRecord]) -> Vec<TimestampToken> {
+        #[allow(deprecated)]
         records.iter().map(|r| self.timestamp(r)).collect()
     }
 }
@@ -374,6 +453,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)]
     fn test_timestamp_verification() {
         let record = create_test_record();
         let token = TimestampToken::new(
@@ -385,10 +465,17 @@ mod tests {
             "token-data".to_string(),
         );
 
-        assert!(token.verify(&record));
+        // 0.1.6 accepted any non-empty token; without trust anchors
+        // nothing verifies now.
+        assert!(!token.verify(&record));
+        let mut registry = TimestampRegistry::new();
+        assert!(!registry.verify_record(&record));
+        registry.add_token(token);
+        assert!(!registry.verify_record(&record));
     }
 
     #[test]
+    #[allow(deprecated)]
     fn test_simple_tsa() {
         let record = create_test_record();
         let config = TsaConfig::new(
@@ -401,11 +488,15 @@ mod tests {
         let token = tsa.timestamp(&record);
         assert_eq!(token.record_id, record.id);
         assert_eq!(token.tsa_id, "test-tsa");
-        assert!(!token.token.is_empty());
-        assert!(token.verify(&record));
+        // Unsubmitted: no token, no invented serial / accuracy.
+        assert!(token.token.is_empty());
+        assert_eq!(token.serial_number, None);
+        assert_eq!(token.accuracy_microseconds, None);
+        assert!(!token.verify(&record));
     }
 
     #[test]
+    #[allow(deprecated)]
     fn test_batch_timestamping() {
         let records = vec![create_test_record(), create_test_record()];
         let config = TsaConfig::default();
@@ -413,8 +504,7 @@ mod tests {
 
         let tokens = tsa.timestamp_batch(&records);
         assert_eq!(tokens.len(), 2);
-        assert!(tokens[0].verify(&records[0]));
-        assert!(tokens[1].verify(&records[1]));
+        assert!(tokens.iter().all(|t| t.token.is_empty()));
     }
 
     #[test]
@@ -452,6 +542,8 @@ mod tests {
         assert_eq!(config.hash_algorithm, "SHA-512");
         assert_eq!(config.policy_oid, Some("1.2.3.4".to_string()));
         assert_eq!(config.timeout_seconds, 60);
+        // No invented default endpoint.
+        assert!(TsaConfig::default().tsa_url.is_empty());
     }
 
     #[test]
@@ -462,3 +554,7 @@ mod tests {
         assert!(!TimestampVerification::Invalid("error".to_string()).is_valid());
     }
 }
+
+#[cfg(all(test, feature = "net"))]
+#[path = "timestamp/rfc3161_tests.rs"]
+mod rfc3161_tests;

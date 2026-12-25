@@ -1006,15 +1006,97 @@ pub enum Commands {
     },
 }
 
+/// Options of `legalis audit-log verify`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct AuditLogVerifyOptions {
+    /// `--repair`: first split joined lines and set unreadable lines aside.
+    pub repair: bool,
+    /// `--migrate`: then re-seal records of release 0.1.6 in the current
+    /// hash format.
+    pub migrate: bool,
+}
+
+impl AuditLogVerifyOptions {
+    /// Sets [`AuditLogVerifyOptions::repair`].
+    #[must_use]
+    pub fn with_repair(mut self, repair: bool) -> Self {
+        self.repair = repair;
+        self
+    }
+
+    /// Sets [`AuditLogVerifyOptions::migrate`].
+    #[must_use]
+    pub fn with_migrate(mut self, migrate: bool) -> Self {
+        self.migrate = migrate;
+        self
+    }
+
+    fn from_matches(matches: &clap::ArgMatches) -> Self {
+        let verify = matches
+            .subcommand_matches("audit-log")
+            .and_then(|m| m.subcommand_matches("verify"));
+        let flag = |name: &str| verify.is_some_and(|m| m.get_flag(name));
+        Self {
+            repair: flag("repair"),
+            migrate: flag("migrate"),
+        }
+    }
+}
+
+/// The complete command line of the `legalis` binary.
+///
+/// It is `Cli::command()` plus the options that [`Cli`] cannot hold without
+/// changing its public type: `audit-log verify --repair` and `--migrate`.
+pub fn command() -> clap::Command {
+    let flag = |name: &'static str, help: &'static str| {
+        clap::Arg::new(name)
+            .long(name)
+            .help(help)
+            .action(clap::ArgAction::SetTrue)
+    };
+    <Cli as CommandFactory>::command().mut_subcommand("audit-log", |audit_log| {
+        audit_log.mut_subcommand("verify", |verify| {
+            verify
+                .arg(flag(
+                    "repair",
+                    "First set unreadable lines aside (the original log is kept)",
+                ))
+                .arg(flag(
+                    "migrate",
+                    "Re-seal records of release 0.1.6 (the original log is kept)",
+                ))
+        })
+    })
+}
+
+/// Parses the arguments of the `legalis` binary (the first is the program
+/// name) with [`command`].
+///
+/// # Errors
+///
+/// The usage error, or the help or version text, as clap reports it.
+pub fn parse_command_line<I, T>(args: I) -> Result<(Cli, AuditLogVerifyOptions), clap::Error>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString> + Clone,
+{
+    let mut command = command();
+    let matches = command.try_get_matches_from_mut(args)?;
+    let cli = <Cli as clap::FromArgMatches>::from_arg_matches(&matches)
+        .map_err(|error| error.format(&mut command))?;
+    Ok((cli, AuditLogVerifyOptions::from_matches(&matches)))
+}
+
 /// Generates shell completions and writes them to stdout.
 pub fn generate_completions(shell: Shell) {
-    let mut cmd = Cli::command();
+    let mut cmd = command();
     generate(shell, &mut cmd, "legalis", &mut std::io::stdout());
 }
 
 /// Generates man page and writes it to stdout.
 pub fn generate_man_page() -> std::io::Result<()> {
-    let cmd = Cli::command();
+    let cmd = command();
     let man = Man::new(cmd);
     let mut buffer = Vec::new();
     man.render(&mut buffer)?;
@@ -1024,7 +1106,7 @@ pub fn generate_man_page() -> std::io::Result<()> {
 
 /// Generates man pages for all subcommands to a directory.
 pub fn generate_all_man_pages(output_dir: &std::path::Path) -> std::io::Result<()> {
-    let cmd = Cli::command();
+    let cmd = command();
 
     // Create output directory if it doesn't exist
     std::fs::create_dir_all(output_dir)?;

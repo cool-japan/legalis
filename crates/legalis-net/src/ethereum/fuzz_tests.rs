@@ -71,6 +71,13 @@ fn json_samples() -> Vec<Vec<u8>> {
         "to": "0x000000000000000000000000000000000000bbbb",
         "gasUsed": "0x5208",
         "effectiveGasPrice": "0x3b9aca00",
+        "logs": [{
+            "address": "0x000000000000000000000000000000000000bbbb",
+            "topics": [format!("0x{}", "ef".repeat(32))],
+            "data": "0xdeadbeef",
+            "logIndex": "0x0",
+            "removed": false,
+        }],
     });
     let info = json!({
         "hash": format!("0x{}", "ab".repeat(32)),

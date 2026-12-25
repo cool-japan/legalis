@@ -1,17 +1,58 @@
-//! Blockchain Integration Module (v0.2.2)
+//! Blockchain integration for the statute registry.
 //!
-//! This module provides blockchain integration features for statute registry:
-//! - Ethereum hash anchoring for immutable statute records
-//! - Bitcoin timestamping for tamper-proof audit trails
-//! - NFT-based statute ownership tracking
-//! - Decentralized registry nodes for distributed operation
-//! - Zero-knowledge proofs for privacy-preserving verification
+//! - Ethereum hash anchoring: [`EthereumAnchorManager::anchor`] puts a
+//!   statute digest on chain and [`EthereumAnchorManager::try_verify_anchor`]
+//!   checks a recorded anchor against the chain, through an
+//!   [`EthereumConnection`] (`legalis_net::ethereum`: EIP-1559 transactions
+//!   signed with secp256k1, receipts, calldata check, confirmations).
+//! - Bitcoin timestamping with OpenTimestamps (feature `opentimestamps`):
+//!   calendar submission, upgrade and verification of a record's proof
+//!   against Bitcoin block headers (`BitcoinTimestamp::verify_ots_proof`).
+//!   Without the feature, records can be stored and listed, and
+//!   [`BitcoinTimestamp::has_ots_proof`] only tells whether proof bytes are
+//!   attached.
+//! - NFT-based statute ownership: transfers must come from the owner on
+//!   record and, with a connection, are taken from the ERC-721 / ERC-1155
+//!   transfer event of the transaction receipt
+//!   ([`NftOwnershipManager::record_verified_transfer`]).
+//! - Decentralized registry nodes: a directory of nodes (bookkeeping only;
+//!   nothing here contacts them).
+//! - Proofs for privacy-preserving verification: Merkle inclusion proofs over
+//!   a [`RegistrySnapshot`] and zero-knowledge statement proofs, verified
+//!   against keys the verifier registered ([`ZkProofManager::verify_proof`]).
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
+
+mod connection;
+mod eth_anchor;
+mod nft_chain;
+mod nft_token;
+#[cfg(feature = "opentimestamps")]
+mod ots;
+#[cfg(test)]
+mod tests_chain;
+#[cfg(all(test, feature = "opentimestamps"))]
+mod tests_ots;
+#[cfg(test)]
+mod tests_zk;
+mod zk;
+
+pub use connection::EthereumConnection;
+pub use nft_chain::{
+    ERC721_TRANSFER_TOPIC, ERC1155_TRANSFER_BATCH_TOPIC, ERC1155_TRANSFER_SINGLE_TOPIC,
+    VerifiedNftTransfer, token_id_word,
+};
+pub use nft_token::NftToken;
+#[cfg(feature = "opentimestamps")]
+pub use ots::{OtsRecordStatus, PendingOtsTimestamp};
+pub use zk::{
+    MAX_LEAF_ID_LEN, MAX_PATH_LEN, MAX_ZK_PROOF_BYTES, RegistrySnapshot, SNAPSHOT_LEAF_MAGIC,
+    ZK_PROOF_FORMAT_VERSION, ZK_PROOF_MAGIC, ZkVerificationKey, prove_statement,
+    prove_statement_with, snapshot_leaf, verify_zk_proof,
+};
 
 // =============================================================================
 // Ethereum Hash Anchoring
@@ -142,20 +183,27 @@ impl EthereumAnchor {
 }
 
 /// Manager for Ethereum hash anchoring.
+///
+/// The node connection ([`Self::with_connection`]) is not serialized; a
+/// deserialized manager has none until one is set.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EthereumAnchorManager {
     /// All anchors stored by statute ID and version
     anchors: HashMap<String, HashMap<u32, EthereumAnchor>>,
     /// Default network to use for new anchors
     default_network: EthereumNetwork,
+    /// The node and the clock
+    #[serde(skip)]
+    chain: connection::ChainSlot,
 }
 
 impl EthereumAnchorManager {
-    /// Creates a new Ethereum anchor manager.
+    /// Creates a new Ethereum anchor manager (no node connection yet).
     pub fn new(default_network: EthereumNetwork) -> Self {
         Self {
             anchors: HashMap::new(),
             default_network,
+            chain: connection::ChainSlot::default(),
         }
     }
 
@@ -192,11 +240,14 @@ impl EthereumAnchorManager {
         self.default_network
     }
 
-    /// Verifies that a statute's hash matches its anchor.
+    /// Verifies on chain that the recorded anchor of a statute version
+    /// carries `content_hash` ([`Self::try_verify_anchor`] gives the reason
+    /// of a `false`). Without a node connection nothing can be verified and
+    /// the answer is `false`; [`Self::matches_local_record`] compares the
+    /// local record only.
     pub fn verify_anchor(&self, statute_id: &str, version: u32, content_hash: &str) -> bool {
-        self.get_anchor(statute_id, version)
-            .map(|anchor| anchor.content_hash == content_hash)
-            .unwrap_or(false)
+        self.try_verify_anchor(statute_id, version, content_hash)
+            .is_ok()
     }
 }
 
@@ -319,7 +370,9 @@ impl BitcoinTimestamp {
         format!("{}{}", base_url, self.txid.as_str())
     }
 
-    /// Checks if this timestamp has an OpenTimestamps proof.
+    /// Whether proof bytes are attached. Nothing is verified: with the
+    /// feature `opentimestamps`, `BitcoinTimestamp::verify_ots_proof` checks
+    /// the proof against Bitcoin block headers.
     pub fn has_ots_proof(&self) -> bool {
         self.ots_proof.is_some()
     }
@@ -564,20 +617,32 @@ pub struct NftTransfer {
 }
 
 /// Manager for NFT-based statute ownership.
+///
+/// The node connection ([`Self::with_connection`]) is not serialized; the set
+/// of transfers verified on chain is (absent in the 0.1.6 form).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NftOwnershipManager {
     /// All NFTs stored by statute ID
     nfts: HashMap<String, Vec<StatuteNft>>,
-    /// NFTs indexed by token ID for quick lookup
+    /// The NFT added last for each token ID text
     token_index: HashMap<String, Uuid>,
+    /// Transfers verified on chain: the transaction hash (lower case), and
+    /// the hash with the token it moved
+    #[serde(default, skip_serializing_if = "HashSet::is_empty")]
+    verified_transfers: HashSet<String>,
+    /// The node and the clock
+    #[serde(skip)]
+    chain: connection::ChainSlot,
 }
 
 impl NftOwnershipManager {
-    /// Creates a new NFT ownership manager.
+    /// Creates a new NFT ownership manager (no node connection yet).
     pub fn new() -> Self {
         Self {
             nfts: HashMap::new(),
             token_index: HashMap::new(),
+            verified_transfers: HashSet::new(),
+            chain: connection::ChainSlot::default(),
         }
     }
 
@@ -590,22 +655,18 @@ impl NftOwnershipManager {
             .push(nft);
     }
 
-    /// Gets an NFT by its token ID.
+    /// Gets an NFT by its token ID. Token IDs are unique within a contract
+    /// only: `None` also when tokens of several contracts have this ID (see
+    /// [`Self::tokens_with_id`] and [`Self::get_nft`]).
     pub fn get_nft_by_token_id(&self, token_id: &str) -> Option<&StatuteNft> {
-        let nft_id = self.token_index.get(token_id)?;
-        self.nfts
-            .values()
-            .flatten()
-            .find(|nft| nft.nft_id == *nft_id)
+        self.get_nft(&self.only_token_with_id(token_id).ok()?)
     }
 
-    /// Gets an NFT by its token ID (mutable).
+    /// Gets an NFT by its token ID (mutable); see
+    /// [`Self::get_nft_by_token_id`].
     pub fn get_nft_by_token_id_mut(&mut self, token_id: &str) -> Option<&mut StatuteNft> {
-        let nft_id = *self.token_index.get(token_id)?;
-        self.nfts
-            .values_mut()
-            .flatten()
-            .find(|nft| nft.nft_id == nft_id)
+        let token = self.only_token_with_id(token_id).ok()?;
+        self.get_nft_mut(&token)
     }
 
     /// Gets all NFTs for a statute.
@@ -630,7 +691,12 @@ impl NftOwnershipManager {
         self.nfts.values().map(|v| v.len()).sum()
     }
 
-    /// Records a transfer for an NFT.
+    /// Records a transfer for an NFT after verifying it on chain; `false`
+    /// when the token is unknown or its ID ambiguous, `from` is not the owner on record, no node
+    /// connection is set, or the transaction does not show this transfer on
+    /// chain. See [`Self::try_transfer_nft`] for the reasons, and
+    /// [`Self::record_unverified_transfer`] for local bookkeeping without a
+    /// chain check.
     pub fn transfer_nft(
         &mut self,
         token_id: &str,
@@ -638,12 +704,7 @@ impl NftOwnershipManager {
         to: WalletAddress,
         tx_hash: EthTxHash,
     ) -> bool {
-        if let Some(nft) = self.get_nft_by_token_id_mut(token_id) {
-            nft.add_transfer(from, to, tx_hash);
-            true
-        } else {
-            false
-        }
+        self.try_transfer_nft(token_id, from, to, tx_hash).is_ok()
     }
 }
 
@@ -873,15 +934,20 @@ impl Default for DecentralizedNodeManager {
 /// Type of zero-knowledge proof.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ZkProofType {
-    /// Proof of statute existence without revealing content
+    /// Inclusion of a statute in a registry snapshot. Reveals the statute
+    /// id, version and content digest (not the text, nor the other
+    /// statutes); not zero-knowledge.
     Existence,
-    /// Proof of statute version without revealing details
+    /// Inclusion of a statute at a given version in a registry snapshot.
+    /// Publishes the version (`version:N`), the id and the content digest;
+    /// not zero-knowledge.
     Version,
-    /// Proof of compliance without revealing statute text
+    /// Zero-knowledge proof that committed attributes satisfy a predicate.
     Compliance,
-    /// Proof of ownership without revealing owner identity
+    /// Zero-knowledge proof of knowledge of the committed `owner` attribute,
+    /// which stays hidden.
     Ownership,
-    /// Range proof for numeric statute properties
+    /// Zero-knowledge range proof over a committed numeric attribute.
     Range,
 }
 
@@ -949,7 +1015,9 @@ impl ZkProof {
         self
     }
 
-    /// Marks the proof as verified.
+    /// Sets the `verified` flag without checking anything (for a caller that
+    /// verified the proof itself). [`ZkProofManager::verify_proof`] sets it
+    /// only after a successful check.
     pub fn mark_verified(&mut self) {
         self.verified = true;
     }
@@ -960,13 +1028,20 @@ impl ZkProof {
     }
 }
 
-/// Manager for zero-knowledge proofs.
+/// Manager for zero-knowledge and inclusion proofs.
+///
+/// Proofs are verified against verification keys the verifier registered
+/// ([`Self::register_verification_key`]); the keys are serialized with the
+/// manager (absent in the 0.1.6 form).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ZkProofManager {
     /// All proofs stored by statute ID
     proofs: HashMap<String, Vec<ZkProof>>,
     /// Proofs indexed by proof ID for quick lookup
     proof_index: HashMap<Uuid, String>,
+    /// Registered verification keys by key hash
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    keys: HashMap<String, zk::StoredKey>,
 }
 
 impl ZkProofManager {
@@ -975,6 +1050,7 @@ impl ZkProofManager {
         Self {
             proofs: HashMap::new(),
             proof_index: HashMap::new(),
+            keys: HashMap::new(),
         }
     }
 
@@ -1022,7 +1098,9 @@ impl ZkProofManager {
             .collect()
     }
 
-    /// Gets all verified proofs for a statute.
+    /// Gets all proofs of a statute whose `verified` flag is set (by
+    /// [`Self::verify_proof`] in this process, by
+    /// [`ZkProof::mark_verified`], or as deserialized).
     pub fn get_verified_proofs(&self, statute_id: &str) -> Vec<&ZkProof> {
         self.get_proofs_for_statute(statute_id)
             .into_iter()
@@ -1035,14 +1113,12 @@ impl ZkProofManager {
         self.proofs.values().map(|v| v.len()).sum()
     }
 
-    /// Verifies a proof (marks it as verified).
+    /// Verifies a proof against the registered key it names and records the
+    /// verdict in its `verified` flag; `false` for an unknown proof, an
+    /// unregistered key or a proof that does not verify
+    /// ([`Self::try_verify_proof`] gives the reason).
     pub fn verify_proof(&mut self, proof_id: &Uuid) -> bool {
-        if let Some(proof) = self.get_proof_mut(proof_id) {
-            proof.mark_verified();
-            true
-        } else {
-            false
-        }
+        self.try_verify_proof(proof_id).is_ok()
     }
 
     /// Calculates the total size of all proofs in bytes.
@@ -1063,9 +1139,7 @@ impl Default for ZkProofManager {
 
 /// Computes the SHA-256 hash of a byte slice.
 pub fn compute_hash(data: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(data);
-    hex::encode(hasher.finalize())
+    legalis_crypto::hash::sha256(data).to_hex()
 }
 
 /// Computes the SHA-256 hash of a string.
@@ -1121,8 +1195,17 @@ mod tests {
 
         assert_eq!(manager.total_anchors(), 1);
         assert!(manager.get_anchor("TEST-001", 1).is_some());
-        assert!(manager.verify_anchor("TEST-001", 1, "hash123"));
-        assert!(!manager.verify_anchor("TEST-001", 1, "wrong_hash"));
+        assert!(manager.matches_local_record("TEST-001", 1, "hash123"));
+        assert!(!manager.matches_local_record("TEST-001", 1, "wrong_hash"));
+        // Without a node nothing is verified.
+        assert!(!manager.verify_anchor("TEST-001", 1, "hash123"));
+        assert!(
+            manager
+                .try_verify_anchor("TEST-001", 1, "hash123")
+                .is_err_and(
+                    |e| e.is_not_configured() || matches!(e, crate::ServiceError::InvalidInput(_))
+                )
+        );
     }
 
     #[test]
@@ -1245,10 +1328,25 @@ mod tests {
             EthTxHash::new("0xtransfer"),
         );
 
-        assert!(success);
+        // No node to verify the transfer against: nothing is recorded.
+        assert!(!success);
+        let nft = manager.get_nft_by_token_id("token1").unwrap();
+        assert_eq!(nft.owner.as_str(), "0xabc");
 
+        // Explicit bookkeeping without a chain check.
+        assert!(
+            manager
+                .record_unverified_transfer(
+                    "token1",
+                    WalletAddress::new("0xabc"),
+                    WalletAddress::new("0xdef"),
+                    EthTxHash::new("0xtransfer"),
+                )
+                .is_ok()
+        );
         let nft = manager.get_nft_by_token_id("token1").unwrap();
         assert_eq!(nft.owner.as_str(), "0xdef");
+        assert!(!manager.is_transfer_verified(&EthTxHash::new("0xtransfer")));
     }
 
     #[test]
@@ -1350,8 +1448,9 @@ mod tests {
             1
         );
 
-        manager.verify_proof(&proof_id1);
-        assert_eq!(manager.get_verified_proofs("TEST-001").len(), 1);
+        // Bytes that are no proof, for a key nobody registered.
+        assert!(!manager.verify_proof(&proof_id1));
+        assert!(manager.get_verified_proofs("TEST-001").is_empty());
         assert_eq!(manager.total_proof_size(), 6);
     }
 

@@ -270,6 +270,87 @@ impl FeeHistory {
     }
 }
 
+/// The most topics a log can carry (`LOG0` to `LOG4`).
+const MAX_LOG_TOPICS: usize = 4;
+
+/// A log (event) of a [`TransactionReceipt`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReceiptLog {
+    address: EthereumAddress,
+    topics: Vec<[u8; 32]>,
+    data: Vec<u8>,
+    removed: bool,
+    log_index: Option<u64>,
+}
+
+impl ReceiptLog {
+    /// A log emitted by `address` (to script a mock node with).
+    pub fn new(address: EthereumAddress, topics: Vec<[u8; 32]>, data: Vec<u8>) -> Self {
+        Self {
+            address,
+            topics,
+            data,
+            removed: false,
+            log_index: None,
+        }
+    }
+
+    fn from_json(value: &Value) -> Result<Self, NetError> {
+        let topics = value
+            .get("topics")
+            .and_then(Value::as_array)
+            .ok_or_else(|| invalid_value("topics", "missing or not an array"))?;
+        if topics.len() > MAX_LOG_TOPICS {
+            return Err(invalid_value("topics", "more than four topics"));
+        }
+        Ok(Self {
+            address: parse_address("address", str_field(value, "address")?)?,
+            topics: topics
+                .iter()
+                .map(|topic| {
+                    let text = topic
+                        .as_str()
+                        .ok_or_else(|| invalid_value("topic", "not a string"))?;
+                    parse_fixed::<32>("topic", text)
+                })
+                .collect::<Result<_, _>>()?,
+            data: parse_data("data", str_field(value, "data")?)?,
+            removed: match value.get("removed") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(removed)) => *removed,
+                Some(_) => return Err(invalid_value("removed", "not a boolean")),
+            },
+            log_index: opt_u64_field(value, "logIndex")?,
+        })
+    }
+
+    /// The contract that emitted the log.
+    pub fn address(&self) -> EthereumAddress {
+        self.address
+    }
+
+    /// The topics (at most four); the first is usually the event signature.
+    pub fn topics(&self) -> &[[u8; 32]] {
+        &self.topics
+    }
+
+    /// The data of the event that is not indexed.
+    pub fn data(&self) -> &[u8] {
+        &self.data
+    }
+
+    /// Whether the log was taken back by a chain reorganisation; such a log
+    /// says nothing about the current chain.
+    pub fn is_removed(&self) -> bool {
+        self.removed
+    }
+
+    /// The position of the log in its block, when the node reports it.
+    pub fn log_index(&self) -> Option<u64> {
+        self.log_index
+    }
+}
+
 /// A transaction receipt (`eth_getTransactionReceipt`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TransactionReceipt {
@@ -281,6 +362,7 @@ pub struct TransactionReceipt {
     success: bool,
     gas_used: u64,
     effective_gas_price: Option<u128>,
+    logs: Vec<ReceiptLog>,
 }
 
 impl TransactionReceipt {
@@ -300,6 +382,13 @@ impl TransactionReceipt {
             success: status == 1,
             gas_used: u64_field(value, "gasUsed")?,
             effective_gas_price: opt_u128_field(value, "effectiveGasPrice")?,
+            logs: value
+                .get("logs")
+                .and_then(Value::as_array)
+                .ok_or_else(|| invalid_value("logs", "missing or not an array"))?
+                .iter()
+                .map(ReceiptLog::from_json)
+                .collect::<Result<_, _>>()?,
         })
     }
 
@@ -341,6 +430,12 @@ impl TransactionReceipt {
     /// The price per gas actually paid, when the node reports it.
     pub fn effective_gas_price(&self) -> Option<u128> {
         self.effective_gas_price
+    }
+
+    /// The logs the transaction emitted, in order. Ignore those that are
+    /// [`ReceiptLog::is_removed`].
+    pub fn logs(&self) -> &[ReceiptLog] {
+        &self.logs
     }
 }
 
@@ -412,4 +507,86 @@ pub(crate) fn parse_address(what: &str, text: &str) -> Result<EthereumAddress, N
     // EIP-55 checksum.
     text.parse::<EthereumAddress>()
         .map_err(|e| invalid_value(what, e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn receipt_json() -> Value {
+        let word = |n: u8| format!("0x{}", hex::encode([n; 32]));
+        serde_json::json!({
+            "transactionHash": word(1),
+            "blockHash": word(2),
+            "blockNumber": "0x10",
+            "from": "0x000000000000000000000000000000000000aaaa",
+            "to": null,
+            "status": "0x1",
+            "gasUsed": "0x5208",
+            "logs": [{
+                "address": "0x000000000000000000000000000000000000bbbb",
+                "topics": [word(3), word(4)],
+                "data": "0xdeadbeef",
+                "logIndex": "0x2",
+                "removed": true,
+            }],
+        })
+    }
+
+    #[test]
+    fn receipt_logs_are_read_strictly() {
+        let receipt = TransactionReceipt::from_json(&receipt_json()).unwrap();
+        let [log] = receipt.logs() else {
+            panic!("one log expected");
+        };
+        assert_eq!(
+            log.address().to_string().to_ascii_lowercase(),
+            "0x000000000000000000000000000000000000bbbb"
+        );
+        assert_eq!(log.topics(), &[[3; 32], [4; 32]]);
+        assert_eq!(log.data(), &[0xde, 0xad, 0xbe, 0xef]);
+        assert_eq!(log.log_index(), Some(2));
+        assert!(log.is_removed());
+
+        let five = vec![format!("0x{}", hex::encode([0; 32])); 5];
+        for (field, bad) in [
+            ("address", serde_json::json!("0x00")),
+            ("topics", serde_json::json!(five)),
+            ("topics", serde_json::json!(["0x00"])),
+            ("topics", Value::Null),
+            ("data", serde_json::json!("0xabc")),
+            ("data", Value::Null),
+            ("logIndex", serde_json::json!("2")),
+            ("removed", serde_json::json!("false")),
+        ] {
+            let mut value = receipt_json();
+            value["logs"][0][field] = bad;
+            assert!(TransactionReceipt::from_json(&value).is_err(), "{field}");
+        }
+        let mut value = receipt_json();
+        value["logs"] = Value::Null;
+        assert!(TransactionReceipt::from_json(&value).is_err());
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn mutated_receipts_never_panic(
+            path in 0usize..7,
+            text in proptest::prelude::any::<String>(),
+            number in proptest::prelude::any::<i64>(),
+        ) {
+            let bad = if number % 2 == 0 { Value::from(text) } else { Value::from(number) };
+            let mut value = receipt_json();
+            match path {
+                0 => value["transactionHash"] = bad,
+                1 => value["blockNumber"] = bad,
+                2 => value["logs"] = bad,
+                3 => value["logs"][0] = bad,
+                4 => value["logs"][0]["address"] = bad,
+                5 => value["logs"][0]["topics"][1] = bad,
+                _ => value["logs"][0]["data"] = bad,
+            }
+            proptest::prop_assert!(TransactionReceipt::from_json(&value).is_err());
+        }
+    }
 }

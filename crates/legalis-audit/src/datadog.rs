@@ -1,14 +1,56 @@
 //! Datadog integration for audit trail export.
 //!
-//! This module provides integration with Datadog for logs and metrics.
+//! [`DatadogExporter`] turns audit records into Datadog log entries and
+//! metric series and, with the `net` feature (on by default), sends them:
+//!
+//! * logs: `POST <api_endpoint>/api/v2/logs` (the Logs HTTP intake), JSON
+//!   arrays gzip-compressed, header `DD-API-KEY`; batches follow Datadog's
+//!   documented limits ([`MAX_LOGS_PER_BATCH`] entries,
+//!   [`MAX_LOG_PAYLOAD_BYTES`] uncompressed per request, [`MAX_LOG_BYTES`]
+//!   per entry; a larger entry is refused before anything is sent instead
+//!   of being truncated by the intake);
+//! * metrics: `POST <metrics endpoint>/api/v1/series` with the series
+//!   format of [`DatadogMetric`]. The metrics endpoint is the API host of
+//!   the same Datadog site (`https://http-intake.logs.<site>` gives
+//!   `https://api.<site>`), or the one set with
+//!   [`DatadogExporter::with_metrics_endpoint`].
+//!
+//! A send is reported as delivered only after Datadog answered `202
+//! Accepted`. Requests are not repeated automatically (a repeated log batch
+//! would be ingested twice): `408`, `429` and `503` answers mean "not
+//! accepted, try later"; a broken connection, a timeout or a `500` / `502`
+//! / `504` answer is reported as an unknown outcome
+//! ([`AuditError::is_outcome_unknown`]). When a later batch fails, the
+//! error says how many entries earlier batches delivered. An empty API key
+//! is a not-configured error.
 
 use crate::{AuditError, AuditRecord, AuditResult};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+#[cfg(feature = "net")]
+mod client;
+#[cfg(feature = "net")]
+pub use client::DatadogDelivery;
+
+/// Most log entries in one intake request (Datadog limit).
+pub const MAX_LOGS_PER_BATCH: usize = 1000;
+
+/// Largest uncompressed payload of one log intake request (Datadog limit:
+/// 5 MB).
+pub const MAX_LOG_PAYLOAD_BYTES: usize = 5_000_000;
+
+/// Largest single log entry (Datadog limit: 1 MB).
+pub const MAX_LOG_BYTES: usize = 1_000_000;
+
+/// Largest uncompressed payload of one metrics request sent by this crate
+/// (Datadog accepts 3.2 MB compressed; this crate sends uncompressed
+/// series and stays below that).
+pub const MAX_METRICS_PAYLOAD_BYTES: usize = 3_000_000;
+
 /// Configuration for Datadog API.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct DatadogConfig {
     /// Datadog API endpoint (e.g., "<https://http-intake.logs.datadoghq.com>")
     pub api_endpoint: String,
@@ -22,6 +64,26 @@ pub struct DatadogConfig {
     pub hostname: String,
     /// Additional tags
     pub tags: Vec<String>,
+}
+
+impl std::fmt::Debug for DatadogConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DatadogConfig")
+            .field("api_endpoint", &self.api_endpoint)
+            .field(
+                "api_key",
+                &if self.api_key.is_empty() {
+                    ""
+                } else {
+                    "REDACTED"
+                },
+            )
+            .field("service", &self.service)
+            .field("environment", &self.environment)
+            .field("hostname", &self.hostname)
+            .field("tags", &self.tags)
+            .finish()
+    }
 }
 
 impl Default for DatadogConfig {
@@ -80,15 +142,26 @@ impl DatadogConfig {
         self.tags.push(tag);
         self
     }
+
+    /// The metrics API host of the Datadog site of `api_endpoint`
+    /// (`https://http-intake.logs.<site>` gives `https://api.<site>`).
+    pub fn metrics_endpoint(&self) -> Option<String> {
+        let rest = self
+            .api_endpoint
+            .trim()
+            .trim_end_matches('/')
+            .strip_prefix("https://http-intake.logs.")?;
+        (!rest.is_empty() && !rest.contains('/')).then(|| format!("https://api.{rest}"))
+    }
 }
 
 /// Datadog log entry format.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct DatadogLog {
-    /// Timestamp in ISO 8601 format
+    /// Source
     #[serde(rename = "ddsource")]
     dd_source: String,
-    /// Service name
+    /// Tags
     #[serde(rename = "ddtags")]
     dd_tags: String,
     /// Hostname
@@ -99,23 +172,22 @@ struct DatadogLog {
     service: String,
     /// Status (info, warning, error)
     status: String,
-    /// Timestamp
+    /// Timestamp (milliseconds since the Unix epoch)
     timestamp: i64,
     /// Additional attributes
     #[serde(flatten)]
     attributes: HashMap<String, serde_json::Value>,
 }
 
-/// Datadog metric format.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[allow(dead_code)]
-struct DatadogMetric {
+/// A Datadog metric series (the format of `/api/v1/series`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DatadogMetric {
     /// Metric name
     metric: String,
     /// Metric type (gauge, count, rate)
     #[serde(rename = "type")]
     metric_type: String,
-    /// Points (timestamp, value)
+    /// Points (timestamp in seconds, value)
     points: Vec<(i64, f64)>,
     /// Tags
     tags: Vec<String>,
@@ -123,24 +195,64 @@ struct DatadogMetric {
     host: String,
 }
 
+impl DatadogMetric {
+    /// The metric name.
+    pub fn name(&self) -> &str {
+        &self.metric
+    }
+
+    /// The metric type (`count` or `gauge`).
+    pub fn metric_type(&self) -> &str {
+        &self.metric_type
+    }
+
+    /// The points (seconds since the Unix epoch, value).
+    pub fn points(&self) -> &[(i64, f64)] {
+        &self.points
+    }
+
+    /// The tags.
+    pub fn tags(&self) -> &[String] {
+        &self.tags
+    }
+}
+
 /// Datadog exporter for audit records.
 pub struct DatadogExporter {
     config: DatadogConfig,
+    #[cfg(feature = "net")]
+    transport: client::Transport,
+}
+
+impl std::fmt::Debug for DatadogExporter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DatadogExporter")
+            .field("config", &self.config)
+            .finish_non_exhaustive()
+    }
 }
 
 impl DatadogExporter {
     /// Creates a new Datadog exporter.
     pub fn new(config: DatadogConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            #[cfg(feature = "net")]
+            transport: client::Transport::default(),
+        }
+    }
+
+    /// The configuration.
+    pub fn config(&self) -> &DatadogConfig {
+        &self.config
     }
 
     /// Converts an audit record to Datadog log format.
-    fn to_datadog_log(&self, record: &AuditRecord) -> DatadogLog {
-        let tags = format!(
-            "env:{},{}",
-            self.config.environment,
-            self.config.tags.join(",")
-        );
+    fn to_datadog_log(&self, record: &AuditRecord) -> AuditResult<DatadogLog> {
+        let tags = std::iter::once(format!("env:{}", self.config.environment))
+            .chain(self.config.tags.iter().cloned())
+            .collect::<Vec<_>>()
+            .join(",");
 
         let message = format!(
             "Audit event: {} for statute {} by {:?}",
@@ -156,13 +268,19 @@ impl DatadogExporter {
             record.actor
         );
 
+        let value = |v: serde_json::Result<serde_json::Value>| {
+            v.map_err(|e| AuditError::ExportError(format!("Datadog log attribute: {e}")))
+        };
         let mut attributes = HashMap::new();
         attributes.insert("audit_id".to_string(), serde_json::json!(record.id));
         attributes.insert(
             "event_type".to_string(),
-            serde_json::json!(record.event_type),
+            value(serde_json::to_value(&record.event_type))?,
         );
-        attributes.insert("actor".to_string(), serde_json::json!(record.actor));
+        attributes.insert(
+            "actor".to_string(),
+            value(serde_json::to_value(&record.actor))?,
+        );
         attributes.insert(
             "statute_id".to_string(),
             serde_json::json!(&record.statute_id),
@@ -171,18 +289,23 @@ impl DatadogExporter {
             "subject_id".to_string(),
             serde_json::json!(record.subject_id),
         );
-        attributes.insert("context".to_string(), serde_json::json!(&record.context));
-        attributes.insert("result".to_string(), serde_json::json!(&record.result));
+        attributes.insert(
+            "context".to_string(),
+            value(serde_json::to_value(&record.context))?,
+        );
+        attributes.insert(
+            "result".to_string(),
+            value(serde_json::to_value(&record.result))?,
+        );
         attributes.insert(
             "record_hash".to_string(),
             serde_json::json!(&record.record_hash),
         );
-
         if let Some(prev_hash) = &record.previous_hash {
             attributes.insert("previous_hash".to_string(), serde_json::json!(prev_hash));
         }
 
-        DatadogLog {
+        Ok(DatadogLog {
             dd_source: "legalis".to_string(),
             dd_tags: tags,
             hostname: self.config.hostname.clone(),
@@ -191,12 +314,12 @@ impl DatadogExporter {
             status: "info".to_string(),
             timestamp: record.timestamp.timestamp_millis(),
             attributes,
-        }
+        })
     }
 
     /// Exports a single audit record to Datadog log JSON format.
     pub fn export_log(&self, record: &AuditRecord) -> AuditResult<String> {
-        let log = self.to_datadog_log(record);
+        let log = self.to_datadog_log(record)?;
         serde_json::to_string(&log).map_err(|e| AuditError::ExportError(e.to_string()))
     }
 
@@ -208,28 +331,32 @@ impl DatadogExporter {
             .collect()
     }
 
-    /// Creates a metric for audit event count.
-    #[allow(dead_code)]
-    fn create_count_metric(
+    /// Creates a count metric (for example the number of audit events of
+    /// one kind in an interval) for this exporter's host.
+    pub fn create_count_metric(
         &self,
         metric_name: &str,
         count: f64,
         timestamp: DateTime<Utc>,
         tags: Vec<String>,
     ) -> DatadogMetric {
-        DatadogMetric {
-            metric: metric_name.to_string(),
-            metric_type: "count".to_string(),
-            points: vec![(timestamp.timestamp(), count)],
-            tags,
-            host: self.config.hostname.clone(),
-        }
+        self.metric("count", metric_name, count, timestamp, tags)
     }
 
-    /// Creates a gauge metric.
-    #[allow(dead_code)]
-    fn create_gauge_metric(
+    /// Creates a gauge metric for this exporter's host.
+    pub fn create_gauge_metric(
         &self,
+        metric_name: &str,
+        value: f64,
+        timestamp: DateTime<Utc>,
+        tags: Vec<String>,
+    ) -> DatadogMetric {
+        self.metric("gauge", metric_name, value, timestamp, tags)
+    }
+
+    fn metric(
+        &self,
+        kind: &str,
         metric_name: &str,
         value: f64,
         timestamp: DateTime<Utc>,
@@ -237,7 +364,7 @@ impl DatadogExporter {
     ) -> DatadogMetric {
         DatadogMetric {
             metric: metric_name.to_string(),
-            metric_type: "gauge".to_string(),
+            metric_type: kind.to_string(),
             points: vec![(timestamp.timestamp(), value)],
             tags,
             host: self.config.hostname.clone(),
@@ -245,14 +372,12 @@ impl DatadogExporter {
     }
 
     /// Exports a metric to JSON format.
-    #[allow(dead_code)]
-    fn export_metric(&self, metric: &DatadogMetric) -> AuditResult<String> {
+    pub fn export_metric(&self, metric: &DatadogMetric) -> AuditResult<String> {
         serde_json::to_string(metric).map_err(|e| AuditError::ExportError(e.to_string()))
     }
 
-    /// Exports multiple metrics to JSON format.
-    #[allow(dead_code)]
-    fn export_metrics(&self, metrics: &[DatadogMetric]) -> AuditResult<String> {
+    /// Exports multiple metrics to the JSON body of `/api/v1/series`.
+    pub fn export_metrics(&self, metrics: &[DatadogMetric]) -> AuditResult<String> {
         let payload = serde_json::json!({
             "series": metrics
         });
@@ -261,194 +386,5 @@ impl DatadogExporter {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{Actor, DecisionContext, DecisionResult, EventType};
-    use std::collections::HashMap;
-    use uuid::Uuid;
-
-    fn create_test_record() -> AuditRecord {
-        AuditRecord::new(
-            EventType::AutomaticDecision,
-            Actor::System {
-                component: "test".to_string(),
-            },
-            "statute-123".to_string(),
-            Uuid::new_v4(),
-            DecisionContext::default(),
-            DecisionResult::Deterministic {
-                effect_applied: "approved".to_string(),
-                parameters: HashMap::new(),
-            },
-            None,
-        )
-    }
-
-    #[test]
-    fn test_datadog_config_default() {
-        let config = DatadogConfig::default();
-        assert_eq!(config.service, "legalis-audit");
-        assert_eq!(config.environment, "production");
-        assert!(!config.hostname.is_empty());
-    }
-
-    #[test]
-    fn test_datadog_config_builder() {
-        let config = DatadogConfig::new("api_key_123".to_string())
-            .with_service("custom-service".to_string())
-            .with_environment("staging".to_string())
-            .add_tag("team:legal".to_string());
-
-        assert_eq!(config.service, "custom-service");
-        assert_eq!(config.environment, "staging");
-        assert!(config.tags.contains(&"team:legal".to_string()));
-    }
-
-    #[test]
-    fn test_export_single_log() {
-        let config = DatadogConfig::new("api_key_123".to_string());
-        let exporter = DatadogExporter::new(config);
-        let record = create_test_record();
-
-        let result = exporter.export_log(&record);
-        assert!(result.is_ok());
-
-        let json = result.unwrap();
-        assert!(json.contains("\"service\":\"legalis-audit\""));
-        assert!(json.contains("\"statute-123\""));
-    }
-
-    #[test]
-    fn test_export_multiple_logs() {
-        let config = DatadogConfig::new("api_key_123".to_string());
-        let exporter = DatadogExporter::new(config);
-
-        let records: Vec<AuditRecord> = (0..3).map(|_| create_test_record()).collect();
-
-        let result = exporter.export_logs(&records);
-        assert!(result.is_ok());
-
-        let logs = result.unwrap();
-        assert_eq!(logs.len(), 3);
-
-        for log in logs {
-            assert!(log.contains("\"service\":\"legalis-audit\""));
-        }
-    }
-
-    #[test]
-    fn test_datadog_log_structure() {
-        let config =
-            DatadogConfig::new("api_key_123".to_string()).with_environment("test".to_string());
-
-        let exporter = DatadogExporter::new(config);
-        let record = create_test_record();
-
-        let log = exporter.to_datadog_log(&record);
-
-        assert_eq!(log.dd_source, "legalis");
-        assert!(log.dd_tags.contains("env:test"));
-        assert_eq!(log.service, "legalis-audit");
-        assert_eq!(log.status, "info");
-        assert!(log.attributes.contains_key("audit_id"));
-    }
-
-    #[test]
-    fn test_create_count_metric() {
-        let config = DatadogConfig::new("api_key_123".to_string());
-        let exporter = DatadogExporter::new(config);
-        let timestamp = Utc::now();
-
-        let metric = exporter.create_count_metric(
-            "legalis.audit.events",
-            10.0,
-            timestamp,
-            vec!["event_type:automatic".to_string()],
-        );
-
-        assert_eq!(metric.metric, "legalis.audit.events");
-        assert_eq!(metric.metric_type, "count");
-        assert_eq!(metric.points.len(), 1);
-        assert_eq!(metric.points[0].1, 10.0);
-        assert!(metric.tags.contains(&"event_type:automatic".to_string()));
-    }
-
-    #[test]
-    fn test_create_gauge_metric() {
-        let config = DatadogConfig::new("api_key_123".to_string());
-        let exporter = DatadogExporter::new(config);
-        let timestamp = Utc::now();
-
-        let metric = exporter.create_gauge_metric(
-            "legalis.audit.trail_size",
-            1000.0,
-            timestamp,
-            vec!["environment:production".to_string()],
-        );
-
-        assert_eq!(metric.metric, "legalis.audit.trail_size");
-        assert_eq!(metric.metric_type, "gauge");
-        assert_eq!(metric.points.len(), 1);
-        assert_eq!(metric.points[0].1, 1000.0);
-    }
-
-    #[test]
-    fn test_export_metric() {
-        let config = DatadogConfig::new("api_key_123".to_string());
-        let exporter = DatadogExporter::new(config);
-        let timestamp = Utc::now();
-
-        let metric = exporter.create_count_metric(
-            "legalis.audit.events",
-            5.0,
-            timestamp,
-            vec!["test:true".to_string()],
-        );
-
-        let result = exporter.export_metric(&metric);
-        assert!(result.is_ok());
-
-        let json = result.unwrap();
-        assert!(json.contains("\"metric\":\"legalis.audit.events\""));
-        assert!(json.contains("\"type\":\"count\""));
-    }
-
-    #[test]
-    fn test_export_metrics_batch() {
-        let config = DatadogConfig::new("api_key_123".to_string());
-        let exporter = DatadogExporter::new(config);
-        let timestamp = Utc::now();
-
-        let metrics = vec![
-            exporter.create_count_metric("metric1", 1.0, timestamp, vec![]),
-            exporter.create_count_metric("metric2", 2.0, timestamp, vec![]),
-        ];
-
-        let result = exporter.export_metrics(&metrics);
-        assert!(result.is_ok());
-
-        let json = result.unwrap();
-        assert!(json.contains("\"series\""));
-        assert!(json.contains("\"metric1\""));
-        assert!(json.contains("\"metric2\""));
-    }
-
-    #[test]
-    fn test_datadog_log_json_format() {
-        let config = DatadogConfig::default();
-        let exporter = DatadogExporter::new(config);
-        let record = create_test_record();
-
-        let json = exporter.export_log(&record).unwrap();
-        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
-
-        assert!(parsed.get("ddsource").is_some());
-        assert!(parsed.get("ddtags").is_some());
-        assert!(parsed.get("hostname").is_some());
-        assert!(parsed.get("message").is_some());
-        assert!(parsed.get("service").is_some());
-        assert!(parsed.get("status").is_some());
-        assert!(parsed.get("timestamp").is_some());
-        assert!(parsed.get("audit_id").is_some());
-    }
-}
+#[path = "datadog_tests.rs"]
+mod tests;

@@ -1,7 +1,9 @@
 //! Graph Database Backend Module (v0.2.3)
 //!
 //! This module provides graph database integration for statute registry:
-//! - Neo4j storage backend for graph-native statute storage
+//! - Neo4j storage backend for graph-native statute storage, over the Neo4j
+//!   HTTP API (Query API v2 or the legacy transactional API) through
+//!   `legalis_net::neo4j`; Bolt URIs are refused as unsupported
 //! - Relationship graph queries for analyzing statute connections
 //! - Path-based dependency analysis for tracing statute relationships
 //! - Graph-based impact analysis for change propagation
@@ -11,6 +13,13 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use uuid::Uuid;
+
+mod cypher;
+mod neo4j_http;
+#[cfg(test)]
+mod tests_neo4j;
+
+pub use neo4j_http::{Neo4jConnectOptions, RESERVED_EDGE_PROPERTIES, RESERVED_NODE_PROPERTIES};
 
 // =============================================================================
 // Graph Node and Edge Types
@@ -189,9 +198,13 @@ impl GraphEdge {
 // =============================================================================
 
 /// Neo4j connection configuration.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+///
+/// `Debug` output hides the password.
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Neo4jConfig {
-    /// Neo4j server URI (e.g., "neo4j://localhost:7687")
+    /// Neo4j HTTP endpoint (e.g. `https://db.example:7473`,
+    /// `http://localhost:7474`). Bolt URIs (`neo4j://`, `bolt://`) are
+    /// refused by [`Neo4jBackend::connect`]: this crate speaks the HTTP API.
     pub uri: String,
     /// Database name
     pub database: String,
@@ -200,10 +213,24 @@ pub struct Neo4jConfig {
     /// Password for authentication (not serialized for security)
     #[serde(skip)]
     pub password: String,
-    /// Connection pool size
+    /// Connection pool size. Not used by the HTTP backend: legalis-net's
+    /// HTTP client keeps its own connection pool.
     pub max_connections: usize,
-    /// Connection timeout in seconds
+    /// Timeout of one HTTP request to the server, in seconds (0 counts as 1).
     pub timeout_secs: u64,
+}
+
+impl std::fmt::Debug for Neo4jConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Neo4jConfig")
+            .field("uri", &legalis_net::redact::redact_url(&self.uri))
+            .field("database", &self.database)
+            .field("username", &self.username)
+            .field("password", &"<redacted>")
+            .field("max_connections", &self.max_connections)
+            .field("timeout_secs", &self.timeout_secs)
+            .finish()
+    }
 }
 
 impl Neo4jConfig {
@@ -224,9 +251,13 @@ impl Neo4jConfig {
         }
     }
 
-    /// Creates a default local configuration.
+    /// A configuration for a local server's HTTP endpoint
+    /// (`http://localhost:7474`, database and user `neo4j`, password
+    /// `password`). 0.1.6 used the Bolt URI `neo4j://localhost:7687`, which
+    /// this crate cannot speak. Connecting with it over clear-text `http://`
+    /// needs [`Neo4jConnectOptions::allow_clear_text`].
     pub fn local() -> Self {
-        Self::new("neo4j://localhost:7687", "neo4j", "neo4j", "password")
+        Self::new("http://localhost:7474", "neo4j", "neo4j", "password")
     }
 
     /// Sets the connection pool size.
@@ -242,84 +273,80 @@ impl Neo4jConfig {
     }
 }
 
-/// Neo4j storage backend for statute graph.
+/// Neo4j storage backend for statute graph, over the Neo4j HTTP API (see
+/// [`Neo4jConnectOptions`] and the `try_*` / `*_async` methods for typed
+/// errors).
+///
+/// The 0.1.6 methods keep their signatures and do the real work; their
+/// failures are [`GraphError::NotConnected`] before a successful
+/// [`Self::connect`], [`GraphError::NodeNotFound`] for an edge whose end
+/// points do not exist, and otherwise [`GraphError::InvalidQuery`] carrying
+/// the text of the [`crate::ServiceError`] (an absent capability keeps the
+/// `not configured: ` / `unsupported: ` text, see
+/// [`GraphError::backend_error`]).
 #[derive(Debug, Clone)]
 pub struct Neo4jBackend {
     /// Configuration
-    #[allow(dead_code)]
     config: Neo4jConfig,
     /// Connected status
     connected: bool,
     /// Statistics
     stats: Neo4jStats,
+    /// Connection options and the HTTP client once connected
+    client: neo4j_http::ClientSlot,
 }
 
 impl Neo4jBackend {
-    /// Creates a new Neo4j backend.
+    /// Creates a new Neo4j backend (Query API v2, default HTTP options; see
+    /// [`Self::with_options`]).
     pub fn new(config: Neo4jConfig) -> Self {
-        Self {
-            config,
-            connected: false,
-            stats: Neo4jStats::default(),
-        }
+        Self::with_options(config, Neo4jConnectOptions::new())
     }
 
-    /// Connects to the Neo4j database.
+    /// Connects to the Neo4j database: builds the HTTP client and runs
+    /// `RETURN 1`, so wrong credentials or an unreachable server are an
+    /// error (see [`Self::try_connect`] for the typed error).
     pub fn connect(&mut self) -> Result<(), GraphError> {
-        // In a real implementation, this would establish a connection
-        // For now, we'll simulate a successful connection
-        self.connected = true;
-        Ok(())
+        self.connect_inner()
     }
 
-    /// Disconnects from the Neo4j database.
+    /// Disconnects from the Neo4j database (drops the HTTP client).
     pub fn disconnect(&mut self) {
-        self.connected = false;
+        self.disconnect_inner();
     }
 
-    /// Returns whether the backend is connected.
+    /// Returns whether the last [`Self::connect`] succeeded and no
+    /// [`Self::disconnect`] followed.
     pub fn is_connected(&self) -> bool {
         self.connected
     }
 
-    /// Creates a node in the database.
-    pub fn create_node(&mut self, _node: &GraphNode) -> Result<(), GraphError> {
-        if !self.connected {
-            return Err(GraphError::NotConnected);
-        }
-        // Simulate node creation
-        self.stats.nodes_created += 1;
-        Ok(())
+    /// Creates (merges) a node in the database; see
+    /// [`Self::try_create_node`].
+    pub fn create_node(&mut self, node: &GraphNode) -> Result<(), GraphError> {
+        self.create_node_sync(node)
     }
 
-    /// Creates an edge in the database.
-    pub fn create_edge(&mut self, _edge: &GraphEdge) -> Result<(), GraphError> {
-        if !self.connected {
-            return Err(GraphError::NotConnected);
-        }
-        // Simulate edge creation
-        self.stats.edges_created += 1;
-        Ok(())
+    /// Creates (merges) an edge between two existing nodes; see
+    /// [`Self::try_create_edge`].
+    pub fn create_edge(&mut self, edge: &GraphEdge) -> Result<(), GraphError> {
+        self.create_edge_sync(edge)
     }
 
-    /// Returns the backend statistics.
+    /// Returns the backend statistics (operations the server confirmed).
     pub fn stats(&self) -> &Neo4jStats {
         &self.stats
     }
 
-    /// Executes a Cypher query.
+    /// Executes a Cypher query and returns its rows, each a map from field
+    /// name to the value as text (strings as they are, other values as JSON
+    /// text). Use [`Self::try_execute_cypher_with`] to pass values as
+    /// parameters, and [`Self::run`] for typed rows.
     pub fn execute_cypher(
         &mut self,
         query: &str,
     ) -> Result<Vec<HashMap<String, String>>, GraphError> {
-        if !self.connected {
-            return Err(GraphError::NotConnected);
-        }
-        self.stats.queries_executed += 1;
-        // In a real implementation, this would execute the query
-        // For now, return empty results
-        let _ = query; // Use the query parameter
-        Ok(Vec::new())
+        self.execute_cypher_inner(query)
     }
 }
 
@@ -385,43 +412,6 @@ impl GraphQuery {
         self.filters.push(filter);
         self
     }
-
-    /// Generates a Cypher query string.
-    pub fn to_cypher(&self) -> String {
-        let mut query = String::from("MATCH ");
-
-        // Build the pattern
-        if let Some(depth) = self.max_depth {
-            query.push_str(&format!("(start)-[r*1..{}]->(end) ", depth));
-        } else {
-            query.push_str("(start)-[r]->(end) ");
-        }
-
-        // Add WHERE clause
-        if !self.start_nodes.is_empty() || !self.filters.is_empty() {
-            query.push_str("WHERE ");
-            let mut conditions = Vec::new();
-
-            if !self.start_nodes.is_empty() {
-                let ids = self
-                    .start_nodes
-                    .iter()
-                    .map(|id| format!("'{}'", id))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                conditions.push(format!("start.id IN [{}]", ids));
-            }
-
-            for filter in &self.filters {
-                conditions.push(filter.to_cypher());
-            }
-
-            query.push_str(&conditions.join(" AND "));
-        }
-
-        query.push_str(" RETURN start, r, end");
-        query
-    }
 }
 
 impl Default for GraphQuery {
@@ -441,26 +431,6 @@ pub enum QueryFilter {
     NodeTypeIs(GraphNodeType),
     /// Edge type matches
     EdgeTypeIs(GraphEdgeType),
-}
-
-impl QueryFilter {
-    /// Converts the filter to Cypher syntax.
-    pub fn to_cypher(&self) -> String {
-        match self {
-            Self::NodePropertyEquals { key, value } => {
-                format!("end.{} = '{}'", key, value)
-            }
-            Self::EdgePropertyEquals { key, value } => {
-                format!("r.{} = '{}'", key, value)
-            }
-            Self::NodeTypeIs(node_type) => {
-                format!("end:'{}'", node_type.name())
-            }
-            Self::EdgeTypeIs(edge_type) => {
-                format!("type(r) = '{}'", edge_type.name())
-            }
-        }
-    }
 }
 
 // =============================================================================
@@ -647,54 +617,40 @@ impl DependencyAnalyzer {
         dependents
     }
 
-    /// Detects circular dependencies.
+    /// Detects circular dependencies: the cycles that a depth-first walk from
+    /// `start` closes, each with its nodes and the edges between them (the
+    /// closing edge last). Every node is walked through once, so of several
+    /// cycles over the same nodes some may not be listed; when any cycle can
+    /// be reached from `start`, at least one is.
     pub fn detect_circular_dependencies(&self, start: &str) -> Vec<GraphPath> {
+        let neighbours = |node: &str| self.graph.get(node).map_or(&[][..], Vec::as_slice);
         let mut cycles = Vec::new();
-        let mut visited = HashSet::new();
-        let mut path = Vec::new();
-        let mut edges = Vec::new();
-
-        self.dfs_cycles(start, &mut visited, &mut path, &mut edges, &mut cycles);
-        cycles
-    }
-
-    #[allow(dead_code)]
-    fn dfs_cycles(
-        &self,
-        node: &str,
-        visited: &mut HashSet<String>,
-        path: &mut Vec<String>,
-        edges: &mut Vec<GraphEdgeType>,
-        cycles: &mut Vec<GraphPath>,
-    ) {
-        if path.contains(&node.to_string()) {
-            // Found a cycle
-            let cycle_start = path
-                .iter()
-                .position(|n| n == node)
-                .expect("invariant: path.contains() guarantees node is in path");
-            let cycle_nodes = path[cycle_start..].to_vec();
-            let cycle_edges = edges[cycle_start..].to_vec();
-            cycles.push(GraphPath::new(cycle_nodes, cycle_edges));
-            return;
-        }
-
-        if visited.contains(node) {
-            return;
-        }
-
-        visited.insert(node.to_string());
-        path.push(node.to_string());
-
-        if let Some(neighbors) = self.graph.get(node) {
-            for (next, edge_type, _) in neighbors {
-                edges.push(*edge_type);
-                self.dfs_cycles(next, visited, path, edges, cycles);
+        let mut visited: HashSet<&str> = HashSet::from([start]);
+        // The current path: node, and the next of its edges to follow. The
+        // edge from path[i] to path[i + 1] is edges[i].
+        let mut path: Vec<(&str, usize)> = vec![(start, 0)];
+        let mut edges: Vec<GraphEdgeType> = Vec::new();
+        let mut position: HashMap<&str, usize> = HashMap::from([(start, 0)]);
+        while let Some((node, next)) = path.last_mut() {
+            let Some((target, edge_type, _)) = neighbours(node).get(*next) else {
+                position.remove(*node);
+                path.pop();
                 edges.pop();
+                continue;
+            };
+            *next += 1;
+            if let Some(&from) = position.get(target.as_str()) {
+                let nodes = path[from..].iter().map(|(n, _)| n.to_string()).collect();
+                let mut cycle_edges = edges[from..].to_vec();
+                cycle_edges.push(*edge_type);
+                cycles.push(GraphPath::new(nodes, cycle_edges));
+            } else if visited.insert(target) {
+                position.insert(target, path.len());
+                path.push((target, 0));
+                edges.push(*edge_type);
             }
         }
-
-        path.pop();
+        cycles
     }
 }
 
@@ -1089,6 +1045,34 @@ pub enum GraphError {
     PathNotFound(String, String),
 }
 
+impl GraphError {
+    /// The absent capability this error reports (an
+    /// [`GraphError::InvalidQuery`] made from a
+    /// [`crate::ServiceError::NotConfigured`] or
+    /// [`crate::ServiceError::Unsupported`]).
+    #[must_use]
+    pub fn backend_error(&self) -> Option<legalis_core::backend::BackendError> {
+        match self {
+            GraphError::InvalidQuery(message) => {
+                legalis_core::backend::BackendError::parse_message(message)
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether a capability (URI, credential) is not configured.
+    #[must_use]
+    pub fn is_not_configured(&self) -> bool {
+        self.backend_error().is_some_and(|b| b.is_not_configured())
+    }
+
+    /// Whether the capability is not supported by this build (a Bolt URI).
+    #[must_use]
+    pub fn is_unsupported(&self) -> bool {
+        self.backend_error().is_some_and(|b| b.is_unsupported())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1143,12 +1127,28 @@ mod tests {
         let mut backend = Neo4jBackend::new(config);
 
         assert!(!backend.is_connected());
-        assert!(backend.connect().is_ok());
-        assert!(backend.is_connected());
-
         let node = GraphNode::new("test", GraphNodeType::Statute);
-        assert!(backend.create_node(&node).is_ok());
-        assert_eq!(backend.stats().nodes_created, 1);
+        assert!(matches!(
+            backend.create_node(&node),
+            Err(GraphError::NotConnected)
+        ));
+        assert_eq!(backend.stats().nodes_created, 0);
+
+        // Bolt is not spoken: a typed "unsupported", never a fake connection.
+        let mut bolt = Neo4jBackend::new(Neo4jConfig::new(
+            "neo4j://localhost:7687",
+            "neo4j",
+            "neo4j",
+            "password",
+        ));
+        let err = bolt.connect().err();
+        assert!(
+            err.as_ref().is_some_and(GraphError::is_unsupported),
+            "{err:?}"
+        );
+        assert!(!bolt.is_connected());
+        let mut empty = Neo4jBackend::new(Neo4jConfig::new("", "neo4j", "neo4j", "x"));
+        assert!(empty.connect().err().is_some_and(|e| e.is_not_configured()));
     }
 
     #[test]
@@ -1171,7 +1171,7 @@ mod tests {
         };
 
         let cypher = filter.to_cypher();
-        assert!(cypher.contains("end.status = 'active'"));
+        assert_eq!(cypher, "end.`status` = 'active'");
     }
 
     #[test]

@@ -1,6 +1,19 @@
 use super::*;
 use std::collections::BTreeSet;
 
+mod search;
+
+pub use search::{
+    DEFAULT_FEDERATION_CLOCK_SKEW, FEDERATED_SEARCH_FORMAT_VERSION, FEDERATED_SEARCH_PATH,
+    FederatedHit, FederatedSearchResponse, FederatedSearchServer, FederationConfig,
+    MAX_FEDERATED_HITS, MAX_FEDERATED_QUERY_BYTES, MAX_FEDERATED_SEARCH_BYTES,
+    MAX_REMEMBERED_SEARCH_NONCES,
+};
+
+use crate::error::{ServiceError, ServiceResult};
+use crate::sync_util::lock;
+use legalis_core::clock::{Clock, SystemClock};
+
 // ========================================================================
 // 1. Federated Registry Discovery
 // ========================================================================
@@ -92,21 +105,19 @@ impl RegistryDiscovery {
 
     /// Registers a new registry.
     pub fn register(&self, metadata: RegistryMetadata) {
-        let mut registries = self.registries.lock().expect("registries mutex poisoned");
+        let mut registries = crate::sync_util::lock(&self.registries);
         registries.insert(metadata.registry_id, metadata);
     }
 
     /// Unregisters a registry.
     pub fn unregister(&self, registry_id: Uuid) -> bool {
-        let mut registries = self.registries.lock().expect("registries mutex poisoned");
+        let mut registries = crate::sync_util::lock(&self.registries);
         registries.remove(&registry_id).is_some()
     }
 
     /// Lists all registered registries.
     pub fn list_registries(&self) -> Vec<RegistryMetadata> {
-        self.registries
-            .lock()
-            .expect("registries mutex poisoned")
+        crate::sync_util::lock(&self.registries)
             .values()
             .cloned()
             .collect()
@@ -114,9 +125,7 @@ impl RegistryDiscovery {
 
     /// Finds registries by jurisdiction.
     pub fn find_by_jurisdiction(&self, jurisdiction: &str) -> Vec<RegistryMetadata> {
-        self.registries
-            .lock()
-            .expect("registries mutex poisoned")
+        crate::sync_util::lock(&self.registries)
             .values()
             .filter(|r| r.jurisdictions.contains(&jurisdiction.to_string()))
             .cloned()
@@ -125,9 +134,7 @@ impl RegistryDiscovery {
 
     /// Gets active registries only.
     pub fn get_active_registries(&self) -> Vec<RegistryMetadata> {
-        self.registries
-            .lock()
-            .expect("registries mutex poisoned")
+        crate::sync_util::lock(&self.registries)
             .values()
             .filter(|r| r.is_active())
             .cloned()
@@ -140,7 +147,7 @@ impl RegistryDiscovery {
         registry_id: Uuid,
         metadata: RegistryMetadata,
     ) -> Result<(), String> {
-        let mut registries = self.registries.lock().expect("registries mutex poisoned");
+        let mut registries = crate::sync_util::lock(&self.registries);
         if let std::collections::hash_map::Entry::Occupied(mut e) = registries.entry(registry_id) {
             e.insert(metadata);
             Ok(())
@@ -235,21 +242,124 @@ pub struct FederatedQueryResult {
 }
 
 /// Cross-registry query engine.
+///
+/// Sends the signed request of the [federated search protocol](FederatedSearchServer)
+/// to every selected registry once [`FederatedQueryEngine::with_federation`]
+/// configured the keys and the HTTP client; without it every registry is
+/// reported as failed with a "not configured" error.
 #[derive(Debug)]
 pub struct FederatedQueryEngine {
     discovery: Arc<RegistryDiscovery>,
+    client: Mutex<Option<Arc<search::FederationClient>>>,
 }
 
 impl FederatedQueryEngine {
     /// Creates a new federated query engine.
     pub fn new(discovery: Arc<RegistryDiscovery>) -> Self {
-        Self { discovery }
+        Self {
+            discovery,
+            client: Mutex::new(None),
+        }
     }
 
-    /// Executes a federated query across multiple registries.
+    /// Signs requests and verifies answers with `config`, sending through
+    /// an HTTP client built from `options`.
+    ///
+    /// # Errors
+    ///
+    /// [`ServiceError::Network`] when the HTTP client cannot be built.
+    pub fn with_federation(
+        self,
+        config: FederationConfig,
+        options: &legalis_net::http::HttpClientOptions,
+    ) -> ServiceResult<Self> {
+        let client = search::FederationClient::new(config, options)?;
+        *lock(&self.client) = Some(Arc::new(client));
+        Ok(self)
+    }
+
+    /// Draws request nonces from `rng` (after
+    /// [`FederatedQueryEngine::with_federation`]).
+    #[must_use]
+    pub fn with_rng(self, rng: Box<dyn legalis_crypto::rand::SecureRandom>) -> Self {
+        if let Some(client) = lock(&self.client).as_ref() {
+            client.set_rng(rng);
+        }
+        self
+    }
+
+    /// Accepts `http://` registry endpoints. Insecure: queries and answers
+    /// are then readable on the path (the signatures still protect their
+    /// integrity). Only for a closed network or a test.
+    #[must_use]
+    pub fn allow_plain_http(self, allow: bool) -> Self {
+        if let Some(client) = lock(&self.client).as_ref() {
+            client.set_allow_plain_http(allow);
+        }
+        self
+    }
+
+    /// Executes a federated query across multiple registries; the
+    /// [`FederatedSearchResponse::result`] of [`FederatedQueryEngine::search`].
     pub fn execute(&self, query: FederatedQuery) -> FederatedQueryResult {
-        let start = std::time::Instant::now();
-        let registries = if query.target_registries.is_empty() {
+        self.search(query).result
+    }
+
+    /// As [`FederatedQueryEngine::search_async`], waiting on a dedicated
+    /// thread (usable inside and outside a Tokio runtime).
+    pub fn search(&self, query: FederatedQuery) -> FederatedSearchResponse {
+        let started = std::time::Instant::now();
+        let (registries, client) = self.prepare(&query);
+        let fallback: Vec<(Uuid, String)> = registries
+            .iter()
+            .map(|r| (r.registry_id, r.name.clone()))
+            .collect();
+        let query_text = query.query.clone();
+        match crate::runtime::block_on_dedicated(run_search(client, registries, query)) {
+            Ok(response) => response,
+            Err(err) => {
+                let registry_results: Vec<RegistryQueryResult> = fallback
+                    .into_iter()
+                    .map(|(registry_id, registry_name)| RegistryQueryResult {
+                        registry_id,
+                        registry_name,
+                        statute_ids: Vec::new(),
+                        execution_time: started.elapsed(),
+                        success: false,
+                        error: Some(err.to_string()),
+                    })
+                    .collect();
+                FederatedSearchResponse {
+                    result: FederatedQueryResult {
+                        query: query_text,
+                        registries_queried: registry_results.len(),
+                        registry_results,
+                        total_statutes: 0,
+                        successful_queries: 0,
+                        total_execution_time: started.elapsed(),
+                    },
+                    hits: HashMap::new(),
+                    trust_levels: HashMap::new(),
+                }
+            }
+        }
+    }
+
+    /// Queries the selected registries concurrently: the targets of the
+    /// query, or every active registry; with jurisdictions in the query,
+    /// registries that list jurisdictions and none of the requested ones
+    /// are skipped. A registry that cannot be asked or whose answer does
+    /// not verify is reported with `success: false` and the error.
+    pub async fn search_async(&self, query: FederatedQuery) -> FederatedSearchResponse {
+        let (registries, client) = self.prepare(&query);
+        run_search(client, registries, query).await
+    }
+
+    fn prepare(
+        &self,
+        query: &FederatedQuery,
+    ) -> (Vec<RegistryMetadata>, Option<Arc<search::FederationClient>>) {
+        let mut registries: Vec<RegistryMetadata> = if query.target_registries.is_empty() {
             self.discovery.get_active_registries()
         } else {
             self.discovery
@@ -258,45 +368,106 @@ impl FederatedQueryEngine {
                 .filter(|r| query.target_registries.contains(&r.registry_id))
                 .collect()
         };
-
-        let mut registry_results = Vec::new();
-        let mut total_statutes = 0;
-
-        for registry in &registries {
-            let result = self.query_single_registry(registry, &query);
-            total_statutes += result.statute_ids.len();
-            registry_results.push(result);
+        if !query.jurisdictions.is_empty() {
+            registries.retain(|r| {
+                r.jurisdictions.is_empty()
+                    || r.jurisdictions
+                        .iter()
+                        .any(|j| query.jurisdictions.contains(j))
+            });
         }
+        registries.sort_by_key(|r| r.registry_id);
+        (registries, lock(&self.client).clone())
+    }
+}
 
-        let successful_queries = registry_results.iter().filter(|r| r.success).count();
-
-        FederatedQueryResult {
+async fn run_search(
+    client: Option<Arc<search::FederationClient>>,
+    registries: Vec<RegistryMetadata>,
+    query: FederatedQuery,
+) -> FederatedSearchResponse {
+    let start = std::time::Instant::now();
+    let mut tasks = tokio::task::JoinSet::new();
+    for (index, registry) in registries.iter().enumerate() {
+        let client = client.clone();
+        let outgoing = search::Outgoing {
+            registry: registry.registry_id,
+            endpoint: registry.endpoint.clone(),
             query: query.query.clone(),
-            registry_results,
-            total_statutes,
-            registries_queried: registries.len(),
-            successful_queries,
-            total_execution_time: start.elapsed(),
+            jurisdictions: query.jurisdictions.clone(),
+            max_results: query.max_results_per_registry,
+            timeout: std::time::Duration::from_secs(query.timeout),
+        };
+        tasks.spawn(async move {
+            let started = std::time::Instant::now();
+            let outcome = match client {
+                Some(client) => client.search(outgoing).await,
+                None => Err(ServiceError::not_configured(
+                    "federation client (FederatedQueryEngine::with_federation)",
+                )),
+            };
+            (index, outcome, started.elapsed())
+        });
+    }
+    let mut outcomes: Vec<Option<(ServiceResult<Vec<FederatedHit>>, std::time::Duration)>> =
+        (0..registries.len()).map(|_| None).collect();
+    while let Some(joined) = tasks.join_next().await {
+        if let Ok((index, outcome, elapsed)) = joined
+            && let Some(slot) = outcomes.get_mut(index)
+        {
+            *slot = Some((outcome, elapsed));
         }
     }
 
-    fn query_single_registry(
-        &self,
-        registry: &RegistryMetadata,
-        _query: &FederatedQuery,
-    ) -> RegistryQueryResult {
-        let start = std::time::Instant::now();
-
-        // Simulated query execution
-        // In a real implementation, this would make HTTP calls to the remote registry
-        RegistryQueryResult {
-            registry_id: registry.registry_id,
-            registry_name: registry.name.clone(),
-            statute_ids: Vec::new(),
-            execution_time: start.elapsed(),
-            success: true,
-            error: None,
+    let mut registry_results = Vec::with_capacity(registries.len());
+    let mut hits = HashMap::new();
+    let mut trust_levels = HashMap::new();
+    let mut total_statutes = 0;
+    for (registry, outcome) in registries.iter().zip(outcomes) {
+        trust_levels.insert(registry.registry_id, registry.trust_level);
+        let (outcome, elapsed) = outcome.unwrap_or_else(|| {
+            (
+                Err(ServiceError::Internal(
+                    "the query task did not finish".into(),
+                )),
+                std::time::Duration::ZERO,
+            )
+        });
+        match outcome {
+            Ok(found) => {
+                total_statutes += found.len();
+                registry_results.push(RegistryQueryResult {
+                    registry_id: registry.registry_id,
+                    registry_name: registry.name.clone(),
+                    statute_ids: found.iter().map(|h| h.statute_id.clone()).collect(),
+                    execution_time: elapsed,
+                    success: true,
+                    error: None,
+                });
+                hits.insert(registry.registry_id, found);
+            }
+            Err(err) => registry_results.push(RegistryQueryResult {
+                registry_id: registry.registry_id,
+                registry_name: registry.name.clone(),
+                statute_ids: Vec::new(),
+                execution_time: elapsed,
+                success: false,
+                error: Some(err.to_string()),
+            }),
         }
+    }
+    let successful_queries = registry_results.iter().filter(|r| r.success).count();
+    FederatedSearchResponse {
+        result: FederatedQueryResult {
+            query: query.query,
+            registries_queried: registries.len(),
+            registry_results,
+            total_statutes,
+            successful_queries,
+            total_execution_time: start.elapsed(),
+        },
+        hits,
+        trust_levels,
     }
 }
 
@@ -418,25 +589,19 @@ impl PeeringManager {
     /// Creates a new peering agreement.
     pub fn create_agreement(&self, agreement: PeeringAgreement) -> Uuid {
         let id = agreement.id;
-        let mut agreements = self.agreements.lock().expect("agreements mutex poisoned");
+        let mut agreements = crate::sync_util::lock(&self.agreements);
         agreements.insert(id, agreement);
         id
     }
 
     /// Gets a peering agreement by ID.
     pub fn get_agreement(&self, id: Uuid) -> Option<PeeringAgreement> {
-        self.agreements
-            .lock()
-            .expect("agreements mutex poisoned")
-            .get(&id)
-            .cloned()
+        crate::sync_util::lock(&self.agreements).get(&id).cloned()
     }
 
     /// Lists all agreements for a registry.
     pub fn list_agreements(&self, registry_id: Uuid) -> Vec<PeeringAgreement> {
-        self.agreements
-            .lock()
-            .expect("agreements mutex poisoned")
+        crate::sync_util::lock(&self.agreements)
             .values()
             .filter(|a| a.local_registry == registry_id || a.peer_registry == registry_id)
             .cloned()
@@ -453,7 +618,7 @@ impl PeeringManager {
 
     /// Updates an agreement.
     pub fn update_agreement(&self, id: Uuid, agreement: PeeringAgreement) -> Result<(), String> {
-        let mut agreements = self.agreements.lock().expect("agreements mutex poisoned");
+        let mut agreements = crate::sync_util::lock(&self.agreements);
         if let std::collections::hash_map::Entry::Occupied(mut e) = agreements.entry(id) {
             e.insert(agreement);
             Ok(())
@@ -464,7 +629,7 @@ impl PeeringManager {
 
     /// Deletes an agreement.
     pub fn delete_agreement(&self, id: Uuid) -> bool {
-        let mut agreements = self.agreements.lock().expect("agreements mutex poisoned");
+        let mut agreements = crate::sync_util::lock(&self.agreements);
         agreements.remove(&id).is_some()
     }
 }
@@ -509,64 +674,191 @@ pub struct AggregatedSearchResult {
     pub combined_score: f64,
 }
 
+/// Default half-life of the recency score.
+pub const DEFAULT_RECENCY_HALF_LIFE_DAYS: i64 = 365;
+
 /// Federated search aggregator.
 #[derive(Debug)]
 pub struct FederatedSearchAggregator {
     ranking_strategy: RankingStrategy,
+    settings: Mutex<AggregatorSettings>,
+}
+
+#[derive(Debug)]
+struct AggregatorSettings {
+    trust: Option<Arc<TrustFramework>>,
+    half_life: chrono::Duration,
+    clock: Arc<dyn Clock>,
 }
 
 impl FederatedSearchAggregator {
     /// Creates a new search aggregator.
     pub fn new(ranking_strategy: RankingStrategy) -> Self {
-        Self { ranking_strategy }
+        Self {
+            ranking_strategy,
+            settings: Mutex::new(AggregatorSettings {
+                trust: None,
+                half_life: chrono::Duration::days(DEFAULT_RECENCY_HALF_LIFE_DAYS),
+                clock: Arc::new(SystemClock),
+            }),
+        }
     }
 
-    /// Aggregates results from multiple registries.
+    /// Takes the trust of each registry from `trust`
+    /// ([`TrustFramework::get_metrics`]) where it has metrics for it.
+    #[must_use]
+    pub fn with_trust_framework(self, trust: Arc<TrustFramework>) -> Self {
+        lock(&self.settings).trust = Some(trust);
+        self
+    }
+
+    /// Sets the half-life of the recency score (default
+    /// [`DEFAULT_RECENCY_HALF_LIFE_DAYS`] days); non-positive values are
+    /// ignored.
+    #[must_use]
+    pub fn with_recency_half_life(self, half_life: chrono::Duration) -> Self {
+        if half_life > chrono::Duration::zero() {
+            lock(&self.settings).half_life = half_life;
+        }
+        self
+    }
+
+    /// Measures the age of statutes from `clock`.
+    #[must_use]
+    pub fn with_clock(self, clock: Arc<dyn Clock>) -> Self {
+        lock(&self.settings).clock = clock;
+        self
+    }
+
+    /// The trust level of `registry`: the trust framework's metrics, else
+    /// `configured`, else 0 (unknown).
+    fn trust_of(&self, registry: Uuid, configured: Option<u8>) -> u8 {
+        lock(&self.settings)
+            .trust
+            .as_ref()
+            .and_then(|t| t.get_metrics(registry))
+            .map(|m| m.trust_score)
+            .or(configured)
+            .unwrap_or(0)
+    }
+
+    /// Aggregates the statute ids of a [`FederatedQueryResult`].
+    ///
+    /// The 0.1.6 result carries neither scores nor dates, so
+    /// `relevance_score` is 0 (unknown) and the recency component is 0;
+    /// trust comes from the trust framework, 0 without one. Sorting is
+    /// stable, so equal scores keep the registries' order, which is their
+    /// score order. Use [`FederatedSearchAggregator::aggregate_response`]
+    /// on the result of [`FederatedQueryEngine::search`] for real
+    /// relevance and recency.
     pub fn aggregate(
         &self,
         federated_result: &FederatedQueryResult,
     ) -> Vec<AggregatedSearchResult> {
         let mut results = Vec::new();
-
         for registry_result in &federated_result.registry_results {
             if !registry_result.success {
                 continue;
             }
-
+            let trust_level = self.trust_of(registry_result.registry_id, None);
             for statute_id in &registry_result.statute_ids {
-                let result = AggregatedSearchResult {
-                    statute_id: statute_id.clone(),
-                    registry_id: registry_result.registry_id,
-                    registry_name: registry_result.registry_name.clone(),
-                    relevance_score: 1.0, // Would be calculated based on query match
-                    trust_level: 50,      // Would come from registry metadata
-                    combined_score: 0.0,
-                };
-                results.push(result);
+                results.push((
+                    AggregatedSearchResult {
+                        statute_id: statute_id.clone(),
+                        registry_id: registry_result.registry_id,
+                        registry_name: registry_result.registry_name.clone(),
+                        relevance_score: 0.0,
+                        trust_level,
+                        combined_score: 0.0,
+                    },
+                    0.0,
+                ));
             }
         }
-
-        self.rank_results(&mut results);
-        results
+        self.rank(results)
     }
 
-    fn rank_results(&self, results: &mut [AggregatedSearchResult]) {
-        for result in results.iter_mut() {
-            result.combined_score = match self.ranking_strategy {
-                RankingStrategy::Relevance => result.relevance_score,
-                RankingStrategy::TrustLevel => f64::from(result.trust_level) / 100.0,
-                RankingStrategy::Recency => 0.5, // Placeholder
-                RankingStrategy::Combined => {
-                    (result.relevance_score * 0.5) + (f64::from(result.trust_level) / 100.0 * 0.5)
-                }
+    /// Aggregates the verified hits of a [`FederatedSearchResponse`]:
+    ///
+    /// - `relevance_score` is the peer's BM25 score divided by the best
+    ///   score of the same peer (BM25 depends on each registry's corpus, so
+    ///   only scores within one registry are comparable), in (0, 1];
+    /// - `trust_level` comes from the trust framework, else from the
+    ///   registry's configured trust level;
+    /// - the recency component is 0.5^(age / half-life) of the time since
+    ///   the peer last modified the entry.
+    ///
+    /// `combined_score` is the component the ranking strategy names, and
+    /// for [`RankingStrategy::Combined`] 0.5 × relevance + 0.5 × trust /
+    /// 100. Results are sorted by it, highest first (ties by statute id).
+    pub fn aggregate_response(
+        &self,
+        response: &FederatedSearchResponse,
+    ) -> Vec<AggregatedSearchResult> {
+        let (now, half_life) = {
+            let settings = lock(&self.settings);
+            (settings.clock.now(), settings.half_life)
+        };
+        let half_life_secs = half_life.num_seconds().max(1) as f64;
+        let mut results = Vec::new();
+        for registry_result in &response.result.registry_results {
+            if !registry_result.success {
+                continue;
+            }
+            let Some(hits) = response.hits.get(&registry_result.registry_id) else {
+                continue;
             };
+            let best = hits.iter().map(|h| h.score).fold(0.0_f64, f64::max);
+            let trust_level = self.trust_of(
+                registry_result.registry_id,
+                response
+                    .trust_levels
+                    .get(&registry_result.registry_id)
+                    .copied(),
+            );
+            for hit in hits {
+                let relevance = if best > 0.0 { hit.score / best } else { 0.0 };
+                let age = (now - hit.modified_at).num_seconds().max(0) as f64;
+                let recency = 0.5_f64.powf(age / half_life_secs);
+                results.push((
+                    AggregatedSearchResult {
+                        statute_id: hit.statute_id.clone(),
+                        registry_id: registry_result.registry_id,
+                        registry_name: registry_result.registry_name.clone(),
+                        relevance_score: relevance,
+                        trust_level,
+                        combined_score: 0.0,
+                    },
+                    recency,
+                ));
+            }
         }
-
-        results.sort_by(|a, b| {
+        let mut ranked = self.rank(results);
+        ranked.sort_by(|a, b| {
             b.combined_score
-                .partial_cmp(&a.combined_score)
-                .unwrap_or(std::cmp::Ordering::Equal)
+                .total_cmp(&a.combined_score)
+                .then_with(|| a.statute_id.cmp(&b.statute_id))
+                .then_with(|| a.registry_id.cmp(&b.registry_id))
         });
+        ranked
+    }
+
+    fn rank(&self, results: Vec<(AggregatedSearchResult, f64)>) -> Vec<AggregatedSearchResult> {
+        let mut ranked: Vec<AggregatedSearchResult> = results
+            .into_iter()
+            .map(|(mut result, recency)| {
+                let trust = f64::from(result.trust_level) / 100.0;
+                result.combined_score = match self.ranking_strategy {
+                    RankingStrategy::Relevance => result.relevance_score,
+                    RankingStrategy::TrustLevel => trust,
+                    RankingStrategy::Recency => recency,
+                    RankingStrategy::Combined => result.relevance_score * 0.5 + trust * 0.5,
+                };
+                result
+            })
+            .collect();
+        ranked.sort_by(|a, b| b.combined_score.total_cmp(&a.combined_score));
+        ranked
     }
 
     /// Deduplicates results across registries.
@@ -699,24 +991,20 @@ impl TrustFramework {
 
     /// Updates trust metrics for a registry.
     pub fn update_metrics(&self, metric: TrustMetric) {
-        let mut metrics = self.metrics.lock().expect("metrics mutex poisoned");
+        let mut metrics = crate::sync_util::lock(&self.metrics);
         metrics.insert(metric.registry_id, metric);
     }
 
     /// Gets trust metrics for a registry.
     pub fn get_metrics(&self, registry_id: Uuid) -> Option<TrustMetric> {
-        self.metrics
-            .lock()
-            .expect("metrics mutex poisoned")
+        crate::sync_util::lock(&self.metrics)
             .get(&registry_id)
             .cloned()
     }
 
     /// Gets trust score for a registry.
     pub fn get_trust_score(&self, registry_id: Uuid) -> u8 {
-        self.metrics
-            .lock()
-            .expect("metrics mutex poisoned")
+        crate::sync_util::lock(&self.metrics)
             .get(&registry_id)
             .map(|m| m.trust_score)
             .unwrap_or(50)
@@ -724,9 +1012,7 @@ impl TrustFramework {
 
     /// Lists all registries by trust level.
     pub fn list_by_trust_level(&self, min_level: TrustLevel) -> Vec<Uuid> {
-        self.metrics
-            .lock()
-            .expect("metrics mutex poisoned")
+        crate::sync_util::lock(&self.metrics)
             .values()
             .filter(|m| m.trust_level() >= min_level)
             .map(|m| m.registry_id)
@@ -735,7 +1021,7 @@ impl TrustFramework {
 
     /// Recalculates all trust scores.
     pub fn recalculate_all(&self) {
-        let mut metrics = self.metrics.lock().expect("metrics mutex poisoned");
+        let mut metrics = crate::sync_util::lock(&self.metrics);
         for metric in metrics.values_mut() {
             metric.calculate_trust_score();
         }
@@ -747,3 +1033,6 @@ impl Default for TrustFramework {
         Self::new()
     }
 }
+
+#[cfg(test)]
+mod tests_search;

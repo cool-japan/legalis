@@ -4,8 +4,6 @@
 //! legislative and judiciary documents.
 
 use super::*;
-use quick_xml::de::from_str;
-use quick_xml::se::to_string;
 
 /// Akoma Ntoso document wrapper.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -104,116 +102,84 @@ pub struct Section {
     pub content: Option<String>,
 }
 
-/// Exports a statute to Akoma Ntoso format.
+/// Exports a statute as an Akoma Ntoso 3.0 act.
+///
+/// The conditions, effect, exceptions, discretion and validity are sections of
+/// readable text, and the exact entry is carried in `<proprietary>`, so
+/// [`import_statute`] restores it (apart from the registry's own id, version,
+/// ETag and timestamps). The serde types of this module describe the layout
+/// 0.1.6 wrote, not this one.
+///
+/// # Errors
+///
+/// An entry without id or jurisdiction, or a statute whose conditions exceed
+/// the nesting limit.
 pub fn export_statute(entry: &StatuteEntry) -> Result<String, quick_xml::SeError> {
-    let akoma = statute_to_akoma(entry);
-    to_string(&akoma)
+    crate::akn_doc::write(entry).map_err(quick_xml::SeError::Custom)
 }
 
-/// Imports a statute from Akoma Ntoso format.
+/// Imports an act or bill of an Akoma Ntoso document for `jurisdiction`.
+///
+/// A document written by [`export_statute`] gives back the entry it was made
+/// of. Any other one (including the output of 0.1.6) gives its title and the
+/// text of its body as the effect; its conditions are not formalised, which
+/// the statute's discretion logic says
+/// ([`NOT_FORMALISED`](crate::government_import::NOT_FORMALISED)).
+///
+/// # Errors
+///
+/// A document that is not a well-formed Akoma Ntoso act or bill with a work
+/// URI, a title and a body, or whose visible text differs from the entry it
+/// carries.
 pub fn import_statute(xml: &str, jurisdiction: &str) -> Result<StatuteEntry, quick_xml::DeError> {
-    let akoma: AkomaNtoso = from_str(xml)?;
-    Ok(akoma_to_statute(akoma, jurisdiction))
+    crate::akn_doc::read(xml, jurisdiction).map_err(quick_xml::DeError::Custom)
 }
 
-/// Converts a statute to Akoma Ntoso format.
-fn statute_to_akoma(entry: &StatuteEntry) -> AkomaNtoso {
-    AkomaNtoso {
-        act: Act {
-            meta: Meta {
-                identification: Identification {
-                    work: FRBRLevel {
-                        this: FRBRElement {
-                            value: format!("/akn/{}/act/{}", entry.jurisdiction, entry.statute.id),
-                        },
-                        uri: FRBRElement {
-                            value: format!("/akn/{}/act/{}", entry.jurisdiction, entry.statute.id),
-                        },
-                        date: FRBRDate {
-                            date: entry.created_at.format("%Y-%m-%d").to_string(),
-                            name: "enactment".to_string(),
-                        },
-                        author: FRBRElement {
-                            value: format!("#{}", entry.jurisdiction),
-                        },
-                        country: FRBRElement {
-                            value: entry.jurisdiction.clone(),
-                        },
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The layout 0.1.6 wrote: the serde types of this module, with the
+    /// statute dumped as text.
+    #[test]
+    fn a_document_of_0_1_6_still_imports_as_text() {
+        let element = |value: &str| FRBRElement {
+            value: value.to_string(),
+        };
+        let level = |uri: &str| FRBRLevel {
+            this: element(uri),
+            uri: element(uri),
+            date: FRBRDate {
+                date: "2025-01-01".into(),
+                name: "enactment".into(),
+            },
+            author: element("#US"),
+            country: element("US"),
+        };
+        let old = AkomaNtoso {
+            act: Act {
+                meta: Meta {
+                    identification: Identification {
+                        work: level("/akn/US/act/s-1"),
+                        expression: level("/akn/US/act/s-1/eng@"),
                     },
-                    expression: FRBRLevel {
-                        this: FRBRElement {
-                            value: format!(
-                                "/akn/{}/act/{}/eng@{}",
-                                entry.jurisdiction,
-                                entry.statute.id,
-                                entry.created_at.format("%Y-%m-%d")
-                            ),
-                        },
-                        uri: FRBRElement {
-                            value: format!(
-                                "/akn/{}/act/{}/eng@",
-                                entry.jurisdiction, entry.statute.id
-                            ),
-                        },
-                        date: FRBRDate {
-                            date: entry.modified_at.format("%Y-%m-%d").to_string(),
-                            name: "expression".to_string(),
-                        },
-                        author: FRBRElement {
-                            value: "#author".to_string(),
-                        },
-                        country: FRBRElement {
-                            value: entry.jurisdiction.clone(),
-                        },
-                    },
+                    publication: None,
                 },
-                publication: entry.effective_date.map(|d| Publication {
-                    date: d.format("%Y-%m-%d").to_string(),
-                    name: "publication".to_string(),
-                    show_as: "Publication Date".to_string(),
-                }),
+                body: Body {
+                    sections: vec![Section {
+                        id: "main".into(),
+                        num: Some("1".into()),
+                        heading: Some("Old Act".into()),
+                        content: Some("Statute { id: \"s-1\" }".into()),
+                    }],
+                },
             },
-            body: Body {
-                sections: vec![Section {
-                    id: "main".to_string(),
-                    num: Some("1".to_string()),
-                    heading: Some(entry.statute.title.clone()),
-                    content: Some(format!("{:?}", entry.statute)),
-                }],
-            },
-        },
+        };
+        let xml = quick_xml::se::to_string(&old).expect("0.1.6 layout");
+        let entry = import_statute(&xml, "US").expect("import");
+        assert_eq!(entry.statute.id, "s-1");
+        assert_eq!(entry.statute.title, "Old Act");
+        assert_eq!(entry.jurisdiction, "US");
+        assert!(entry.statute.effect.description.contains("Statute {"));
     }
-}
-
-/// Converts Akoma Ntoso format to a statute.
-fn akoma_to_statute(akoma: AkomaNtoso, jurisdiction: &str) -> StatuteEntry {
-    let statute_id = akoma
-        .act
-        .meta
-        .identification
-        .work
-        .uri
-        .value
-        .split('/')
-        .next_back()
-        .unwrap_or("unknown")
-        .to_string();
-
-    let title = akoma
-        .act
-        .body
-        .sections
-        .first()
-        .and_then(|s| s.heading.clone())
-        .unwrap_or_else(|| "Untitled".to_string());
-
-    // Create a default effect for imported statutes
-    let effect = legalis_core::Effect::new(
-        legalis_core::EffectType::Custom,
-        "Imported from Akoma Ntoso XML",
-    );
-
-    let statute = Statute::new(&statute_id, &title, effect);
-
-    StatuteEntry::new(statute, jurisdiction)
 }

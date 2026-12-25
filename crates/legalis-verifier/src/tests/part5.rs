@@ -372,15 +372,19 @@ fn test_zero_knowledge_proof_creation() {
     let proof = ZeroKnowledgeProof::new("statute is valid", &statute);
     assert!(proof.proof_id.starts_with("zkp-"));
     assert_eq!(proof.statement, "statute is valid");
-    assert!(!proof.commitment.is_empty());
-    assert_eq!(proof.challenge.len(), 32);
-    assert_eq!(proof.response.len(), 32);
+    assert!(proof.commitment.starts_with("zkc1:"));
+    // No verifier nonce; the response is the encoded sigma proof.
+    assert!(proof.challenge.is_empty());
+    assert!(proof.response.starts_with(b"LGZG"));
 }
 #[test]
 fn test_zero_knowledge_proof_verification() {
     let statute = Statute::new("test-1", "Test", Effect::new(EffectType::Grant, "Test"));
     let proof = ZeroKnowledgeProof::new("statute is valid", &statute);
     assert!(proof.verify());
+    let mut forged = proof.clone();
+    forged.statement = "statute is invalid".to_string();
+    assert!(!forged.verify());
 }
 #[test]
 fn test_zero_knowledge_proof_with_metadata() {
@@ -398,26 +402,50 @@ fn test_zero_knowledge_proof_report() {
     let report = proof.report();
     assert!(report.contains("Zero-Knowledge Proof Report"));
     assert!(report.contains("statute is valid"));
+    assert!(report.contains("asserted, not proven"));
     assert!(report.contains("Valid: true"));
 }
 #[test]
-fn test_multiparty_verification_creation() {
-    let statute = Statute::new("test-1", "Test", Effect::new(EffectType::Grant, "Test"));
-    let parties = vec!["Alice".to_string(), "Bob".to_string(), "Carol".to_string()];
-    let result = secure_multiparty_verification(&statute, parties.clone());
-    assert_eq!(result.parties, parties);
-    assert!(result.combined_result.passed);
-    assert!(result.computation_proof.starts_with("mpc-proof-"));
+fn test_multiparty_verification_creation() -> Result<(), crate::error::VerifierError> {
+    use crate::multiparty::{PartyInput, secure_multiparty_evaluation};
+    let statute =
+        Statute::new("test-1", "Test", Effect::new(EffectType::Grant, "Test")).with_precondition(
+            legalis_core::Condition::age(legalis_core::ComparisonOp::GreaterOrEqual, 18),
+        );
+    let parties = [
+        PartyInput::new("Alice").with_age(30),
+        PartyInput::new("Bob"),
+        PartyInput::new("Carol"),
+    ];
+    let outcome = secure_multiparty_evaluation(&statute, &parties, None)?;
+    assert_eq!(outcome.evaluation.parties, vec!["Alice", "Bob", "Carol"]);
+    assert!(outcome.evaluation.applies);
+    assert_eq!(outcome.evaluation.input_commitments.len(), 3);
+    outcome.evaluation.check_transcript(&statute)?;
+    Ok(())
 }
+/// The 0.1.6 entry point has no inputs: it computes nothing, never passes
+/// and claims no proof (0.1.6: passed, "mpc-proof-<uuid>").
 #[test]
+#[allow(deprecated)]
 fn test_multiparty_verification_report() {
     let statute = Statute::new("test-1", "Test", Effect::new(EffectType::Grant, "Test"));
     let parties = vec!["Alice".to_string(), "Bob".to_string()];
     let result = secure_multiparty_verification(&statute, parties);
+    assert!(!result.combined_result.passed);
+    assert!(result.computation_proof.is_empty());
+    assert!(
+        result
+            .combined_result
+            .errors
+            .iter()
+            .any(crate::checks::is_unchecked)
+    );
     let report = result.report();
     assert!(report.contains("Multi-Party Verification Report"));
     assert!(report.contains("Alice, Bob"));
-    assert!(report.contains("Verification Passed: true"));
+    assert!(report.contains("Verification Passed: false"));
+    assert!(report.contains("Computation Proof: none"));
 }
 #[test]
 fn test_privacy_budget_creation() {
@@ -444,9 +472,11 @@ fn test_differential_private_analysis() {
     let budget = PrivacyBudget::moderate();
     // Seeded: the thread-RNG entry point can legitimately put the noisy
     // count anywhere, so range assertions need a fixed generator.
-    let mut rng = <rand::rngs::StdRng as rand::SeedableRng>::seed_from_u64(42);
+    let mut rng = legalis_crypto::rand::DeterministicRng::from_seed([42; 32]);
     let result = crate::differential_private_analysis_with_rng(&statutes, budget, &mut rng);
-    assert!(result.count > 0.0);
+    assert!(result.is_ok(), "{result:?}");
+    let Ok(result) = result else { return };
+    assert!(result.count >= 0.0);
     assert!(result.count < 10.0);
     assert!(result.error_rate >= 0.0);
     assert!(result.error_rate <= 1.0);
@@ -473,52 +503,67 @@ fn test_private_aggregation_report() {
     assert!(report.contains("Privacy Budget"));
 }
 #[test]
-fn test_encrypted_statute_creation() {
+fn test_encrypted_statute_creation() -> Result<(), crate::error::VerifierError> {
+    use legalis_crypto::aead::{AeadAlgorithm, KeyId, SymmetricKey};
     let statute = Statute::new("test-1", "Test", Effect::new(EffectType::Grant, "Test"));
-    let encrypted = EncryptedStatute::new(&statute);
+    let key = SymmetricKey::from_bytes(AeadAlgorithm::XChaCha20Poly1305, [7; 32]);
+    let encrypted = EncryptedStatute::seal(&statute, &key, &KeyId::new("k1")?)?;
     assert!(!encrypted.encrypted_id.is_empty());
     assert!(!encrypted.encrypted_data.is_empty());
-    assert_eq!(encrypted.scheme, "Simplified-XOR");
+    assert_eq!(
+        encrypted.scheme,
+        crate::homomorphic::ENCRYPTED_STATUTE_SCHEME
+    );
+    assert_eq!(encrypted.open(&key)?.id, "test-1");
+    Ok(())
 }
+/// 0.1.6 returned 32 zero bytes for any statute; the deprecated method now
+/// returns nothing, and real evaluation goes through EncryptedConditions.
 #[test]
+#[allow(deprecated)]
 fn test_encrypted_statute_homomorphic_verify() {
     let statute = Statute::new("test-1", "Test", Effect::new(EffectType::Grant, "Test"));
     let encrypted = EncryptedStatute::new(&statute);
     let result = encrypted.homomorphic_verify();
-    assert!(!result.encrypted_result.is_empty());
-    assert_eq!(result.scheme, "Simplified-XOR");
+    assert!(result.encrypted_result.is_empty());
+    assert_eq!(result.scheme, crate::homomorphic::UNENCRYPTED_SCHEME);
 }
 #[test]
 fn test_encrypted_verification_result_report() {
-    let statute = Statute::new("test-1", "Test", Effect::new(EffectType::Grant, "Test"));
-    let encrypted = EncryptedStatute::new(&statute);
-    let result = encrypted.homomorphic_verify();
+    let result = crate::EncryptedVerificationResult {
+        encrypted_result: vec![1, 2, 3],
+        scheme: crate::homomorphic::BLINDED_COMPARISON_SCHEME.to_string(),
+    };
     let report = result.report();
     assert!(report.contains("Encrypted Verification Result"));
-    assert!(report.contains("Simplified-XOR"));
+    assert!(report.contains("paillier-blinded-comparison/v1"));
     assert!(report.contains("cannot be read without decryption key"));
 }
 #[test]
 fn test_tee_config_creation() {
     let config = TeeConfig::new("SGX");
     assert_eq!(config.tee_type, "SGX");
-    assert_eq!(config.attestation.len(), 64);
+    // No random bytes posing as attestation evidence.
+    assert!(config.attestation.is_empty());
 }
 #[test]
+#[allow(deprecated)]
 fn test_tee_config_attestation_verification() {
     let config = TeeConfig::new("TrustZone");
-    assert!(config.verify_attestation());
+    assert!(!config.verify_attestation());
 }
 #[test]
+#[allow(deprecated)]
 fn test_tee_verification() {
     let statute = Statute::new("test-1", "Test", Effect::new(EffectType::Grant, "Test"));
     let config = TeeConfig::new("SGX");
     let result = tee_verification(&statute, config);
-    assert!(result.result.passed);
+    assert!(!result.result.passed);
     assert_eq!(result.tee_config.tee_type, "SGX");
-    assert!(result.attestation_proof.starts_with("tee-attestation-"));
+    assert!(result.attestation_proof.is_empty());
 }
 #[test]
+#[allow(deprecated)]
 fn test_tee_verification_report() {
     let statute = Statute::new("test-1", "Test", Effect::new(EffectType::Grant, "Test"));
     let config = TeeConfig::new("SEV");
@@ -526,23 +571,28 @@ fn test_tee_verification_report() {
     let report = result.report();
     assert!(report.contains("TEE Verification Report"));
     assert!(report.contains("SEV"));
-    assert!(report.contains("Attestation Valid: true"));
-    assert!(report.contains("Verification Passed: true"));
+    assert!(report.contains("Attestation: none (not attested)"));
+    assert!(report.contains("Verification Passed: false"));
 }
 #[test]
-fn test_multiparty_verification_with_multiple_parties() {
-    let statute = Statute::new("test-1", "Test", Effect::new(EffectType::Grant, "Test"));
-    let parties = vec![
-        "Alice".to_string(),
-        "Bob".to_string(),
-        "Carol".to_string(),
-        "David".to_string(),
+fn test_multiparty_verification_with_multiple_parties() -> Result<(), crate::error::VerifierError> {
+    use crate::multiparty::{PartyInput, secure_multiparty_evaluation};
+    let statute =
+        Statute::new("test-1", "Test", Effect::new(EffectType::Grant, "Test")).with_precondition(
+            legalis_core::Condition::income(legalis_core::ComparisonOp::LessThan, 40_000),
+        );
+    let parties = [
+        PartyInput::new("Alice"),
+        PartyInput::new("Bob").with_income(45_000),
+        PartyInput::new("Carol"),
+        PartyInput::new("David"),
     ];
-    let result = secure_multiparty_verification(&statute, parties.clone());
-    assert_eq!(result.parties.len(), 4);
-    assert!(result.parties.contains(&"Alice".to_string()));
-    assert!(result.parties.contains(&"David".to_string()));
-    assert!(result.combined_result.passed);
+    let outcome = secure_multiparty_evaluation(&statute, &parties, None)?;
+    assert_eq!(outcome.evaluation.parties.len(), 4);
+    assert!(outcome.evaluation.parties.contains(&"Alice".to_string()));
+    assert!(outcome.evaluation.parties.contains(&"David".to_string()));
+    assert!(!outcome.evaluation.applies);
+    Ok(())
 }
 #[test]
 fn test_zero_knowledge_proof_different_statutes_different_commitments() {
@@ -789,4 +839,23 @@ fn test_proof_cache_stats() {
     assert_eq!(stats.total_proofs, 1);
     assert!(stats.oldest_timestamp.is_some());
     assert!(stats.newest_timestamp.is_some());
+}
+
+#[test]
+fn a_changed_exception_is_a_change() {
+    let old = Statute::new("s", "S", Effect::new(EffectType::Grant, "x"));
+    let new = old
+        .clone()
+        .with_exception(legalis_core::StatuteException::new(
+            "e",
+            "",
+            Condition::has_attribute("excluded"),
+        ));
+    assert!(compare_statutes(&old, &new).iter().any(|c| matches!(
+        c,
+        StatuteChange::PreconditionsChanged {
+            old_count: 0,
+            new_count: 1
+        }
+    )));
 }

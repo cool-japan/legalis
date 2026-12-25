@@ -1,9 +1,18 @@
 //! OpenTelemetry tracing integration for audit operations.
 //!
-//! This module provides integration with OpenTelemetry for distributed tracing
-//! of audit operations.
+//! - [`AuditSpan`] and [`AuditMetrics`] describe records and counters with
+//!   OpenTelemetry names; they hold data and send nothing.
+//! - [`TraceContext`] reads and writes the W3C `traceparent` header.
+//! - `OtlpExporter` (feature `net`) sends records as spans and the counters
+//!   as metrics to an OpenTelemetry collector over OTLP/HTTP with JSON.
 
-use crate::{AuditRecord, EventType};
+#[cfg(feature = "net")]
+mod otlp;
+
+#[cfg(feature = "net")]
+pub use otlp::{OtlpDelivery, OtlpExporter};
+
+use crate::{AuditError, AuditRecord, AuditResult, EventType};
 use std::collections::HashMap;
 
 /// OpenTelemetry span attributes for audit records.
@@ -159,7 +168,18 @@ impl AuditMetrics {
     }
 }
 
-/// Trace context for distributed tracing.
+/// Whether `text` is `len` lower-case hex digits, not all zero.
+fn is_trace_id(text: &str, len: usize) -> bool {
+    text.len() == len
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        && text.bytes().any(|b| b != b'0')
+}
+
+/// Trace context for distributed tracing (W3C Trace Context). The fields
+/// can hold anything; [`TraceContext::is_valid`] tells whether they are ids
+/// that other systems accept.
 #[derive(Debug, Clone)]
 pub struct TraceContext {
     /// Trace ID
@@ -173,7 +193,54 @@ pub struct TraceContext {
 }
 
 impl TraceContext {
-    /// Creates a new trace context.
+    /// Creates a trace context from checked ids.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::InvalidRecord`] unless the trace id is 32 and the span
+    /// id 16 lower-case hex digits, neither all zero.
+    pub fn try_new(trace_id: &str, span_id: &str) -> AuditResult<Self> {
+        let context = Self::new(trace_id.to_string(), span_id.to_string());
+        if context.is_valid() {
+            Ok(context)
+        } else {
+            Err(AuditError::InvalidRecord(
+                "not a W3C trace id (32 hex digits) and span id (16 hex digits)".into(),
+            ))
+        }
+    }
+
+    /// A new trace with random ids, marked as sampled.
+    ///
+    /// # Errors
+    ///
+    /// The error of the random number generator.
+    pub fn generate() -> AuditResult<Self> {
+        use legalis_crypto::encoding::hex_encode;
+        loop {
+            let trace: [u8; 16] = legalis_crypto::rand::random_array()?;
+            let span: [u8; 8] = legalis_crypto::rand::random_array()?;
+            let mut context = Self::new(hex_encode(&trace), hex_encode(&span));
+            context.trace_flags = 1;
+            if context.is_valid() {
+                return Ok(context);
+            }
+        }
+    }
+
+    /// Whether the trace, span and parent span ids are well-formed.
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        is_trace_id(&self.trace_id, 32)
+            && is_trace_id(&self.span_id, 16)
+            && self
+                .parent_span_id
+                .as_deref()
+                .is_none_or(|id| is_trace_id(id, 16))
+    }
+
+    /// Creates a new trace context without checking the ids (see
+    /// [`TraceContext::try_new`]).
     pub fn new(trace_id: String, span_id: String) -> Self {
         Self {
             trace_id,
@@ -189,7 +256,8 @@ impl TraceContext {
         self
     }
 
-    /// Encodes the trace context as W3C traceparent header.
+    /// Encodes the trace context as W3C traceparent header. The result is a
+    /// valid header only for a valid context ([`TraceContext::is_valid`]).
     pub fn to_traceparent(&self) -> String {
         format!(
             "00-{}-{}-{:02x}",
@@ -197,19 +265,33 @@ impl TraceContext {
         )
     }
 
-    /// Parses a W3C traceparent header.
+    /// Parses a W3C traceparent header; `None` unless it is well-formed.
+    /// Of versions after `00` the known fields are read, as the
+    /// specification asks for.
     pub fn from_traceparent(traceparent: &str) -> Option<Self> {
-        let parts: Vec<&str> = traceparent.split('-').collect();
-        if parts.len() != 4 || parts[0] != "00" {
+        let known = traceparent.get(..55)?;
+        let rest = &traceparent[55..];
+        let mut parts = known.split('-');
+        let (version, trace_id, span_id, flags) =
+            (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+        let hex_byte = |text: &str| {
+            let lower = text.len() == 2
+                && text
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+            lower.then(|| u8::from_str_radix(text, 16).ok()).flatten()
+        };
+        let extension_ok = match hex_byte(version)? {
+            0xff => false,
+            0 => rest.is_empty(),
+            _ => rest.is_empty() || rest.starts_with('-'),
+        };
+        if !extension_ok || parts.next().is_some() {
             return None;
         }
-
-        Some(Self {
-            trace_id: parts[1].to_string(),
-            span_id: parts[2].to_string(),
-            parent_span_id: None,
-            trace_flags: u8::from_str_radix(parts[3], 16).ok()?,
-        })
+        let mut context = Self::new(trace_id.to_string(), span_id.to_string());
+        context.trace_flags = hex_byte(flags)?;
+        context.is_valid().then_some(context)
     }
 }
 
@@ -326,5 +408,52 @@ mod tests {
     fn test_parse_invalid_traceparent() {
         assert!(TraceContext::from_traceparent("invalid").is_none());
         assert!(TraceContext::from_traceparent("01-abc-def-00").is_none());
+    }
+
+    #[test]
+    fn traceparents_of_later_versions_are_read() {
+        let ids = "0af7651916cd43dd8448eb211c80319c-00f067aa0ba902b7";
+        let read = |text: String| TraceContext::from_traceparent(&text).is_some();
+        assert!(read(format!("cc-{ids}-01")));
+        assert!(read(format!("cc-{ids}-01-what-comes")));
+        assert!(!read(format!("cc-{ids}-01.what")));
+        assert!(!read(format!("ff-{ids}-01")));
+        assert!(!read(format!("00-{ids}-01-more")));
+        assert!(!read(format!("00-{ids}-0x")));
+        assert!(!read(format!("+0-{ids}-01")));
+    }
+
+    #[test]
+    fn generated_contexts_are_valid_and_differ() {
+        let a = TraceContext::generate().unwrap();
+        let b = TraceContext::generate().unwrap();
+        assert!(a.is_valid());
+        assert_ne!(a.trace_id, b.trace_id);
+        let read = TraceContext::from_traceparent(&a.to_traceparent()).unwrap();
+        assert_eq!((read.trace_id, read.span_id), (a.trace_id, a.span_id));
+        assert!(TraceContext::try_new("abc", "def").is_err());
+    }
+
+    proptest::proptest! {
+        /// Whatever a peer sends: no panic, and only valid ids are accepted.
+        #[test]
+        fn mutated_traceparents_never_yield_invalid_ids(
+            at in 0usize..60,
+            with in proptest::prelude::any::<char>(),
+            cut in 0usize..80,
+        ) {
+            let text = "00-0af7651916cd43dd8448eb211c80319c-00f067aa0ba902b7-01";
+            let mut chars: Vec<char> = text.chars().collect();
+            if at < chars.len() {
+                chars[at] = with;
+            } else {
+                chars.push(with);
+            }
+            chars.truncate(cut);
+            let mutated: String = chars.into_iter().collect();
+            if let Some(context) = TraceContext::from_traceparent(&mutated) {
+                proptest::prop_assert!(context.is_valid());
+            }
+        }
     }
 }

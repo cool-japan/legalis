@@ -125,6 +125,11 @@ impl BackendError {
     /// The `BackendError` carried by a legalis-net error, if it reports a
     /// missing configuration. Transport failures are not absent
     /// capabilities and yield `None`.
+    ///
+    /// Needs feature `net`. A crate that uses legalis-net itself but not
+    /// this crate's `net` feature gets the same mapping from
+    /// `NetError::is_not_configured`: a [`Self::not_configured`] error if
+    /// that is true, the crate's own network error otherwise.
     #[cfg(feature = "net")]
     #[must_use]
     pub fn from_net(err: &legalis_net::NetError) -> Option<Self> {

@@ -6,6 +6,34 @@
 //! - Vector clocks for partition tolerance and causality tracking
 //! - Cross-datacenter synchronization
 //! - Leader election with write coordination
+//!
+//! The types of this file are the state and the messages of the protocols.
+//! The protocols themselves:
+//!
+//! * Raft (D. Ongaro and J. Ousterhout, "In Search of an Understandable
+//!   Consensus Algorithm", USENIX ATC 2014, figure 2): the message
+//!   handlers of [`DistributedRegistry`] ([`DistributedRegistry::handle_vote_request`],
+//!   [`DistributedRegistry::handle_vote_response`],
+//!   [`DistributedRegistry::create_append_entries`],
+//!   [`DistributedRegistry::handle_append_entries`],
+//!   [`DistributedRegistry::handle_append_entries_response`]) and the node
+//!   that runs them over a legalis-core transport with durable state:
+//!   [`raft::RaftNode`], [`raft_storage`].
+//! * Cross-datacenter anti-entropy of the CRDT entries over HTTPS with
+//!   signed messages: [`dc_sync`].
+
+pub mod dc_sync;
+pub mod raft;
+mod raft_core;
+#[cfg(test)]
+mod raft_fault_tests;
+pub mod raft_storage;
+#[cfg(test)]
+mod raft_tests;
+
+pub use raft_core::{
+    AppendOutcome, MAX_ENTRIES_PER_APPEND, MAX_RAFT_TERM, RaftError, VoteOutcome, VoteTally,
+};
 
 use super::*;
 use serde::{Deserialize, Serialize};
@@ -31,10 +59,11 @@ impl VectorClock {
         }
     }
 
-    /// Increment the clock for a specific node.
+    /// Increment the clock for a specific node (a counter at `u64::MAX`
+    /// stays there).
     pub fn increment(&mut self, node_id: &str) {
         let counter = self.clocks.entry(node_id.to_string()).or_insert(0);
-        *counter += 1;
+        *counter = counter.saturating_add(1);
     }
 
     /// Merge this clock with another (take max of each component).
@@ -153,96 +182,102 @@ impl CrdtStatuteEntry {
     }
 
     /// Apply a CRDT operation to this entry.
+    ///
+    /// Every element (a tag, a field, a metadata key) keeps only its
+    /// greatest operation under a total order, which makes [`Self::merge`]
+    /// a join: replicas that saw the same operations agree whatever the
+    /// order of application and merging.
+    ///
+    /// * Tags and metadata keys (LWW element set): an operation is ordered
+    ///   by its timestamp; on equal timestamps an add beats a remove
+    ///   (add-wins), and of two metadata adds the greater value wins.
+    /// * Fields (LWW register): ordered by timestamp, then by value.
+    ///
+    /// 0.1.6 let an older add overwrite a newer one, kept both sides' values
+    /// on equal timestamps and did not reconcile adds against later removes
+    /// in [`Self::merge`], so replicas could diverge.
     pub fn apply_operation(&mut self, op: CrdtOperation) {
         match op {
             CrdtOperation::AddTag { tag, timestamp } => {
-                // Add-wins semantics: add if not removed or remove is older
-                let removed_ts = self.removed_tags.get(&tag).copied().unwrap_or(0);
-                if timestamp > removed_ts {
-                    self.tags.insert(tag.clone(), timestamp);
-                    self.removed_tags.remove(&tag);
-                }
+                join_tag(&mut self.tags, &mut self.removed_tags, tag, timestamp, true);
             }
             CrdtOperation::RemoveTag { tag, timestamp } => {
-                let added_ts = self.tags.get(&tag).copied().unwrap_or(0);
-                if timestamp > added_ts {
-                    self.removed_tags.insert(tag.clone(), timestamp);
-                    self.tags.remove(&tag);
-                }
+                join_tag(
+                    &mut self.tags,
+                    &mut self.removed_tags,
+                    tag,
+                    timestamp,
+                    false,
+                );
             }
             CrdtOperation::UpdateField {
                 field,
                 value,
                 timestamp,
-            } => {
-                // Last-write-wins for fields
-                let current_ts = self.fields.get(&field).map(|(_, ts)| *ts).unwrap_or(0);
-                if timestamp > current_ts {
-                    self.fields.insert(field, (value, timestamp));
-                }
-            }
+            } => join_register(&mut self.fields, field, value, timestamp),
             CrdtOperation::AddMetadata {
                 key,
                 value,
                 timestamp,
-            } => {
-                let removed_ts = self.removed_metadata.get(&key).copied().unwrap_or(0);
-                if timestamp > removed_ts {
-                    self.metadata.insert(key.clone(), (value, timestamp));
-                    self.removed_metadata.remove(&key);
-                }
-            }
-            CrdtOperation::RemoveMetadata { key, timestamp } => {
-                let added_ts = self.metadata.get(&key).map(|(_, ts)| *ts).unwrap_or(0);
-                if timestamp > added_ts {
-                    self.removed_metadata.insert(key.clone(), timestamp);
-                    self.metadata.remove(&key);
-                }
-            }
+            } => join_metadata(
+                &mut self.metadata,
+                &mut self.removed_metadata,
+                key,
+                Some(value),
+                timestamp,
+            ),
+            CrdtOperation::RemoveMetadata { key, timestamp } => join_metadata(
+                &mut self.metadata,
+                &mut self.removed_metadata,
+                key,
+                None,
+                timestamp,
+            ),
         }
     }
 
-    /// Merge this CRDT entry with another, resolving conflicts automatically.
+    /// Merge this CRDT entry with another, resolving conflicts automatically
+    /// (the join of both states; see [`Self::apply_operation`]).
     pub fn merge(&mut self, other: &CrdtStatuteEntry) {
-        // Merge tags (OR-Set)
         for (tag, &timestamp) in &other.tags {
-            let current_ts = self.tags.get(tag).copied().unwrap_or(0);
-            if timestamp > current_ts {
-                self.tags.insert(tag.clone(), timestamp);
-            }
+            join_tag(
+                &mut self.tags,
+                &mut self.removed_tags,
+                tag.clone(),
+                timestamp,
+                true,
+            );
         }
         for (tag, &timestamp) in &other.removed_tags {
-            let current_ts = self.removed_tags.get(tag).copied().unwrap_or(0);
-            if timestamp > current_ts {
-                self.removed_tags.insert(tag.clone(), timestamp);
-            }
+            join_tag(
+                &mut self.tags,
+                &mut self.removed_tags,
+                tag.clone(),
+                timestamp,
+                false,
+            );
         }
-
-        // Merge fields (LWW)
         for (field, (value, timestamp)) in &other.fields {
-            let current_ts = self.fields.get(field).map(|(_, ts)| *ts).unwrap_or(0);
-            if *timestamp > current_ts {
-                self.fields
-                    .insert(field.clone(), (value.clone(), *timestamp));
-            }
+            join_register(&mut self.fields, field.clone(), value.clone(), *timestamp);
         }
-
-        // Merge metadata
         for (key, (value, timestamp)) in &other.metadata {
-            let current_ts = self.metadata.get(key).map(|(_, ts)| *ts).unwrap_or(0);
-            if *timestamp > current_ts {
-                self.metadata
-                    .insert(key.clone(), (value.clone(), *timestamp));
-            }
+            join_metadata(
+                &mut self.metadata,
+                &mut self.removed_metadata,
+                key.clone(),
+                Some(value.clone()),
+                *timestamp,
+            );
         }
         for (key, &timestamp) in &other.removed_metadata {
-            let current_ts = self.removed_metadata.get(key).copied().unwrap_or(0);
-            if timestamp > current_ts {
-                self.removed_metadata.insert(key.clone(), timestamp);
-            }
+            join_metadata(
+                &mut self.metadata,
+                &mut self.removed_metadata,
+                key.clone(),
+                None,
+                timestamp,
+            );
         }
-
-        // Merge vector clocks
         self.vector_clock.merge(&other.vector_clock);
     }
 
@@ -257,6 +292,79 @@ impl CrdtStatuteEntry {
             .iter()
             .map(|(k, (v, _))| (k.clone(), v.clone()))
             .collect()
+    }
+}
+
+/// Keeps the greater of the current state of `tag` and the operation
+/// `(timestamp, add)`; adds beat removes on equal timestamps.
+fn join_tag(
+    tags: &mut HashMap<String, u64>,
+    removed: &mut HashMap<String, u64>,
+    tag: String,
+    timestamp: u64,
+    add: bool,
+) {
+    let current = match (tags.get(&tag), removed.get(&tag)) {
+        (Some(&ts), _) => Some((ts, true)),
+        (None, Some(&ts)) => Some((ts, false)),
+        (None, None) => None,
+    };
+    if current.is_some_and(|current| current >= (timestamp, add)) {
+        return;
+    }
+    if add {
+        removed.remove(&tag);
+        tags.insert(tag, timestamp);
+    } else {
+        tags.remove(&tag);
+        removed.insert(tag, timestamp);
+    }
+}
+
+/// Keeps the greater of the current value of `field` and `(timestamp,
+/// value)`.
+fn join_register(
+    fields: &mut HashMap<String, (String, u64)>,
+    field: String,
+    value: String,
+    timestamp: u64,
+) {
+    if let Some((current, ts)) = fields.get(&field)
+        && (*ts, current.as_str()) >= (timestamp, value.as_str())
+    {
+        return;
+    }
+    fields.insert(field, (value, timestamp));
+}
+
+/// Keeps the greatest of the current state of `key` and the operation: an
+/// add (`Some(value)`) is ordered `(timestamp, 1, value)`, a remove
+/// `(timestamp, 0)`.
+fn join_metadata(
+    metadata: &mut HashMap<String, (String, u64)>,
+    removed: &mut HashMap<String, u64>,
+    key: String,
+    value: Option<String>,
+    timestamp: u64,
+) {
+    let current: Option<(u64, bool, &str)> = match (metadata.get(&key), removed.get(&key)) {
+        (Some((v, ts)), _) => Some((*ts, true, v.as_str())),
+        (None, Some(&ts)) => Some((ts, false, "")),
+        (None, None) => None,
+    };
+    let incoming = (timestamp, value.is_some(), value.as_deref().unwrap_or(""));
+    if current.is_some_and(|current| current >= incoming) {
+        return;
+    }
+    match value {
+        Some(value) => {
+            removed.remove(&key);
+            metadata.insert(key, (value, timestamp));
+        }
+        None => {
+            metadata.remove(&key);
+            removed.insert(key, timestamp);
+        }
     }
 }
 
@@ -351,7 +459,14 @@ impl RaftState {
     }
 
     /// Transition to candidate and start election.
+    ///
+    /// At [`MAX_RAFT_TERM`] there is no further term to be a candidate in
+    /// and nothing changes (staying in the term would be a second vote in
+    /// it); [`DistributedRegistry::try_start_election`] reports it.
     pub fn become_candidate(&mut self) {
+        if self.current_term >= MAX_RAFT_TERM {
+            return;
+        }
         self.role = RaftRole::Candidate;
         self.current_term += 1;
         self.voted_for = Some(self.node_id.clone());
@@ -404,6 +519,16 @@ impl RaftState {
     /// Get the last log term.
     pub fn last_log_term(&self) -> u64 {
         self.log.last().map(|e| e.term).unwrap_or(0)
+    }
+
+    /// The term of the entry at `index` (1-based); `Some(0)` for index 0,
+    /// `None` beyond the log.
+    pub fn term_at(&self, index: u64) -> Option<u64> {
+        if index == 0 {
+            return Some(0);
+        }
+        let position = usize::try_from(index - 1).ok()?;
+        self.log.get(position).map(|e| e.term)
     }
 }
 
@@ -501,20 +626,24 @@ impl ClusterConfig {
             .collect()
     }
 
-    /// Calculate a random election timeout.
+    /// A random election timeout in `election_timeout_ms` (both ends
+    /// included; the bounds in either order), drawn from the operating
+    /// system's randomness through std's hasher seeds. [`raft::RaftNode`]
+    /// draws its timeouts from an injected generator instead.
     pub fn random_election_timeout(&self) -> Duration {
         use std::collections::hash_map::RandomState;
         use std::hash::{BuildHasher, Hasher};
 
-        let (min, max) = self.election_timeout_ms;
-        let range = max - min;
-
-        // Simple pseudo-random based on current time
-        let hasher = RandomState::new().build_hasher();
-        let seed = hasher.finish();
-        let offset = seed % range;
-
-        Duration::from_millis(min + offset)
+        let (a, b) = self.election_timeout_ms;
+        let (min, max) = (a.min(b), a.max(b));
+        let span = max - min;
+        let seed = RandomState::new().build_hasher().finish();
+        let offset = if span == u64::MAX {
+            seed
+        } else {
+            seed % (span + 1)
+        };
+        Duration::from_millis(min.saturating_add(offset))
     }
 }
 
@@ -597,9 +726,22 @@ impl CrossDcSyncState {
         }
     }
 
-    /// Record successful sync with a remote DC.
+    /// Records that an exchange with a remote DC succeeded and what its
+    /// vector clock was. Bookkeeping only: the exchange itself is
+    /// [`dc_sync::DcSyncClient`] / [`dc_sync::DcSyncServer`], which call
+    /// [`Self::record_sync_at`].
     pub fn record_sync(&mut self, dc_id: &DatacenterId, remote_clock: VectorClock) {
-        self.last_sync.insert(dc_id.clone(), Utc::now());
+        self.record_sync_at(dc_id, remote_clock, Utc::now());
+    }
+
+    /// [`Self::record_sync`] at a given time.
+    pub fn record_sync_at(
+        &mut self,
+        dc_id: &DatacenterId,
+        remote_clock: VectorClock,
+        at: DateTime<Utc>,
+    ) {
+        self.last_sync.insert(dc_id.clone(), at);
         if let Some(dc_state) = self.remote_dcs.get_mut(dc_id) {
             dc_state.vector_clock = remote_clock;
         }
@@ -615,7 +757,11 @@ impl CrossDcSyncState {
 
     /// Get stale DCs (not synced recently).
     pub fn stale_dcs(&self, threshold: Duration) -> Vec<&DatacenterId> {
-        let now = Utc::now();
+        self.stale_dcs_at(threshold, Utc::now())
+    }
+
+    /// [`Self::stale_dcs`] as of `now`.
+    pub fn stale_dcs_at(&self, threshold: Duration, now: DateTime<Utc>) -> Vec<&DatacenterId> {
         self.remote_dcs
             .keys()
             .filter(|dc_id| match self.last_sync.get(*dc_id) {
@@ -680,15 +826,27 @@ impl LeaderElection {
 
     /// Record a new election.
     pub fn record_election(&mut self, term: u64, leader: String, votes: usize, total_nodes: usize) {
+        self.record_election_at(term, leader, votes, total_nodes, Utc::now());
+    }
+
+    /// [`Self::record_election`] at a given time.
+    pub fn record_election_at(
+        &mut self,
+        term: u64,
+        leader: String,
+        votes: usize,
+        total_nodes: usize,
+        at: DateTime<Utc>,
+    ) {
         self.current_leader = Some(leader.clone());
         self.current_term = term;
-        self.last_election = Some(Utc::now());
+        self.last_election = Some(at);
         self.last_heartbeat = Some(Instant::now());
 
         let record = ElectionRecord {
             term,
             leader,
-            timestamp: Utc::now(),
+            timestamp: at,
             votes,
             total_nodes,
         };
@@ -826,6 +984,20 @@ impl DistributedRegistry {
         self.local_clock.merge(&remote_entry.vector_clock);
     }
 
+    /// [`Self::start_election`], reporting when there is no further term.
+    ///
+    /// # Errors
+    ///
+    /// [`RaftError::TermLimit`] at [`MAX_RAFT_TERM`]; nothing changes.
+    pub fn try_start_election(&mut self) -> Result<RequestVoteRequest, RaftError> {
+        if self.raft_state.current_term >= MAX_RAFT_TERM {
+            return Err(RaftError::TermLimit {
+                term: self.raft_state.current_term,
+            });
+        }
+        Ok(self.start_election())
+    }
+
     /// Start an election (become candidate).
     pub fn start_election(&mut self) -> RequestVoteRequest {
         self.raft_state.become_candidate();
@@ -838,34 +1010,36 @@ impl DistributedRegistry {
         }
     }
 
-    /// Handle vote request.
+    /// Handle vote request. A term above [`MAX_RAFT_TERM`] is refused and
+    /// not adopted.
     pub fn handle_vote_request(&mut self, request: RequestVoteRequest) -> RequestVoteResponse {
         // Grant vote if:
         // 1. Candidate's term >= our term
         // 2. We haven't voted in this term, or already voted for this candidate
         // 3. Candidate's log is at least as up-to-date as ours
 
-        let vote_granted = if request.term < self.raft_state.current_term {
-            false
-        } else {
-            if request.term > self.raft_state.current_term {
-                self.raft_state.become_follower(request.term);
-            }
-
-            let can_vote = self.raft_state.voted_for.is_none()
-                || self.raft_state.voted_for.as_ref() == Some(&request.candidate_id);
-
-            let log_ok = request.last_log_term > self.raft_state.last_log_term()
-                || (request.last_log_term == self.raft_state.last_log_term()
-                    && request.last_log_index >= self.raft_state.last_log_index());
-
-            if can_vote && log_ok {
-                self.raft_state.voted_for = Some(request.candidate_id.clone());
-                true
-            } else {
+        let vote_granted =
+            if request.term < self.raft_state.current_term || request.term > MAX_RAFT_TERM {
                 false
-            }
-        };
+            } else {
+                if request.term > self.raft_state.current_term {
+                    self.raft_state.become_follower(request.term);
+                }
+
+                let can_vote = self.raft_state.voted_for.is_none()
+                    || self.raft_state.voted_for.as_ref() == Some(&request.candidate_id);
+
+                let log_ok = request.last_log_term > self.raft_state.last_log_term()
+                    || (request.last_log_term == self.raft_state.last_log_term()
+                        && request.last_log_index >= self.raft_state.last_log_index());
+
+                if can_vote && log_ok {
+                    self.raft_state.voted_for = Some(request.candidate_id.clone());
+                    true
+                } else {
+                    false
+                }
+            };
 
         RequestVoteResponse {
             term: self.raft_state.current_term,
@@ -874,42 +1048,43 @@ impl DistributedRegistry {
     }
 
     /// Handle winning an election.
+    ///
+    /// Becomes leader only when this node's own vote is a majority (a
+    /// cluster of one) and it is a candidate; otherwise nothing changes.
+    /// 0.1.6 became leader unconditionally and recorded a vote count it had
+    /// never received.
+    #[deprecated(
+        since = "0.1.7",
+        note = "count the votes: handle_vote_response with a VoteTally (or try_become_leader), as raft::RaftNode does"
+    )]
     pub fn become_leader(&mut self) {
-        let peer_ids = self.cluster_config.peer_ids();
-        self.raft_state.become_leader(&peer_ids);
-        self.leader_election.record_election(
-            self.raft_state.current_term,
-            self.raft_state.node_id.clone(),
-            peer_ids.len().div_ceil(2) + 1,
-            peer_ids.len() + 1,
-        );
+        let tally =
+            VoteTally::for_candidate(self.raft_state.current_term, &self.raft_state.node_id);
+        let _ = self.try_become_leader(&tally);
     }
 
-    /// Create an append entries request (heartbeat or replication).
+    /// Create an append entries request (heartbeat or replication) for
+    /// `peer_id`: the entries from the peer's `next_index` on (log indexes
+    /// start at 1), at most [`MAX_ENTRIES_PER_APPEND`] of them. `None` when
+    /// this node is not the leader or `peer_id` is not a peer.
     pub fn create_append_entries(&self, peer_id: &str) -> Option<AppendEntriesRequest> {
         if self.raft_state.role != RaftRole::Leader {
             return None;
         }
 
         let leader_state = self.raft_state.leader_state.as_ref()?;
-        let next_index = leader_state.next_index.get(peer_id)?;
+        let next_index = (*leader_state.next_index.get(peer_id)?).max(1);
 
-        let prev_log_index = next_index.saturating_sub(1);
-        let prev_log_term = if prev_log_index > 0 {
-            self.raft_state
-                .log
-                .get((prev_log_index - 1) as usize)
-                .map(|e| e.term)
-                .unwrap_or(0)
-        } else {
-            0
-        };
+        let prev_log_index = (next_index - 1).min(self.raft_state.last_log_index());
+        let prev_log_term = self.raft_state.term_at(prev_log_index).unwrap_or(0);
 
+        let start = usize::try_from(prev_log_index).unwrap_or(usize::MAX);
         let entries = self
             .raft_state
             .log
             .iter()
-            .skip(*next_index as usize)
+            .skip(start)
+            .take(MAX_ENTRIES_PER_APPEND)
             .cloned()
             .collect();
 
@@ -923,69 +1098,88 @@ impl DistributedRegistry {
         })
     }
 
-    /// Handle append entries request.
+    /// Handle append entries request (Raft figure 2, "AppendEntries RPC",
+    /// receiver implementation).
+    ///
+    /// Refused (`success: false`): a stale term or one above
+    /// [`MAX_RAFT_TERM`]; a request from another
+    /// leader of this node's own term while it leads; a log that does not
+    /// hold `prev_log_index` with `prev_log_term`; entries whose indexes do
+    /// not run from `prev_log_index + 1`; a conflict at or below the commit
+    /// index (committed entries are never removed). A candidate that hears
+    /// from a leader of its term becomes a follower and keeps its vote.
     pub fn handle_append_entries(
         &mut self,
         request: AppendEntriesRequest,
     ) -> AppendEntriesResponse {
-        self.leader_election.record_heartbeat();
-
-        if request.term < self.raft_state.current_term {
-            return AppendEntriesResponse {
-                term: self.raft_state.current_term,
-                success: false,
-                match_index: 0,
-            };
+        let refuse = |state: &RaftState| AppendEntriesResponse {
+            term: state.current_term,
+            success: false,
+            match_index: 0,
+        };
+        if request.term < self.raft_state.current_term || request.term > MAX_RAFT_TERM {
+            return refuse(&self.raft_state);
         }
-
         if request.term > self.raft_state.current_term {
             self.raft_state.become_follower(request.term);
+        } else {
+            match self.raft_state.role {
+                RaftRole::Leader => return refuse(&self.raft_state),
+                RaftRole::Candidate => {
+                    self.raft_state.role = RaftRole::Follower;
+                    self.raft_state.leader_state = None;
+                }
+                RaftRole::Follower => {}
+            }
         }
-
-        // Update leader
+        self.leader_election.record_heartbeat();
         if self.leader_election.current_leader.as_ref() != Some(&request.leader_id) {
             self.leader_election.current_leader = Some(request.leader_id.clone());
         }
 
-        // Check if log contains entry at prev_log_index with matching term
-        let log_ok = if request.prev_log_index == 0 {
-            true
-        } else if let Some(entry) = self
-            .raft_state
-            .log
-            .get((request.prev_log_index - 1) as usize)
-        {
-            entry.term == request.prev_log_term
-        } else {
-            false
-        };
-
-        if !log_ok {
-            return AppendEntriesResponse {
-                term: self.raft_state.current_term,
-                success: false,
-                match_index: 0,
-            };
+        let log_ok = request.prev_log_index == 0
+            || self.raft_state.term_at(request.prev_log_index) == Some(request.prev_log_term);
+        let contiguous = request.entries.iter().enumerate().all(|(offset, entry)| {
+            request
+                .prev_log_index
+                .checked_add(offset as u64 + 1)
+                .is_some_and(|expected| entry.index == expected)
+                && entry.term <= request.term
+        });
+        if !log_ok || !contiguous {
+            return refuse(&self.raft_state);
         }
 
-        // Append new entries
+        // A conflicting entry at or below the commit index would remove a
+        // committed entry: refuse instead.
+        for entry in &request.entries {
+            if let Some(term) = self.raft_state.term_at(entry.index)
+                && term != entry.term
+                && entry.index <= self.raft_state.commit_index
+            {
+                return refuse(&self.raft_state);
+            }
+        }
+
         let mut match_index = request.prev_log_index;
         for entry in request.entries {
-            let idx = (entry.index - 1) as usize;
-            if idx < self.raft_state.log.len() {
-                if self.raft_state.log[idx].term != entry.term {
+            let idx = usize::try_from(entry.index - 1).unwrap_or(usize::MAX);
+            match self.raft_state.log.get(idx) {
+                Some(existing) if existing.term == entry.term => {}
+                Some(_) => {
                     self.raft_state.log.truncate(idx);
                     self.raft_state.log.push(entry.clone());
                 }
-            } else {
-                self.raft_state.log.push(entry.clone());
+                None => self.raft_state.log.push(entry.clone()),
             }
             match_index = entry.index;
         }
 
-        // Update commit index
         if request.leader_commit > self.raft_state.commit_index {
-            self.raft_state.commit_index = request.leader_commit.min(match_index);
+            self.raft_state.commit_index = request
+                .leader_commit
+                .min(match_index)
+                .max(self.raft_state.commit_index);
         }
 
         AppendEntriesResponse {
@@ -1465,8 +1659,20 @@ mod tests {
         let nodes = vec!["node1".to_string(), "node2".to_string()];
         let mut registry = DistributedRegistry::new("node1".to_string(), nodes, "dc1".to_string());
 
-        registry.start_election();
-        registry.become_leader();
+        let request = registry.start_election();
+        let mut tally = VoteTally::for_candidate(request.term, "node1");
+        // One vote of two is not a majority.
+        assert!(registry.try_become_leader(&tally).is_err());
+        assert_eq!(registry.raft_state.role, RaftRole::Candidate);
+        let outcome = registry.handle_vote_response(
+            "node2",
+            &RequestVoteResponse {
+                term: 1,
+                vote_granted: true,
+            },
+            &mut tally,
+        );
+        assert_eq!(outcome, VoteOutcome::Elected { votes: 2 });
 
         assert_eq!(registry.raft_state.role, RaftRole::Leader);
         assert!(registry.is_leader());
@@ -1478,8 +1684,16 @@ mod tests {
         let nodes = vec!["node1".to_string(), "node2".to_string()];
         let mut registry = DistributedRegistry::new("node1".to_string(), nodes, "dc1".to_string());
 
-        registry.start_election();
-        registry.become_leader();
+        let vote = registry.start_election();
+        let mut tally = VoteTally::for_candidate(vote.term, "node1");
+        registry.handle_vote_response(
+            "node2",
+            &RequestVoteResponse {
+                term: 1,
+                vote_granted: true,
+            },
+            &mut tally,
+        );
 
         let request = registry.create_append_entries("node2");
         assert!(request.is_some());

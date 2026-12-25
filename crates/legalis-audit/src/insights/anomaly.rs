@@ -20,6 +20,7 @@
 //! mean / standard-deviation baseline and mask the very anomalies we seek.
 
 use crate::insights::finding::{AuditFinding, BlastRadius, FindingKind, Likelihood, Severity};
+use crate::stats::binomial_lower_tail;
 use crate::{AuditError, AuditRecord, AuditResult};
 use chrono::{DateTime, Datelike, Duration, Timelike, Utc};
 use serde::{Deserialize, Serialize};
@@ -508,11 +509,19 @@ impl StreamAnomalyDetector {
 
         let mut by_statute: HashMap<String, Vec<Uuid>> = HashMap::new();
         let mut subjects: HashMap<String, HashSet<Uuid>> = HashMap::new();
+        let mut spans: HashMap<String, (DateTime<Utc>, DateTime<Utc>)> = HashMap::new();
         for record in records {
             by_statute
                 .entry(record.statute_id.clone())
                 .or_default()
                 .push(record.id);
+            spans
+                .entry(record.statute_id.clone())
+                .and_modify(|(first, last)| {
+                    *first = (*first).min(record.timestamp);
+                    *last = (*last).max(record.timestamp);
+                })
+                .or_insert((record.timestamp, record.timestamp));
             subjects
                 .entry(record.statute_id.clone())
                 .or_default()
@@ -533,16 +542,27 @@ impl StreamAnomalyDetector {
                 continue;
             }
             let n_subjects = subjects.get(&statute).map_or(0, |s| s.len());
+            let Some(&(bucket_start, bucket_end)) = spans.get(&statute) else {
+                continue;
+            };
+            // How unlikely so few uses are if the statute's true share were
+            // at the rarity limit (one-sided binomial test).
+            let limit = self.config.rare_event_max_share;
+            let confidence = if limit > 0.0 && limit < 1.0 {
+                1.0 - binomial_lower_tail(count, total, limit)
+            } else {
+                0.0
+            };
             let evidence: Vec<Uuid> = ids.iter().take(self.config.max_evidence).copied().collect();
             anomalies.push(StreamAnomaly {
                 kind: FindingKind::RareEvent,
                 dimension: format!("statute:{statute}"),
-                bucket_start: Utc::now(),
-                bucket_end: Utc::now(),
+                bucket_start,
+                bucket_end,
                 observed: count as f64,
                 expected: self.config.rare_event_max_share * total as f64,
                 deviation_score: 1.0 - share,
-                confidence: 0.45,
+                confidence,
                 affected_records: count,
                 affected_subjects: n_subjects,
                 affected_statutes: 1,
@@ -888,5 +908,28 @@ mod tests {
         assert_eq!(daily.minute(), 0);
         let weekly = TimeGranularity::Weekly.floor(ts);
         assert_eq!(weekly.weekday().num_days_from_monday(), 0);
+    }
+
+    #[test]
+    fn a_rare_event_is_dated_and_weighed_by_the_records() {
+        let base = Utc::now() - Duration::days(100);
+        let mut records: Vec<_> = (0..20)
+            .map(|day| record_at(base - Duration::days(day), "statute-common"))
+            .collect();
+        records.push(record_at(base, "statute-rare"));
+        let anomalies = StreamAnomalyDetector::new()
+            .detect(&records)
+            .expect("detect");
+        let rare = anomalies
+            .iter()
+            .find(|a| a.kind == FindingKind::RareEvent)
+            .expect("rare event");
+        assert_eq!((rare.bucket_start, rare.bucket_end), (base, base));
+        // 1 - P(X <= 1) for X ~ Binomial(21, 0.05).
+        assert!(
+            (rare.confidence - 0.283_03).abs() < 1e-4,
+            "{}",
+            rare.confidence
+        );
     }
 }

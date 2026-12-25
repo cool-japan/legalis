@@ -6,10 +6,12 @@ use chrono::{DateTime, Utc};
 use fuzzy_matcher::FuzzyMatcher;
 use fuzzy_matcher::skim::SkimMatcherV2;
 use indexmap::IndexMap;
+use legalis_core::clock::Clock;
 use legalis_core::{Condition, EffectType, Statute};
 use lru::LruCache;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use uuid::Uuid;
 
 use super::functions::RegistryResult;
@@ -17,15 +19,14 @@ use super::types::{
     ActivityAnalytics, CachedAnalytics, EventStore, RegistryError, StatuteArchive, WebhookManager,
 };
 use super::types_3::{BackupMetadata, RegistryEvent, RetentionPolicy, TagAnalytics};
-use super::types_5::{
-    IncrementalBackup, Pagination, RankingConfig, RegistryBackup, RetentionRule, WebhookEventFilter,
-};
+use super::types_5::{Pagination, RankingConfig, RegistryBackup, WebhookEventFilter};
 use super::types_6::{
     AggregationResult, DependencyGraph, RegistrySnapshot, RegistryStatistics,
     RelationshipAnalytics, SearchResult, StatuteEntry, StatuteStatus,
 };
 use super::types_7::{RetentionResult, SearchQuery, TemporalAnalytics};
 use super::types_8::{ArchivedStatute, PagedResult, StatuteSummary};
+use crate::registry_insights::Op;
 
 /// The central statute registry.
 pub struct StatuteRegistry {
@@ -51,6 +52,13 @@ pub struct StatuteRegistry {
     pub(super) retention_policy: RetentionPolicy,
     /// Analytics cache with TTL support
     pub(crate) analytics_cache: CachedAnalytics,
+    /// Source of "now" for timestamps and events (the system clock unless
+    /// [`StatuteRegistry::with_clock`] injected another).
+    pub(crate) clock: Arc<dyn Clock>,
+    /// Operation counters ([`StatuteRegistry::metrics`]).
+    pub(crate) op_metrics: crate::registry_insights::OperationRecorder,
+    /// Provenance records ([`StatuteRegistry::record_lineage`]).
+    pub(crate) lineage: crate::DataLineage,
 }
 impl StatuteRegistry {
     /// Creates a new empty registry.
@@ -66,9 +74,23 @@ impl StatuteRegistry {
     pub fn new() -> Self {
         Self::default()
     }
+    /// Uses `clock` for every timestamp the registry writes (modification
+    /// times, events, archive times, retention cut-offs) instead of the
+    /// system clock, so that runs can be reproduced and tested.
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
+    }
+    /// The registry's current time.
+    pub(crate) fn now(&self) -> DateTime<Utc> {
+        self.clock.now()
+    }
     /// Helper method to record an event and trigger webhooks.
-    fn record_event(&mut self, event: RegistryEvent) {
+    pub(crate) fn record_event(&mut self, event: RegistryEvent) {
         self.event_store.record(event.clone());
+        if self.webhook_manager.subscription_count() > 0 {
+            self.op_metrics.webhook_trigger();
+        }
         self.webhook_manager.trigger(&event);
     }
     /// Subscribes to registry events.
@@ -119,13 +141,18 @@ impl StatuteRegistry {
     /// assert_eq!(registry.count(), 1);
     /// ```
     pub fn register(&mut self, entry: StatuteEntry) -> RegistryResult<Uuid> {
+        let result = self.register_unmetered(entry);
+        self.op_metrics.outcome(Op::Registration, &result);
+        result
+    }
+    fn register_unmetered(&mut self, entry: StatuteEntry) -> RegistryResult<Uuid> {
         let statute_id = entry.statute.id.clone();
         if self.statutes.contains_key(&statute_id) {
             return Err(RegistryError::DuplicateId(statute_id));
         }
         let registry_id = entry.registry_id;
         let jurisdiction = entry.jurisdiction.clone();
-        let timestamp = Utc::now();
+        let timestamp = self.clock.now();
         for tag in &entry.tags {
             self.tag_index
                 .entry(tag.clone())
@@ -150,18 +177,45 @@ impl StatuteRegistry {
         Ok(registry_id)
     }
     /// Updates a statute (creates new version).
+    ///
+    /// The new version replaces the statute text only: the registry ID,
+    /// status, jurisdiction, tags, references, effective and expiry dates,
+    /// amendment and supersession links, metadata and creation time carry
+    /// over from the current version, so an active statute stays active.
+    ///
+    /// # Errors
+    ///
+    /// [`RegistryError::StatuteNotFound`] when no statute is registered
+    /// under `statute_id`; [`RegistryError::InvalidOperation`] when
+    /// `statute.id` differs from `statute_id` (the version would be filed
+    /// under the wrong key) or the version number would overflow.
     pub fn update(&mut self, statute_id: &str, statute: Statute) -> RegistryResult<u32> {
+        let result = self.update_unmetered(statute_id, statute);
+        self.op_metrics.outcome(Op::Update, &result);
+        result
+    }
+    fn update_unmetered(&mut self, statute_id: &str, statute: Statute) -> RegistryResult<u32> {
+        if statute.id != statute_id {
+            return Err(RegistryError::InvalidOperation(format!(
+                "update of '{statute_id}' carries a statute with id '{}'",
+                statute.id
+            )));
+        }
+        let now = self.now();
         let existing = self
             .statutes
             .get(statute_id)
             .ok_or_else(|| RegistryError::StatuteNotFound(statute_id.to_string()))?;
         let old_version = existing.version;
-        let new_version = existing.version + 1;
-        let mut new_entry = StatuteEntry::new(statute, &existing.jurisdiction);
+        let new_version = existing.version.checked_add(1).ok_or_else(|| {
+            RegistryError::InvalidOperation(format!(
+                "'{statute_id}' is at the highest representable version"
+            ))
+        })?;
+        let mut new_entry = existing.clone();
+        new_entry.statute = statute;
         new_entry.version = new_version;
-        new_entry.tags = existing.tags.clone();
-        new_entry.references = existing.references.clone();
-        new_entry.modified_at = Utc::now();
+        new_entry.modified_at = now;
         new_entry.update_etag();
         self.cache.pop(statute_id);
         self.versions
@@ -173,7 +227,7 @@ impl StatuteRegistry {
             statute_id: statute_id.to_string(),
             old_version,
             new_version,
-            timestamp: Utc::now(),
+            timestamp: now,
         });
         Ok(new_version)
     }
@@ -199,9 +253,12 @@ impl StatuteRegistry {
     }
     /// Gets a statute by ID (latest version).
     pub fn get(&mut self, statute_id: &str) -> Option<StatuteEntry> {
+        self.op_metrics.succeeded(Op::Read);
         if let Some(cached) = self.cache.get(statute_id) {
+            self.op_metrics.cache_hit();
             return Some(cached.clone());
         }
+        self.op_metrics.cache_miss();
         if let Some(entry) = self.statutes.get(statute_id) {
             let entry_clone = entry.clone();
             self.cache.put(statute_id.to_string(), entry_clone.clone());
@@ -212,6 +269,7 @@ impl StatuteRegistry {
     }
     /// Gets a statute by ID without using the cache (for immutable access).
     pub fn get_uncached(&self, statute_id: &str) -> Option<&StatuteEntry> {
+        self.op_metrics.succeeded(Op::Read);
         self.statutes.get(statute_id)
     }
     /// Gets a specific version of a statute.
@@ -245,6 +303,7 @@ impl StatuteRegistry {
     }
     /// Queries statutes by tag.
     pub fn query_by_tag(&self, tag: &str) -> Vec<&StatuteEntry> {
+        self.op_metrics.succeeded(Op::Search);
         self.tag_index
             .get(tag)
             .map(|ids| ids.iter().filter_map(|id| self.statutes.get(id)).collect())
@@ -252,6 +311,7 @@ impl StatuteRegistry {
     }
     /// Queries statutes by jurisdiction.
     pub fn query_by_jurisdiction(&self, jurisdiction: &str) -> Vec<&StatuteEntry> {
+        self.op_metrics.succeeded(Op::Search);
         self.jurisdiction_index
             .get(jurisdiction)
             .map(|ids| ids.iter().filter_map(|id| self.statutes.get(id)).collect())
@@ -259,20 +319,29 @@ impl StatuteRegistry {
     }
     /// Sets the status of a statute.
     pub fn set_status(&mut self, statute_id: &str, status: StatuteStatus) -> RegistryResult<()> {
+        let result = self.set_status_unmetered(statute_id, status);
+        self.op_metrics.outcome(Op::StatusChange, &result);
+        result
+    }
+    fn set_status_unmetered(
+        &mut self,
+        statute_id: &str,
+        status: StatuteStatus,
+    ) -> RegistryResult<()> {
         let entry = self
             .statutes
             .get_mut(statute_id)
             .ok_or_else(|| RegistryError::StatuteNotFound(statute_id.to_string()))?;
         let old_status = entry.status;
         entry.status = status;
-        entry.modified_at = Utc::now();
+        entry.modified_at = self.clock.now();
         entry.update_etag();
         self.cache.pop(statute_id);
         self.record_event(RegistryEvent::StatusChanged {
             statute_id: statute_id.to_string(),
             old_status,
             new_status: status,
-            timestamp: Utc::now(),
+            timestamp: self.clock.now(),
         });
         Ok(())
     }
@@ -375,25 +444,33 @@ impl StatuteRegistry {
         self.collect_dependencies(statute_id, &mut deps, &mut HashSet::new());
         deps
     }
+    /// Collects every statute reachable from `statute_id` through
+    /// references. Iterative (an explicit work list), so a reference chain of
+    /// any length cannot overflow the stack.
     fn collect_dependencies(
         &self,
         statute_id: &str,
         deps: &mut HashSet<String>,
         visited: &mut HashSet<String>,
     ) {
-        if visited.contains(statute_id) {
-            return;
-        }
-        visited.insert(statute_id.to_string());
-        if let Some(entry) = self.statutes.get(statute_id) {
-            for reference in &entry.references {
-                deps.insert(reference.clone());
-                self.collect_dependencies(reference, deps, visited);
+        let mut pending: Vec<&str> = vec![statute_id];
+        while let Some(current) = pending.pop() {
+            if !visited.insert(current.to_string()) {
+                continue;
+            }
+            if let Some(entry) = self.statutes.get(current) {
+                for reference in &entry.references {
+                    deps.insert(reference.clone());
+                    if !visited.contains(reference.as_str()) {
+                        pending.push(reference.as_str());
+                    }
+                }
             }
         }
     }
     /// Searches statutes using fuzzy matching on statute IDs.
     pub fn fuzzy_search(&self, query: &str, limit: usize) -> Vec<(i64, &StatuteEntry)> {
+        self.op_metrics.succeeded(Op::Search);
         let mut matches: Vec<(i64, &StatuteEntry)> = self
             .statutes
             .iter()
@@ -409,6 +486,7 @@ impl StatuteRegistry {
     }
     /// Performs full-text search across statute IDs, titles, and descriptions.
     pub fn full_text_search(&self, query: &str) -> Vec<&StatuteEntry> {
+        self.op_metrics.succeeded(Op::Search);
         let query_lower = query.to_lowercase();
         self.statutes
             .values()
@@ -431,6 +509,7 @@ impl StatuteRegistry {
     }
     /// Advanced search with multiple filters.
     pub fn search(&self, query: &SearchQuery) -> Vec<&StatuteEntry> {
+        self.op_metrics.succeeded(Op::Search);
         self.statutes
             .values()
             .filter(|entry| {
@@ -487,7 +566,7 @@ impl StatuteRegistry {
             .take(pagination.limit())
             .cloned()
             .collect();
-        PagedResult::new(items, pagination.page, pagination.per_page, total)
+        PagedResult::new(items, pagination.page, pagination.limit(), total)
     }
     /// Lists all statutes with pagination.
     pub fn list_paged(&self, pagination: Pagination) -> PagedResult<StatuteEntry> {
@@ -499,7 +578,7 @@ impl StatuteRegistry {
             .take(pagination.limit())
             .cloned()
             .collect();
-        PagedResult::new(items, pagination.page, pagination.per_page, total)
+        PagedResult::new(items, pagination.page, pagination.limit(), total)
     }
     /// Batch registers multiple statutes.
     pub fn batch_register(&mut self, entries: Vec<StatuteEntry>) -> Vec<RegistryResult<Uuid>> {
@@ -531,6 +610,11 @@ impl StatuteRegistry {
     /// This removes the statute, all its versions, and cleans up all indexes.
     /// Returns the deleted entry if found.
     pub fn delete(&mut self, statute_id: &str) -> RegistryResult<StatuteEntry> {
+        let result = self.delete_unmetered(statute_id);
+        self.op_metrics.outcome(Op::Delete, &result);
+        result
+    }
+    fn delete_unmetered(&mut self, statute_id: &str) -> RegistryResult<StatuteEntry> {
         let entry = self
             .statutes
             .shift_remove(statute_id)
@@ -557,7 +641,7 @@ impl StatuteRegistry {
             statute_id: statute_id.to_string(),
             jurisdiction,
             version,
-            timestamp: Utc::now(),
+            timestamp: self.clock.now(),
         });
         Ok(entry)
     }
@@ -570,23 +654,46 @@ impl StatuteRegistry {
     /// Archives a statute and removes it from the active registry.
     ///
     /// This is a soft delete that preserves the statute in the archive.
+    ///
+    /// The statute's version history moves into the archive with it and is
+    /// restored by [`StatuteRegistry::unarchive_statute`].
     pub fn archive_statute(&mut self, statute_id: &str, reason: String) -> RegistryResult<()> {
+        let history = self.versions.get(statute_id).cloned().unwrap_or_default();
         let entry = self.delete(statute_id)?;
-        self.archive.archive(entry, reason.clone());
+        let now = self.now();
+        self.archive
+            .archive_with_history(entry, reason.clone(), history, now);
         self.record_event(RegistryEvent::StatuteArchived {
             statute_id: statute_id.to_string(),
             reason,
-            timestamp: Utc::now(),
+            timestamp: now,
         });
         Ok(())
     }
-    /// Unarchives a statute and restores it to the registry.
+    /// Unarchives a statute and restores it to the registry, together with
+    /// the version history it had when it was archived.
+    ///
+    /// The archive keeps the entry until the registration has succeeded: if
+    /// a statute with the same ID was registered in the meantime, the call
+    /// fails with [`RegistryError::DuplicateId`] and the archived entry is
+    /// still there.
     pub fn unarchive_statute(&mut self, statute_id: &str) -> RegistryResult<Uuid> {
-        let archived = self
+        let entry = self
             .archive
-            .unarchive(statute_id)
+            .get(statute_id)
+            .map(|archived| archived.entry.clone())
             .ok_or_else(|| RegistryError::StatuteNotFound(statute_id.to_string()))?;
-        self.register(archived.entry)
+        let registry_id = self.register(entry)?;
+        let history = self.archive.take_history(statute_id);
+        if !history.is_empty() {
+            let versions = self.versions.entry(statute_id.to_string()).or_default();
+            for (version, old) in history {
+                versions.entry(version).or_insert(old);
+            }
+        }
+        // Registration succeeded: only now does the entry leave the archive.
+        let _ = self.archive.unarchive(statute_id);
+        Ok(registry_id)
     }
     /// Gets an archived statute.
     pub fn get_archived(&self, statute_id: &str) -> Option<&ArchivedStatute> {
@@ -613,49 +720,18 @@ impl StatuteRegistry {
         &self.retention_policy
     }
     /// Applies retention policy rules to archive eligible statutes.
+    ///
+    /// [`crate::RetentionRule::SupersededStatutes`] archives a statute whose status
+    /// is [`StatuteStatus::Superseded`] or that another statute names in its
+    /// `supersedes` - provided that one took effect (it is active, repealed
+    /// or superseded, and its effective date has come): a draft or approved
+    /// bill does not archive the law it would replace. The superseding
+    /// statute itself stays.
     pub fn apply_retention_policy(&mut self) -> RetentionResult {
-        let now = Utc::now();
+        let now = self.clock.now();
         let total_count = self.statutes.len();
         let mut result = RetentionResult::new(total_count);
-        let mut to_archive: Vec<(String, String)> = Vec::new();
-        for (statute_id, entry) in &self.statutes {
-            for rule in &self.retention_policy.rules {
-                let should_archive = match rule {
-                    RetentionRule::ExpiredStatutes { reason: _ } => {
-                        if let Some(expiry) = entry.expiry_date {
-                            expiry < now
-                        } else {
-                            false
-                        }
-                    }
-                    RetentionRule::OlderThanDays { days, reason: _ } => {
-                        if let Some(effective) = entry.effective_date {
-                            let cutoff = now - chrono::Duration::days(*days);
-                            effective < cutoff
-                        } else {
-                            false
-                        }
-                    }
-                    RetentionRule::ByStatus { status, reason: _ } => entry.status == *status,
-                    RetentionRule::SupersededStatutes { reason: _ } => !entry.supersedes.is_empty(),
-                    RetentionRule::InactiveForDays { days, reason: _ } => {
-                        let cutoff = now - chrono::Duration::days(*days);
-                        entry.modified_at < cutoff
-                    }
-                };
-                if should_archive {
-                    let reason = match rule {
-                        RetentionRule::ExpiredStatutes { reason } => reason.clone(),
-                        RetentionRule::OlderThanDays { reason, .. } => reason.clone(),
-                        RetentionRule::ByStatus { reason, .. } => reason.clone(),
-                        RetentionRule::SupersededStatutes { reason } => reason.clone(),
-                        RetentionRule::InactiveForDays { reason, .. } => reason.clone(),
-                    };
-                    to_archive.push((statute_id.clone(), reason));
-                    break;
-                }
-            }
-        }
+        let to_archive = self.due_for_archiving(now);
         for (statute_id, reason) in to_archive {
             if let Ok(()) = self.archive_statute(&statute_id, reason.clone()) {
                 result.record_archived(statute_id, reason);
@@ -733,7 +809,20 @@ impl StatuteRegistry {
             dependencies: HashMap::new(),
             reverse_dependencies: HashMap::new(),
         };
-        self.build_dependency_graph(statute_id, &mut graph.dependencies, &mut HashSet::new());
+        // Every statute reachable over references, each once (chains can be
+        // longer than a call stack).
+        let mut pending = vec![statute_id];
+        while let Some(id) = pending.pop() {
+            if graph.dependencies.contains_key(id) {
+                continue;
+            }
+            if let Some(entry) = self.statutes.get(id) {
+                graph
+                    .dependencies
+                    .insert(id.to_string(), entry.references.iter().cloned().collect());
+                pending.extend(entry.references.iter().map(String::as_str));
+            }
+        }
         for (id, entry) in &self.statutes {
             for reference in &entry.references {
                 graph
@@ -744,24 +833,6 @@ impl StatuteRegistry {
             }
         }
         Some(graph)
-    }
-    fn build_dependency_graph(
-        &self,
-        statute_id: &str,
-        graph: &mut HashMap<String, HashSet<String>>,
-        visited: &mut HashSet<String>,
-    ) {
-        if visited.contains(statute_id) {
-            return;
-        }
-        visited.insert(statute_id.to_string());
-        if let Some(entry) = self.statutes.get(statute_id) {
-            let deps: HashSet<String> = entry.references.iter().cloned().collect();
-            graph.insert(statute_id.to_string(), deps.clone());
-            for reference in &entry.references {
-                self.build_dependency_graph(reference, graph, visited);
-            }
-        }
     }
     /// Returns all events from the event store.
     pub fn all_events(&self) -> Vec<&RegistryEvent> {
@@ -915,7 +986,7 @@ impl StatuteRegistry {
             versions: self.versions.clone(),
             events,
             metadata: BackupMetadata {
-                created_at: Utc::now(),
+                created_at: self.clock.now(),
                 format_version: "1.0".to_string(),
                 statute_count: statutes.len(),
                 event_count: self.event_store.count(),
@@ -963,119 +1034,9 @@ impl StatuteRegistry {
         self.restore_from_backup(backup)?;
         Ok(())
     }
-    /// Merges a backup into the current registry.
-    /// Unlike restore, this doesn't clear existing data but merges new entries.
-    pub fn merge_backup(&mut self, backup: RegistryBackup) -> RegistryResult<Vec<String>> {
-        let mut merged_ids = Vec::new();
-        for entry in backup.statutes {
-            let statute_id = entry.statute.id.clone();
-            if self.statutes.contains_key(&statute_id) {
-                continue;
-            }
-            for tag in &entry.tags {
-                self.tag_index
-                    .entry(tag.clone())
-                    .or_default()
-                    .insert(statute_id.clone());
-            }
-            self.jurisdiction_index
-                .entry(entry.jurisdiction.clone())
-                .or_default()
-                .insert(statute_id.clone());
-            self.statutes.insert(statute_id.clone(), entry);
-            merged_ids.push(statute_id);
-        }
-        for (statute_id, versions) in backup.versions {
-            let entry = self.versions.entry(statute_id).or_default();
-            for (version, version_entry) in versions {
-                entry.insert(version, version_entry);
-            }
-        }
-        for event in backup.events {
-            self.event_store.record(event);
-        }
-        Ok(merged_ids)
-    }
-    /// Creates a point-in-time snapshot of the registry.
-    pub fn create_snapshot(&self, description: Option<String>) -> RegistrySnapshot {
-        let backup = self.create_backup(description.clone());
-        RegistrySnapshot::new(backup, description)
-    }
     /// Restores the registry from a snapshot.
     pub fn restore_from_snapshot(&mut self, snapshot: RegistrySnapshot) -> RegistryResult<()> {
         self.restore_from_backup(snapshot.backup)
-    }
-    /// Creates an incremental backup based on a previous snapshot.
-    ///
-    /// This captures only changes since the base snapshot was created.
-    pub fn create_incremental_backup(&self, base_snapshot: &RegistrySnapshot) -> IncrementalBackup {
-        let mut incremental = IncrementalBackup::new(base_snapshot.snapshot_id);
-        let base_time = base_snapshot.created_at;
-        incremental.delta_events = self
-            .event_store
-            .all_events()
-            .iter()
-            .filter(|e| self.event_timestamp(e) > base_time)
-            .cloned()
-            .cloned()
-            .collect();
-        incremental.changed_statutes = self
-            .statutes
-            .values()
-            .filter(|entry| entry.modified_at > base_time)
-            .cloned()
-            .collect();
-        incremental.deleted_statute_ids = incremental
-            .delta_events
-            .iter()
-            .filter_map(|e| {
-                if let RegistryEvent::StatuteDeleted { statute_id, .. } = e {
-                    Some(statute_id.clone())
-                } else {
-                    None
-                }
-            })
-            .collect();
-        incremental
-    }
-    /// Applies an incremental backup to the current registry state.
-    pub fn apply_incremental_backup(
-        &mut self,
-        incremental: IncrementalBackup,
-    ) -> RegistryResult<()> {
-        for statute_id in &incremental.deleted_statute_ids {
-            if self.statutes.contains_key(statute_id) {
-                self.delete(statute_id)?;
-            }
-        }
-        for entry in incremental.changed_statutes {
-            let statute_id = entry.statute.id.clone();
-            if self.statutes.contains_key(&statute_id) {
-                self.update(&statute_id, entry.statute)?;
-            } else {
-                self.register(entry)?;
-            }
-        }
-        for event in incremental.delta_events {
-            self.event_store.record(event);
-        }
-        Ok(())
-    }
-    /// Helper to extract timestamp from an event.
-    #[allow(dead_code)]
-    fn event_timestamp(&self, event: &RegistryEvent) -> DateTime<Utc> {
-        match event {
-            RegistryEvent::StatuteRegistered { timestamp, .. } => *timestamp,
-            RegistryEvent::StatuteUpdated { timestamp, .. } => *timestamp,
-            RegistryEvent::StatusChanged { timestamp, .. } => *timestamp,
-            RegistryEvent::TagAdded { timestamp, .. } => *timestamp,
-            RegistryEvent::TagRemoved { timestamp, .. } => *timestamp,
-            RegistryEvent::ReferenceAdded { timestamp, .. } => *timestamp,
-            RegistryEvent::ReferenceRemoved { timestamp, .. } => *timestamp,
-            RegistryEvent::MetadataUpdated { timestamp, .. } => *timestamp,
-            RegistryEvent::StatuteDeleted { timestamp, .. } => *timestamp,
-            RegistryEvent::StatuteArchived { timestamp, .. } => *timestamp,
-        }
     }
     /// Lists all statute summaries (lazy loading - returns lightweight data).
     pub fn list_summaries(&self) -> Vec<StatuteSummary> {
@@ -1091,7 +1052,7 @@ impl StatuteRegistry {
             .take(pagination.limit())
             .map(StatuteSummary::from)
             .collect();
-        PagedResult::new(items, pagination.page, pagination.per_page, total)
+        PagedResult::new(items, pagination.page, pagination.limit(), total)
     }
     /// Searches and returns summaries (lazy loading).
     pub fn search_summaries(&self, query: &SearchQuery) -> Vec<StatuteSummary> {
@@ -1114,7 +1075,7 @@ impl StatuteRegistry {
             .take(pagination.limit())
             .map(StatuteSummary::from)
             .collect();
-        PagedResult::new(items, pagination.page, pagination.per_page, total)
+        PagedResult::new(items, pagination.page, pagination.limit(), total)
     }
     /// Gets summaries by tag (lazy loading).
     pub fn query_summaries_by_tag(&self, tag: &str) -> Vec<StatuteSummary> {
@@ -1139,14 +1100,18 @@ impl StatuteRegistry {
     }
     /// Adds a tag to a statute.
     pub fn add_tag(&mut self, statute_id: &str, tag: impl Into<String>) -> RegistryResult<()> {
-        let tag = tag.into();
+        let result = self.add_tag_unmetered(statute_id, tag.into());
+        self.op_metrics.outcome(Op::Tag, &result);
+        result
+    }
+    fn add_tag_unmetered(&mut self, statute_id: &str, tag: String) -> RegistryResult<()> {
         let entry = self
             .statutes
             .get_mut(statute_id)
             .ok_or_else(|| RegistryError::StatuteNotFound(statute_id.to_string()))?;
         if !entry.tags.contains(&tag) {
             entry.tags.push(tag.clone());
-            entry.modified_at = Utc::now();
+            entry.modified_at = self.clock.now();
             entry.update_etag();
             self.tag_index
                 .entry(tag.clone())
@@ -1156,20 +1121,25 @@ impl StatuteRegistry {
             self.record_event(RegistryEvent::TagAdded {
                 statute_id: statute_id.to_string(),
                 tag,
-                timestamp: Utc::now(),
+                timestamp: self.clock.now(),
             });
         }
         Ok(())
     }
     /// Removes a tag from a statute.
     pub fn remove_tag(&mut self, statute_id: &str, tag: &str) -> RegistryResult<()> {
+        let result = self.remove_tag_unmetered(statute_id, tag);
+        self.op_metrics.outcome(Op::Tag, &result);
+        result
+    }
+    fn remove_tag_unmetered(&mut self, statute_id: &str, tag: &str) -> RegistryResult<()> {
         let entry = self
             .statutes
             .get_mut(statute_id)
             .ok_or_else(|| RegistryError::StatuteNotFound(statute_id.to_string()))?;
         if let Some(pos) = entry.tags.iter().position(|t| t == tag) {
             entry.tags.remove(pos);
-            entry.modified_at = Utc::now();
+            entry.modified_at = self.clock.now();
             entry.update_etag();
             if let Some(statute_ids) = self.tag_index.get_mut(tag) {
                 statute_ids.remove(statute_id);
@@ -1181,7 +1151,7 @@ impl StatuteRegistry {
             self.record_event(RegistryEvent::TagRemoved {
                 statute_id: statute_id.to_string(),
                 tag: tag.to_string(),
-                timestamp: Utc::now(),
+                timestamp: self.clock.now(),
             });
         }
         Ok(())
@@ -1193,14 +1163,22 @@ impl StatuteRegistry {
         key: impl Into<String>,
         value: impl Into<String>,
     ) -> RegistryResult<()> {
-        let key = key.into();
-        let value = value.into();
+        let result = self.add_metadata_unmetered(statute_id, key.into(), value.into());
+        self.op_metrics.outcome(Op::Metadata, &result);
+        result
+    }
+    fn add_metadata_unmetered(
+        &mut self,
+        statute_id: &str,
+        key: String,
+        value: String,
+    ) -> RegistryResult<()> {
         let entry = self
             .statutes
             .get_mut(statute_id)
             .ok_or_else(|| RegistryError::StatuteNotFound(statute_id.to_string()))?;
         let old_value = entry.metadata.insert(key.clone(), value.clone());
-        entry.modified_at = Utc::now();
+        entry.modified_at = self.clock.now();
         entry.update_etag();
         self.cache.pop(statute_id);
         self.record_event(RegistryEvent::MetadataUpdated {
@@ -1208,19 +1186,24 @@ impl StatuteRegistry {
             key,
             old_value,
             new_value: Some(value),
-            timestamp: Utc::now(),
+            timestamp: self.clock.now(),
         });
         Ok(())
     }
     /// Removes metadata from a statute.
     pub fn remove_metadata(&mut self, statute_id: &str, key: &str) -> RegistryResult<()> {
+        let result = self.remove_metadata_unmetered(statute_id, key);
+        self.op_metrics.outcome(Op::Metadata, &result);
+        result
+    }
+    fn remove_metadata_unmetered(&mut self, statute_id: &str, key: &str) -> RegistryResult<()> {
         let entry = self
             .statutes
             .get_mut(statute_id)
             .ok_or_else(|| RegistryError::StatuteNotFound(statute_id.to_string()))?;
         let old_value = entry.metadata.remove(key);
         if old_value.is_some() {
-            entry.modified_at = Utc::now();
+            entry.modified_at = self.clock.now();
             entry.update_etag();
             self.cache.pop(statute_id);
             self.record_event(RegistryEvent::MetadataUpdated {
@@ -1228,7 +1211,7 @@ impl StatuteRegistry {
                 key: key.to_string(),
                 old_value,
                 new_value: None,
-                timestamp: Utc::now(),
+                timestamp: self.clock.now(),
             });
         }
         Ok(())
@@ -1464,7 +1447,7 @@ impl StatuteRegistry {
         frequent_status_changes.truncate(10);
         let total_modifications: usize = self.versions.values().map(|v| v.len()).sum();
         let avg_mod_frequency = if !recently_modified.is_empty() && total_modifications > 0 {
-            let now = Utc::now();
+            let now = self.clock.now();
             let avg_days_since_last_mod: f64 = recently_modified
                 .iter()
                 .map(|(_, date)| (now - *date).num_days() as f64)
@@ -1551,7 +1534,7 @@ impl StatuteRegistry {
             relationship: self.relationship_analytics(),
             tag: self.tag_analytics(),
             activity: self.activity_analytics(),
-            generated_at: Utc::now(),
+            generated_at: self.clock.now(),
         };
         serde_json::to_string_pretty(&all)
     }

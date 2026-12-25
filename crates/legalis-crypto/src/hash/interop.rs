@@ -1,10 +1,10 @@
 //! Digests that external protocols dictate and the crate's own formats do
 //! not use: SHA-384 (X.509, JOSE `ES384` / `RS384` / `PS384`, cloud KMS),
-//! SHAKE256 with a caller-chosen output length (FIPS 202; RFC 9882
-//! ML-DSA message digests), and digests returned as zeroised secrets
-//! (SCRAM `StoredKey`).
+//! SHA-512/256 (records that name it), SHAKE256 with a caller-chosen output
+//! length (FIPS 202; RFC 9882 ML-DSA message digests), and digests returned
+//! as zeroised secrets (SCRAM `StoredKey`).
 
-use sha2::Sha384;
+use sha2::{Sha384, Sha512_256};
 
 use super::{Digest, HashAlgorithm};
 use crate::error::{CryptoError, Result};
@@ -24,6 +24,21 @@ pub const MAX_SHAKE_OUTPUT: usize = 64 * 1024;
 pub fn sha384(data: &[u8]) -> Digest<48> {
     use sha2::Digest as _;
     Digest::from_bytes(Sha384::digest(data).into())
+}
+
+/// SHA-512/256 of `data` (FIPS 180-4 section 5.3.6.2): SHA-512 with its own
+/// initial value, truncated to 256 bits. It is *not* the first half of
+/// [`super::sha512`]. Not one of [`HashAlgorithm`]: no format of this crate
+/// is keyed by it; it exists for records that name it.
+///
+/// ```
+/// assert_eq!(legalis_crypto::hash::sha512_256(b"abc").to_hex(),
+///     "53048e2681941ef99b2e29b76b4c7dabe4c2d0c634fc6d46e0e2f13107e7af23");
+/// ```
+#[must_use]
+pub fn sha512_256(data: &[u8]) -> Digest<32> {
+    use sha2::Digest as _;
+    Digest::from_bytes(Sha512_256::digest(data).into())
 }
 
 /// SHAKE256 of `data` with `out_len` output bytes (FIPS 202).
@@ -89,6 +104,34 @@ mod tests {
         assert_eq!(long.get(..32), shake256(b"abc", 32).ok().as_deref());
         assert!(shake256(b"", 0).unwrap_err().is_malformed());
         assert!(shake256(b"", MAX_SHAKE_OUTPUT + 1).is_err());
+    }
+
+    /// NIST's published examples for SHA-512/256: the one-block message
+    /// "abc" and the two-block 896-bit message; plus the empty message.
+    #[test]
+    fn sha512_256_known_answers() {
+        for (message, expected) in [
+            (
+                &b"abc"[..],
+                "53048e2681941ef99b2e29b76b4c7dabe4c2d0c634fc6d46e0e2f13107e7af23",
+            ),
+            (
+                b"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmn\
+                  hijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu",
+                "3928e184fb8690f840da3988121d31be65cb9d3ef83ee6146feac861e19b563a",
+            ),
+            (
+                b"",
+                "c672b8d1ef56ed28ab87c3622c5114069bdd3ad7b8f9737498d0c01ecef0967a",
+            ),
+        ] {
+            assert_eq!(sha512_256(message).to_hex(), expected);
+        }
+        // Its own initial value: not a prefix of SHA-512.
+        assert_ne!(
+            sha512_256(b"abc").as_bytes()[..],
+            super::super::sha512(b"abc").as_bytes()[..32]
+        );
     }
 
     #[test]

@@ -11,6 +11,8 @@
 
 use crate::paths;
 use anyhow::{Context, Result};
+use legalis_audit::chain::{ChainMigrationReport, LegacyChainReport};
+use legalis_audit::storage::jsonl::{JsonlRepairReport, migrate_jsonl_file, repair_jsonl};
 use legalis_audit::{
     Actor, AuditRecord, AuditTrail, DecisionContext, DecisionResult, EvaluatedCondition, EventType,
 };
@@ -170,9 +172,21 @@ impl AuditLogger {
         )
     }
 
-    /// Returns the total number of recorded operations.
+    /// Returns the total number of recorded operations, 0 when the log cannot
+    /// be read. Use [`AuditLogger::try_count`] to see the error.
     pub fn count(&self) -> usize {
-        self.trail.count()
+        self.try_count().unwrap_or(0)
+    }
+
+    /// Returns the total number of recorded operations.
+    ///
+    /// # Errors
+    ///
+    /// When the log cannot be read.
+    pub fn try_count(&self) -> Result<usize> {
+        self.trail
+            .try_count()
+            .context("Failed to count audit records")
     }
 
     /// Returns all CLI-operation records, most useful for inspection/tests.
@@ -182,15 +196,64 @@ impl AuditLogger {
             .context("Failed to query audit records")
     }
 
-    /// Verifies the integrity of every record's hash chain link.
+    /// Verifies the whole log: every line is readable, every record's hash
+    /// is right, and every record is linked to the one before it.
     ///
-    /// Returns `Ok(true)` when all records pass their individual hash check.
+    /// Never returns `Ok(false)`: a log that does not verify is an error
+    /// that names the reason.
+    ///
+    /// # Errors
+    ///
+    /// When a record was changed, inserted or reordered, when one before the
+    /// last was removed (a log whose newest records were cut off is a valid
+    /// shorter chain: compare its last `record_hash` with a copy kept
+    /// elsewhere), when a line is unreadable, and when the log still holds records written by
+    /// release 0.1.6, whose hash is not cryptographic (see
+    /// [`AuditLogger::verify_chain`] and [`AuditLogger::migrate`]).
     pub fn verify_integrity(&self) -> Result<bool> {
-        let records = self
-            .trail
-            .query_by_statute(CLI_STATUTE_ID)
-            .context("Failed to query audit records")?;
-        Ok(records.iter().all(|record| record.verify()))
+        self.trail
+            .verify_integrity()
+            .context("Audit log integrity check failed")
+    }
+
+    /// Verifies the whole log like [`AuditLogger::verify_integrity`], but
+    /// accepts records of release 0.1.6 before the current ones and reports
+    /// how many there are. Their hash finds accidents, not tampering: see
+    /// [`LegacyChainReport::is_tamper_evident`].
+    ///
+    /// # Errors
+    ///
+    /// As [`AuditLogger::verify_integrity`], except for the 0.1.6 records
+    /// themselves: there a change is found only as far as their hash shows it.
+    pub fn verify_chain(&self) -> Result<LegacyChainReport> {
+        self.trail
+            .verify_integrity_legacy_v016()
+            .context("Audit log integrity check failed")
+    }
+
+    /// Repairs the audit log at `path`: splits lines that hold several
+    /// records and moves unreadable lines to `<path>.quarantine`. The
+    /// original is kept as `<path>.before-repair`. The chain is not checked.
+    ///
+    /// # Errors
+    ///
+    /// When the log cannot be read, locked or replaced.
+    pub fn repair(path: &Path) -> Result<JsonlRepairReport> {
+        repair_jsonl(path)
+            .with_context(|| format!("Failed to repair audit log: {}", path.display()))
+    }
+
+    /// Re-seals the audit log at `path` in the current hash format, so that
+    /// later changes to records of release 0.1.6 are detected too. The
+    /// original is kept as `<path>.v016`.
+    ///
+    /// # Errors
+    ///
+    /// When the log does not verify (nothing is written then), or cannot be
+    /// read, locked or replaced.
+    pub fn migrate(path: &Path) -> Result<ChainMigrationReport> {
+        migrate_jsonl_file(path)
+            .with_context(|| format!("Failed to migrate audit log: {}", path.display()))
     }
 
     /// Builds the decision context (attributes + evaluated outcome) for an entry.
@@ -290,7 +353,7 @@ mod tests {
             logger
                 .record_failure("publish", &["--input".into(), "b.ldsl".into()], "boom")
                 .expect("record failure");
-            assert_eq!(logger.count(), 2);
+            assert_eq!(logger.try_count().expect("count"), 2);
         }
         let _ = std::fs::remove_file(&path);
     }
@@ -323,6 +386,161 @@ mod tests {
             assert!(logger.verify_integrity().expect("verify"));
         }
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// The record hash of release 0.1.6 (a polynomial over 64 bits).
+    fn hash_v016(record: &AuditRecord) -> String {
+        let data = format!(
+            "{}{}{}{}{}{}",
+            record.id,
+            record.timestamp.timestamp(),
+            record.statute_id,
+            record.subject_id,
+            record.previous_hash.as_deref().unwrap_or(""),
+            serde_json::to_string(&record.result).expect("json")
+        );
+        let hash = data.bytes().fold(0u64, |hash, byte| {
+            hash.wrapping_mul(31).wrapping_add(u64::from(byte))
+        });
+        format!("{hash:x}")
+    }
+
+    fn write_lines(path: &Path, lines: &[String]) {
+        std::fs::write(path, format!("{}\n", lines.join("\n"))).expect("write");
+    }
+
+    fn read_lines(path: &Path) -> Vec<String> {
+        std::fs::read_to_string(path)
+            .expect("read")
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    fn log_of(path: &Path, n: usize) {
+        let mut logger = AuditLogger::open_at(path).expect("open");
+        for i in 0..n {
+            logger
+                .record_success("lint", &[format!("file{i}.ldsl")])
+                .expect("record");
+        }
+    }
+
+    /// Rewrites the log at `path` as release 0.1.6 would have written it.
+    fn make_v016(path: &Path) {
+        let mut previous = None;
+        let lines: Vec<String> = read_lines(path)
+            .iter()
+            .map(|line| {
+                let mut record: AuditRecord = serde_json::from_str(line).expect("record");
+                record.previous_hash = previous.take();
+                record.record_hash = hash_v016(&record);
+                previous = Some(record.record_hash.clone());
+                serde_json::to_string(&record).expect("json")
+            })
+            .collect();
+        write_lines(path, &lines);
+    }
+
+    fn verifies(path: &Path) -> bool {
+        AuditLogger::open_at(path)
+            .and_then(|logger| logger.verify_integrity())
+            .unwrap_or(false)
+    }
+
+    fn chain_verifies(path: &Path) -> bool {
+        AuditLogger::open_at(path)
+            .and_then(|logger| logger.verify_chain())
+            .is_ok()
+    }
+
+    #[test]
+    fn a_changed_or_missing_record_is_found() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let path = dir.path().join("audit.jsonl");
+        log_of(&path, 4);
+        assert!(verifies(&path));
+        let good = read_lines(&path);
+
+        let mut changed = good.clone();
+        changed[1] = changed[1].replace("file1.ldsl", "file9.ldsl");
+        assert_ne!(changed, good);
+        write_lines(&path, &changed);
+        assert!(!verifies(&path) && !chain_verifies(&path));
+
+        // Every remaining record is intact on its own; only the links show it.
+        let mut removed = good.clone();
+        removed.remove(1);
+        write_lines(&path, &removed);
+        assert!(!verifies(&path) && !chain_verifies(&path));
+
+        let mut swapped = good.clone();
+        swapped.swap(1, 2);
+        write_lines(&path, &swapped);
+        assert!(!verifies(&path) && !chain_verifies(&path));
+
+        // The documented limit of a hash chain without an outside anchor.
+        write_lines(&path, &good[..3]);
+        assert!(verifies(&path));
+
+        write_lines(&path, &good);
+        assert!(verifies(&path));
+    }
+
+    #[test]
+    fn a_log_of_0_1_6_is_reported_and_migrated() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let path = dir.path().join("audit.jsonl");
+        log_of(&path, 3);
+        make_v016(&path);
+        log_of(&path, 2);
+
+        let logger = AuditLogger::open_at(&path).expect("open");
+        assert!(logger.verify_integrity().is_err());
+        let report = logger.verify_chain().expect("chain");
+        assert_eq!((report.legacy_records, report.current_records), (3, 2));
+        assert!(!report.is_tamper_evident());
+        drop(logger);
+
+        let before = std::fs::read(&path).expect("read");
+        let migrated = AuditLogger::migrate(&path).expect("migrate");
+        assert_eq!((migrated.records, migrated.legacy_records), (5, 3));
+        assert!(verifies(&path));
+        assert_eq!(
+            std::fs::read(dir.path().join("audit.jsonl.v016")).expect("backup"),
+            before
+        );
+    }
+
+    #[test]
+    fn a_broken_log_of_0_1_6_is_not_migrated() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let path = dir.path().join("audit.jsonl");
+        log_of(&path, 3);
+        make_v016(&path);
+        let mut lines = read_lines(&path);
+        lines.remove(1);
+        write_lines(&path, &lines);
+        let before = std::fs::read(&path).expect("read");
+        assert!(AuditLogger::migrate(&path).is_err());
+        assert_eq!(std::fs::read(&path).expect("read"), before);
+    }
+
+    #[test]
+    fn a_torn_last_line_is_found_and_repaired() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let path = dir.path().join("audit.jsonl");
+        log_of(&path, 3);
+        let mut torn = std::fs::read(&path).expect("read");
+        torn.extend_from_slice(b"{\"id\":\"0000");
+        std::fs::write(&path, &torn).expect("write");
+        assert!(!verifies(&path));
+
+        let report = AuditLogger::repair(&path).expect("repair");
+        assert!(report.changed);
+        assert_eq!(report.records_kept, 3);
+        assert_eq!(report.quarantined_lines, vec![4]);
+        assert!(verifies(&path));
     }
 
     #[test]

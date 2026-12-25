@@ -285,7 +285,8 @@ impl Default for BatchDiffer {
 pub struct PrecompiledDiffMetadata {
     /// Statute ID
     pub statute_id: String,
-    /// Precomputed precondition hashes
+    /// Precomputed hashes of the preconditions, followed by those of the
+    /// exceptions
     pub precondition_hashes: Vec<u64>,
     /// Precomputed effect hash
     pub effect_hash: u64,
@@ -304,6 +305,11 @@ impl PrecompiledDiffMetadata {
         for precondition in &statute.preconditions {
             let mut hasher = DefaultHasher::new();
             format!("{:?}", precondition).hash(&mut hasher);
+            precondition_hashes.push(hasher.finish());
+        }
+        for exception in &statute.exceptions {
+            let mut hasher = DefaultHasher::new();
+            format!("{:?}", exception).hash(&mut hasher);
             precondition_hashes.push(hasher.finish());
         }
 
@@ -327,7 +333,8 @@ impl PrecompiledDiffMetadata {
     /// Checks if the metadata is still valid for the given statute.
     pub fn is_valid_for(&self, statute: &Statute) -> bool {
         self.statute_id == statute.id
-            && self.precondition_hashes.len() == statute.preconditions.len()
+            && self.precondition_hashes.len()
+                == statute.preconditions.len() + statute.exceptions.len()
     }
 
     /// Computes a quick diff against another precompiled metadata.
@@ -362,7 +369,8 @@ pub struct QuickDiffResult {
     pub title_changed: bool,
     /// Whether the effect changed
     pub effect_changed: bool,
-    /// Indices of preconditions that changed
+    /// Indices of preconditions that changed; an index at or past the number of
+    /// preconditions is that of an exception
     pub changed_precondition_indices: Vec<usize>,
 }
 

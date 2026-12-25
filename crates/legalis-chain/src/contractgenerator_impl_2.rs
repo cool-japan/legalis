@@ -1392,6 +1392,7 @@ contract {}ComparativeTest is Test {{
         })
     }
     pub fn generate_solidity_check_function(&self, statute: &Statute) -> ChainResult<String> {
+        let statute = &*self.with_exceptions_as_conditions(statute)?;
         let mut func = String::new();
         func.push_str("    /// @dev View function - no state changes, gas-efficient\n");
         func.push_str("    function checkEligibility(\n");
@@ -1455,6 +1456,7 @@ contract {}ComparativeTest is Test {{
         Ok(func)
     }
     pub fn generate_solidity_abi(&self, statute: &Statute) -> ChainResult<String> {
+        let statute = &*self.with_exceptions_as_conditions(statute)?;
         let params = self.extract_parameters(&statute.preconditions);
         let inputs: Vec<String> = params
             .iter()
@@ -1560,6 +1562,7 @@ contract {}ComparativeTest is Test {{
         }
     }
     pub fn generate_rust_wasm(&self, statute: &Statute) -> ChainResult<GeneratedContract> {
+        let statute = &*self.with_exceptions_as_conditions(statute)?;
         let module_name = to_snake_case(&statute.id);
         let mut source = String::new();
         source.push_str("//! Auto-generated from Legalis-RS\n\n");
@@ -1630,6 +1633,7 @@ contract {}ComparativeTest is Test {{
         }
     }
     pub fn generate_ink(&self, statute: &Statute) -> ChainResult<GeneratedContract> {
+        let statute = &*self.with_exceptions_as_conditions(statute)?;
         let contract_name = to_snake_case(&statute.id);
         let mut source = String::new();
         source.push_str("#![cfg_attr(not(feature = \"std\"), no_std, no_main)]\n\n");

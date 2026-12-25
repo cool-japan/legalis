@@ -3,6 +3,7 @@
 //! This module provides functionality for generating interactive HTML reports
 //! that allow users to filter, sort, and search audit records in the browser.
 
+use crate::text::{html_escape, script_json};
 use crate::{AuditRecord, AuditResult, ComplianceReport};
 use serde_json::json;
 
@@ -80,7 +81,8 @@ impl Default for InteractiveReportConfig {
 pub struct InteractiveReportGenerator;
 
 impl InteractiveReportGenerator {
-    /// Generates an interactive HTML report from audit records.
+    /// Generates an interactive HTML report from audit records. Every text
+    /// is escaped, in the page and by the script that builds the rows.
     pub fn generate(
         records: &[AuditRecord],
         compliance: &ComplianceReport,
@@ -94,7 +96,8 @@ impl InteractiveReportGenerator {
         html.push_str(
             "  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">\n",
         );
-        html.push_str(&format!("  <title>{}</title>\n", config.title));
+        let title = html_escape(&config.title);
+        html.push_str(&format!("  <title>{title}</title>\n"));
 
         // Add CSS
         html.push_str(&Self::generate_css(&config.theme));
@@ -102,7 +105,7 @@ impl InteractiveReportGenerator {
         html.push_str("</head>\n<body>\n");
 
         // Header section
-        html.push_str(&format!("<h1>{}</h1>\n", config.title));
+        html.push_str(&format!("<h1>{title}</h1>\n"));
 
         // Compliance summary
         html.push_str(&Self::generate_summary(compliance));
@@ -437,8 +440,8 @@ impl InteractiveReportGenerator {
                 result_type,
                 record.timestamp.format("%Y-%m-%d %H:%M:%S"),
                 event_type,
-                actor,
-                record.statute_id,
+                html_escape(&actor),
+                html_escape(&record.statute_id),
                 record.subject_id,
                 result_type
             ));
@@ -505,14 +508,9 @@ impl InteractiveReportGenerator {
       tbody.innerHTML = '';
       pageRecords.forEach(record => {{
         const row = tbody.insertRow();
-        row.innerHTML = `
-          <td>${{record.timestamp}}</td>
-          <td>${{record.event_type}}</td>
-          <td>${{record.actor}}</td>
-          <td>${{record.statute_id}}</td>
-          <td>${{record.subject_id}}</td>
-          <td>${{record.result_type}}</td>
-        `;
+        [record.timestamp, record.event_type, record.actor,
+         record.statute_id, record.subject_id, record.result_type]
+          .forEach(text => {{ row.insertCell().textContent = text; }});
       }});
 
       updatePagination();
@@ -611,7 +609,8 @@ impl InteractiveReportGenerator {
     updateTable();
   </script>
 "#,
-            records_json, config.page_size
+            script_json(&records_json),
+            config.page_size
         )
     }
 }

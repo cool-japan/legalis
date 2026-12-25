@@ -313,6 +313,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "Step 2: Consistency check {}\n",
         if result.passed { "PASSED" } else { "FAILED" }
     );
+    for error in &result.errors {
+        println!("   - {error}");
+    }
 
     println!("Step 3: Analyzing cross-border scenarios...\n");
 
@@ -434,6 +437,10 @@ fn check_applicability(entity: &BasicEntity, statute: &Statute) -> bool {
         .preconditions
         .iter()
         .all(|c| evaluate_condition(entity, c))
+        && !statute
+            .exceptions
+            .iter()
+            .any(|e| evaluate_condition(entity, &e.condition))
 }
 
 fn evaluate_condition(entity: &BasicEntity, condition: &Condition) -> bool {

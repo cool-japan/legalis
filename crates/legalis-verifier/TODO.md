@@ -2,9 +2,29 @@
 
 ## Status Summary
 
-Version: 0.3.4 | Status: Stable | Tests: 593 passing (627 with all features) | Warnings: 0
+Crate version 0.1.7 (workspace). The "v0.x.y" labels below are feature milestones of this file, not crate versions.
 
-All v0.1.x, v0.2.x, and v0.3.x features complete. OxiZ SMT solver (Z3), temporal verification (CTL*, LTL), constitutional principles, cross-statute analysis, proof generation, and CI/CD integration all complete. Multi-Party Verification (v0.2.1) FULLY COMPLETE with stakeholder conflict analysis, Nash equilibrium detection, game-theoretic modeling, coalition analysis, and mechanism design verification. Probabilistic Verification (v0.2.2) FULLY COMPLETE with Markov chain analysis, statistical model checking, Monte Carlo verification, and comprehensive risk quantification. Explainable Verification (v0.2.3) FULLY COMPLETE with natural language explanations, verification path visualization, layperson-friendly conflict explanations, and what-if scenario analysis. Privacy-Preserving Verification (v0.2.4) FULLY COMPLETE with zero-knowledge proofs, secure multi-party computation, differential privacy, homomorphic encryption, and trusted execution environment support. Incremental Verification 2.0 (v0.2.5) FULLY COMPLETE with fine-grained dependency tracking, on-demand lazy verification, verification result diffing, incremental proof maintenance, and hot-reload support. Formal Methods Integration (v0.2.6) FULLY COMPLETE with Coq proof extraction and validation, Lean 4 theorem prover integration, Isabelle/HOL proof export, ACL2 model verification, and PVS specification checking. Machine Learning Verification (v0.2.7) FULLY COMPLETE with neural network verification, adversarial robustness checking, fairness verification for ML-based decisions, explainability verification for black-box models, and drift detection for learned policies. Distributed Verification (v0.2.8) FULLY COMPLETE with parallel verification across worker nodes, four load balancing strategies (Round Robin, Least Loaded, Random, Complexity Weighted), verification result aggregation, fault-tolerant verification with configurable redundancy, worker statistics and utilization tracking. Certification Framework (v0.2.9) FULLY COMPLETE with ISO 27001 compliance verification, SOC 2 Type II verification, GDPR compliance checking automation, regulatory certification reports, and third-party verification attestation. Quantum Verification (v0.3.0) FULLY COMPLETE with quantum circuit verification, quantum-resistant cryptographic proofs (6 post-quantum algorithms), quantum annealing for SAT solving, hybrid classical-quantum verification, and quantum supremacy benchmarks. Autonomous Verification Agents (v0.3.1) FULLY COMPLETE with self-improving verification strategies, learning-based proof heuristics, automated abstraction refinement (CEGAR), verification goal decomposition, and meta-verification for verifier correctness. Real-Time Verification (v0.3.2) FULLY COMPLETE with stream-based verification, live monitoring, WebSocket updates, circuit breaking, and performance metrics. Cross-Domain Verification (v0.3.3) FULLY COMPLETE with multi-jurisdictional coherence checking, treaty compliance verification, harmonization gap detection, cross-border regulation analysis, and international law conflict resolution. Self-Healing Legal Systems (v0.3.4) FULLY COMPLETE with automatic conflict resolution, predictive violation prevention, adaptive compliance strategies, automated statute optimization, and continuous monitoring. Advanced Model Checking (Temporal Verification v0.2.0) FULLY COMPLETE with full LTL model checking via generalized Büchi automata (GPVW construction + nested-DFS emptiness with lasso counterexamples), symbolic CTL/CTL* model checking over reduced ordered BDDs (fixpoint EX/EU/EG evaluation), timed-automaton verification with Difference Bound Matrices and zone graphs (deadline reachability and deadline-guarantee checks), and temporal-property synthesis from labelled example traces using Dwyer specification patterns.
+Status (0.1.7, wave 3b-1): the core pipeline of `StatuteVerifier` is real and fail-closed - iterative reference-cycle detection, exact dead-statute / contradiction / redundancy / reachability checks through legalis-core (no solver needed), constitutional principles as documented rules (`checks::principles`), cache keyed on check kind and canonical content digest, and a three-outcome `verify_report` (a check that was not carried out is never a pass). Many items marked complete further down were pretence found by the 0.1.7 audit and are being replaced in this release, each by its owner: quantum-resistant proofs (fake bytes), attestations (unsigned; signed in slice-04), homomorphic / multi-party verification (real in slice-04: `homomorphic`, `multiparty`), distributed verification, ML, quantum and autonomous-agent metrics (ML verification, quantum verification and quantum-resistant proofs: done in slice-03, executed models, real signatures and a simulated quantum path checked against the classical decision; autonomous agents, report scheduling and jurisdiction rules: done in slice-05). An entry below is only true once its module documentation says so. Wave 3b-1 slice-06: LTL / CTL / CTL* go through the exact engines in `model_checking::exact` (the old visited-set walkers are gone), self-healing, distributed and cross-domain verification derive their results from the statutes (see the module documentation), `ComplianceMonitor` finds dependents by `statute:<id>` references. The SMT encoding (`smt-solver`) refuses Calculation, Threshold, Composite, Fuzzy and Temporal conditions with an error; exact encoding is planned for the formal track (phase 4b). Lean 4 consistency proofs are kernel-checked in process with the feature `lean` (legalis-formal, OxiLean).
+
+### Wave 3b-1 groundwork (for the following owners)
+
+- [x] `checks` - outcome model (`VerificationReport`, `Unchecked`, `Outcome`, `is_unchecked`), exact logic (`checks::logic`), reference graph (`checks::graph`), principles (`checks::principles`), coverage with undecided conditions (`checks::coverage`).
+- [x] `error::VerifierError` - NotConfigured / Unsupported / ProverNotInstalled / Timeout / Crypto / Network (with outcome-unknown) / Io; converts from legalis-core `BackendError` and legalis-crypto `CryptoError`.
+- [x] `evidence` - canonical digest of (statute, result), one signature context per purpose, `sign_evidence` / `verify_evidence`, `signature_algorithm_for` (ML-DSA hybrid, SLH-DSA; Rainbow / SIKE / Falcon / KEMs refused).
+- [x] `prover::ProverCommand` - external prover subprocess with time limit, bounded output, typed ProverNotInstalled.
+- [x] `formal_methods` - consistency proofs bound to their statute: the statement is printed from the formal reading of legalis-core, a witness case is replayed through the evaluator (OxiZ search with `smt-solver`); Coq / Isabelle / ACL2 / PVS proofs are checked by running the configured `ProverCommand` with evidence beyond exit status 0 (`Print Assumptions`, oracle check, event summary, `proved - complete`), Lean 4 proofs are made and kernel-checked in process by legalis-formal (feature `lean`); `validate_proof_for(statute, proof)`; `verify_with_formal_methods` reports what was not proved as `not checked` / `undecided` (`CheckKind::FormalProofs`).
+- [x] `notifications::NotificationDispatcher` - signed webhooks (legalis-net webhook scheme, no redirects, reserved headers refused, never unsigned) and SMTP (feature `notifications`), named callbacks; per-channel report, delivered only on acknowledgement, outcome-unknown failures passed on. `send_notification` is deprecated and returns false.
+- [x] RFC 3161 time-stamps of evidence digests (`evidence::timestamp`, feature `timestamp`): token bound to the digest, certificate path at the time-stamp, CRL revocation when asked (`RevocationCheck`).
+- [x] OpenTimestamps anchoring of evidence digests (`evidence::anchor`, feature `opentimestamps`): calendar submission, upgrade, verification bound to the digest; the header source is trusted for the chain.
+- [x] Condition walks without recursion in the public analyses (`analyze_complexity`, `complexity_report`, `analyze_quality`, `validate_cross_references`, `semantic_similarity`, `mine_patterns`, `build_verification_path`).
+- [x] `IncrementalState` keyed by the canonical content digest (an edit with the same id, title and precondition count is verified again).
+- [x] `PrincipleRegistry::verify_for_jurisdiction` fails closed for an unknown jurisdiction and for composites over undefined principles; `verify_for_jurisdiction_report` takes predicates by principle id (`checks::jurisdiction`).
+- [x] `ReportScheduler::execute_due_schedules_at` runs a schedule only when its cron expression is due (`report_scheduling`; 0.1.6 ran every enabled schedule on every call); `notify_recipients` mails the recipients through a `NotificationDispatcher`.
+- [x] `VerificationHistory::record_at` stamps entries with an injected clock (0.1.6 wrote 0).
+- [x] `certification_framework::controls` - every control satisfied, violated or not checked, from structured statements (0.1.6 counted a control without findings as satisfied and reported a 365-day SOC 2 period nobody observed).
+- [x] `tee` - Intel TCB info / QE identity and the chip and TCB binding of the VCEK are evaluated.
+- [x] SEV-SNP on real platforms: legalis-net accepts the KeyUsage encoding of AMD's ASK (`03 02 01 04`, one unused bit too few), and `a_report_of_an_amd_milan_verifies` checks a real Milan report up to AMD's root (of a debug guest: refused by default, accepted with `allow_debug_guests`).
+- [ ] SGX quote versions 4 and 5, TDX, VLEK-signed SEV-SNP reports (Unsupported today).
 
 ---
 
@@ -88,8 +108,8 @@ All v0.1.x, v0.2.x, and v0.3.x features complete. OxiZ SMT solver (Z3), temporal
 
 ### Analysis & Verification
 - [x] Improved circular reference detection with proper graph analysis
-- [x] Redundant condition detection (using OxiZ SMT solver)
-- [x] Unreachable code/dead branch detection (using OxiZ SMT solver)
+- [x] Redundant condition detection (exact entailment through legalis-core; 0.1.7)
+- [x] Unreachable code/dead branch detection (exact, through legalis-core; 0.1.7)
 - [x] Complexity metrics calculation
 - [x] Severity classification (Info, Warning, Error, Critical)
 
@@ -105,22 +125,22 @@ All v0.1.x, v0.2.x, and v0.3.x features complete. OxiZ SMT solver (Z3), temporal
 
 ## SMT Solver Integration
 
-- [x] Integrate OxiZ solver (Pure Rust) via z3 crate
-- [x] Implement condition-to-Z3 translation (all Condition types supported)
+- [x] Integrate OxiZ solver (Pure Rust; no z3 crate)
+- [ ] Exact condition-to-SMT translation (Calculation, Threshold, Composite, Fuzzy and Temporal are refused with an error; Duration units are normalised by 30 / 365 days; phase 4b)
 - [x] Add satisfiability checking for conditions
 - [x] Create counterexample generation (get_model, get_multiple_models)
 - [x] Add implication checking
 - [x] Add equivalence checking
 - [x] Add tautology verification
-- [x] Add unsat core generation
+- [x] Minimal unsat core generation (deletion-based; error when satisfiable or unknown)
 - [x] Implement proof generation and export
 
 ## Verification Checks
 
 ### Static Analysis
 - [x] Improve circular reference detection with proper graph analysis
-- [x] Add unreachable code detection (dead branches with OxiZ SMT solver)
-- [x] Implement redundant condition detection (using OxiZ SMT solver)
+- [x] Add unreachable code detection (dead branches, exact through legalis-core; 0.1.7)
+- [x] Implement redundant condition detection (exact entailment; 0.1.7)
 - [x] Add complexity metrics calculation
 - [x] Create code coverage analysis for conditions
 
@@ -131,8 +151,8 @@ All v0.1.x, v0.2.x, and v0.3.x features complete. OxiZ SMT solver (Z3), temporal
 - [x] Create terminology consistency checking
 
 ### Temporal Logic
-- [x] Add LTL (Linear Temporal Logic) support
-- [x] Implement CTL (Computation Tree Logic) checking
+- [x] Add LTL (Linear Temporal Logic) support (exact: Buchi automaton, `model_checking::exact`)
+- [x] Implement CTL (Computation Tree Logic) checking (exact: symbolic fixpoints; CTL* by labelling reduction)
 - [x] Add deadline verification
 - [x] Implement sequence constraint checking
 
@@ -1255,6 +1275,7 @@ All v0.1.x, v0.2.x, and v0.3.x features complete. OxiZ SMT solver (Z3), temporal
   - Generates formal proofs for circular dependency detection
   - Step-by-step proof construction showing each reference in the cycle
   - Concludes with contradiction step demonstrating acyclicity violation
+  - 0.1.7: every edge of the cycle is checked against the statutes (`try_generate_circular_reference_proof`, injected clock); the old entry is deprecated and returns an incomplete proof for a cycle that is not one
 
 ### Proof Certificate Export
 - [x] **ProofCertificate Structure** (`lib.rs:12498-12589`):
@@ -1262,10 +1283,11 @@ All v0.1.x, v0.2.x, and v0.3.x features complete. OxiZ SMT solver (Z3), temporal
   - Certificate ID: `CERT-{hash}` based on statute ID and timestamp
   - Issuer, validity period (365 days default), and signature placeholder
   - Proof method tracking ("SMT-based formal verification")
+  - 0.1.7: the signature was a placeholder (always `None`), the method was hard-coded and the id a hash of the time. Now `ProofCertificate::issue` / `sign` sign a canonical digest of every field and the statute's canonical digest (legalis-crypto, hybrid Ed25519 + ML-DSA-65, context `legalis/verifier/proof-certificate/v1`), the id is that digest, the method is the caller's, and `verify_at` / `verify_with_key` reject edits, other statutes, other keys, unsigned and expired certificates (`proof_certificate`)
 - [x] **Certificate Export Formats**:
   - `to_json()`: Pretty-printed JSON export (`lib.rs:12553-12555`)
   - `to_human_readable()`: Formatted certificate with box borders (`lib.rs:12558-12588`)
-  - Professional certificate layout with verification attestation
+  - Professional certificate layout with verification attestation (0.1.7: the text no longer claims theorem proving; it states whether the certificate is signed)
   - Complete proof embedding within certificate
 
 ### Proof Visualization
@@ -1705,9 +1727,9 @@ All v0.1.x, v0.2.x, and v0.3.x features complete. OxiZ SMT solver (Z3), temporal
 - [x] Add incremental SMT solving for performance (push/pop already available)
 
 ### Temporal Verification (v0.1.2) - COMPLETED (December 30, 2025)
-- [x] Add full LTL model checking (basic implementation with cycle handling)
-- [x] Add CTL* model checking with path quantifiers
-- [x] Add timed automata verification with clock constraints
+- [x] Add full LTL model checking (basic implementation with cycle handling) (0.1.7: was pretence, now real: verify_ltl)
+- [x] Add CTL* model checking with path quantifiers (0.1.7: was pretence, now real: verify_ctl_star)
+- [x] Add timed automata verification with clock constraints (0.1.7: dense-time zones, `try_verify_timed_reachability`)
 - [x] Add deadline satisfaction checking (already completed)
 - [x] Add temporal property synthesis from traces
 
@@ -1758,7 +1780,7 @@ All v0.1.x, v0.2.x, and v0.3.x features complete. OxiZ SMT solver (Z3), temporal
 - [x] Add IDE integration (LSP diagnostics already existed)
 - [x] Add Git pre-commit hooks with customizable behavior
 - [x] Add verification API service (request/response structures)
-- [x] Add verification result notifications (webhooks, email, callbacks)
+- [x] Add verification result notifications (webhooks, email, callbacks) (0.1.7: `notifications::NotificationDispatcher`)
 
 ## Latest Enhancements (January 3, 2026) - Incremental Verification 2.0 (v0.2.5)
 
@@ -1817,7 +1839,7 @@ All v0.1.x, v0.2.x, and v0.3.x features complete. OxiZ SMT solver (Z3), temporal
   - Statute ID tracking
   - Verification result storage
   - Proof timestamp
-  - Content hash (MD5) for validity checking
+  - Content hash (MD5) for validity checking (0.1.7: the canonical content digest of legalis-core; MD5 of the Debug text depended on HashMap order, so an equal statute could miss its entry)
   - Validity verification against current statute
 - [x] **ProofCache Structure** (`lib.rs:18119-18199`):
   - HashMap-based proof storage
@@ -1895,6 +1917,7 @@ All v0.1.x, v0.2.x, and v0.3.x features complete. OxiZ SMT solver (Z3), temporal
   - Metadata support for additional context
   - Proof verification without revealing underlying data
   - Report generation for audit trails
+  - 0.1.7: this was pretence (a hash, random challenge and response, `verify` accepted any non-empty bytes). Now a Pedersen commitment to the statute's canonical digest and a sigma proof of knowledge of its opening bound to the statement, proof id, time and verifier nonce (legalis-crypto `zk`); `verify` rejects every mutation and every 0.1.6 proof. It proves knowledge of the committed statute, not the truth of the statement, and is not post-quantum sound (`zero_knowledge`)
 - [x] **Proof Builder** with metadata support:
   - Fluent API with `with_metadata()` builder
   - Automatic commitment generation from statute
@@ -1905,7 +1928,7 @@ All v0.1.x, v0.2.x, and v0.3.x features complete. OxiZ SMT solver (Z3), temporal
 - [x] **MultiPartyVerificationResult Structure** (`lib.rs:17384-17428`):
   - List of participating parties
   - Combined verification result (without revealing individual inputs)
-  - Computation proof for verification
+  - Computation proof for verification (0.1.7: was a random `mpc-proof-<uuid>`; `new` now leaves it empty)
   - Timestamp tracking
   - Report generation showing all parties involved
 - [x] **Secure MPC Function** (`secure_multiparty_verification()` - `lib.rs:17430-17441`):
@@ -1913,6 +1936,7 @@ All v0.1.x, v0.2.x, and v0.3.x features complete. OxiZ SMT solver (Z3), temporal
   - Proof of correct computation
   - Supports arbitrary number of parties
   - Combined result aggregation
+  - 0.1.7: this was pretence (a local verification, no inputs, no computation). The function is deprecated and fails with `not checked: multi-party-computation`. Real: module `multiparty` (`secure_multiparty_evaluation`): parties secret-share their age / income facts (legalis-crypto additive sharing, Beaver multiplication, bit-decomposition comparison), only the verdict is opened, inputs are committed, the transcript can be signed. Semi-honest parties, trusted dealer, in-process simulation; no proof of correct computation; only Age / Income comparisons with And / Or / Not
 
 ### Differential Privacy for Aggregate Analysis
 - [x] **PrivacyBudget Structure** (`lib.rs:17443-17481`):
@@ -1932,14 +1956,15 @@ All v0.1.x, v0.2.x, and v0.3.x features complete. OxiZ SMT solver (Z3), temporal
   - Aggregate statistics computation
   - Privacy budget enforcement
   - Clamping to valid ranges (0-1 for rates)
+  - 0.1.7: this was wrong (the whole epsilon spent on each of three statistics, sensitivity 1 for an unbounded average, floating-point noise, no budget). Now module `differential_privacy` on legalis-crypto's exact discrete Laplace: epsilon split in thirds, sensitivities 1 / max_complexity / 1, averages by post-processing, `differential_private_analysis_with_accountant` charges a `PrivacyAccountant` and refuses an exhausted budget; separate calls of the 0.1.6 entry point are not composed
 
 ### Homomorphic Computation for Encrypted Statutes
 - [x] **EncryptedStatute Structure** (`lib.rs:17566-17613`):
   - Encrypted statute identifier
-  - Encrypted statute data (simplified XOR encryption)
+  - Encrypted statute data (simplified XOR encryption) (0.1.7: the key was discarded, nothing could be decrypted; `seal` now uses an AEAD envelope)
   - Encryption scheme metadata
   - Public parameters storage
-  - Homomorphic verification support
+  - Homomorphic verification support (0.1.7: none on this type; see `homomorphic::EncryptedConditions`)
 - [x] **EncryptedVerificationResult Structure** (`lib.rs:17615-17637`):
   - Encrypted verification outcome
   - Scheme information
@@ -1948,6 +1973,7 @@ All v0.1.x, v0.2.x, and v0.3.x features complete. OxiZ SMT solver (Z3), temporal
   - Computation on encrypted data
   - Result remains encrypted
   - No decryption required for verification
+  - 0.1.7: this was pretence (XOR with a discarded key; 32 zero bytes as the result). `EncryptedStatute::new` and `homomorphic_verify` are deprecated and hold / compute nothing. Real: `EncryptedStatute::seal` / `open` (AEAD envelope under a caller key) and module `homomorphic`: `EncryptedConditions` (Paillier-encrypted age / income thresholds, public structure), `evaluate` (blinded encrypted differences for a subject's facts), `decrypt_verdict` (key holder only). The key holder learns every comparison's truth value; Paillier is not post-quantum
 
 ### Trusted Execution Environment (TEE) Support
 - [x] **TeeConfig Structure** (`lib.rs:17639-17668`):
@@ -1955,6 +1981,7 @@ All v0.1.x, v0.2.x, and v0.3.x features complete. OxiZ SMT solver (Z3), temporal
   - Cryptographic attestation data (64-byte proof)
   - Enclave configuration
   - Attestation verification
+  - 0.1.7: this was pretence (64 random bytes, any non-empty bytes accepted). `TeeConfig::new` carries no evidence, `verify_attestation` is deprecated and always false; `verify_attestation_with` checks real evidence: Intel SGX DCAP v3 quotes and AMD SEV-SNP reports against pinned anchors, with revocation reported and the TCB evaluated (Intel TCB info and QE identity; chip and TCB of the VCEK) (feature `tee-attestation`, module `tee`)
 - [x] **TeeVerificationResult Structure** (`lib.rs:17670-17715`):
   - Verification result from TEE
   - TEE configuration used
@@ -1965,6 +1992,7 @@ All v0.1.x, v0.2.x, and v0.3.x features complete. OxiZ SMT solver (Z3), temporal
   - Verification in trusted execution environment
   - Attestation proof generation
   - Secure computation guarantees
+  - 0.1.7: this was pretence (the verification ran outside any enclave). `tee_verification` is deprecated and fails with `not checked: tee-attestation`; `tee::try_tee_verification` takes a `TeeBackend` (the seam to real hardware; `UnavailableTee` answers Unsupported) and accepts only evidence whose report data binds the returned result
 
 ### Comprehensive Test Coverage
 - [x] Added 20 new comprehensive tests (318 total tests passing):
@@ -1975,7 +2003,7 @@ All v0.1.x, v0.2.x, and v0.3.x features complete. OxiZ SMT solver (Z3), temporal
     - `test_zero_knowledge_proof_report` - report generation
     - `test_zero_knowledge_proof_different_statutes_different_commitments` - commitment uniqueness
   - **Multi-Party Verification Tests** (3 tests):
-    - `test_multiparty_verification_creation` - MPC result creation
+    - `test_multiparty_verification_creation` - MPC result creation (0.1.7: these three tests asserted the pretence and now test `multiparty` and the honest deprecated entry point)
     - `test_multiparty_verification_report` - report formatting
     - `test_multiparty_verification_with_multiple_parties` - multiple party handling
   - **Differential Privacy Tests** (4 tests):
@@ -1986,7 +2014,7 @@ All v0.1.x, v0.2.x, and v0.3.x features complete. OxiZ SMT solver (Z3), temporal
     - `test_private_aggregation_report` - report generation
   - **Homomorphic Encryption Tests** (3 tests):
     - `test_encrypted_statute_creation` - encryption structure
-    - `test_encrypted_statute_homomorphic_verify` - HE verification
+    - `test_encrypted_statute_homomorphic_verify` - HE verification (0.1.7: rewritten; the HE tests are in `homomorphic::tests`)
     - `test_encrypted_verification_result_report` - encrypted report
   - **TEE Tests** (4 tests):
     - `test_tee_config_creation` - TEE configuration
@@ -1995,8 +2023,8 @@ All v0.1.x, v0.2.x, and v0.3.x features complete. OxiZ SMT solver (Z3), temporal
     - `test_tee_verification_report` - TEE report generation
 
 ### Dependencies Added
-- [x] **sha2** (v0.11) - SHA-256 for ZKP commitments and proof-cache keys (replaced md5)
-- [x] **uuid** (v1.0, features: v4) - for unique proof and attestation IDs
+- [x] **sha2** (v0.11) - SHA-256 for ZKP commitments and proof-cache keys (replaced md5); 0.1.7: dropped, digests come from legalis-core / legalis-crypto
+- [x] **uuid** (v1.0, features: v4) - for unique proof and attestation IDs (0.1.7: proof ids only; attestations carry no uuid)
 
 ### Build Quality
 - [x] All 318 tests passing (20 new privacy-preserving verification tests, 0 failures)
@@ -2356,7 +2384,7 @@ All v0.1.x, v0.2.x, and v0.3.x features complete. OxiZ SMT solver (Z3), temporal
 - [x] **Comprehensive Property Checks** (`lib.rs:15639-15929`):
   - **Incentive Compatibility** check: Ensures penalties have compliance incentives, detects gaming opportunities
   - **Individual Rationality** check: Verifies stakeholders get benefits not just penalties
-  - **Budget Balance** check: Validates monetary transfers are balanced
+  - **Budget Balance** check: Validates monetary transfers are balanced (0.1.7: was "any second transfer in the jurisdiction"; now credits minus debits per jurisdiction and currency must be exactly zero, `amount` / `direction` as in legalis-core's effect table; unreadable amounts leave it undecided)
   - **Strategy-Proofness** check: Detects hard-to-verify custom conditions, ensures verifiable grant criteria
   - **Non-Dictatorship** check: Prevents single stakeholder from controlling >50% of statutes
 - [x] **Mechanism Reporting** (`mechanism_design_report()` - `lib.rs:15931-16002`):
@@ -2407,9 +2435,9 @@ All v0.1.x, v0.2.x, and v0.3.x features complete. OxiZ SMT solver (Z3), temporal
 ## Roadmap for 0.2.0 Series
 
 ### Temporal Verification (v0.2.0) - Advanced Model Checking FULLY COMPLETE
-- [x] Add full LTL model checking with Büchi automata
-- [x] Add CTL* model checking with binary decision diagrams
-- [x] Add timed automata verification for deadlines
+- [x] Add full LTL model checking with Büchi automata (0.1.7: was pretence, now real: verify_ltl)
+- [x] Add CTL* model checking with binary decision diagrams (0.1.7: was pretence, now real: verify_ctl_star)
+- [x] Add timed automata verification for deadlines (0.1.7: `try_verify_timed_reachability`, zones)
 - [x] Add deadline satisfaction checking with zone graphs
 - [x] Add temporal property synthesis from examples
 
@@ -2450,8 +2478,8 @@ existing temporal types (`LtlFormula`, `CtlFormula`, `CtlStarFormula`,
 
 ### Multi-Party Verification (v0.2.1) - FULLY COMPLETED
 - [x] Add multi-stakeholder conflict analysis
-- [x] Implement Nash equilibrium detection for statute interactions
-- [x] Add game-theoretic outcome prediction
+- [x] Implement Nash equilibrium detection for statute interactions (0.1.7: computed from payoffs, `game_theory::try_detect_nash_equilibria`, `mixed_equilibria_2x2`)
+- [x] Add game-theoretic outcome prediction (0.1.7: payoffs from statute parameters, `game_theory::try_predict_game_outcomes`)
 - [x] Create coalition analysis for collective effects
 - [x] Add mechanism design verification
 
@@ -2470,11 +2498,13 @@ existing temporal types (`LtlFormula`, `CtlFormula`, `CtlStarFormula`,
 - [x] Add what-if scenario exploration
 
 ### Privacy-Preserving Verification (v0.2.4) - FULLY COMPLETED
-- [x] Add zero-knowledge proof verification
-- [x] Implement secure multi-party verification
-- [x] Add differential privacy for aggregate analysis
-- [x] Create homomorphic computation for encrypted statutes
-- [x] Add trusted execution environment support
+- [x] Zero-knowledge proof of knowledge of a committed statute, bound to a statement (0.1.7, `zero_knowledge`; the statement itself is not proven)
+- [ ] Zero-knowledge proofs of properties of hidden statutes (needs a general-purpose proof system; none in the workspace)
+- [x] Implement secure multi-party verification (0.1.7: module `multiparty`; semi-honest, trusted dealer, in-process, Age / Income comparisons only)
+- [x] Add differential privacy for aggregate analysis (0.1.7: module `differential_privacy` on legalis-crypto's exact mechanisms and accountant)
+- [x] Create homomorphic computation for encrypted statutes (0.1.7: `EncryptedStatute::seal` / `open` and module `homomorphic`, Paillier, Age / Income comparisons only)
+- [x] Verify TEE attestation evidence (0.1.7: Intel SGX DCAP v3 quotes and AMD SEV-SNP reports against pinned anchors, feature `tee-attestation`; TCB evaluated; SGX checked against a quote and collateral of a real platform; the certificate path of real AMD platforms is still refused by legalis-net, see above)
+- [ ] Run verification inside a trusted execution environment (needs hardware and native code: only the `TeeBackend` seam exists here; `UnavailableTee` answers Unsupported)
 
 ### Incremental Verification 2.0 (v0.2.5) - FULLY COMPLETED
 - [x] Add fine-grained dependency tracking
@@ -2484,48 +2514,48 @@ existing temporal types (`LtlFormula`, `CtlFormula`, `CtlStarFormula`,
 - [x] Add hot-reload verification for development
 
 ### Formal Methods Integration (v0.2.6)
-- [x] Add Coq proof extraction and validation
-- [x] Implement Lean 4 theorem prover integration
-- [x] Add Isabelle/HOL proof export
-- [x] Create ACL2 model verification
-- [x] Add PVS specification checking
+- [x] Add Coq proof extraction and validation (0.1.7: checked by `coqc` through `ProverCommand`, `Print Assumptions` required)
+- [x] Implement Lean 4 theorem prover integration (0.1.7: feature `lean`, OxiLean kernel through legalis-formal, re-verifiable certificate)
+- [x] Add Isabelle/HOL proof export (0.1.7: checked through `ProverCommand`, oracle-free theorem required)
+- [x] Create ACL2 model verification (0.1.7: `defun-sk` obligation, checked through `ProverCommand`)
+- [x] Add PVS specification checking (0.1.7: checked through `ProverCommand`, `proved - complete` required)
 
 ### Machine Learning Verification (v0.2.7)
-- [x] Add neural network verification for AI-assisted rules
-- [x] Implement adversarial robustness checking
+- [x] Add neural network verification for AI-assisted rules (0.1.7: models are validated and executed by `ml_verification::network::DenseNetwork` (dense and activation layers only); certified Lipschitz upper bound (Frobenius / Hoelder / Jacobi-Gershgorin, `spectral`); local robustness only from interval bound propagation at given inputs (`verify_network_at`))
+- [x] Implement adversarial robustness checking (0.1.7: FGSM and PGD with analytic gradients (`ml_verification::attack`); robust only when no attack succeeds and every input is certified by interval bound propagation)
 - [x] Add fairness verification for ML-based decisions
-- [x] Create explainability verification for black-box models
+- [x] Create explainability verification for black-box models (0.1.7: gradient x input attributions of the executed model; fidelity = R^2 of the local linear explanation, consistency and stability = Spearman rank agreement, seeded perturbations (`ml_verification::explain`); the model must be a dense network, not a black box)
 - [x] Add drift detection for learned policies
 
 ### Distributed Verification (v0.2.8) - FULLY COMPLETED
 - [x] Add parallel SMT solving across nodes
-- [x] Implement distributed proof search
+- [ ] Implement distributed proof search (`DistributedCoordinator` distributes verification tasks over worker threads; it does not search for proofs)
 - [x] Add verification load balancing
 - [x] Create verification result aggregation
-- [x] Add fault-tolerant verification clusters
+- [ ] Add fault-tolerant verification clusters (`DistributedCoordinator` retries, times out and replicates over worker threads of one process; workers on other machines need a `VerificationWorker` that does not exist yet)
 
 ### Certification Framework (v0.2.9) - FULLY COMPLETED
 - [x] Add ISO 27001 compliance verification
 - [x] Implement SOC 2 Type II verification
 - [x] Add GDPR compliance checking automation
 - [x] Create regulatory certification reports
-- [x] Add third-party verification attestation
+- [x] Add third-party verification attestation (0.1.7: `CertificationFramework::issue_attestation` signs with legalis-crypto (hybrid post-quantum by default), `ThirdPartyAttestation::verify_at` / `verify_with_key`; `generate_attestation` is deprecated and unsigned)
 
 ## Roadmap for 0.3.0 Series (Next-Gen Features)
 
 ### Quantum Verification (v0.3.0)
-- [x] Add quantum circuit verification for legal computations
-- [x] Implement quantum-resistant cryptographic proofs
-- [x] Add quantum annealing for SAT solving
-- [x] Create hybrid classical-quantum verification
-- [x] Add quantum supremacy benchmarks
+- [x] Add quantum circuit verification for legal computations (0.1.7: Grover search (BBHT) over the statute's compiled oracle on legalis-core's state-vector simulator, at most 20 qubits; every assignment checked by the exact classical decider, spurious ones refined away (`quantum_verification::grover`); simulated, no quantum hardware)
+- [x] Implement quantum-resistant cryptographic proofs (0.1.7: ML-DSA / SLH-DSA signatures over the canonical statute digest through legalis-crypto, verified against a trusted key (`QuantumResistantProof::try_sign` / `verify_with_key`); Kyber, McEliece, Rainbow, SIKE refused as Unsupported)
+- [x] Add quantum annealing for SAT solving (0.1.7: penalty QUBO of the applicability condition (legalis-core `ConditionQubo`), seeded simulated annealing, success probability = measured hit rate, zero-penalty assignments checked classically (`quantum_verification::qubo`))
+- [x] Create hybrid classical-quantum verification (0.1.7: classical decision and simulated Grover search timed with an injected stopwatch and compared (`QuantumVerifier::hybrid_verify_with`); no speed-up claimed)
+- [x] Add quantum supremacy benchmarks (0.1.7: measured classical vs simulated times over repetitions (`QuantumSupremacyBenchmark::measure`); advantage is always None for a simulation; `new` measures nothing and is deprecated)
 
 ### Autonomous Verification Agents (v0.3.1)
-- [x] Add self-improving verification strategies
-- [x] Implement learning-based proof heuristics
-- [x] Add automated abstraction refinement
-- [x] Create verification goal decomposition
-- [x] Add meta-verification for verifier correctness
+- [x] Add self-improving verification strategies (0.1.7: the strategy orders the verifier's checks, success is the verifier's outcome, UCB1 picks the next strategy; 0.1.6 counted any corpus of fewer than 50 statutes as a success)
+- [x] Implement learning-based proof heuristics (0.1.7: trained on each statute's real outcome)
+- [x] Add automated abstraction refinement (0.1.7: `autonomous_agents::cegar::run_cegar` - propositional abstraction, exact concretisation, minimal-unsatisfiable-core lemmas; the text-based `CEGARState::add_counterexample` is deprecated and refines nothing)
+- [x] Create verification goal decomposition (0.1.7: `VerificationGoal::for_statute` - goals per check, discharged by exact checks; `decompose` is deprecated and returns no subgoals)
+- [x] Add meta-verification for verifier correctness (0.1.7: `autonomous_agents::meta` - differential testing of the decider against brute-force `assess` and CEGAR, reference-cycle check; evidence, not a proof)
 
 ### Real-Time Verification (v0.3.2)
 - [x] Add streaming verification for live statute updates (`streaming_verification.rs`: `StreamingVerifier` consumes a stream of add/modify/remove `StreamEvent`s and incrementally updates verification state, reusing `StatuteVerifier::verify_single` and content-hash no-op detection)
@@ -2536,16 +2566,16 @@ existing temporal types (`LtlFormula`, `CtlFormula`, `CtlStarFormula`,
 
 ### Cross-Domain Verification (v0.3.3)
 - [x] Add multi-jurisdictional coherence checking (`cross_domain_verification.rs`; deepened by `conflict_of_laws.rs` norm-hierarchy maxims)
-- [x] Implement treaty compliance verification (`cross_domain_verification.rs`; deepened by `conflict_of_laws.rs` treaty transposition w/ ratification & reservation modeling)
+- [x] Implement treaty compliance verification (`cross_domain_verification.rs`; deepened by `conflict_of_laws.rs` treaty transposition w/ ratification & reservation modeling) (0.1.7: the built-in treaty table was pretence and is gone; requirements of a registered `TreatyInstrument` are decided on the statutes)
 - [x] Add international law conflict detection (`cross_domain_verification.rs`; deepened by `conflict_of_laws.rs` private-international-law choice-of-law engine)
-- [x] Create cross-border regulation analysis (`cross_domain_verification.rs`; deepened by `conflict_of_laws.rs` adequacy / equivalence assessment)
+- [x] Create cross-border regulation analysis (`cross_domain_verification.rs`; deepened by `conflict_of_laws.rs` adequacy / equivalence assessment) (0.1.7: was pretence, now real: analyze_cross_border)
 - [x] Add global legal consistency verification (`cross_domain_verification.rs`; deepened by `conflict_of_laws.rs` incompatibility-graph coherence index)
 
 ### Self-Healing Legal Systems (v0.3.4)
-- [x] Add automatic conflict resolution suggestions
-- [x] Implement self-correcting statute recommendations
-- [x] Add predictive violation prevention
-- [x] Create adaptive compliance strategies
+- [x] Add automatic conflict resolution suggestions (0.1.7: was pretence, now real: ConflictResolutionSuggester)
+- [x] Implement self-correcting statute recommendations (0.1.7: was pretence, now real: StatuteCorrector)
+- [x] Add predictive violation prevention (0.1.7: was pretence; `ViolationPredictor` now computes from recorded history, there is no trained model)
+- [x] Create adaptive compliance strategies (0.1.7: was pretence; `ComplianceOptimizer` now computes from recorded events and a caller-supplied cost model)
 - [x] Add automated statute optimization
 
 ## Latest Enhancements (January 3, 2026) - Formal Methods Integration (v0.2.6)
@@ -2662,27 +2692,32 @@ Successfully implemented comprehensive formal methods integration supporting fiv
 - [x] **Neural Network Verification** (`NeuralNetworkVerifier`):
   - Network architecture analysis and statistics
   - Lipschitz constant estimation for stability analysis
+  - 0.1.7: this was pretence (max |w| * sqrt(input_dim), not a bound; local robustness claimed from it). Now a certified upper bound (`ml_verification::spectral`) on an executed model; local robustness only from interval bound propagation at given inputs
   - Network property verification (continuity, boundedness, monotonicity, local robustness)
   - Exploding gradient detection via weight analysis
   - Support for multi-layer neural networks with various activations
 - [x] **Adversarial Robustness Checking** (`AdversarialRobustnessChecker`):
   - Adversarial example generation (FGSM-like approach)
+  - 0.1.7: this was pretence (the model was ignored; every input was reported adversarial with canned class names). Now FGSM / PGD with back-propagated gradients and a forward pass confirming the class change (`ml_verification::attack`)
   - Robustness metrics (min/avg perturbation, attack success rate)
   - Configurable epsilon for perturbation bounds
   - Attack resistance verification for legal decision models
 - [x] **Fairness Verification** (`FairnessVerifier`):
+  - 0.1.7: this was pretence for all but demographic parity (equal opportunity, equalized odds and calibration were computed without actual labels). Now `ml_verification::fairness` with `verify_fairness_with_labels`; without labels they are not checked
   - Demographic parity checking across protected attributes
   - Equal opportunity and equalized odds metrics
   - Calibration fairness analysis
   - Violation detection with severity scoring
   - Support for multiple protected attributes (race, gender, age_group, etc.)
 - [x] **Explainability Verification** (`ExplainabilityVerifier`):
+  - 0.1.7: this was pretence (fidelity 0.85, consistency 0.80, stability 0.85 were constants; explanations zipped features with hash-map values in arbitrary order and predicted `predicted_class`). Now measured from the executed model (`ml_verification::explain`); `MLVerifier::verify_ml_assisted_statute` ANDs the sub-results and a statute-input check (it was always true)
   - Feature importance computation (LIME-like approach)
   - Explanation quality metrics (fidelity, consistency, stability, comprehensibility)
   - Sample explanation generation with feature contributions
   - Natural language explanation text generation
   - Top feature identification for decision transparency
 - [x] **Drift Detection** (`DriftDetector`):
+  - 0.1.7: concept and label drift were pretence (no labels), empty or mismatched samples gave NaN or a panic. Now `ml_verification::drift` with `detect_drift_with_predictions` over `LabelledSample`; what cannot be computed is not checked
   - Covariate shift detection (changes in P(X))
   - Prior probability shift detection (changes in P(Y))
   - Concept drift detection (changes in P(Y|X))
@@ -2952,10 +2987,12 @@ Successfully implemented comprehensive Distributed Verification for legalis-veri
   - Circuit depth calculation for complexity analysis
   - Gate counting and circuit statistics
   - Automatic circuit generation from statute conditions
+  - 0.1.7: this was pretence (a fixed H/CNOT/phase pattern, never executed). Now a Grover search circuit over the compiled oracle of the statute's condition, executed on legalis-core's simulator (`quantum_verification::grover`); `verify_statutes` passed always and now fails closed
   - Qubit and classical bit management
   - Circuit metadata with quantum advantage type classification
 - [x] **Quantum-Resistant Cryptographic Proofs** (`QuantumResistantProof`, `PostQuantumAlgorithm`):
   - Six post-quantum algorithms implemented:
+  - 0.1.7: this was pretence (all-zero proof and key bytes, `verify` checked non-emptiness, broken Rainbow / SIKE accepted). Now ML-DSA / SLH-DSA signatures through legalis-crypto (`quantum_verification::pq_proof`); Kyber, McEliece, Rainbow, SIKE are Unsupported
     - **CRYSTALS-Kyber**: Lattice-based encryption (NIST PQC standard)
     - **CRYSTALS-Dilithium**: Lattice-based signatures (NIST PQC standard)
     - **SPHINCS+**: Hash-based signatures (stateless)
@@ -2975,6 +3012,7 @@ Successfully implemented comprehensive Distributed Verification for legalis-veri
   - Energy evaluation and minimization
   - Success probability estimation
   - Statute-to-QUBO conversion for condition verification
+  - 0.1.7: the QUBO had constant coefficients and the success probability was exp(-E/T). Now the penalty QUBO of the condition (legalis-core `ConditionQubo`), legalis-core's seeded annealing with a geometric schedule, and the measured hit rate (`quantum_verification::qubo`)
 - [x] **Hybrid Classical-Quantum Verification** (`HybridVerificationResult`):
   - Four hybrid strategies:
     - **Adaptive**: Choose quantum for hard problems, classical for easy ones
@@ -2986,6 +3024,7 @@ Successfully implemented comprehensive Distributed Verification for legalis-veri
   - Accuracy matching between classical and quantum results
   - Automatic recommendation generation
 - [x] **Quantum Supremacy Benchmarks** (`QuantumSupremacyBenchmark`):
+  - 0.1.7: hybrid results were hard-coded (10 ms vs 5 ms, always matching) and benchmark times were the formulas 2^(n/2) and n^3 with confidence 0.95. Now both paths are timed with an injected stopwatch and compared (`QuantumVerifier::hybrid_verify_with`, `QuantumSupremacyBenchmark::measure`); a simulation never reports a quantum advantage; the strategy is recorded but both paths always run
   - Problem size scaling analysis
   - Classical time estimation (exponential scaling)
   - Quantum time simulation (polynomial scaling)
@@ -3263,7 +3302,7 @@ Successfully implemented comprehensive Quantum Verification for legalis-verifier
   - Operational effectiveness evaluation over time period (365 days default)
   - Criteria-specific violation detection for security controls
   - Privacy protection validation for personal data processing
-  - Availability SLA and redundancy requirement checking
+  - Availability SLA and redundancy requirement checking (0.1.7: was always "missing"; now a lexicon heuristic that needs an uptime percentage or an RTO / RPO with a duration)
   - Compliance score with configurable strictness levels
 - [x] **GDPR Compliance Checking** (`GDPRResult`, `GDPRPrinciple`):
   - Seven core principles verification:
@@ -3288,10 +3327,10 @@ Successfully implemented comprehensive Quantum Verification for legalis-verifier
   - Third-party attestation integration
   - Professional formatting for regulatory submissions
 - [x] **Third-Party Verification Attestation** (`ThirdPartyAttestation`):
-  - Attestation ID generation with timestamps
+  - Attestation ID generation with timestamps (0.1.7: signed attestations carry `ATT-<framework>-<signed digest>`)
   - Auditor and organization tracking
   - Framework-specific attestation statements
-  - Digital signature support (simplified)
+  - Digital signature support (simplified) (0.1.7: was `SIG-<auditor>-<time>`; now a real signature over the canonical attestation, see `certification_framework::attestation`)
   - Configurable validity periods (default 365 days)
   - Compliant/non-compliant attestation text generation
 
@@ -3316,7 +3355,7 @@ Successfully implemented comprehensive Quantum Verification for legalis-verifier
 
 ### Detection and Analysis Capabilities
 - [x] **Access Control Detection**: Identifies statutes mentioning access without controls
-- [x] **Encryption Requirements**: Detects encryption mentions without crypto standards
+- [x] **Encryption Requirements**: Detects encryption mentions without crypto standards (0.1.7: was always "not specified"; now a lexicon of acceptable algorithms - AES, ChaCha20, RSA >= 2048, EdDSA, ML-KEM / ML-DSA / SLH-DSA, SHA-2 / SHA-3, TLS 1.2 / 1.3, FIPS 140-2 / 140-3; DES, RC4, MD5, SHA-1, TLS 1.0 / 1.1 do not count)
 - [x] **Security Control Validation**: Checks for adequate security mechanisms
 - [x] **Privacy Protection Assessment**: Validates data protection measures
 - [x] **Personal Data Processing Identification**: Flags PII/personal data handling
@@ -3325,7 +3364,7 @@ Successfully implemented comprehensive Quantum Verification for legalis-verifier
 - [x] **Data Minimization Analysis**: Identifies excessive data collection
 - [x] **Retention Policy Validation**: Checks for data retention and deletion policies
 - [x] **Accountability Measures**: Validates logging, auditing, and monitoring
-- [x] **Availability Requirements**: Checks for SLA and uptime specifications
+- [x] **Availability Requirements**: Checks for SLA and uptime specifications (0.1.7: see above; "redundancy" alone is not a measurable requirement)
 
 ### Comprehensive Test Coverage
 - [x] Added 13 new tests for certification framework (379 total tests passing):
@@ -3344,7 +3383,7 @@ Successfully implemented comprehensive Quantum Verification for legalis-verifier
     - `test_gdpr_verification` - GDPR compliance verification
     - `test_gdpr_personal_data_detection` - Personal data processing identification
   - **Attestation Tests** (2 tests):
-    - `test_generate_attestation_compliant` - Compliant attestation generation
+    - `test_generate_attestation_compliant` - Compliant attestation generation (0.1.7: both now use `issue_attestation`; signature checks in `certification_framework::attestation::tests`)
     - `test_generate_attestation_non_compliant` - Non-compliant attestation
   - **Reporting Tests** (2 tests):
     - `test_certification_report_generation` - Comprehensive report generation

@@ -1,8 +1,8 @@
 //! Transaction support for batched registry operations.
 //!
-//! This module provides a transaction pattern that allows
-//! multiple operations to be batched together and committed
-//! or rolled back as a unit.
+//! A [`Transaction`] batches registry operations that are committed as a
+//! unit: [`Transaction::commit`] applies all of them or none (see
+//! [`Transaction::try_commit`] for how).
 
 use super::*;
 
@@ -103,64 +103,165 @@ impl Transaction {
         self
     }
 
-    /// Commits the transaction, applying all operations.
+    /// The number of operations in the transaction.
+    pub fn len(&self) -> usize {
+        self.operations.len()
+    }
+
+    /// Whether the transaction holds no operation.
+    pub fn is_empty(&self) -> bool {
+        self.operations.is_empty()
+    }
+
+    /// The operations, in the order they will be applied.
+    pub fn operations(&self) -> &[Operation] {
+        &self.operations
+    }
+
+    /// Commits the transaction: every operation is applied, or none is.
+    ///
+    /// # Errors
+    ///
+    /// When an operation fails, nothing is applied and the error is
+    /// [`RegistryError::InvalidOperation`] with the text of the
+    /// [`TransactionError`] (`transaction rolled back: operation i of n
+    /// ...`); [`Transaction::try_commit`] returns the typed error. 0.1.6
+    /// applied the operations before the failing one, skipped the failing
+    /// one, applied the rest and returned `Ok`.
     pub fn commit(self, registry: &mut StatuteRegistry) -> RegistryResult<TransactionResult> {
-        let mut results = Vec::new();
-        let mut successful = 0;
-        let mut failed = 0;
+        self.try_commit(registry)
+            .map_err(|err| RegistryError::InvalidOperation(err.to_string()))
+    }
 
-        for op in self.operations {
-            let result = match op {
-                Operation::Register(entry) => registry
-                    .register(*entry)
-                    .map(OperationResult::Registered)
-                    .map_err(OperationError::Registry),
-                Operation::Update {
-                    statute_id,
-                    statute,
-                } => registry
-                    .update(&statute_id, *statute)
-                    .map(OperationResult::Updated)
-                    .map_err(OperationError::Registry),
-                Operation::SetStatus { statute_id, status } => registry
-                    .set_status(&statute_id, status)
-                    .map(|_| OperationResult::StatusSet)
-                    .map_err(OperationError::Registry),
-                Operation::AddTag { statute_id, tag } => registry
-                    .add_tag(&statute_id, tag)
-                    .map(|_| OperationResult::TagAdded)
-                    .map_err(OperationError::Registry),
-                Operation::RemoveTag { statute_id, tag } => registry
-                    .remove_tag(&statute_id, &tag)
-                    .map(|_| OperationResult::TagRemoved)
-                    .map_err(OperationError::Registry),
-                Operation::AddMetadata {
-                    statute_id,
-                    key,
-                    value,
-                } => registry
-                    .add_metadata(&statute_id, key, value)
-                    .map(|_| OperationResult::MetadataAdded)
-                    .map_err(OperationError::Registry),
-            };
-
-            match result {
-                Ok(r) => {
-                    successful += 1;
-                    results.push(Ok(r));
-                }
-                Err(e) => {
-                    failed += 1;
-                    results.push(Err(e));
+    /// Commits the transaction atomically.
+    ///
+    /// The operations are first applied, in order, to a detached copy of
+    /// the registry ([`StatuteRegistry::detached_copy`]), which has no
+    /// webhook subscriptions. If one fails, the real registry is not
+    /// touched: no statute, index, event or webhook call comes from the
+    /// transaction. If all succeed they are applied to the real registry,
+    /// whose webhook subscribers then see each operation's event. Should an
+    /// operation fail there although it succeeded on the copy, the registry
+    /// is put back to its state before the commit.
+    ///
+    /// The copy and the checkpoint cost time and memory in proportion to the
+    /// size of the registry.
+    ///
+    /// # Errors
+    ///
+    /// [`TransactionError`] naming the first operation that failed and its
+    /// [`RegistryError`].
+    pub fn try_commit(
+        self,
+        registry: &mut StatuteRegistry,
+    ) -> Result<TransactionResult, TransactionError> {
+        let total = self.operations.len();
+        let mut trial = registry.detached_copy();
+        for (index, op) in self.operations.iter().enumerate() {
+            if let Err(source) = apply(&mut trial, op.clone()) {
+                return Err(TransactionError::new(index, total, op, source));
+            }
+        }
+        drop(trial);
+        let checkpoint = registry.checkpoint();
+        let mut results = Vec::with_capacity(total);
+        for (index, op) in self.operations.into_iter().enumerate() {
+            let described = describe(&op);
+            match apply(registry, op) {
+                Ok(result) => results.push(Ok(result)),
+                Err(source) => {
+                    registry.restore_checkpoint(checkpoint);
+                    return Err(TransactionError {
+                        index,
+                        total,
+                        operation: described,
+                        source,
+                    });
                 }
             }
         }
-
         Ok(TransactionResult {
             results,
-            successful,
-            failed,
+            successful: total,
+            failed: 0,
         })
+    }
+}
+
+/// Applies one operation.
+fn apply(registry: &mut StatuteRegistry, op: Operation) -> RegistryResult<OperationResult> {
+    match op {
+        Operation::Register(entry) => registry.register(*entry).map(OperationResult::Registered),
+        Operation::Update {
+            statute_id,
+            statute,
+        } => registry
+            .update(&statute_id, *statute)
+            .map(OperationResult::Updated),
+        Operation::SetStatus { statute_id, status } => registry
+            .set_status(&statute_id, status)
+            .map(|_| OperationResult::StatusSet),
+        Operation::AddTag { statute_id, tag } => registry
+            .add_tag(&statute_id, tag)
+            .map(|_| OperationResult::TagAdded),
+        Operation::RemoveTag { statute_id, tag } => registry
+            .remove_tag(&statute_id, &tag)
+            .map(|_| OperationResult::TagRemoved),
+        Operation::AddMetadata {
+            statute_id,
+            key,
+            value,
+        } => registry
+            .add_metadata(&statute_id, key, value)
+            .map(|_| OperationResult::MetadataAdded),
+    }
+}
+
+/// A short description of an operation for error messages.
+fn describe(op: &Operation) -> String {
+    match op {
+        Operation::Register(entry) => format!("register '{}'", entry.statute.id),
+        Operation::Update { statute_id, .. } => format!("update '{statute_id}'"),
+        Operation::SetStatus { statute_id, status } => {
+            format!("set status of '{statute_id}' to {status:?}")
+        }
+        Operation::AddTag { statute_id, tag } => format!("add tag '{tag}' to '{statute_id}'"),
+        Operation::RemoveTag { statute_id, tag } => {
+            format!("remove tag '{tag}' from '{statute_id}'")
+        }
+        Operation::AddMetadata {
+            statute_id, key, ..
+        } => format!("add metadata '{key}' to '{statute_id}'"),
+    }
+}
+
+/// Why [`Transaction::try_commit`] applied nothing.
+#[derive(Debug, Error)]
+#[non_exhaustive]
+#[error(
+    "transaction rolled back: operation {} of {total} ({operation}) failed: {source}",
+    index + 1
+)]
+pub struct TransactionError {
+    /// Zero-based position of the failing operation.
+    pub index: usize,
+    /// The number of operations in the transaction.
+    pub total: usize,
+    /// What the failing operation was.
+    pub operation: String,
+    /// Why it failed.
+    #[source]
+    pub source: RegistryError,
+}
+
+impl TransactionError {
+    fn new(index: usize, total: usize, op: &Operation, source: RegistryError) -> Self {
+        Self {
+            index,
+            total,
+            operation: describe(op),
+            source,
+        }
     }
 }
 
@@ -195,6 +296,10 @@ pub enum OperationError {
 }
 
 /// Result of committing a transaction.
+///
+/// A committed transaction applied every operation, so `failed` is always
+/// 0 and every entry of `results` is `Ok`; a failing operation makes the
+/// commit return an error instead.
 #[derive(Debug)]
 pub struct TransactionResult {
     /// Results for each operation

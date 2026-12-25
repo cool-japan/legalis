@@ -36,6 +36,33 @@ pub fn analyze_single_change(change: &Change) -> ChangeAnalysis {
             explanation: "Effect changes alter the outcome and are breaking".to_string(),
         },
         ChangeTarget::DiscretionLogic => analyze_discretion_change(change),
+        target if crate::exceptions::is_exception(target) => {
+            let (compatibility, explanation) = match change.change_type {
+                ChangeType::Added => (
+                    ChangeCompatibility::ForwardCompatible,
+                    "Adding an exception takes cases out of the statute (tightens)",
+                ),
+                ChangeType::Removed => (
+                    ChangeCompatibility::BackwardCompatible,
+                    "Removing an exception brings its cases under the statute (relaxes)",
+                ),
+                ChangeType::Modified => (
+                    ChangeCompatibility::Breaking,
+                    "Modified exception changes eligibility logic",
+                ),
+                ChangeType::Reordered => (
+                    ChangeCompatibility::NonBreaking,
+                    "Reordering exceptions doesn't change logic",
+                ),
+            };
+            ChangeAnalysis {
+                change: change.clone(),
+                compatibility,
+                relaxes_conditions: change.change_type == ChangeType::Removed,
+                tightens_conditions: change.change_type == ChangeType::Added,
+                explanation: explanation.to_string(),
+            }
+        }
         ChangeTarget::Metadata { .. } => ChangeAnalysis {
             change: change.clone(),
             compatibility: ChangeCompatibility::NonBreaking,
@@ -392,6 +419,9 @@ pub fn detect_equivalent_statutes(old: &Statute, new: &Statute) -> EquivalenceRe
     if old.discretion_logic != new.discretion_logic {
         return EquivalenceResult::NotEquivalent;
     }
+    if old.exceptions != new.exceptions {
+        return EquivalenceResult::NotEquivalent;
+    }
     detect_equivalent_preconditions(&old.preconditions, &new.preconditions)
 }
 /// Filters out logically equivalent changes from a diff.
@@ -406,7 +436,7 @@ pub fn filter_equivalent_changes(diff: &StatuteDiff) -> Vec<Change> {
 fn is_cosmetic_change(change: &Change) -> bool {
     match &change.target {
         ChangeTarget::Title => true,
-        ChangeTarget::Metadata { .. } => true,
+        target @ ChangeTarget::Metadata { .. } => !crate::exceptions::is_exception(target),
         ChangeTarget::Precondition { .. } => false,
         ChangeTarget::Effect => false,
         ChangeTarget::DiscretionLogic => false,
@@ -663,6 +693,10 @@ pub fn calculate_impact_score(diff: &crate::StatuteDiff) -> ImpactScore {
             }
             crate::ChangeTarget::Title => {
                 process = process.saturating_add(5);
+            }
+            target if crate::exceptions::is_exception(target) => {
+                eligibility = eligibility.saturating_add(30);
+                population = population.saturating_add(20);
             }
             crate::ChangeTarget::Metadata { .. } => {
                 process = process.saturating_add(2);

@@ -1,9 +1,8 @@
 //! Legalis CLI entry point.
 
 use anyhow::Result;
-use clap::Parser;
 use legalis::{
-    Cli, Commands, commands, generate_all_man_pages, generate_completions, generate_man_page,
+    Commands, commands, generate_all_man_pages, generate_completions, generate_man_page,
 };
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
@@ -32,7 +31,8 @@ async fn main() -> Result<()> {
     let expanded_args = config.expand_aliases(args);
 
     // Parse CLI with potentially expanded arguments
-    let cli = Cli::parse_from(expanded_args);
+    let (cli, audit_log_verify) =
+        legalis::parse_command_line(expanded_args).unwrap_or_else(|error| error.exit());
 
     // Reload configuration with potentially specified config file
     let _config = if let Some(config_path) = &cli.config {
@@ -1102,7 +1102,10 @@ async fn main() -> Result<()> {
                         commands::handle_audit_log_show(*limit, &cli.format)?;
                     }
                     AuditLogOperation::Verify => {
-                        commands::handle_audit_log_verify()?;
+                        commands::handle_audit_log_verify_options(
+                            &audit_log_verify,
+                            &legalis::paths::CliDirs::from_env(),
+                        )?;
                     }
                     AuditLogOperation::Path => {
                         commands::handle_audit_log_path()?;

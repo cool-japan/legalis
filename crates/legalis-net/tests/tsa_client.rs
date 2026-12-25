@@ -13,6 +13,7 @@ use legalis_net::tsa::{
     FailureInfo, HashAlgorithm, MessageImprint, PkiStatus, TimeStampRequest, TimeStampResponse,
     TimeStampToken, TimeStampVerifier, TsaClient, TsaError,
 };
+use legalis_net::x509::{Certificate, Crl, RevocationPolicy, RevocationReason, RevocationStatus};
 use proptest::prelude::*;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -357,6 +358,87 @@ fn validity_is_checked_at_gen_time_not_now() -> TestResult {
         .build()?;
     let verified = token.verify(&verifier, &imprint)?;
     assert!(verified.gen_time() < long_ago + Duration::from_secs(60));
+    Ok(())
+}
+
+#[test]
+fn revocation_of_the_tsa_certificate_is_checked_at_gen_time() -> TestResult {
+    let start = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+    let day = Duration::from_secs(86_400);
+    let clock = Arc::new(ManualClock::starting_at(start));
+    let tsa = MockTsa::builder().clock(clock.clone()).start()?;
+    let imprint = MessageImprint::of(HashAlgorithm::Sha256, b"deed")?;
+    let response = tsa.respond(&TimeStampRequest::new(imprint.clone()))?;
+    let token = TimeStampResponse::from_der(&response)?.into_token()?;
+    clock.advance(2 * day);
+    let signer = Certificate::from_der(tsa.signer_certificate_der())?;
+    let verify = |policy: Option<RevocationPolicy>, crl: Option<Crl>| {
+        let mut builder = tsa.verifier_builder().crls(crl);
+        if let Some(policy) = policy {
+            builder = builder.revocation(policy);
+        }
+        token.verify(&builder.build()?, &imprint)
+    };
+
+    // No policy: nothing is checked, and the result says so.
+    let unchecked = verify(None, None)?;
+    assert_eq!(unchecked.revocation(), [RevocationStatus::NotChecked]);
+    // CRLs without a policy would be ignored silently: refused.
+    let ignored = verify(None, Some(tsa.crl().build()?));
+    assert!(ignored.is_err_and(|e| e.is_not_configured()));
+
+    // A current CRL that does not list the signer.
+    let good = verify(Some(RevocationPolicy::Required), Some(tsa.crl().build()?))?;
+    assert!(matches!(good.revocation(), [RevocationStatus::Good { .. }]));
+    // No CRL: an error when required, reported when optional.
+    let missing = verify(Some(RevocationPolicy::Required), None);
+    assert!(
+        missing
+            .is_err_and(|e| matches!(tsa_error(&e), Some(TsaError::RevocationUnavailable { .. })))
+    );
+    let optional = verify(Some(RevocationPolicy::IfAvailable), None)?;
+    assert!(matches!(
+        optional.revocation(),
+        [RevocationStatus::Unavailable { .. }]
+    ));
+
+    // Revoked before genTime; after it for a key compromise; after it
+    // without a reason: the token no longer counts.
+    for (time, reason) in [
+        (start - day, Some(RevocationReason::Superseded)),
+        (start + day, Some(RevocationReason::KeyCompromise)),
+        (start + day, None),
+    ] {
+        let crl = tsa.crl().revoke(&signer, time, reason).build()?;
+        for policy in [RevocationPolicy::IfAvailable, RevocationPolicy::Required] {
+            let revoked = verify(Some(policy), Some(crl.clone()));
+            assert!(
+                revoked.is_err_and(|e| matches!(
+                    tsa_error(&e),
+                    Some(TsaError::CertificateRevoked { .. })
+                )),
+                "{reason:?} {policy:?}"
+            );
+        }
+    }
+    // Retired after genTime: the older token stays valid, and it is said.
+    let retired = tsa
+        .crl()
+        .revoke(&signer, start + day, Some(RevocationReason::Superseded))
+        .build()?;
+    let kept = verify(Some(RevocationPolicy::Required), Some(retired))?;
+    assert!(matches!(
+        kept.revocation(),
+        [RevocationStatus::RevokedAfterValidationTime { .. }]
+    ));
+
+    // A CRL of another CA proves nothing.
+    let other = MockTsa::builder().clock(clock).start()?;
+    let foreign = verify(Some(RevocationPolicy::Required), Some(other.crl().build()?));
+    assert!(
+        foreign
+            .is_err_and(|e| matches!(tsa_error(&e), Some(TsaError::RevocationUnavailable { .. })))
+    );
     Ok(())
 }
 

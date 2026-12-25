@@ -113,6 +113,21 @@ impl CacheStats {
     }
 }
 
+/// A view of the statistics of a [`CachedStorage`] that stays valid after the
+/// storage has been boxed or moved away.
+#[derive(Debug, Clone)]
+pub struct CacheStatsHandle(Arc<RwLock<CacheStats>>);
+
+impl CacheStatsHandle {
+    /// The statistics now.
+    pub fn stats(&self) -> CacheStats {
+        self.0
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+}
+
 /// Cached storage wrapper with LRU eviction.
 pub struct CachedStorage {
     storage: Box<dyn AuditStorage>,
@@ -132,23 +147,41 @@ impl CachedStorage {
         }
     }
 
+    /// A handle that reads the statistics, for example for
+    /// [`crate::dashboard::LiveDashboard::with_cache_stats`].
+    pub fn stats_handle(&self) -> CacheStatsHandle {
+        CacheStatsHandle(Arc::clone(&self.stats))
+    }
+
     /// Returns cache statistics.
     pub fn stats(&self) -> CacheStats {
-        self.stats.read().expect("rwlock read poisoned").clone()
+        self.stats
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Clears the cache.
     pub fn clear_cache(&mut self) {
-        self.cache.write().expect("rwlock write poisoned").clear();
+        self.cache
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
         if self.config.enable_stats {
-            let mut stats = self.stats.write().expect("rwlock write poisoned");
+            let mut stats = self
+                .stats
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             stats.current_size = 0;
         }
     }
 
     /// Evicts expired entries from the cache.
     fn evict_expired(&self) {
-        let mut cache = self.cache.write().expect("rwlock write poisoned");
+        let mut cache = self
+            .cache
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let ttl = self.config.ttl_secs;
 
         let expired_keys: Vec<_> = cache
@@ -163,7 +196,10 @@ impl CachedStorage {
         }
 
         if self.config.enable_stats && evicted_count > 0 {
-            let mut stats = self.stats.write().expect("rwlock write poisoned");
+            let mut stats = self
+                .stats
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             stats.evictions += evicted_count;
             stats.current_size = cache.len();
         }
@@ -171,7 +207,10 @@ impl CachedStorage {
 
     /// Evicts least recently used entries if cache is full.
     fn evict_lru(&self) {
-        let mut cache = self.cache.write().expect("rwlock write poisoned");
+        let mut cache = self
+            .cache
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
 
         if cache.len() >= self.config.max_entries {
             // Find LRU entry
@@ -179,7 +218,10 @@ impl CachedStorage {
                 cache.remove(&lru_key);
 
                 if self.config.enable_stats {
-                    let mut stats = self.stats.write().expect("rwlock write poisoned");
+                    let mut stats = self
+                        .stats
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     stats.evictions += 1;
                     stats.current_size = cache.len();
                 }
@@ -191,13 +233,19 @@ impl CachedStorage {
     fn get_cached(&self, id: Uuid) -> AuditResult<AuditRecord> {
         // Try cache first
         {
-            let mut cache = self.cache.write().expect("rwlock write poisoned");
+            let mut cache = self
+                .cache
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(entry) = cache.get_mut(&id) {
                 if !entry.is_expired(self.config.ttl_secs) {
                     entry.touch();
 
                     if self.config.enable_stats {
-                        let mut stats = self.stats.write().expect("rwlock write poisoned");
+                        let mut stats = self
+                            .stats
+                            .write()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
                         stats.hits += 1;
                     }
 
@@ -206,7 +254,10 @@ impl CachedStorage {
                     // Remove expired entry
                     cache.remove(&id);
                     if self.config.enable_stats {
-                        let mut stats = self.stats.write().expect("rwlock write poisoned");
+                        let mut stats = self
+                            .stats
+                            .write()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
                         stats.evictions += 1;
                         stats.current_size = cache.len();
                     }
@@ -216,7 +267,10 @@ impl CachedStorage {
 
         // Cache miss - fetch from storage
         if self.config.enable_stats {
-            let mut stats = self.stats.write().expect("rwlock write poisoned");
+            let mut stats = self
+                .stats
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             stats.misses += 1;
         }
 
@@ -224,11 +278,17 @@ impl CachedStorage {
 
         // Add to cache
         self.evict_lru();
-        let mut cache = self.cache.write().expect("rwlock write poisoned");
+        let mut cache = self
+            .cache
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         cache.insert(id, CacheEntry::new(record.clone()));
 
         if self.config.enable_stats {
-            let mut stats = self.stats.write().expect("rwlock write poisoned");
+            let mut stats = self
+                .stats
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             stats.current_size = cache.len();
         }
 
@@ -237,11 +297,17 @@ impl CachedStorage {
 
     /// Invalidates a cache entry.
     fn invalidate(&self, id: Uuid) {
-        let mut cache = self.cache.write().expect("rwlock write poisoned");
+        let mut cache = self
+            .cache
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         cache.remove(&id);
 
         if self.config.enable_stats {
-            let mut stats = self.stats.write().expect("rwlock write poisoned");
+            let mut stats = self
+                .stats
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             stats.current_size = cache.len();
         }
     }
@@ -301,6 +367,33 @@ impl AuditStorage for CachedStorage {
 
     fn set_last_hash(&mut self, hash: Option<String>) -> AuditResult<()> {
         self.storage.set_last_hash(hash)
+    }
+
+    fn append_linked(&mut self, record: AuditRecord) -> AuditResult<AuditRecord> {
+        // The wrapped storage links and stores atomically; keep that.
+        let record = self.storage.append_linked(record)?;
+        self.invalidate(record.id);
+        self.evict_expired();
+        Ok(record)
+    }
+
+    fn append_linked_scoped(
+        &mut self,
+        record: AuditRecord,
+        scope: &super::ChainScope,
+    ) -> AuditResult<AuditRecord> {
+        let record = self.storage.append_linked_scoped(record, scope)?;
+        self.invalidate(record.id);
+        self.evict_expired();
+        Ok(record)
+    }
+
+    fn scoped_head(&self, scope: &super::ChainScope) -> AuditResult<Option<String>> {
+        self.storage.scoped_head(scope)
+    }
+
+    fn storage_faults(&self) -> AuditResult<Vec<super::StorageFault>> {
+        self.storage.storage_faults()
     }
 }
 

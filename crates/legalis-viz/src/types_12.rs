@@ -59,6 +59,9 @@ impl DecisionTree {
         tree.root = Some(root);
         tree.node_map.insert(statute.id.clone(), root);
         let mut current = root;
+        // The edge by which the path to the effect leaves `current`: an
+        // exception lets it through when it does not apply.
+        let mut onward = EdgeLabel::Yes;
         for (i, condition) in statute.preconditions.iter().enumerate() {
             let is_discretionary = matches!(condition, Condition::Custom { .. });
             let cond_node = tree.graph.add_node(DecisionNode::Condition {
@@ -72,18 +75,40 @@ impl DecisionTree {
             tree.graph.add_edge(cond_node, void_node, EdgeLabel::No);
             current = cond_node;
         }
+        for exception in &statute.exceptions {
+            let label = if exception.description.is_empty() {
+                format_condition(&exception.condition)
+            } else {
+                format!(
+                    "{} ({})",
+                    format_condition(&exception.condition),
+                    exception.description
+                )
+            };
+            let exception_node = tree.graph.add_node(DecisionNode::Condition {
+                description: format!("Exception: {label}"),
+                is_discretionary: matches!(exception.condition, Condition::Custom { .. }),
+            });
+            tree.graph.add_edge(current, exception_node, onward);
+            let excluded = tree.graph.add_node(DecisionNode::Outcome {
+                description: format!("Exception '{}' applies", exception.id),
+            });
+            tree.graph
+                .add_edge(exception_node, excluded, EdgeLabel::Yes);
+            current = exception_node;
+            onward = EdgeLabel::No;
+        }
         if statute.discretion_logic.is_some() {
             let discretion_node = tree.graph.add_node(DecisionNode::Discretion {
                 issue: "Discretionary review required".to_string(),
                 hint: statute.discretion_logic.clone(),
             });
-            tree.graph
-                .add_edge(current, discretion_node, EdgeLabel::Yes);
+            tree.graph.add_edge(current, discretion_node, onward);
         } else {
             let outcome = tree.graph.add_node(DecisionNode::Outcome {
                 description: statute.effect.description.clone(),
             });
-            tree.graph.add_edge(current, outcome, EdgeLabel::Yes);
+            tree.graph.add_edge(current, outcome, onward);
         }
         Ok(tree)
     }

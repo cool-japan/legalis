@@ -222,6 +222,26 @@ pub enum TsaError {
         reason: String,
     },
 
+    /// A certificate of the signer's path is revoked: at or before
+    /// `genTime`, or at any time for a key compromise or without a reason
+    /// code (RFC 3161 section 4: such tokens can no longer be trusted).
+    /// Reported only under a
+    /// [`super::TimeStampVerifierBuilder::revocation`] policy that checks.
+    #[error("the time-stamp signer certificate is revoked: {reason}")]
+    #[non_exhaustive]
+    CertificateRevoked {
+        /// The certificate and the revocation.
+        reason: String,
+    },
+
+    /// The revocation policy requires a status and no usable CRL gave one.
+    #[error("the revocation status of the time-stamp signer is not established: {reason}")]
+    #[non_exhaustive]
+    RevocationUnavailable {
+        /// Why no CRL could be used.
+        reason: String,
+    },
+
     /// The signer certificate is not a time-stamping certificate
     /// (RFC 3161 section 2.3: a critical extended key usage containing
     /// only `id-kp-timeStamping`).

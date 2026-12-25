@@ -1,11 +1,14 @@
-//! Vector Search & Embeddings module for semantic statute search.
+//! Vector search and embeddings for semantic statute search.
 //!
-//! This module implements the v0.2.1 vector search features:
-//! - Embedding generation (OpenAI, Cohere, local models)
-//! - HNSW vector similarity search
-//! - Hybrid search (keyword + vector)
-//! - Embedding-based deduplication
-//! - Semantic clustering
+//! - Embedding generation: [`EmbeddingGenerator`] turns statutes into
+//!   vectors through an [`crate::model_provider::EmbeddingModel`] - the
+//!   OpenAI or Cohere embedding APIs, a local OpenAI-compatible server, or a
+//!   model the caller supplies. Without an endpoint, credential or model the
+//!   generator reports [`crate::ServiceError::NotConfigured`].
+//! - [`HnswIndex`]: approximate nearest-neighbour search on a hierarchical
+//!   navigable small-world graph (Malkov and Yashunin).
+//! - Hybrid search (keyword + vector), embedding-based deduplication and
+//!   semantic clustering over the embeddings.
 
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -167,203 +170,11 @@ pub struct StatuteEmbedding {
 // HNSW Index (Hierarchical Navigable Small World)
 // ============================================================================
 
-/// HNSW graph layer.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct HnswLayer {
-    /// Adjacency list for this layer
-    adjacency: HashMap<usize, Vec<usize>>,
-    /// Maximum number of connections per node
-    max_connections: usize,
-}
+pub mod embedding;
+pub mod hnsw;
 
-impl HnswLayer {
-    fn new(max_connections: usize) -> Self {
-        Self {
-            adjacency: HashMap::new(),
-            max_connections,
-        }
-    }
-
-    fn add_node(&mut self, node_id: usize) {
-        self.adjacency.entry(node_id).or_default();
-    }
-
-    fn connect(&mut self, from: usize, to: usize) {
-        let connections = self.adjacency.entry(from).or_default();
-        if !connections.contains(&to) && connections.len() < self.max_connections {
-            connections.push(to);
-        }
-    }
-
-    #[allow(dead_code)]
-    fn neighbors(&self, node_id: usize) -> &[usize] {
-        self.adjacency
-            .get(&node_id)
-            .map(|v| v.as_slice())
-            .unwrap_or(&[])
-    }
-}
-
-/// HNSW index for fast similarity search.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct HnswIndex {
-    /// All embeddings in the index
-    embeddings: Vec<StatuteEmbedding>,
-    /// Hierarchical layers
-    layers: Vec<HnswLayer>,
-    /// Entry point node ID
-    entry_point: Option<usize>,
-    /// Maximum number of layers
-    max_layers: usize,
-    /// Maximum connections per layer
-    max_connections: usize,
-    /// Search expansion factor
-    ef_construction: usize,
-    /// Search expansion factor for queries
-    ef_search: usize,
-}
-
-impl HnswIndex {
-    /// Create a new HNSW index.
-    pub fn new() -> Self {
-        Self {
-            embeddings: Vec::new(),
-            layers: vec![HnswLayer::new(16)], // Base layer
-            entry_point: None,
-            max_layers: 5,
-            max_connections: 16,
-            ef_construction: 200,
-            ef_search: 50,
-        }
-    }
-
-    /// Configure the index parameters.
-    pub fn with_params(
-        mut self,
-        max_layers: usize,
-        max_connections: usize,
-        ef_construction: usize,
-        ef_search: usize,
-    ) -> Self {
-        self.max_layers = max_layers;
-        self.max_connections = max_connections;
-        self.ef_construction = ef_construction;
-        self.ef_search = ef_search;
-        self
-    }
-
-    /// Add an embedding to the index.
-    pub fn add(&mut self, embedding: StatuteEmbedding) {
-        let node_id = self.embeddings.len();
-        self.embeddings.push(embedding);
-
-        // Add to base layer
-        self.layers[0].add_node(node_id);
-
-        // Set entry point if this is the first node
-        if self.entry_point.is_none() {
-            self.entry_point = Some(node_id);
-            return;
-        }
-
-        // Connect to nearest neighbors in base layer
-        let neighbors = self.find_nearest_neighbors(node_id, self.ef_construction, 0);
-        for &neighbor_id in neighbors.iter().take(self.max_connections) {
-            self.layers[0].connect(node_id, neighbor_id);
-            self.layers[0].connect(neighbor_id, node_id);
-        }
-    }
-
-    /// Find k nearest neighbors.
-    fn find_nearest_neighbors(&self, query_id: usize, k: usize, layer: usize) -> Vec<usize> {
-        if self.embeddings.is_empty() || layer >= self.layers.len() {
-            return Vec::new();
-        }
-
-        let mut candidates = Vec::new();
-        let mut visited = HashSet::new();
-
-        // Start from entry point or all nodes if no entry point
-        let start_nodes = if let Some(entry) = self.entry_point {
-            vec![entry]
-        } else {
-            (0..self.embeddings.len()).collect()
-        };
-
-        for start_id in start_nodes {
-            if start_id == query_id {
-                continue;
-            }
-
-            let similarity = self.embeddings[query_id]
-                .embedding
-                .cosine_similarity(&self.embeddings[start_id].embedding);
-
-            candidates.push((start_id, similarity));
-            visited.insert(start_id);
-        }
-
-        // Sort by similarity (descending)
-        candidates.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-
-        // Take top k
-        candidates.truncate(k);
-        candidates.into_iter().map(|(id, _)| id).collect()
-    }
-
-    /// Search for similar embeddings.
-    pub fn search(&self, query: &Embedding, k: usize) -> Vec<SearchResult> {
-        if self.embeddings.is_empty() {
-            return Vec::new();
-        }
-
-        let mut results = Vec::new();
-
-        for statute_emb in self.embeddings.iter() {
-            let similarity = query.cosine_similarity(&statute_emb.embedding);
-            results.push(SearchResult {
-                statute_id: statute_emb.statute_id.clone(),
-                similarity,
-                embedding: statute_emb.clone(),
-            });
-        }
-
-        // Sort by similarity (descending)
-        results.sort_by(|a, b| {
-            b.similarity
-                .partial_cmp(&a.similarity)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-
-        // Take top k
-        results.truncate(k);
-        results
-    }
-
-    /// Get the number of embeddings in the index.
-    pub fn len(&self) -> usize {
-        self.embeddings.len()
-    }
-
-    /// Check if the index is empty.
-    pub fn is_empty(&self) -> bool {
-        self.embeddings.is_empty()
-    }
-
-    /// Get all statute IDs in the index.
-    pub fn statute_ids(&self) -> Vec<String> {
-        self.embeddings
-            .iter()
-            .map(|e| e.statute_id.clone())
-            .collect()
-    }
-}
-
-impl Default for HnswIndex {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+pub use embedding::{EmbeddingGenerator, default_base_url};
+pub use hnsw::{HNSW_FORMAT_VERSION, HnswIndex, HnswSearchStats};
 
 /// A search result from HNSW index.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -674,7 +485,8 @@ pub enum ClusteringAlgorithm {
 pub struct ClusteringConfig {
     /// Algorithm to use
     pub algorithm: ClusteringAlgorithm,
-    /// Number of clusters (for K-means)
+    /// Number of clusters (for K-means and hierarchical clustering; 0 is
+    /// taken as 1)
     pub num_clusters: usize,
     /// Minimum similarity for same cluster
     pub min_similarity: f32,
@@ -743,7 +555,7 @@ impl ClusteringEngine {
             return Vec::new();
         }
 
-        let k = self.config.num_clusters.min(self.embeddings.len());
+        let k = self.config.num_clusters.clamp(1, self.embeddings.len());
         let mut clusters = Vec::new();
 
         // Initialize centroids with first k embeddings
@@ -828,13 +640,13 @@ impl ClusteringEngine {
         clusters
     }
 
-    /// Hierarchical clustering (simplified agglomerative).
+    /// Agglomerative clustering with average linkage: starting from one
+    /// cluster per statute, the two clusters with the greatest average
+    /// pairwise cosine similarity are merged until `num_clusters` are left.
     fn hierarchical_clustering(&self) -> Vec<StatuteCluster> {
-        // Simplified implementation - treat each statute as initial cluster
-        // Then merge most similar clusters iteratively
         let mut clusters: Vec<Vec<usize>> = (0..self.embeddings.len()).map(|i| vec![i]).collect();
 
-        while clusters.len() > self.config.num_clusters {
+        while clusters.len() > self.config.num_clusters.max(1) {
             // Find most similar pair of clusters
             let mut best_pair = (0, 1);
             let mut best_similarity = f32::MIN;
@@ -1289,3 +1101,6 @@ mod tests {
         assert!(ids.contains(&"statute-2".to_string()));
     }
 }
+
+#[cfg(test)]
+mod tests_embedding;

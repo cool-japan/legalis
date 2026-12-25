@@ -24,6 +24,7 @@ mod contractgenerator_impl_8;
 mod contractgenerator_impl_9;
 mod contractgenerator_type;
 mod evolution;
+mod exceptions;
 mod functions;
 mod security_analysis;
 mod tokenization;

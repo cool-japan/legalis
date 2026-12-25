@@ -62,6 +62,14 @@ let contracts: Vec<Result<GeneratedContract, ChainError>> =
     generator.generate_batch(&statutes);
 ```
 
+### Exceptions
+
+A generated contract honours the exceptions of a statute (`EXCEPTION` in the
+DSL): it refuses whoever an exception takes out. This works for exceptions made
+of `AGE` and `INCOME` comparisons joined with OR or negated; any other
+exception is an `UnsupportedCondition` error, never a contract that leaves it
+out.
+
 ## Generated Contract Structure
 
 ### Solidity Output

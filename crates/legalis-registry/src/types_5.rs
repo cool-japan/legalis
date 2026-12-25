@@ -3,16 +3,17 @@
 //! 🤖 Generated with [SplitRS](https://github.com/cool-japan/splitrs)
 
 use chrono::{DateTime, Utc};
+use legalis_crypto::secret::SecretBytes;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
 use super::functions::RegistryResult;
-use super::types::{FieldChange, PiiDetection, RegistryError, TenantStats};
+use super::types::{FieldChange, RegistryError, TenantStats};
 use super::types_3::{BackupMetadata, RegistryEvent};
 use super::types_4::StatuteRegistry;
-use super::types_6::{LineageOperation, PiiFieldType, StatuteEntry, StatuteStatus};
-use super::types_8::{MaskingStrategy, PiiScanResult, QualityScore, StatuteSummary};
+use super::types_6::{LineageOperation, StatuteEntry, StatuteStatus};
+use super::types_8::{MaskingStrategy, QualityScore, StatuteSummary};
 
 /// Incremental backup containing only changes since last backup.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -57,14 +58,20 @@ pub struct RegistryBackup {
     pub metadata: BackupMetadata,
 }
 /// PII detector and handler.
+///
+/// [`PiiDetector::scan`] finds email addresses, phone numbers, IP addresses,
+/// national identity numbers (US, Japan), payment cards and stated dates of
+/// birth. It does **not** find names or postal addresses.
 #[derive(Debug, Clone)]
 pub struct PiiDetector {
     /// Enable/disable PII detection
-    pub(super) enabled: bool,
+    pub(crate) enabled: bool,
     /// Minimum confidence threshold
-    pub(super) min_confidence: f64,
+    pub(crate) min_confidence: f64,
     /// Masking strategy
     pub(crate) masking_strategy: MaskingStrategy,
+    /// Key of `MaskingStrategy::Hash` (its `Debug` is redacted)
+    pub(crate) pseudonym_key: Option<SecretBytes>,
 }
 impl PiiDetector {
     /// Creates a new PII detector with default settings.
@@ -84,126 +91,6 @@ impl PiiDetector {
     /// Enables or disables PII detection.
     pub fn set_enabled(&mut self, enabled: bool) {
         self.enabled = enabled;
-    }
-    /// Scans statute content for PII.
-    pub fn scan(&self, statute_id: &str, content: &str) -> PiiScanResult {
-        if !self.enabled {
-            return PiiScanResult::new(statute_id.to_string(), Vec::new());
-        }
-        let mut detections = Vec::new();
-        if let Some(email_regex) = Self::email_pattern() {
-            for (idx, _) in content.match_indices(&email_regex) {
-                if let Some(end) = content[idx..].find(|c: char| c.is_whitespace()) {
-                    let email = &content[idx..idx + end];
-                    if email.contains('@') {
-                        detections.push(PiiDetection::new(
-                            PiiFieldType::Email,
-                            email.to_string(),
-                            idx,
-                            0.9,
-                        ));
-                    }
-                }
-            }
-        }
-        for (idx, _) in content.match_indices(char::is_numeric) {
-            let rest = &content[idx..];
-            if let Some(number) = Self::extract_phone_number(rest)
-                && number.len() >= 10
-            {
-                detections.push(PiiDetection::new(
-                    PiiFieldType::PhoneNumber,
-                    number.clone(),
-                    idx,
-                    0.8,
-                ));
-            }
-        }
-        for (idx, _) in content.match_indices(char::is_numeric) {
-            if let Some(ip) = Self::extract_ip_address(&content[idx..]) {
-                detections.push(PiiDetection::new(
-                    PiiFieldType::IpAddress,
-                    ip.clone(),
-                    idx,
-                    0.95,
-                ));
-            }
-        }
-        PiiScanResult::new(statute_id.to_string(), detections)
-    }
-    /// Masks PII in content based on detection results.
-    pub fn mask(&self, content: &str, scan_result: &PiiScanResult) -> String {
-        let mut masked = content.to_string();
-        let mut offset = 0i32;
-        let mut sorted_detections = scan_result.detections.clone();
-        sorted_detections.sort_by_key(|d| d.position);
-        for detection in sorted_detections.iter() {
-            if !detection.is_confident(self.min_confidence) {
-                continue;
-            }
-            let pos = (detection.position as i32 + offset) as usize;
-            let masked_value = self.apply_masking(&detection.value, &detection.field_type);
-            let original_len = detection.length;
-            let new_len = masked_value.len();
-            if pos + original_len <= masked.len() {
-                masked.replace_range(pos..pos + original_len, &masked_value);
-                offset += new_len as i32 - original_len as i32;
-            }
-        }
-        masked
-    }
-    /// Applies masking strategy to a value.
-    fn apply_masking(&self, value: &str, field_type: &PiiFieldType) -> String {
-        match self.masking_strategy {
-            MaskingStrategy::Asterisks => "*".repeat(value.len().min(8)),
-            MaskingStrategy::Redacted => "[REDACTED]".to_string(),
-            MaskingStrategy::TypeMarker => format!("[{:?}]", field_type).to_uppercase(),
-            MaskingStrategy::Hash => format!("[HASH:{}]", value.len()),
-            MaskingStrategy::Partial => {
-                if value.len() <= 4 {
-                    "*".repeat(value.len())
-                } else {
-                    let chars: Vec<char> = value.chars().collect();
-                    let mut result = String::new();
-                    for (i, ch) in chars.iter().enumerate() {
-                        if i == 0 || i == chars.len() - 1 {
-                            result.push(*ch);
-                        } else {
-                            result.push('*');
-                        }
-                    }
-                    result
-                }
-            }
-        }
-    }
-    fn email_pattern() -> Option<&'static str> {
-        Some("@")
-    }
-    fn extract_phone_number(text: &str) -> Option<String> {
-        let mut number = String::new();
-        for ch in text.chars().take(15) {
-            if ch.is_numeric() || ch == '-' || ch == '(' || ch == ')' || ch == ' ' {
-                number.push(ch);
-            } else {
-                break;
-            }
-        }
-        if number.chars().filter(|c| c.is_numeric()).count() >= 10 {
-            Some(number.trim().to_string())
-        } else {
-            None
-        }
-    }
-    fn extract_ip_address(text: &str) -> Option<String> {
-        let parts: Vec<&str> = text.split('.').take(4).collect();
-        if parts.len() == 4 {
-            let ip: String = parts.join(".");
-            if ip.chars().all(|c| c.is_numeric() || c == '.') {
-                return Some(ip);
-            }
-        }
-        None
     }
 }
 /// Ranking configuration for search results.
@@ -303,14 +190,15 @@ pub enum MetricType {
     /// Timing measurement in microseconds
     Timing { duration_us: u64 },
 }
-/// Data retention rule for automatic cleanup.
+/// Data retention rule for automatic cleanup. How several rules combine is
+/// described at [`crate::StatuteRegistry::apply_retention_rules`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum DataRetentionRule {
-    /// Retain for a specific number of days
+    /// Retain for a specific number of days after creation, then delete
     RetainForDays(u32),
-    /// Retain until a specific date
+    /// Retain until a specific date, then delete
     RetainUntil(DateTime<Utc>),
-    /// Retain indefinitely
+    /// Retain indefinitely (overrides every other rule)
     RetainIndefinitely,
     /// Delete after statute becomes inactive for N days
     DeleteInactiveAfterDays(u32),
@@ -587,6 +475,12 @@ impl ComplianceDashboard {
     }
 }
 /// Pagination parameters.
+///
+/// A page holds at least one item: [`Pagination::new`], [`Pagination::first`]
+/// and [`Pagination::with_per_page`] raise a `per_page` of 0 to 1, and
+/// [`Pagination::limit`] does the same for a value set through the public
+/// field. Offsets saturate instead of overflowing, so no page number can
+/// make a listing panic.
 #[derive(Debug, Clone, Copy)]
 pub struct Pagination {
     /// Page number (0-indexed)
@@ -595,18 +489,21 @@ pub struct Pagination {
     pub per_page: usize,
 }
 impl Pagination {
-    /// Creates new pagination parameters.
+    /// Creates new pagination parameters (`per_page` of 0 becomes 1).
     pub fn new(page: usize, per_page: usize) -> Self {
-        Self { page, per_page }
+        Self {
+            page,
+            per_page: per_page.max(1),
+        }
     }
-    /// Creates pagination for the first page.
+    /// Creates pagination for the first page (`per_page` of 0 becomes 1).
     pub fn first(per_page: usize) -> Self {
-        Self { page: 0, per_page }
+        Self::new(0, per_page)
     }
-    /// Returns pagination for the next page.
+    /// Returns pagination for the next page (saturating at `usize::MAX`).
     pub fn next(&self) -> Self {
         Self {
-            page: self.page + 1,
+            page: self.page.saturating_add(1),
             per_page: self.per_page,
         }
     }
@@ -622,18 +519,19 @@ impl Pagination {
         self.page = page;
         self
     }
-    /// Sets the items per page.
+    /// Sets the items per page (0 becomes 1).
     pub fn with_per_page(mut self, per_page: usize) -> Self {
-        self.per_page = per_page;
+        self.per_page = per_page.max(1);
         self
     }
-    /// Returns the offset for the current page.
+    /// Returns the offset for the current page (saturating at `usize::MAX`,
+    /// which is past the end of every listing).
     pub fn offset(&self) -> usize {
-        self.page * self.per_page
+        self.page.saturating_mul(self.limit())
     }
-    /// Returns the limit for the current page.
+    /// Returns the limit for the current page (at least 1).
     pub fn limit(&self) -> usize {
-        self.per_page
+        self.per_page.max(1)
     }
 }
 /// Multi-tenant registry manager.
@@ -814,7 +712,7 @@ pub enum RetentionRule {
         status: StatuteStatus,
         reason: String,
     },
-    /// Archive statutes superseded by others
+    /// Archive statutes superseded by others that took effect
     SupersededStatutes { reason: String },
     /// Archive statutes not modified within specified days
     InactiveForDays { days: i64, reason: String },

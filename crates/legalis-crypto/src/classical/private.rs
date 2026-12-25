@@ -4,6 +4,7 @@
 use std::fmt;
 
 use p256::pkcs8::{DecodePrivateKey, EncodePrivateKey};
+use rsa::traits::PaddingScheme as _;
 use rsa::{Generate as _, Pkcs1v15Sign};
 use spki::der::Decode;
 use subtle::ConstantTimeEq as _;
@@ -584,6 +585,33 @@ impl ClassicalPrivateKey {
         rng: &mut dyn SecureRandom,
         ciphertext: &[u8],
     ) -> Result<SecretBytes> {
+        self.rsa_oaep_decrypt_with_label_and_rng(rng, ciphertext, b"")
+    }
+
+    /// Decrypts what
+    /// [`ClassicalPublicKey::rsa_oaep_encrypt_with_label`] produced with the
+    /// same `label` (RFC 8017 §7.1.2), blinded with randomness from the
+    /// system CSPRNG.
+    ///
+    /// # Errors
+    ///
+    /// As for [`ClassicalPrivateKey::rsa_oaep_decrypt`]; another label is
+    /// the same [`CryptoError::VerificationFailed`] as an invalid
+    /// ciphertext.
+    pub fn rsa_oaep_decrypt_with_label(
+        &self,
+        ciphertext: &[u8],
+        label: &[u8],
+    ) -> Result<SecretBytes> {
+        self.rsa_oaep_decrypt_with_label_and_rng(&mut SystemRandom, ciphertext, label)
+    }
+
+    fn rsa_oaep_decrypt_with_label_and_rng(
+        &self,
+        rng: &mut dyn SecureRandom,
+        ciphertext: &[u8],
+        label: &[u8],
+    ) -> Result<SecretBytes> {
         let PrivateInner::Rsa(k) = &self.inner else {
             return Err(CryptoError::unsupported("RSA-OAEP with an EC key"));
         };
@@ -593,7 +621,11 @@ impl ClassicalPrivateKey {
             return Err(CryptoError::verification("RSA-OAEP ciphertext"));
         }
         let mut op_rng = crate::rng_bridge::operation_rng(rng)?;
-        let decoded = k.oaep_decrypt_with_rng::<rsa::sha2::Sha256, _>(&mut op_rng, ciphertext);
+        let decoded = rsa::Oaep::<rsa::sha2::Sha256>::new_with_label(label).decrypt(
+            Some(&mut op_rng),
+            k,
+            ciphertext,
+        );
         // RFC 8017 §7.1.2 step 3g: the leading octet Y of the encoded
         // message must be 0. The `rsa` 0.10.0 OAEP decoder does not check
         // it (Wycheproof tcId 23 "First byte is 1" decrypts), so this crate

@@ -34,10 +34,10 @@ pub use core::{
 pub use enterprise::{
     audit_operation_best_effort, handle_assistant_recommend, handle_assistant_record,
     handle_assistant_stats, handle_assistant_suggest, handle_audit_log_path, handle_audit_log_show,
-    handle_audit_log_verify, handle_central_config_show, handle_central_config_validate,
-    handle_diagnose, handle_policy_check, handle_policy_check_limit, handle_policy_init,
-    handle_policy_show, handle_recover_clean, handle_recover_list, handle_recover_resume,
-    handle_repair, record_usage_best_effort,
+    handle_audit_log_verify, handle_audit_log_verify_options, handle_central_config_show,
+    handle_central_config_validate, handle_diagnose, handle_policy_check,
+    handle_policy_check_limit, handle_policy_init, handle_policy_show, handle_recover_clean,
+    handle_recover_list, handle_recover_resume, handle_repair, record_usage_best_effort,
 };
 pub use profiling_offline::{
     handle_offline_cache_prune, handle_offline_cache_stats, handle_offline_clear,
@@ -119,6 +119,17 @@ pub(crate) fn statute_to_dsl(statute: &Statute) -> String {
         statute.effect.effect_type, statute.effect.description
     ));
 
+    for exception in &statute.exceptions {
+        dsl.push_str("    EXCEPTION");
+        // An exception known only by its text has that text as its condition.
+        let text_only = matches!(&exception.condition,
+            legalis_core::Condition::Custom { description } if *description == exception.description);
+        if !text_only {
+            dsl.push_str(&format!(" WHEN {}", condition_to_dsl(&exception.condition)));
+        }
+        dsl.push_str(&format!(" \"{}\"\n", exception.description));
+    }
+
     if let Some(ref discretion) = statute.discretion_logic {
         dsl.push_str(&format!("    DISCRETION \"{}\"\n", discretion));
     }
@@ -174,5 +185,25 @@ pub(crate) fn condition_to_dsl(condition: &legalis_core::Condition) -> String {
             format!("CUSTOM \"{}\"", description)
         }
         _ => format!("{:?}", condition),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::statute_to_dsl;
+
+    #[test]
+    fn exceptions_survive_the_dsl_round_trip() {
+        let parser = legalis_dsl::LegalDslParser::new();
+        let source = "STATUTE s: \"S\" {\n WHEN HAS a\n THEN GRANT \"g\"\n \
+                      EXCEPTION WHEN HAS b\n EXCEPTION \"Emergencies\"\n DISCRETION \"d\"\n}";
+        let first = parser.parse_statute(source).expect("source");
+        assert_eq!(first.exceptions.len(), 2);
+        let second = parser
+            .parse_statute(&statute_to_dsl(&first))
+            .expect("round trip");
+        assert_eq!(first.preconditions, second.preconditions);
+        assert_eq!(first.exceptions, second.exceptions);
+        assert_eq!(first.discretion_logic, second.discretion_logic);
     }
 }

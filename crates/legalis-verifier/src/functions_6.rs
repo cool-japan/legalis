@@ -129,38 +129,62 @@ pub(super) fn check_individual_rationality(
         analysis.satisfy_property(MechanismProperty::IndividualRationality);
     }
 }
-/// Checks budget balance for monetary transfers
+/// Checks strong budget balance of the monetary transfers (see
+/// [`crate::budget_balance`] for the definition and the parameters read):
+/// credits and debits are summed exactly per jurisdiction and currency, and
+/// every ledger whose net is not zero is an issue. A transfer whose amount
+/// cannot be read leaves the property unsatisfied (undecided), it is never
+/// assumed to balance.
 pub(super) fn check_budget_balance(statutes: &[Statute], analysis: &mut MechanismAnalysis) {
-    let monetary_transfers: Vec<&Statute> = statutes
-        .iter()
-        .filter(|s| matches!(s.effect.effect_type, EffectType::MonetaryTransfer))
-        .collect();
-    if monetary_transfers.is_empty() {
+    let ledgers = crate::budget_balance::ledgers(statutes);
+    if ledgers.is_empty() {
         analysis.satisfy_property(MechanismProperty::BudgetBalance);
         return;
     }
-    let mut has_balanced_transfers = false;
-    for transfer in &monetary_transfers {
-        let has_reverse = monetary_transfers
-            .iter()
-            .any(|t| t.id != transfer.id && t.jurisdiction == transfer.jurisdiction);
-        if has_reverse {
-            has_balanced_transfers = true;
-        }
-    }
-    if !has_balanced_transfers && !monetary_transfers.is_empty() {
+    let mut balanced = true;
+    for unreadable in &ledgers.unreadable {
+        balanced = false;
         analysis.add_issue(MechanismIssue {
             property: MechanismProperty::BudgetBalance,
-            statute_ids: monetary_transfers.iter().map(|s| s.id.clone()).collect(),
+            statute_ids: vec![unreadable.statute_id.clone()],
             severity: Severity::Warning,
-            description: "Monetary transfers may not be budget-balanced".to_string(),
+            description: format!(
+                "Budget balance undecided: the transfer of statute {} cannot be booked ({})",
+                unreadable.statute_id, unreadable.reason
+            ),
             suggestions: vec![
-                "Ensure transfers sum to zero or non-negative".to_string(),
-                "Add corresponding revenue or expenditure statutes".to_string(),
-                "Implement transfer tracking mechanisms".to_string(),
+                "State the transfer as a non-negative decimal parameter 'amount'".to_string(),
+                "Use 'direction' = 'credit' (paid out) or 'debit' (paid in)".to_string(),
             ],
         });
-    } else {
+    }
+    for (key, ledger) in &ledgers.ledgers {
+        if ledger.net.is_zero() {
+            continue;
+        }
+        balanced = false;
+        let (kind, magnitude) = if ledger.net.is_negative() {
+            ("surplus", ledger.net.abs())
+        } else {
+            ("deficit", ledger.net)
+        };
+        analysis.add_issue(MechanismIssue {
+            property: MechanismProperty::BudgetBalance,
+            statute_ids: ledger.statute_ids.clone(),
+            severity: Severity::Warning,
+            description: format!(
+                "Monetary transfers in {} are not budget-balanced: credits minus debits leave a {} of {} (each transfer counted once)",
+                crate::budget_balance::ledger_name(key),
+                kind,
+                magnitude
+            ),
+            suggestions: vec![
+                "Ensure credits and debits in each jurisdiction sum to zero".to_string(),
+                "Add corresponding revenue or expenditure statutes".to_string(),
+            ],
+        });
+    }
+    if balanced {
         analysis.satisfy_property(MechanismProperty::BudgetBalance);
     }
 }
@@ -707,7 +731,17 @@ pub(crate) fn build_condition_path(
     condition: &legalis_core::Condition,
     prefix: &str,
 ) -> VerificationPathNode {
-    use legalis_core::{ComparisonOp, Condition};
+    use legalis_core::{ComparisonOp, Condition, MAX_CONDITION_DEPTH};
+    // The path tree mirrors the condition tree; a condition deeper than the
+    // one nesting limit gets one node instead, so neither building nor
+    // rendering the tree can overflow the stack.
+    if condition.exceeds_nesting(MAX_CONDITION_DEPTH) {
+        return VerificationPathNode::new(
+            format!("{}_too_deep", prefix),
+            "condition",
+            format!("Condition nested deeper than {MAX_CONDITION_DEPTH} levels"),
+        );
+    }
     match condition {
         Condition::Age { operator, value } => VerificationPathNode::new(
             format!("{}_age", prefix),
@@ -778,35 +812,61 @@ pub fn what_if_analysis(
     let new_result = verifier.verify(std::slice::from_ref(&modified));
     WhatIfScenario::new(description, original, modified, original_result, new_result)
 }
-/// Performs secure multi-party verification
+/// The 0.1.6 entry point of multi-party verification. It is given party
+/// names but no private inputs, so no multi-party computation can take
+/// place: the result carries the statute's ordinary (local) verification
+/// errors plus a `not checked: multi-party-computation` error, never passes,
+/// and has no computation proof (0.1.6 verified locally and reported a
+/// random `mpc-proof-<uuid>`).
+#[deprecated(
+    since = "0.1.7",
+    note = "no inputs, no computation; use multiparty::secure_multiparty_evaluation with each party's PartyInput"
+)]
 pub fn secure_multiparty_verification(
     statute: &Statute,
     parties: Vec<String>,
 ) -> MultiPartyVerificationResult {
     let verifier = StatuteVerifier::new();
-    let result = verifier.verify(std::slice::from_ref(statute));
+    let mut result = verifier.verify(std::slice::from_ref(statute));
+    result.passed = false;
+    result.errors.push(VerificationError::Ambiguity {
+        message: format!(
+            "{}multi-party-computation: no party supplied private inputs \
+             (use multiparty::secure_multiparty_evaluation)",
+            crate::checks::NOT_CHECKED_PREFIX
+        ),
+    });
     MultiPartyVerificationResult::new(parties, result)
 }
-/// Performs differentially private aggregation analysis
+/// Performs differentially private aggregation analysis: the count, the
+/// average complexity and the error rate, each released with exact
+/// discrete Laplace noise of one third of `privacy_budget.epsilon` (see
+/// [`crate::differential_privacy`]).
 ///
-/// Draws the Laplace noise from the thread RNG; use
+/// Each call starts a fresh accountant and draws from the system CSPRNG, so
+/// separate calls on the same statutes are not composed; use
+/// [`differential_private_analysis_with_accountant`](crate::differential_privacy::differential_private_analysis_with_accountant)
+/// to charge one budget across analyses. On an invalid ε (NaN, infinite, not
+/// positive, too small to split) every statistic is NaN;
 /// [`differential_private_analysis_with_rng`](crate::differential_private_analysis_with_rng)
-/// to supply a (seeded) generator.
+/// returns the error instead.
 pub fn differential_private_analysis(
     statutes: &[Statute],
     privacy_budget: PrivacyBudget,
 ) -> PrivateAggregation {
-    crate::differential_privacy::differential_private_analysis_with_rng(
-        statutes,
-        privacy_budget,
-        &mut rand::rng(),
-    )
+    crate::differential_privacy::analysis_or_nan(statutes, privacy_budget)
 }
-/// Performs verification in a trusted execution environment
-pub fn tee_verification(statute: &Statute, tee_config: TeeConfig) -> TeeVerificationResult {
-    let verifier = StatuteVerifier::new();
-    let result = verifier.verify(std::slice::from_ref(statute));
-    TeeVerificationResult::new(result, tee_config)
+/// The 0.1.6 entry point of verification in a trusted execution
+/// environment. This process runs in no TEE and has no attestation to
+/// offer, so the result always fails with a `not checked: tee-attestation`
+/// error and records no attestation (0.1.6 ran the verification outside any
+/// enclave and reported random bytes as attestation).
+#[deprecated(
+    since = "0.1.7",
+    note = "never attested; use tee::try_tee_verification with a TeeBackend and an AttestationVerifier"
+)]
+pub fn tee_verification(_statute: &Statute, tee_config: TeeConfig) -> TeeVerificationResult {
+    crate::tee::not_attested(tee_config)
 }
 /// Performs lazy verification on demand
 pub fn lazy_verify(

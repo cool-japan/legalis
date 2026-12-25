@@ -1136,3 +1136,36 @@ fn test_auto_detect_cross_reality() {
         assert_eq!(statutes.len(), 1);
     }
 }
+
+#[test]
+fn an_export_says_that_it_leaves_exceptions_out() {
+    let mut converter = LegalConverter::new();
+    let plain = Statute::new("s1", "Grant", Effect::new(EffectType::Grant, "Benefit"))
+        .with_precondition(Condition::age(ComparisonOp::GreaterOrEqual, 18));
+    let with_exception = plain
+        .clone()
+        .with_exception(legalis_core::StatuteException::new(
+            "e1",
+            "Convicted",
+            Condition::has_attribute("convicted"),
+        ));
+    for format in converter.supported_exports() {
+        let (without, clean) = converter
+            .export(std::slice::from_ref(&plain), format)
+            .unwrap();
+        let (with, report) = converter
+            .export(std::slice::from_ref(&with_exception), format)
+            .unwrap();
+        assert!(!without.is_empty());
+        assert!(!with.contains("convicted"), "{format:?} writes exceptions");
+        assert!(
+            report
+                .unsupported_features
+                .iter()
+                .any(|f| f.contains("exception") && f.contains("'s1'")),
+            "{format:?}"
+        );
+        assert!(!report.is_lossless());
+        assert!(report.confidence < clean.confidence || clean.confidence == 0.0);
+    }
+}

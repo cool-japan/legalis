@@ -1,13 +1,22 @@
 //! Real-time alerting system for audit trail monitoring.
 //!
-//! This module provides real-time alert generation, routing, and notification
-//! for critical audit events and compliance violations.
+//! [`AlertManager`] evaluates rules over audit records and throttles the
+//! alerts they raise. [`AlertManager::evaluate`] only returns the alerts;
+//! [`AlertManager::evaluate_and_dispatch`] also delivers them to the channels
+//! of each rule through an [`AlertDispatcher`] and reports the outcome for
+//! every channel. Rules run when one of the two is called; nothing runs in
+//! the background.
+
+mod dispatch;
+
+pub use dispatch::{AlertDelivery, AlertDispatcher, AlertEmailSettings, AlertReport};
 
 use crate::{AuditError, AuditRecord, AuditResult};
 use chrono::{DateTime, Duration, Timelike, Utc};
+use legalis_core::clock::{Clock, SystemClock};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use uuid::Uuid;
 
 /// Configuration for real-time alerting.
@@ -19,7 +28,7 @@ pub struct AlertConfig {
     pub throttle_window_seconds: u64,
     /// Maximum alerts per window
     pub max_alerts_per_window: usize,
-    /// Alert channels
+    /// Alert channels for rules that name none
     pub channels: Vec<AlertChannel>,
 }
 
@@ -34,19 +43,37 @@ impl Default for AlertConfig {
     }
 }
 
-/// Alert channel for delivery.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+/// Alert channel for delivery. What each one needs is described at
+/// [`AlertDispatcher`]. `Debug` output shows only the origin of URLs, whose
+/// paths can be secrets.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum AlertChannel {
     /// Log to system log
     Log,
-    /// Email notification
+    /// Email notification to an address
     Email(String),
-    /// Webhook notification
+    /// Webhook notification to a URL
     Webhook(String),
-    /// Slack notification
+    /// Slack notification to an incoming webhook URL
     Slack(String),
-    /// Custom channel
+    /// Custom channel, by the name it was registered with
     Custom(String),
+}
+
+impl std::fmt::Debug for AlertChannel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use crate::delivery::url_origin_text;
+        match self {
+            Self::Log => f.write_str("Log"),
+            Self::Email(address) => f.debug_tuple("Email").field(address).finish(),
+            Self::Webhook(url) => f
+                .debug_tuple("Webhook")
+                .field(&url_origin_text(url))
+                .finish(),
+            Self::Slack(url) => f.debug_tuple("Slack").field(&url_origin_text(url)).finish(),
+            Self::Custom(name) => f.debug_tuple("Custom").field(name).finish(),
+        }
+    }
 }
 
 /// Real-time alert.
@@ -117,7 +144,7 @@ pub struct AlertRule {
     pub severity: AlertSeverity,
     /// Rule condition
     pub condition: RuleCondition,
-    /// Channels to notify
+    /// Channels to notify (when empty, those of [`AlertConfig::channels`])
     pub channels: Vec<AlertChannel>,
 }
 
@@ -126,18 +153,33 @@ pub struct AlertRule {
 pub enum RuleCondition {
     /// Override rate exceeds threshold
     OverrideRateThreshold { threshold: f64 },
-    /// Decision volume exceeds threshold
+    /// Decision volume exceeds threshold: records per minute between the
+    /// oldest and the newest record, over at least one minute
     VolumeThreshold { decisions_per_minute: f64 },
     /// Percentage of night-time activity
     NightActivityThreshold { percentage: f64 },
     /// Discretionary rate threshold
     DiscretionaryRateThreshold { threshold: f64 },
-    /// Custom condition
+    /// Custom condition, evaluated by the predicate registered for its
+    /// description ([`AlertManager::register_condition`])
     Custom { description: String },
 }
 
 /// Alert history type.
 type AlertHistory = Arc<RwLock<Vec<(DateTime<Utc>, AlertType)>>>;
+
+/// Decides a [`RuleCondition::Custom`].
+type Predicate = Arc<dyn Fn(&[AuditRecord]) -> bool + Send + Sync>;
+
+/// The data behind the locks stays consistent when a holder panics (every
+/// change is a single push, retain or assignment), so poison is ignored.
+fn read<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+    lock.read().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn write<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+    lock.write().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// Real-time alert manager.
 pub struct AlertManager {
@@ -145,6 +187,8 @@ pub struct AlertManager {
     rules: Arc<RwLock<Vec<AlertRule>>>,
     active_alerts: Arc<RwLock<Vec<Alert>>>,
     alert_history: AlertHistory,
+    conditions: RwLock<HashMap<String, Predicate>>,
+    clock: Arc<dyn Clock>,
 }
 
 impl AlertManager {
@@ -160,45 +204,123 @@ impl AlertManager {
             rules: Arc::new(RwLock::new(Vec::new())),
             active_alerts: Arc::new(RwLock::new(Vec::new())),
             alert_history: Arc::new(RwLock::new(Vec::new())),
+            conditions: RwLock::new(HashMap::new()),
+            clock: Arc::new(SystemClock),
         }
+    }
+
+    /// Uses `clock` for alert times and throttling.
+    #[must_use]
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    /// Evaluates every [`RuleCondition::Custom`] with this `description`
+    /// with `predicate`.
+    pub fn register_condition(
+        &self,
+        description: impl Into<String>,
+        predicate: impl Fn(&[AuditRecord]) -> bool + Send + Sync + 'static,
+    ) {
+        write(&self.conditions).insert(description.into(), Arc::new(predicate));
+    }
+
+    /// The ids of enabled rules that can never raise an alert because no
+    /// predicate is registered for their custom condition.
+    pub fn unevaluable_rules(&self) -> Vec<String> {
+        let conditions = read(&self.conditions);
+        read(&self.rules)
+            .iter()
+            .filter(|rule| rule.enabled)
+            .filter(|rule| {
+                matches!(&rule.condition, RuleCondition::Custom { description }
+                    if !conditions.contains_key(description))
+            })
+            .map(|rule| rule.id.clone())
+            .collect()
     }
 
     /// Adds an alert rule.
     pub fn add_rule(&self, rule: AlertRule) {
-        let mut rules = self.rules.write().expect("rwlock write poisoned");
+        let mut rules = write(&self.rules);
         rules.push(rule);
     }
 
     /// Removes an alert rule.
     pub fn remove_rule(&self, rule_id: &str) {
-        let mut rules = self.rules.write().expect("rwlock write poisoned");
+        let mut rules = write(&self.rules);
         rules.retain(|r| r.id != rule_id);
     }
 
-    /// Evaluates all rules against current audit records.
+    /// Evaluates all rules against current audit records and returns the
+    /// alerts that throttling lets through. Nothing is sent: use
+    /// [`AlertManager::evaluate_and_dispatch`] for that.
+    ///
+    /// A rule with an unregistered custom condition raises nothing and logs
+    /// a warning ([`AlertManager::unevaluable_rules`]).
     pub fn evaluate(&self, records: &[AuditRecord]) -> AuditResult<Vec<Alert>> {
-        let rules = self.rules.read().expect("rwlock read poisoned");
-        let mut new_alerts = Vec::new();
+        let raised = self.evaluate_rules(records)?;
+        Ok(raised.into_iter().map(|(alert, _)| alert).collect())
+    }
 
-        for rule in rules.iter().filter(|r| r.enabled) {
-            if let Some(alert) = self.evaluate_rule(rule, records)? {
-                // Check throttling
-                if self.should_send_alert(&alert) {
-                    new_alerts.push(alert.clone());
-                    self.record_alert(&alert);
-                }
+    /// Evaluates all rules and delivers every alert to the channels of its
+    /// rule, or to [`AlertConfig::channels`] when the rule names none,
+    /// blocking the calling thread. The report has one entry per alert with
+    /// the outcome for each channel; a failed delivery does not stop the
+    /// others.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`AlertManager::evaluate`]. Failed deliveries are in the
+    /// reports.
+    pub fn evaluate_and_dispatch(
+        &self,
+        records: &[AuditRecord],
+        dispatcher: &AlertDispatcher,
+    ) -> AuditResult<Vec<AlertReport>> {
+        let raised = self.evaluate_rules(records)?;
+        Ok(raised
+            .into_iter()
+            .map(|(alert, channels)| {
+                let deliveries = dispatcher.dispatch(&alert, &channels);
+                AlertReport { alert, deliveries }
+            })
+            .collect())
+    }
+
+    fn evaluate_rules(
+        &self,
+        records: &[AuditRecord],
+    ) -> AuditResult<Vec<(Alert, Vec<AlertChannel>)>> {
+        let rules = read(&self.rules).clone();
+        let mut raised = Vec::new();
+        for rule in rules.into_iter().filter(|r| r.enabled) {
+            if let Some(alert) = self.evaluate_rule(&rule, records)?
+                && self.should_send_alert(&alert)
+            {
+                self.record_alert(&alert);
+                let channels = if rule.channels.is_empty() {
+                    self.config.channels.clone()
+                } else {
+                    rule.channels
+                };
+                raised.push((alert, channels));
             }
         }
-
-        // Update active alerts
-        let mut active = self.active_alerts.write().expect("rwlock write poisoned");
-        active.extend(new_alerts.clone());
-
-        // Cleanup old alerts
-        let cutoff = Utc::now() - Duration::hours(24);
+        let mut active = write(&self.active_alerts);
+        active.extend(raised.iter().map(|(alert, _)| alert.clone()));
+        let cutoff = self.clock.now() - Duration::hours(24);
         active.retain(|a| a.triggered_at >= cutoff);
+        Ok(raised)
+    }
 
-        Ok(new_alerts)
+    fn throttle_window(&self) -> Duration {
+        i64::try_from(self.config.throttle_window_seconds)
+            .ok()
+            .and_then(Duration::try_seconds)
+            // Longer than any history: a hundred years.
+            .map_or(Duration::days(36_500), |w| w.min(Duration::days(36_500)))
     }
 
     /// Evaluates a single rule.
@@ -229,18 +351,12 @@ impl AlertManager {
                     return Ok(None);
                 }
 
-                let time_span = if let (Some(first), Some(last)) = (records.first(), records.last())
-                {
-                    (last.timestamp - first.timestamp).num_minutes() as f64
-                } else {
-                    1.0
+                let times = records.iter().map(|r| r.timestamp);
+                let (Some(first), Some(last)) = (times.clone().min(), times.max()) else {
+                    return Ok(None);
                 };
-
-                let current_rate = if time_span > 0.0 {
-                    records.len() as f64 / time_span
-                } else {
-                    0.0
-                };
+                let minutes = (last - first).as_seconds_f64() / 60.0;
+                let current_rate = records.len() as f64 / minutes.max(1.0);
 
                 current_rate > *decisions_per_minute
             }
@@ -277,7 +393,19 @@ impl AlertManager {
 
                 rate > *threshold
             }
-            RuleCondition::Custom { .. } => false,
+            RuleCondition::Custom { description } => {
+                let predicate = read(&self.conditions).get(description).cloned();
+                match predicate {
+                    Some(predicate) => predicate(records),
+                    None => {
+                        tracing::warn!(
+                            rule = %rule.id,
+                            "no predicate is registered for this rule's custom condition"
+                        );
+                        false
+                    }
+                }
+            }
         };
 
         if triggered {
@@ -310,7 +438,7 @@ impl AlertManager {
                 severity: rule.severity.clone(),
                 title: rule.name.clone(),
                 message,
-                triggered_at: Utc::now(),
+                triggered_at: self.clock.now(),
                 related_records,
                 metadata: HashMap::new(),
                 acknowledged: false,
@@ -326,8 +454,8 @@ impl AlertManager {
             return true;
         }
 
-        let history = self.alert_history.read().expect("rwlock read poisoned");
-        let cutoff = Utc::now() - Duration::seconds(self.config.throttle_window_seconds as i64);
+        let history = read(&self.alert_history);
+        let cutoff = self.clock.now() - self.throttle_window();
 
         let recent_count = history
             .iter()
@@ -339,17 +467,17 @@ impl AlertManager {
 
     /// Records an alert in history.
     fn record_alert(&self, alert: &Alert) {
-        let mut history = self.alert_history.write().expect("rwlock write poisoned");
+        let mut history = write(&self.alert_history);
         history.push((alert.triggered_at, alert.alert_type.clone()));
 
         // Cleanup old history
-        let cutoff = Utc::now() - Duration::hours(1);
+        let cutoff = self.clock.now() - self.throttle_window().max(Duration::hours(1));
         history.retain(|(ts, _)| *ts >= cutoff);
     }
 
     /// Acknowledges an alert.
     pub fn acknowledge_alert(&self, alert_id: Uuid) -> AuditResult<()> {
-        let mut active = self.active_alerts.write().expect("rwlock write poisoned");
+        let mut active = write(&self.active_alerts);
 
         if let Some(alert) = active.iter_mut().find(|a| a.id == alert_id) {
             alert.acknowledged = true;
@@ -361,17 +489,12 @@ impl AlertManager {
 
     /// Gets all active alerts.
     pub fn get_active_alerts(&self) -> Vec<Alert> {
-        self.active_alerts
-            .read()
-            .expect("rwlock read poisoned")
-            .clone()
+        read(&self.active_alerts).clone()
     }
 
     /// Gets unacknowledged alerts.
     pub fn get_unacknowledged_alerts(&self) -> Vec<Alert> {
-        self.active_alerts
-            .read()
-            .expect("active_alerts rwlock read poisoned")
+        read(&self.active_alerts)
             .iter()
             .filter(|a| !a.acknowledged)
             .cloned()
@@ -380,7 +503,7 @@ impl AlertManager {
 
     /// Clears all acknowledged alerts.
     pub fn clear_acknowledged(&self) {
-        let mut active = self.active_alerts.write().expect("rwlock write poisoned");
+        let mut active = write(&self.active_alerts);
         active.retain(|a| !a.acknowledged);
     }
 
@@ -585,5 +708,125 @@ mod tests {
 
         let active = manager.get_active_alerts();
         assert!(!active.is_empty());
+    }
+
+    use crate::chain::tests::sample;
+    use legalis_core::clock::FixedClock;
+
+    fn rule(condition: RuleCondition, channels: Vec<AlertChannel>) -> AlertRule {
+        AlertRule {
+            id: "r".to_string(),
+            name: "Rule".to_string(),
+            enabled: true,
+            alert_type: AlertType::VolumeAnomaly,
+            severity: AlertSeverity::High,
+            condition,
+            channels,
+        }
+    }
+
+    #[test]
+    fn a_burst_within_a_minute_exceeds_the_volume_threshold() {
+        let manager = AlertManager::new();
+        manager.add_rule(rule(
+            RuleCondition::VolumeThreshold {
+                decisions_per_minute: 50.0,
+            },
+            vec![],
+        ));
+        let at = |seconds: i64| {
+            let mut record = sample(1);
+            record.timestamp = sample(0).timestamp + Duration::milliseconds(seconds * 100);
+            record
+        };
+        let mut burst: Vec<_> = (0..100).map(at).collect();
+        assert_eq!(manager.evaluate(&burst).unwrap().len(), 1);
+        burst.reverse();
+        assert_eq!(manager.evaluate(&burst).unwrap().len(), 1, "any order");
+        assert!(manager.evaluate(&burst[..40]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn custom_conditions_need_a_registered_predicate() {
+        let manager = AlertManager::new();
+        let description = "more than two records".to_string();
+        manager.add_rule(rule(
+            RuleCondition::Custom {
+                description: description.clone(),
+            },
+            vec![],
+        ));
+        let records: Vec<_> = (0..3).map(sample).collect();
+        assert!(manager.evaluate(&records).unwrap().is_empty());
+        assert_eq!(manager.unevaluable_rules(), ["r"]);
+        manager.register_condition(description, |records| records.len() > 2);
+        assert!(manager.unevaluable_rules().is_empty());
+        assert_eq!(manager.evaluate(&records).unwrap().len(), 1);
+        assert!(manager.evaluate(&records[..2]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn throttling_covers_windows_longer_than_an_hour() {
+        let start = sample(0).timestamp;
+        let manager = |hours: i64, history: AlertHistory| {
+            let mut manager = AlertManager::with_config(AlertConfig {
+                throttle_window_seconds: 3 * 3600,
+                max_alerts_per_window: 1,
+                ..Default::default()
+            })
+            .with_clock(Arc::new(FixedClock::new(start + Duration::hours(hours))));
+            manager.alert_history = history;
+            manager.add_rule(rule(
+                RuleCondition::OverrideRateThreshold { threshold: 10.0 },
+                vec![],
+            ));
+            manager
+        };
+        let records = [create_test_record(0, true)];
+        let history = AlertHistory::default();
+        let raised: Vec<usize> = [0, 2, 4]
+            .into_iter()
+            .map(|h| {
+                manager(h, history.clone())
+                    .evaluate(&records)
+                    .unwrap()
+                    .len()
+            })
+            .collect();
+        assert_eq!(raised, [1, 0, 1]);
+    }
+
+    #[test]
+    fn alerts_go_to_the_channels_of_the_rule_or_of_the_configuration() {
+        let manager = AlertManager::with_config(AlertConfig {
+            channels: vec![AlertChannel::Custom("default".into())],
+            ..Default::default()
+        });
+        let condition = RuleCondition::OverrideRateThreshold { threshold: 10.0 };
+        manager.add_rule(rule(condition.clone(), vec![]));
+        manager.add_rule(rule(
+            condition,
+            vec![AlertChannel::Log, AlertChannel::Custom("missing".into())],
+        ));
+        let seen = Arc::new(RwLock::new(Vec::new()));
+        let sink = Arc::clone(&seen);
+        let dispatcher = AlertDispatcher::new().with_custom_channel("default", move |alert| {
+            write(&sink).push(alert.id);
+            Ok(())
+        });
+        let reports = manager
+            .evaluate_and_dispatch(&[create_test_record(0, true)], &dispatcher)
+            .unwrap();
+        assert_eq!(reports.len(), 2);
+        assert!(reports[0].is_delivered());
+        assert_eq!(*read(&seen), [reports[0].alert.id]);
+        assert!(!reports[1].is_delivered());
+        assert!(reports[1].deliveries[0].result.is_ok());
+        assert!(
+            reports[1].deliveries[1]
+                .result
+                .as_ref()
+                .is_err_and(|e| e.is_not_configured())
+        );
     }
 }

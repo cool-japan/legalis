@@ -28,6 +28,8 @@ pub struct TimeStampVerifierBuilder {
     intermediates: Vec<Vec<u8>>,
     tolerance: Option<Duration>,
     clock: Arc<dyn Clock>,
+    crls: Vec<x509::Crl>,
+    revocation: Option<x509::RevocationPolicy>,
 }
 
 impl TimeStampVerifierBuilder {
@@ -76,7 +78,33 @@ impl TimeStampVerifierBuilder {
         self
     }
 
-    /// The clock for the `genTime` tolerance (default: system time).
+    /// How the revocation of the TSA's certificates is checked, at the
+    /// token's `genTime`, with the CRLs given to [`Self::crl`]. Without
+    /// this call nothing is checked and [`VerifiedTimeStamp::revocation`]
+    /// reports [`x509::RevocationStatus::NotChecked`].
+    ///
+    /// A certificate revoked after `genTime` for a reason that does not
+    /// question its key keeps its older tokens valid; one revoked for a key
+    /// compromise, or without a reason, does not (RFC 3161 section 4).
+    pub fn revocation(mut self, policy: x509::RevocationPolicy) -> Self {
+        self.revocation = Some(policy);
+        self
+    }
+
+    /// A CRL of a CA of the TSA. Needs a [`Self::revocation`] policy.
+    pub fn crl(mut self, crl: x509::Crl) -> Self {
+        self.crls.push(crl);
+        self
+    }
+
+    /// Several CRLs, as [`Self::crl`].
+    pub fn crls(mut self, crls: impl IntoIterator<Item = x509::Crl>) -> Self {
+        self.crls.extend(crls);
+        self
+    }
+
+    /// The clock for the `genTime` tolerance and for refusing CRLs issued
+    /// in the future (default: system time).
     pub fn clock(mut self, clock: Arc<dyn Clock>) -> Self {
         self.clock = clock;
         self
@@ -86,12 +114,18 @@ impl TimeStampVerifierBuilder {
     ///
     /// # Errors
     ///
-    /// [`NetError::NotConfigured`] without a trust anchor;
-    /// [`TsaError::CertificateChain`] (inside [`NetError::Tsa`]) when an
+    /// [`NetError::NotConfigured`] without a trust anchor, or with CRLs but
+    /// no [`Self::revocation`] policy that uses them; [`TsaError::CertificateChain`] (inside [`NetError::Tsa`]) when an
     /// anchor is not a usable certificate.
     pub fn build(self) -> Result<TimeStampVerifier, NetError> {
         if self.anchors.is_empty() {
             return Err(NetError::not_configured("time-stamp trust anchors"));
+        }
+        let revocation = self.revocation.unwrap_or(x509::RevocationPolicy::None);
+        if !self.crls.is_empty() && revocation == x509::RevocationPolicy::None {
+            return Err(NetError::not_configured(
+                "time-stamp revocation policy (CRLs were given)",
+            ));
         }
         let mut anchors = Vec::with_capacity(self.anchors.len());
         for der in &self.anchors {
@@ -110,6 +144,8 @@ impl TimeStampVerifierBuilder {
         let validator = x509::PathValidator::builder()
             .trust_anchors(anchors)
             .intermediates(intermediates)
+            .crls(self.crls)
+            .clock(Arc::clone(&self.clock))
             .build()?;
         Ok(TimeStampVerifier {
             validator,
@@ -117,6 +153,7 @@ impl TimeStampVerifierBuilder {
             intermediates: self.intermediates,
             tolerance: self.tolerance,
             clock: self.clock,
+            revocation,
         })
     }
 }
@@ -139,10 +176,12 @@ impl TimeStampVerifierBuilder {
 /// 4. the signer certificate has a critical extended key usage containing
 ///    only `id-kp-timeStamping`, and chains to a trust anchor with every
 ///    certificate valid at `genTime` (RFC 5280 path validation by
-///    [`crate::x509::PathValidator`]);
+///    [`crate::x509::PathValidator`]), none of them revoked under the
+///    policy of [`TimeStampVerifierBuilder::revocation`];
 /// 5. for fresh tokens, `genTime` is within the tolerance of the clock.
 ///
-/// Revocation (CRL, OCSP) is not checked.
+/// Without a revocation policy, revocation is not checked and
+/// [`VerifiedTimeStamp::revocation`] says so.
 ///
 /// ```
 /// use legalis_net::tsa::TimeStampVerifier;
@@ -162,6 +201,7 @@ pub struct TimeStampVerifier {
     intermediates: Vec<Vec<u8>>,
     tolerance: Option<Duration>,
     clock: Arc<dyn Clock>,
+    revocation: x509::RevocationPolicy,
 }
 
 impl fmt::Debug for TimeStampVerifier {
@@ -170,6 +210,7 @@ impl fmt::Debug for TimeStampVerifier {
             .field("anchors", &self.anchors.len())
             .field("certificates", &self.intermediates.len())
             .field("tolerance", &self.tolerance)
+            .field("revocation", &self.revocation)
             .finish_non_exhaustive()
     }
 }
@@ -183,6 +224,7 @@ pub struct VerifiedTimeStamp {
     serial: Vec<u8>,
     imprint: MessageImprint,
     signer_certificate: Vec<u8>,
+    revocation: Vec<x509::RevocationStatus>,
 }
 
 impl VerifiedTimeStamp {
@@ -214,6 +256,15 @@ impl VerifiedTimeStamp {
     /// The DER certificate that signed the token.
     pub fn signer_certificate(&self) -> &[u8] {
         &self.signer_certificate
+    }
+
+    /// The revocation status of each certificate of the signer's path, from
+    /// the signer up, without the trust anchor (empty when the signer
+    /// certificate is itself an anchor).
+    /// [`x509::RevocationStatus::NotChecked`] throughout when the verifier
+    /// has no [`TimeStampVerifierBuilder::revocation`] policy.
+    pub fn revocation(&self) -> &[x509::RevocationStatus] {
+        &self.revocation
     }
 }
 
@@ -356,6 +407,8 @@ impl TimeStampVerifier {
             intermediates: Vec::new(),
             tolerance: Some(Duration::from_secs(300)),
             clock: Arc::new(SystemClock),
+            crls: Vec::new(),
+            revocation: None,
         }
     }
 
@@ -388,7 +441,7 @@ impl TimeStampVerifier {
         &self,
         token: &TimeStampToken,
         signer: &Certificate<'_>,
-    ) -> Result<(), TsaError> {
+    ) -> Result<Vec<x509::RevocationStatus>, TsaError> {
         let carried: Vec<x509::Certificate> = token
             .signed()
             .certificates
@@ -397,7 +450,7 @@ impl TimeStampVerifier {
             .filter_map(|d| x509::Certificate::parse(d).ok())
             .collect();
         let policy = x509::ValidationPolicy::builder(x509::Purpose::time_stamping())
-            .revocation(x509::RevocationPolicy::None)
+            .revocation(self.revocation)
             .build()
             .map_err(|e| TsaError::CertificateChain {
                 reason: e.to_string(),
@@ -409,10 +462,20 @@ impl TimeStampVerifier {
             token.info().gen_time,
             &policy,
         ) {
-            Ok(_) => Ok(()),
+            Ok(path) => Ok(path.revocation().to_vec()),
             Err(e) => Err(match e.path_error() {
                 Some(path) if path.check() == x509::PathCheck::ExtendedKeyUsage => {
                     TsaError::CertificatePurpose {
+                        reason: path.detail().to_string(),
+                    }
+                }
+                Some(path) if path.check() == x509::PathCheck::Revoked => {
+                    TsaError::CertificateRevoked {
+                        reason: path.detail().to_string(),
+                    }
+                }
+                Some(path) if path.check() == x509::PathCheck::RevocationUnavailable => {
+                    TsaError::RevocationUnavailable {
                         reason: path.detail().to_string(),
                     }
                 }
@@ -504,7 +567,7 @@ impl TimeStampVerifier {
         )?;
 
         signer.check_time_stamping_purpose()?;
-        self.check_chain(token, &signer)?;
+        let revocation = self.check_chain(token, &signer)?;
 
         if fresh && let Some(tolerance) = self.tolerance {
             let now = self.clock.wall_time();
@@ -527,6 +590,7 @@ impl TimeStampVerifier {
             serial: info.serial.clone(),
             imprint: info.imprint.clone(),
             signer_certificate: signer.der.to_vec(),
+            revocation,
         })
     }
 }

@@ -46,14 +46,14 @@ impl SlaDefinition {
         self
     }
 
-    /// Gets target duration.
+    /// Gets target duration (at most [`chrono::Duration::MAX`]).
     pub fn target_duration(&self) -> chrono::Duration {
-        chrono::Duration::seconds(self.target_seconds)
+        crate::time_util::seconds(self.target_seconds)
     }
 
-    /// Gets warning duration.
+    /// Gets warning duration (at most [`chrono::Duration::MAX`]).
     pub fn warning_duration(&self) -> chrono::Duration {
-        chrono::Duration::seconds((self.target_seconds as f64 * self.warning_threshold) as i64)
+        crate::time_util::seconds((self.target_seconds as f64 * self.warning_threshold) as i64)
     }
 }
 
@@ -103,11 +103,9 @@ impl SlaMeasurement {
 
     /// Completes the measurement.
     pub fn complete(&mut self, sla: &SlaDefinition) {
-        self.end_time = Some(Utc::now());
-        let duration = self
-            .end_time
-            .expect("invariant: end_time was just set to Some")
-            - self.start_time;
+        let now = Utc::now();
+        self.end_time = Some(now);
+        let duration = now - self.start_time;
         self.duration_seconds = Some(duration.num_seconds());
 
         // Determine status
@@ -169,6 +167,20 @@ impl SlaTracker {
         id
     }
 
+    /// As [`SlaTracker::start_tracking`], with the start time given.
+    pub fn start_tracking_at(
+        &mut self,
+        sla_id: Uuid,
+        entity_id: impl Into<String>,
+        start_time: DateTime<Utc>,
+    ) -> Uuid {
+        let mut measurement = SlaMeasurement::new(sla_id, entity_id);
+        measurement.start_time = start_time;
+        let id = measurement.measurement_id;
+        self.measurements.push(measurement);
+        id
+    }
+
     /// Completes an SLA measurement.
     pub fn complete_measurement(&mut self, measurement_id: Uuid) -> Result<SlaStatus, String> {
         let measurement = self
@@ -200,6 +212,30 @@ impl SlaTracker {
             .iter_mut()
             .filter(|m| m.status == SlaStatus::Warning || m.status == SlaStatus::Breached)
             .collect()
+    }
+
+    /// The worst status of the measurements of `entity_id` at `now`: open
+    /// measurements by the time elapsed, completed ones as recorded. `None`
+    /// when no measurement of the entity has a known definition.
+    pub fn status_of(&self, entity_id: &str, now: DateTime<Utc>) -> Option<SlaStatus> {
+        let rank = |status: SlaStatus| match status {
+            SlaStatus::Met => 0,
+            SlaStatus::Warning => 1,
+            SlaStatus::Breached => 2,
+        };
+        self.measurements
+            .iter()
+            .filter(|m| m.entity_id == entity_id)
+            .filter_map(|m| {
+                let sla = self.definitions.get(&m.sla_id)?;
+                Some(match m.end_time {
+                    Some(_) => m.status,
+                    None if now - m.start_time > sla.target_duration() => SlaStatus::Breached,
+                    None if now - m.start_time > sla.warning_duration() => SlaStatus::Warning,
+                    None => SlaStatus::Met,
+                })
+            })
+            .max_by_key(|status| rank(*status))
     }
 
     /// Gets completion rate for an SLA.

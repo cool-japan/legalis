@@ -620,17 +620,19 @@ impl ComplianceMonitor {
                     continue;
                 }
 
-                // Check if other statute references this one
-                for condition in &other_statute.preconditions {
-                    if let Some(refs) = Self::extract_references(condition)
-                        && refs.contains(&statute.id)
-                    {
-                        affected_ids.push(other_statute.id.clone());
-                        break;
-                    }
+                // The other statute depends on this one when it names it in a
+                // precondition or an exception (`statute:<id>` conditions, at any
+                // depth) or derives from it.
+                if crate::checks::graph::statute_references(other_statute)
+                    .iter()
+                    .any(|reference| reference == &statute.id)
+                    || other_statute.derives_from.contains(&statute.id)
+                {
+                    affected_ids.push(other_id.clone());
                 }
             }
 
+            affected_ids.sort();
             if !affected_ids.is_empty() {
                 let impact_score = match update.update_type {
                     UpdateType::Modified => 70,
@@ -680,33 +682,6 @@ impl ComplianceMonitor {
         self.impacts.extend(impacts.clone());
 
         impacts
-    }
-
-    /// Extract statute references from a condition
-    fn extract_references(condition: &legalis_core::Condition) -> Option<Vec<String>> {
-        match condition {
-            legalis_core::Condition::And(left, right)
-            | legalis_core::Condition::Or(left, right) => {
-                let mut refs = Vec::new();
-                if let Some(mut left_refs) = Self::extract_references(left) {
-                    refs.append(&mut left_refs);
-                }
-                if let Some(mut right_refs) = Self::extract_references(right) {
-                    refs.append(&mut right_refs);
-                }
-                if refs.is_empty() { None } else { Some(refs) }
-            }
-            legalis_core::Condition::Not(cond) => Self::extract_references(cond),
-            legalis_core::Condition::Custom { description } => {
-                // Check if description contains statute references
-                if description.contains("statute") || description.contains("law") {
-                    Some(vec![description.clone()])
-                } else {
-                    None
-                }
-            }
-            _ => None,
-        }
     }
 
     /// Update processing statistics
@@ -1235,5 +1210,68 @@ mod tests {
 
         monitor.clear_expired_cache();
         assert!(monitor.verification_cache.is_empty());
+    }
+
+    fn referencing(id: &str, condition: legalis_core::Condition) -> Statute {
+        Statute::new(id, id, Effect::new(EffectType::Grant, id)).with_precondition(condition)
+    }
+
+    /// `extract_references` returned the whole Custom description, so a
+    /// dependent was never found by id.
+    #[test]
+    fn dependents_are_found_by_statute_reference() {
+        use legalis_core::Condition;
+        let mut monitor = ComplianceMonitor::new(RealtimeConfig::default());
+        monitor.add_statute(Statute::new("A", "A", Effect::new(EffectType::Grant, "a")));
+        monitor.add_statute(referencing(
+            "B",
+            Condition::Custom {
+                description: "statute:A".to_string(),
+            },
+        ));
+        // Nested below Not/And, and in an exception.
+        monitor.add_statute(referencing(
+            "C",
+            Condition::Not(Box::new(Condition::And(
+                Box::new(Condition::age(
+                    legalis_core::ComparisonOp::GreaterOrEqual,
+                    1,
+                )),
+                Box::new(Condition::Custom {
+                    description: "statute:A".to_string(),
+                }),
+            ))),
+        ));
+        let mut exception = Statute::new("D", "D", Effect::new(EffectType::Grant, "d"));
+        exception
+            .exceptions
+            .push(legalis_core::StatuteException::new(
+                "e",
+                "exception",
+                Condition::Custom {
+                    description: "statute:A".to_string(),
+                },
+            ));
+        monitor.add_statute(exception);
+        // Mentions the word "statute" without referring to A.
+        monitor.add_statute(referencing(
+            "E",
+            Condition::Custom {
+                description: "statute of limitations applies".to_string(),
+            },
+        ));
+        let mut derived = Statute::new("F", "F", Effect::new(EffectType::Grant, "f"));
+        derived.derives_from.push("A".to_string());
+        monitor.add_statute(derived);
+
+        let result =
+            monitor.process_update(StatuteUpdate::new("A".to_string(), UpdateType::Modified));
+        let mut affected: Vec<String> = result
+            .impacts
+            .iter()
+            .flat_map(|i| i.affected_statute_ids.clone())
+            .collect();
+        affected.sort();
+        assert_eq!(affected, ["B", "C", "D", "F"]);
     }
 }

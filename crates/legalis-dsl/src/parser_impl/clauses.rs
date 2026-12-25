@@ -28,11 +28,8 @@ impl LegalDslParser {
             _ => return Err(DslError::InvalidEffect("Expected effect type".to_string())),
         };
 
-        let description = match iter.next() {
-            Some(Token::StringLit(s)) => s.clone(),
-            Some(Token::Ident(s)) => s.clone(),
-            _ => String::new(),
-        };
+        // Optional, like that of an exception: what follows stays in the stream.
+        let description = Self::parse_optional_text(iter).unwrap_or_default();
 
         Ok(ast::EffectNode {
             effect_type,
@@ -58,12 +55,8 @@ impl LegalDslParser {
             }
         }
 
-        // Get description
-        let description = match iter.next() {
-            Some(Token::StringLit(s)) => s.clone(),
-            Some(Token::Ident(s)) => s.clone(),
-            _ => String::new(),
-        };
+        // The description is optional: what follows it must stay in the stream.
+        let description = Self::parse_optional_text(iter).unwrap_or_default();
 
         Ok(ast::ExceptionNode {
             conditions,
@@ -151,12 +144,8 @@ impl LegalDslParser {
             }
         }
 
-        // Get description
-        let description = match iter.next() {
-            Some(Token::StringLit(s)) => s.clone(),
-            Some(Token::Ident(s)) => s.clone(),
-            _ => String::new(),
-        };
+        // Optional, like that of an exception: what follows stays in the stream.
+        let description = Self::parse_optional_text(iter).unwrap_or_default();
 
         Ok(ast::DelegateNode {
             target_id,

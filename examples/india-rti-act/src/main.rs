@@ -307,6 +307,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let result = verifier.verify(&statutes);
     if result.passed {
         println!("   [OK] All RTI provisions passed verification");
+    } else {
+        for error in &result.errors {
+            println!("   [ERROR] {error}");
+        }
     }
     println!();
 
@@ -445,15 +449,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn check_applicability(entity: &BasicEntity, statute: &Statute) -> bool {
-    if statute.preconditions.is_empty() {
-        return true;
-    }
     for condition in &statute.preconditions {
         if !evaluate_condition(entity, condition) {
             return false;
         }
     }
-    true
+    // An exception takes the case out of the statute.
+    !statute
+        .exceptions
+        .iter()
+        .any(|e| evaluate_condition(entity, &e.condition))
 }
 
 fn evaluate_condition(entity: &BasicEntity, condition: &Condition) -> bool {

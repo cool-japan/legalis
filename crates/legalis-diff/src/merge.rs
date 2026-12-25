@@ -234,6 +234,9 @@ pub fn three_way_merge(
     // Merge preconditions
     merge_preconditions(base, ours, theirs, &mut merged, &mut conflicts, strategy)?;
 
+    // Merge exceptions
+    merge_exceptions(base, ours, theirs, &mut merged, &mut conflicts, strategy);
+
     // Merge effect
     merge_effect(base, ours, theirs, &mut merged, &mut conflicts, strategy);
 
@@ -359,6 +362,46 @@ fn merge_preconditions(
 
     merged.preconditions = result_preconds;
     Ok(())
+}
+
+/// Merges the exceptions as a whole: the side that changed them wins, and a
+/// change on both sides is a conflict. An exception is never dropped silently.
+fn merge_exceptions(
+    base: &Statute,
+    ours: &Statute,
+    theirs: &Statute,
+    merged: &mut Statute,
+    conflicts: &mut Vec<MergeConflict>,
+    strategy: MergeStrategy,
+) {
+    if ours.exceptions == theirs.exceptions || theirs.exceptions == base.exceptions {
+        merged.exceptions = ours.exceptions.clone();
+        return;
+    }
+    if ours.exceptions == base.exceptions {
+        merged.exceptions = theirs.exceptions.clone();
+        return;
+    }
+    let (exceptions, resolution) = match strategy {
+        MergeStrategy::Ours => (ours.exceptions.clone(), ConflictResolution::UsedOurs),
+        MergeStrategy::Theirs => (theirs.exceptions.clone(), ConflictResolution::UsedTheirs),
+        MergeStrategy::Union => {
+            let mut all = ours.exceptions.clone();
+            for exception in &theirs.exceptions {
+                if !all.contains(exception) {
+                    all.push(exception.clone());
+                }
+            }
+            (all, ConflictResolution::Combined)
+        }
+        MergeStrategy::Strict => (ours.exceptions.clone(), ConflictResolution::Unresolved),
+    };
+    merged.exceptions = exceptions;
+    conflicts.push(MergeConflict {
+        conflict_type: ConflictType::IncompatibleChanges,
+        description: "Exceptions changed in both branches".to_string(),
+        resolution: Some(resolution),
+    });
 }
 
 fn merge_effect(

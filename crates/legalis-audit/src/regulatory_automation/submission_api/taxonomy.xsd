@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Taxonomy schema of the Legalis audit compliance facts (XBRL 2.1).
+     Instances written by legalis-audit refer to it with
+     <link:schemaRef xlink:href="legalis-audit-2026-12.xsd"/>; ship this file
+     next to the instance. It is a private taxonomy, not the US-GAAP or DEI
+     taxonomy that SEC EDGAR filings require. -->
+<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"
+           xmlns:xbrli="http://www.xbrl.org/2003/instance"
+           xmlns:link="http://www.xbrl.org/2003/linkbase"
+           xmlns:xlink="http://www.w3.org/1999/xlink"
+           xmlns:lgl="urn:legalis-rs:audit:taxonomy:2026-12"
+           targetNamespace="urn:legalis-rs:audit:taxonomy:2026-12"
+           elementFormDefault="qualified"
+           attributeFormDefault="unqualified">
+  <xs:import namespace="http://www.xbrl.org/2003/instance"
+             schemaLocation="http://www.xbrl.org/2003/xbrl-instance-2003-12-31.xsd"/>
+  <xs:element id="lgl_TotalDecisions" name="TotalDecisions"
+              type="xbrli:nonNegativeIntegerItemType" substitutionGroup="xbrli:item"
+              xbrli:periodType="instant" nillable="true"/>
+  <xs:element id="lgl_AutomaticDecisions" name="AutomaticDecisions"
+              type="xbrli:nonNegativeIntegerItemType" substitutionGroup="xbrli:item"
+              xbrli:periodType="instant" nillable="true"/>
+  <xs:element id="lgl_DiscretionaryDecisions" name="DiscretionaryDecisions"
+              type="xbrli:nonNegativeIntegerItemType" substitutionGroup="xbrli:item"
+              xbrli:periodType="instant" nillable="true"/>
+  <xs:element id="lgl_HumanOverrides" name="HumanOverrides"
+              type="xbrli:nonNegativeIntegerItemType" substitutionGroup="xbrli:item"
+              xbrli:periodType="instant" nillable="true"/>
+  <xs:element id="lgl_IntegrityVerified" name="IntegrityVerified"
+              type="xbrli:booleanItemType" substitutionGroup="xbrli:item"
+              xbrli:periodType="instant" nillable="true"/>
+</xs:schema>

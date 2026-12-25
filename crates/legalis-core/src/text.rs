@@ -42,8 +42,16 @@ pub mod tokenize;
 /// Text for a single-line comment of generated code: every control
 /// character (line breaks of every kind, including NEL U+0085) and the
 /// Unicode line and paragraph separators become spaces, so the text cannot
-/// end the comment and continue as code.
-pub(crate) fn comment_text(s: &str) -> String {
+/// end the comment and continue as code. Delimiters of block comments
+/// (`*/`, `*)`, `-/`, ...) are not touched: use it for line comments only.
+///
+/// ```
+/// use legalis_core::text::comment_text;
+///
+/// assert_eq!(comment_text("Art. 1\nTheorem x : False."), "Art. 1 Theorem x : False.");
+/// ```
+#[must_use]
+pub fn comment_text(s: &str) -> String {
     s.chars()
         .map(|c| {
             if c.is_control() || c == '\u{2028}' || c == '\u{2029}' {

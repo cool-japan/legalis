@@ -8,7 +8,8 @@
 //!   overlay semantics so experiments are fully isolated from the base store.
 //! - [`ImpactPredictionSandbox`] applies a candidate statute to a sample of
 //!   entities and aggregates the predicted legal effects into an
-//!   [`ImpactReport`], reusing the `legalis-core` condition engine.
+//!   [`ImpactReport`]; whether the statute applies (validity, preconditions,
+//!   exceptions) is `legalis_core::applicability::assess`'s decision.
 //! - [`AbTest`] splits an entity sample into control and treatment cohorts and
 //!   compares statute variants with effect-size and significance statistics.
 //! - [`ExperimentRegistry`] tracks regulatory experiments with hypotheses, a

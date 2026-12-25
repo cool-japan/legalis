@@ -29,6 +29,7 @@ use super::{constant_time_eq, from_hex_array, sha256, tagged_hash, to_hex};
 use crate::{InteropError, InteropResult};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// Number of bits in the message digest signed by the OTS (SHA-256 → 256).
 pub const OTS_BITS: usize = 256;
@@ -90,10 +91,20 @@ fn digest_bit(digest: &[u8; 32], index: usize) -> u8 {
 }
 
 /// A Lamport one-time key pair, identified by a 32-byte seed.
-#[derive(Debug, Clone)]
+///
+/// Its `Debug` output does not contain the seed.
+#[derive(Clone)]
 pub struct LamportKeyPair {
     seed: [u8; 32],
     fingerprint: [u8; 32],
+}
+
+impl std::fmt::Debug for LamportKeyPair {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LamportKeyPair")
+            .field("fingerprint", &self.public_fingerprint_hex())
+            .finish_non_exhaustive()
+    }
 }
 
 impl LamportKeyPair {
@@ -238,12 +249,30 @@ pub struct MerkleSignature {
 
 /// A stateful Merkle signer holding the secret master seed and the precomputed
 /// tree, tracking which one-time leaves have been consumed.
-#[derive(Debug, Clone)]
+///
+/// Clones share the set of consumed leaves, so a leaf used through one clone
+/// is refused by all of them. The set is in memory only: a second signer built
+/// with [`MerkleSigner::from_seed`] from the same seed, in this process or a
+/// later one, knows nothing of it. The caller has to keep the used indices, or
+/// use a new seed. Two signatures of different messages with one leaf reveal
+/// enough of its secret to forge further ones.
+///
+/// Its `Debug` output does not contain the seed.
+#[derive(Clone)]
 pub struct MerkleSigner {
     master_seed: [u8; 32],
     height: u8,
     levels: Vec<Vec<[u8; 32]>>,
-    used: BTreeSet<u32>,
+    used: Arc<Mutex<BTreeSet<u32>>>,
+}
+
+impl std::fmt::Debug for MerkleSigner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MerkleSigner")
+            .field("public_key", &self.public_key())
+            .field("used", &*self.used_leaves())
+            .finish_non_exhaustive()
+    }
 }
 
 impl MerkleSigner {
@@ -268,8 +297,14 @@ impl MerkleSigner {
             master_seed,
             height,
             levels: build_levels(leaves),
-            used: BTreeSet::new(),
+            used: Arc::new(Mutex::new(BTreeSet::new())),
         })
+    }
+
+    fn used_leaves(&self) -> MutexGuard<'_, BTreeSet<u32>> {
+        // The set is only ever changed by a single insert, so it is whole
+        // even if a thread panicked while it held the lock.
+        self.used.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Tree height.
@@ -297,12 +332,12 @@ impl MerkleSigner {
 
     /// Returns `true` if leaf `index` has already been used to sign.
     pub fn is_used(&self, index: u32) -> bool {
-        self.used.contains(&index)
+        self.used_leaves().contains(&index)
     }
 
     /// Number of remaining one-time leaves.
     pub fn remaining(&self) -> u32 {
-        self.leaf_count() - self.used.len() as u32
+        self.leaf_count() - self.used_leaves().len() as u32
     }
 
     fn auth_path(&self, index: u32) -> Vec<String> {
@@ -318,7 +353,8 @@ impl MerkleSigner {
 
     /// Signs `message` with one-time leaf `index`.
     ///
-    /// Errors if `index` is out of range or has already been used.
+    /// Errors if `index` is out of range or has already been used, by this
+    /// signer or by a clone of it.
     pub fn sign(&mut self, index: u32, message: &[u8]) -> InteropResult<MerkleSignature> {
         if index >= self.leaf_count() {
             return Err(InteropError::ValidationError(format!(
@@ -326,7 +362,8 @@ impl MerkleSigner {
                 self.leaf_count()
             )));
         }
-        if self.used.contains(&index) {
+        // Taken before signing, so two clones cannot both get the leaf.
+        if !self.used_leaves().insert(index) {
             return Err(InteropError::UnsupportedFeature(format!(
                 "leaf {index} already used; hash-based one-time keys must not be reused"
             )));
@@ -335,7 +372,6 @@ impl MerkleSigner {
         let keypair = LamportKeyPair::from_seed(leaf_seed);
         let one_time = keypair.sign(message);
         let auth_path = self.auth_path(index);
-        self.used.insert(index);
         Ok(MerkleSignature {
             index,
             height: self.height,
@@ -475,6 +511,43 @@ mod tests {
         // Invalid heights are rejected.
         assert!(MerkleSigner::from_seed(seed(7), 0).is_err());
         assert!(MerkleSigner::from_seed(seed(7), MAX_MERKLE_HEIGHT + 1).is_err());
+    }
+
+    #[test]
+    fn clones_share_the_used_leaves() {
+        let mut signer = MerkleSigner::from_seed(seed(10), 2).expect("signer");
+        let mut clone = signer.clone();
+        clone.sign(0, b"by the clone").expect("sign");
+        assert!(signer.is_used(0));
+        assert_eq!(signer.remaining(), 3);
+        assert!(signer.sign(0, b"by the original").is_err());
+
+        // Of many concurrent attempts on one leaf exactly one gets it.
+        let signed = std::thread::scope(|scope| {
+            let attempts: Vec<_> = (0..8u8)
+                .map(|n| {
+                    let mut signer = signer.clone();
+                    scope.spawn(move || signer.sign(1, &[n]).is_ok())
+                })
+                .collect();
+            attempts
+                .into_iter()
+                .map(|attempt| attempt.join().expect("thread"))
+                .filter(|signed| *signed)
+                .count()
+        });
+        assert_eq!(signed, 1);
+    }
+
+    #[test]
+    fn debug_output_does_not_contain_the_seed() {
+        let secret = [0xabu8; 32];
+        let list = format!("{secret:?}");
+        let pair = LamportKeyPair::from_seed(secret);
+        let signer = MerkleSigner::from_seed(secret, 1).expect("signer");
+        for text in [format!("{pair:?}"), format!("{signer:?}")] {
+            assert!(!text.contains(&list) && !text.contains(&to_hex(&secret)));
+        }
     }
 
     #[test]

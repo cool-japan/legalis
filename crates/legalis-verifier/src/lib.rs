@@ -28,29 +28,44 @@
 //!
 //! ## Verification Engine
 //!
-//! The core engine is [`StatuteVerifier`].  It applies a pipeline of checks to
-//! a slice of statutes and accumulates results into a [`VerificationResult`]:
+//! The core engine is [`StatuteVerifier`]. It applies the checks of
+//! [`checks`] to a slice of statutes:
 //!
 //! ```text
 //! &[Statute]
 //!      │
 //!      ▼
-//! ┌────────────────────────────────────────────────────┐
-//! │                  StatuteVerifier                   │
-//! │  1. check_circular_references                      │
-//! │  2. check_dead_statutes                            │
-//! │  3. check_constitutional_compliance  (per statute) │
-//! │  4. check_contradictions                           │
-//! │  5. check_redundant_conditions       (per statute) │
-//! │  (optional SMT back-end via `smt-solver` feature)  │
-//! └────────────────────────────┬───────────────────────┘
-//!                              │
-//!                     VerificationResult
-//!                  { passed, errors, warnings, suggestions }
+//! ┌──────────────────────────────────────────────────────────────┐
+//! │                       StatuteVerifier                        │
+//! │  1. circular references   (iterative strongly connected      │
+//! │                            components of the reference graph)│
+//! │  2. dead statutes         (per statute, exact)               │
+//! │  3. constitutional principles (per statute, documented rules)│
+//! │  4. contradictions        (pairs with conflicting effects    │
+//! │                            that can apply together, exact)   │
+//! │  5. redundant conditions  (per statute, exact entailment)    │
+//! │  6. unreachable branches  (per statute, exact)               │
+//! └──────────────────────────────┬───────────────────────────────┘
+//!                                │
+//!        VerificationReport { result, unchecked }  (verify_report)
+//!        VerificationResult { passed, errors, warnings, suggestions } (verify)
 //! ```
 //!
-//! Results are cached by default with [`StatuteVerifier::with_caching`] to
-//! avoid re-verifying unchanged statutes in interactive workflows.
+//! The logical checks need no solver: they use the exact decision procedures
+//! of legalis-core, which reason over intervals of numeric answers, dates,
+//! attributes, regions, relationships and `Custom` propositions (see
+//! [`checks::logic`]). Conditions outside that fragment (`Pattern`,
+//! `Calculation`, `Threshold`, `Fuzzy`, `Temporal`, nesting beyond the
+//! limit) and principles that need legal judgement are **not checked**: the
+//! report lists them in [`checks::VerificationReport::unchecked`], and the
+//! 0.1.x [`VerificationResult`] fails with an
+//! [`Ambiguity`](VerificationError::Ambiguity) error whose message starts
+//! with `not checked:` or `undecided:` ([`checks::is_unchecked`]). A check
+//! that did not run is never reported as passed.
+//!
+//! Results of the per-statute checks are cached when
+//! [`StatuteVerifier::with_caching`] is used, keyed by the check and the
+//! statute's canonical content digest.
 //!
 //! ## Quick Start
 //!
@@ -92,17 +107,22 @@
 //!
 //! ## SMT Integration
 //!
-//! When compiled with the `smt-solver` feature, [`SmtVerifier`] is available.
-//! It encodes statute preconditions as first-order logic formulae and dispatches
-//! them to an embedded **OxiZ** solver (pure-Rust SMT, no C/C++ dependencies)
-//! for sound satisfiability checking.  This catches subtle contradictions that
-//! the syntactic engine cannot detect.
+//! With the `smt-solver` feature the crate also exports `SmtVerifier`, an
+//! encoding of conditions for the embedded **OxiZ** solver (pure Rust).
+//! `Calculation`, `Threshold`, `Composite`, `Fuzzy` and `Temporal`
+//! conditions have no exact encoding in this release and are refused with
+//! an error; the checks of [`StatuteVerifier`] do not rely on it.
 //!
-//! ```toml
-//! # Cargo.toml
-//! [dependencies]
-//! legalis-verifier = { version = "*", features = ["smt-solver"] }
-//! ```
+//! ## Errors, evidence and external provers
+//!
+//! * [`error::VerifierError`]: the error type of the fallible entry points,
+//!   with typed `NotConfigured` / `Unsupported` / `ProverNotInstalled`.
+//! * [`evidence`]: the canonical digest of a statute and a verification
+//!   result, signed with legalis-crypto under one context per purpose;
+//!   RFC 3161 time-stamps (feature `timestamp`) and OpenTimestamps anchors
+//!   (feature `opentimestamps`) of that digest.
+//! * [`prover`]: runs an external proof assistant with a time limit and
+//!   bounded output.
 
 #[cfg(feature = "smt-solver")]
 mod smt;
@@ -117,28 +137,44 @@ pub mod conflict_of_laws;
 pub mod cross_domain_verification;
 pub mod distributed_verification;
 pub mod formal_methods;
+pub mod game_theory;
 pub mod ml_verification;
 pub mod model_checking;
+pub mod notifications;
 pub mod quantum_verification;
 pub mod realtime_verification;
+pub mod report_scheduling;
 pub mod self_healing;
 pub mod streaming_verification;
 
+mod budget_balance;
+pub mod checks;
+mod circular_proof;
 mod content_hash;
-mod differential_privacy;
+pub mod differential_privacy;
+pub mod error;
+pub mod evidence;
 mod functions;
 mod functions_2;
 mod functions_3;
 mod functions_4;
 mod functions_5;
 mod functions_6;
+pub mod homomorphic;
 mod monte_carlo;
+pub mod multiparty;
+mod private_eval;
+pub mod proof_certificate;
+pub mod prover;
+pub mod tee;
 mod trait_impls;
 mod types;
 mod types_3;
 mod types_4;
 mod types_5;
+pub mod zero_knowledge;
 
+pub use circular_proof::try_generate_circular_reference_proof;
 pub use differential_privacy::differential_private_analysis_with_rng;
 pub use functions::*;
 pub use functions_2::*;

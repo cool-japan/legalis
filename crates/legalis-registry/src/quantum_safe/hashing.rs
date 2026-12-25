@@ -13,9 +13,7 @@
 //!   list plus a Merkle root committing to the entire registry, enabling
 //!   tamper-evident integrity snapshots and efficient inclusion checks.
 
-use super::{
-    canonical_json_bytes, constant_time_eq, merkle_root, sha256, sha512, sha512_256, to_hex,
-};
+use super::{canonical_json_bytes, constant_time_eq, merkle_root, sha256, sha512, to_hex};
 use crate::{RegistryResult, StatuteEntry, StatuteRegistry};
 use serde::{Deserialize, Serialize};
 
@@ -57,7 +55,7 @@ impl QuantumHashAlgorithm {
         match self {
             QuantumHashAlgorithm::Sha256 => sha256(data).to_vec(),
             QuantumHashAlgorithm::Sha512 => sha512(data).to_vec(),
-            QuantumHashAlgorithm::Sha512Trunc256 => sha512_256(data).to_vec(),
+            QuantumHashAlgorithm::Sha512Trunc256 => super::sha512_256(data).to_vec(),
             QuantumHashAlgorithm::IteratedSha512 { rounds } => {
                 let total = (*rounds).max(1);
                 let mut state = sha512(data);
@@ -160,8 +158,8 @@ impl ContentHash {
     /// the stored value.
     #[must_use]
     pub fn verify_bytes(&self, data: &[u8]) -> bool {
-        let expected = to_hex(&self.algorithm.digest(data));
-        constant_time_eq(self.digest.as_bytes(), expected.as_bytes())
+        let digest = to_hex(&self.algorithm.digest(data));
+        constant_time_eq(self.digest.as_bytes(), digest.as_bytes())
     }
 
     /// Re-canonicalizes `entry` and verifies the stored digest against it.
@@ -333,6 +331,25 @@ mod tests {
             registry.register(entry(id, title)).expect("register");
         }
         registry
+    }
+
+    #[test]
+    fn sha512_256_hashes_and_verifies_like_the_others() {
+        let algorithm = QuantumHashAlgorithm::Sha512Trunc256;
+        assert_eq!(
+            to_hex(&algorithm.digest(b"abc")),
+            "53048e2681941ef99b2e29b76b4c7dabe4c2d0c634fc6d46e0e2f13107e7af23"
+        );
+        let hash = ContentHash::of_bytes(algorithm, b"x");
+        assert!(hash.verify_bytes(b"x"));
+        assert!(!hash.verify_bytes(b"y"));
+        // It is not a prefix of SHA-512, nor SHA-256.
+        assert_ne!(hash.digest, to_hex(&sha512(b"x")[..32]));
+        assert_ne!(hash.digest, to_hex(&sha256(b"x")));
+        let entry = entry("s-1", "t");
+        assert!(ContentHash::of_entry(algorithm, &entry).is_ok());
+        let registry = registry_with(&[("s-1", "t")]);
+        assert!(hash_registry_store(&registry, algorithm).is_ok());
     }
 
     #[test]

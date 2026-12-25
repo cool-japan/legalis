@@ -372,3 +372,105 @@ mod additional_tests {
         // This test verifies that proptest runs successfully
     }
 }
+
+// ============================================================================
+// Reference cycles against a brute-force oracle
+// ============================================================================
+
+mod reference_cycles {
+    use legalis_core::{Condition, Effect, EffectType, Statute};
+    use legalis_verifier::checks::graph::{find_reference_cycles, statute_references};
+    use proptest::prelude::*;
+    use std::collections::{BTreeSet, HashMap};
+
+    fn reference(target: &str) -> Condition {
+        Condition::Custom {
+            description: format!("statute:{target}"),
+        }
+    }
+
+    /// Statutes `s0..sN` with the given references (targets past N refer to
+    /// missing statutes); every other reference is put behind `Not` or in
+    /// an exception, so all the places references are read from are used.
+    fn statutes(n: usize, edges: &[(usize, usize)]) -> Vec<Statute> {
+        (0..n)
+            .map(|i| {
+                let mut statute =
+                    Statute::new(format!("s{i}"), "S", Effect::new(EffectType::Grant, "x"));
+                for (k, &(_, to)) in edges.iter().filter(|(from, _)| *from == i).enumerate() {
+                    let r = reference(&format!("s{to}"));
+                    statute = if k % 2 == 0 {
+                        statute.with_precondition(r)
+                    } else {
+                        statute.with_precondition(Condition::Not(Box::new(r)))
+                    };
+                }
+                statute
+            })
+            .collect()
+    }
+
+    /// Whether `from` reaches `to` in one or more steps.
+    fn reaches(graph: &HashMap<String, Vec<String>>, from: &str, to: &str) -> bool {
+        let mut seen = BTreeSet::new();
+        let mut stack: Vec<&str> = graph
+            .get(from)
+            .map_or(Vec::new(), |v| v.iter().map(String::as_str).collect());
+        while let Some(v) = stack.pop() {
+            if v == to {
+                return true;
+            }
+            if seen.insert(v.to_string())
+                && let Some(next) = graph.get(v)
+            {
+                stack.extend(next.iter().map(String::as_str));
+            }
+        }
+        false
+    }
+
+    proptest! {
+        #[test]
+        fn cycles_are_exactly_the_self_reaching_statutes(
+            n in 1usize..9,
+            edges in prop::collection::vec((0usize..9, 0usize..11), 0..20),
+        ) {
+            let edges: Vec<(usize, usize)> = edges.into_iter().filter(|(f, _)| *f < n).collect();
+            let statutes = statutes(n, &edges);
+            let graph: HashMap<String, Vec<String>> = statutes
+                .iter()
+                .map(|s| (s.id.clone(), statute_references(s)))
+                .collect();
+            let cycles = find_reference_cycles(&statutes);
+
+            let on_cycle: BTreeSet<String> = statutes
+                .iter()
+                .filter(|s| reaches(&graph, &s.id, &s.id))
+                .map(|s| s.id.clone())
+                .collect();
+            let reported: BTreeSet<String> =
+                cycles.iter().flat_map(|c| c.members.iter().cloned()).collect();
+            prop_assert_eq!(&reported, &on_cycle);
+
+            for cycle in &cycles {
+                prop_assert!(!cycle.path.is_empty());
+                for (i, from) in cycle.path.iter().enumerate() {
+                    let to = &cycle.path[(i + 1) % cycle.path.len()];
+                    prop_assert!(
+                        graph.get(from).is_some_and(|r| r.contains(to)),
+                        "{} does not refer to {}", from, to
+                    );
+                    prop_assert!(cycle.members.contains(from));
+                }
+                for a in &cycle.members {
+                    for b in &cycle.members {
+                        prop_assert!(reaches(&graph, a, b), "{} does not reach {}", a, b);
+                    }
+                }
+            }
+            // One report per component: no statute in two cycles.
+            let total: usize = cycles.iter().map(|c| c.members.len()).sum();
+            prop_assert_eq!(total, reported.len());
+        }
+    }
+}

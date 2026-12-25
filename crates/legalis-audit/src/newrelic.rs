@@ -1,13 +1,30 @@
 //! New Relic integration for audit trail export.
 //!
-//! This module provides integration with New Relic for events and logs.
+//! [`NewRelicExporter`] formats records as custom events (Event API) and log
+//! entries (Log API) and, with the feature `net`, sends them gzip-compressed
+//! ([`NewRelicExporter::send_events`], [`NewRelicExporter::send_logs`]).
+//!
+//! Both APIs accept a payload first and may drop entries later without
+//! telling the sender. What is documented as a reason is checked before
+//! anything is sent: the age of the entries, the size of attribute values
+//! and of a request.
+
+#[cfg(feature = "net")]
+mod client;
+
+#[cfg(feature = "net")]
+pub use client::{
+    MAX_EVENT_AGE, MAX_EVENT_ATTRIBUTE_CHARS, MAX_LOG_AGE, MAX_PAYLOAD_BYTES, NewRelicDelivery,
+};
 
 use crate::{AuditError, AuditRecord, AuditResult};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 /// Configuration for New Relic API.
-#[derive(Debug, Clone)]
+///
+/// `Debug` output hides the secrets.
+#[derive(Clone)]
 pub struct NewRelicConfig {
     /// New Relic account ID
     pub account_id: String,
@@ -60,6 +77,22 @@ impl Default for NewRelicConfig {
     }
 }
 
+impl std::fmt::Debug for NewRelicConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NewRelicConfig")
+            .field("account_id", &self.account_id)
+            .field("insert_key", &redacted(&self.insert_key))
+            .field("license_key", &redacted(&self.license_key))
+            .field("region", &self.region)
+            .field("app_name", &self.app_name)
+            .finish()
+    }
+}
+
+fn redacted(secret: &str) -> &'static str {
+    if secret.is_empty() { "" } else { "REDACTED" }
+}
+
 impl NewRelicConfig {
     /// Creates a new New Relic configuration.
     pub fn new(account_id: String, insert_key: String, license_key: String) -> Self {
@@ -103,20 +136,37 @@ struct NewRelicLog {
     message: String,
     /// Unix timestamp in milliseconds
     timestamp: i64,
-    /// Log attributes
-    #[serde(flatten)]
+    /// Log attributes (a sub-object in the detailed format)
     attributes: HashMap<String, serde_json::Value>,
 }
 
 /// New Relic exporter for audit records.
 pub struct NewRelicExporter {
     config: NewRelicConfig,
+    #[cfg(feature = "net")]
+    settings: client::Settings,
+    #[cfg(feature = "net")]
+    http: crate::net_export::HttpSettings,
+}
+
+impl std::fmt::Debug for NewRelicExporter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NewRelicExporter")
+            .field("config", &self.config)
+            .finish_non_exhaustive()
+    }
 }
 
 impl NewRelicExporter {
     /// Creates a new New Relic exporter.
     pub fn new(config: NewRelicConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            #[cfg(feature = "net")]
+            settings: client::Settings::default(),
+            #[cfg(feature = "net")]
+            http: crate::net_export::HttpSettings::default(),
+        }
     }
 
     /// Converts an audit record to New Relic custom event format.
@@ -134,7 +184,11 @@ impl NewRelicExporter {
                 crate::EventType::SimulationRun => "SimulationRun",
             }),
         );
-        attributes.insert("actor".to_string(), serde_json::json!(record.actor));
+        // The Event API accepts only strings and numbers as values.
+        attributes.insert(
+            "actor".to_string(),
+            serde_json::json!(serde_json::json!(record.actor).to_string()),
+        );
         attributes.insert(
             "statuteId".to_string(),
             serde_json::json!(&record.statute_id),
@@ -458,7 +512,7 @@ mod tests {
 
         assert!(parsed.get("message").is_some());
         assert!(parsed.get("timestamp").is_some());
-        assert!(parsed.get("auditId").is_some());
-        assert!(parsed.get("logtype").is_some());
+        assert!(parsed["attributes"].get("auditId").is_some());
+        assert!(parsed["attributes"].get("logtype").is_some());
     }
 }

@@ -1,7 +1,7 @@
 //! Tenant-specific retention.
 //!
 //! [`TenantRetentionManager`] maps each tenant to its own
-//! [`crate::RetentionPolicy`], with an optional cohort-wide default for tenants
+//! [`crate::retention::RetentionPolicy`], with an optional cohort-wide default for tenants
 //! that have not set their own. It can produce a non-destructive [`RetentionPlan`]
 //! (what *would* be deleted) and apply retention destructively against a
 //! [`TenantStore`], re-anchoring each affected tenant's chain.

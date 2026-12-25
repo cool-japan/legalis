@@ -35,6 +35,7 @@ use std::time::Duration;
 use crate::asn1::Oid;
 use crate::error::NetError;
 use crate::http::{Clock, HttpClient, SystemClock};
+use crate::test_util::x509::CrlSpec;
 use crate::test_util::{MockHttpServer, MockResponse, RecordedRequest};
 use crate::tsa::{
     FailureInfo, QUERY_CONTENT_TYPE, REPLY_CONTENT_TYPE, TimeStampRequest, TimeStampVerifier,
@@ -297,6 +298,20 @@ impl MockTsa {
     /// The time-stamping certificate (DER).
     pub fn signer_certificate_der(&self) -> &[u8] {
         &self.inner.pki.signer
+    }
+
+    /// Start a CRL of the mock's CA, current at the mock's clock (issued an
+    /// hour ago, next update in a week). Revoke the time-stamping
+    /// certificate with [`CrlSpec::revoke`] and give the result to
+    /// [`TimeStampVerifierBuilder::crl`].
+    pub fn crl(&self) -> CrlSpec<'_> {
+        let now = self.inner.clock.wall_time();
+        self.inner
+            .pki
+            .crl_issuer
+            .crl()
+            .this_update(now.checked_sub(Duration::from_secs(3600)).unwrap_or(now))
+            .next_update(now.checked_add(Duration::from_secs(7 * 86_400)))
     }
 
     /// The signing key type.

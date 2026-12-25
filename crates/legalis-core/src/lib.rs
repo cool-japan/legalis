@@ -339,6 +339,7 @@ pub mod pattern;
 pub mod period;
 pub mod recurrence;
 mod simple_eval;
+pub use simple_eval::validate_probabilistic;
 pub mod subsumption;
 pub mod testing;
 pub mod text;

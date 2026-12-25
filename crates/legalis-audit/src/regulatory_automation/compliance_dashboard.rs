@@ -3,6 +3,7 @@
 //! Provides real-time compliance monitoring, metrics visualization,
 //! and status tracking across multiple regulatory frameworks.
 
+use crate::text::html_escape;
 use crate::{AuditRecord, AuditResult};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -50,15 +51,15 @@ impl ComplianceDashboard {
 
         // Calculate integrity metrics
         let verified_records = records.iter().filter(|r| r.verify()).count();
-        self.metrics.integrity_pass_rate = (verified_records as f64 / records.len() as f64) * 100.0;
+        self.metrics.integrity_pass_rate = if records.is_empty() {
+            f64::NAN
+        } else {
+            (verified_records as f64 / records.len() as f64) * 100.0
+        };
 
         // Time range
-        if let Some(first) = records.first() {
-            self.metrics.earliest_record = Some(first.timestamp);
-        }
-        if let Some(last) = records.last() {
-            self.metrics.latest_record = Some(last.timestamp);
-        }
+        self.metrics.earliest_record = records.iter().map(|r| r.timestamp).min();
+        self.metrics.latest_record = records.iter().map(|r| r.timestamp).max();
 
         Ok(())
     }
@@ -155,7 +156,7 @@ impl ComplianceDashboard {
         <p>Automatic Decisions: {}</p>
         <p>Manual Decisions: {}</p>
         <p>Overrides: {}</p>
-        <p>Integrity Pass Rate: {:.2}%</p>
+        <p>Integrity Pass Rate: {}</p>
         <p>Last Updated: {}</p>
     </div>
     <div class="metric">
@@ -172,7 +173,9 @@ impl ComplianceDashboard {
             self.metrics.automatic_decisions,
             self.metrics.manual_decisions,
             self.metrics.overrides,
-            self.metrics.integrity_pass_rate,
+            self.metrics
+                .measured_integrity_pass_rate()
+                .map_or_else(|| "not measured".to_string(), |rate| format!("{rate:.2}%")),
             self.metrics.last_updated.to_rfc3339(),
             self.render_regulations_html(),
             self.get_active_alerts().len(),
@@ -208,7 +211,9 @@ impl ComplianceDashboard {
                 .map(|alert| {
                     format!(
                         "<div class=\"alert\"><strong>{:?}</strong>: {} ({})</div>",
-                        alert.severity, alert.message, alert.regulation
+                        alert.severity,
+                        html_escape(&alert.message),
+                        html_escape(&alert.regulation)
                     )
                 })
                 .collect::<Vec<_>>()
@@ -230,10 +235,23 @@ pub struct DashboardMetrics {
     pub automatic_decisions: usize,
     pub manual_decisions: usize,
     pub overrides: usize,
+    /// The percentage of records whose hash is right; NaN (`null` in JSON)
+    /// when there were none. See
+    /// [`DashboardMetrics::measured_integrity_pass_rate`].
+    #[serde(deserialize_with = "super::rate_or_null")]
     pub integrity_pass_rate: f64,
     pub earliest_record: Option<DateTime<Utc>>,
     pub latest_record: Option<DateTime<Utc>>,
     pub last_updated: DateTime<Utc>,
+}
+
+impl DashboardMetrics {
+    /// The integrity pass rate, or `None` when no record was checked.
+    #[must_use]
+    pub fn measured_integrity_pass_rate(&self) -> Option<f64> {
+        (self.total_records > 0 && !self.integrity_pass_rate.is_nan())
+            .then_some(self.integrity_pass_rate)
+    }
 }
 
 impl Default for DashboardMetrics {
@@ -243,7 +261,7 @@ impl Default for DashboardMetrics {
             automatic_decisions: 0,
             manual_decisions: 0,
             overrides: 0,
-            integrity_pass_rate: 0.0,
+            integrity_pass_rate: f64::NAN,
             earliest_record: None,
             latest_record: None,
             last_updated: Utc::now(),

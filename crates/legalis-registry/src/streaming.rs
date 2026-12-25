@@ -1,7 +1,8 @@
 //! Streaming support for large result sets.
 //!
 //! This module provides Stream implementations for efficiently
-//! iterating over large collections of statutes.
+//! iterating over large collections of statutes. A `chunk_size` of 0 is taken
+//! as 1.
 
 use super::*;
 use async_stream::stream;
@@ -17,7 +18,7 @@ pub fn stream_all(
         let statutes: Vec<StatuteEntry> = registry.list().into_iter().cloned().collect();
         drop(registry);
 
-        for chunk in statutes.chunks(chunk_size) {
+        for chunk in statutes.chunks(chunk_size.max(1)) {
             yield chunk.to_vec();
         }
     }
@@ -34,7 +35,7 @@ pub fn stream_search(
         let results: Vec<StatuteEntry> = registry.search(&query).iter().map(|&e| e.clone()).collect();
         drop(registry);
 
-        for chunk in results.chunks(chunk_size) {
+        for chunk in results.chunks(chunk_size.max(1)) {
             yield chunk.to_vec();
         }
     }
@@ -53,7 +54,7 @@ pub fn stream_summaries(
             .collect();
         drop(registry);
 
-        for chunk in summaries.chunks(chunk_size) {
+        for chunk in summaries.chunks(chunk_size.max(1)) {
             yield chunk.to_vec();
         }
     }

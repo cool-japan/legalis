@@ -287,6 +287,10 @@ fn check_applicability(entity: &BasicEntity, statute: &Statute) -> bool {
         .preconditions
         .iter()
         .all(|c| evaluate_condition(entity, c))
+        && !statute
+            .exceptions
+            .iter()
+            .any(|e| evaluate_condition(entity, &e.condition))
 }
 
 fn evaluate_condition(entity: &BasicEntity, condition: &Condition) -> bool {
@@ -324,6 +328,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "Step 2: Structural consistency check {}\n",
         if result.passed { "PASSED" } else { "FAILED" }
     );
+    for error in &result.errors {
+        println!("   - {error}");
+    }
 
     // Group statutes by jurisdiction for analysis
     println!("Step 3: Jurisdiction Analysis\n");

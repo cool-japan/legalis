@@ -1,15 +1,24 @@
-//! Autonomous Verification Agents Module
+//! Verification agents that choose how to verify and learn from the result.
 //!
-//! This module provides autonomous AI-powered agents that can self-improve verification
-//! strategies, learn from verification history, and automatically refine their approaches.
+//! [`AutonomousAgent::run`] verifies a set of statutes with a
+//! [`StatuteVerifier`](crate::StatuteVerifier) and records what happened:
 //!
-//! # Features
+//! - **Strategies** ([`learning`]): the strategy decides the order in which
+//!   the checks run (the verdict never depends on it); the agent picks the
+//!   next strategy with UCB1 from the rewards of earlier runs.
+//! - **Proof heuristics**: small linear models over statute features,
+//!   trained on the real outcome of each statute's checks.
+//! - **Abstraction refinement** ([`cegar`]): counterexample-guided
+//!   abstraction refinement on "can the statute apply?", with exact
+//!   concretisation and unsatisfiable-core lemmas.
+//! - **Goal decomposition** ([`goals`]): "the statute passes the checks"
+//!   split into goals that exact checks discharge.
+//! - **Meta-verification** ([`meta`]): differential testing of the
+//!   verifier's decisions against brute-force evaluation and CEGAR, and a
+//!   reference-cycle check of the corpus. It gives evidence, not a proof.
 //!
-//! - **Self-Improving Strategies**: Agents that learn from past verifications
-//! - **Learning-Based Proof Heuristics**: ML-guided proof generation
-//! - **Automated Abstraction Refinement**: CEGAR-style iterative refinement
-//! - **Goal Decomposition**: Automatic breakdown of complex verification tasks
-//! - **Meta-Verification**: Self-verification of verifier correctness
+//! "Proven" in this module means "decided yes by the exact procedures of
+//! [`crate::checks`]", not a kernel-checked proof.
 //!
 //! # Example
 //!
@@ -18,17 +27,29 @@
 //! use legalis_core::Statute;
 //!
 //! let config = AgentConfig::default();
-//! let mut agent = AutonomousAgent::new(config);
+//! let mut agent = AutonomousAgent::with_seed(config, 7);
 //!
-//! let statutes = vec![]; // Your statutes here
+//! let statutes: Vec<Statute> = vec![]; // Your statutes here
 //! let result = agent.verify_with_learning(&statutes);
-//! println!("Agent verified with {} iterations", result.iterations);
+//! println!("{} refinements, success: {}", result.iterations, result.success);
 //! ```
 
+pub mod cegar;
+pub mod goals;
+pub mod learning;
+pub mod meta;
+
+pub use cegar::{CegarRun, CegarVerdict, Literal, run_cegar};
+pub use learning::{AgentRun, ApplicabilityDecider};
+pub use meta::{BruteForce, MetaEvidence, brute_force_can_apply, meta_verify};
+
 use legalis_core::Statute;
+use legalis_core::clock::{Clock, SystemClock};
+use legalis_core::sim_rng::SimRng;
 use rand::RngExt;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// Verification strategy that can be learned and improved
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -137,6 +158,18 @@ impl ProofHeuristic {
         }
     }
 
+    /// A heuristic whose initial weights (uniform in [-0.5, 0.5)) come from
+    /// `rng`, so that seeded agents are reproducible.
+    pub(crate) fn with_rng(num_features: usize, description: String, rng: &mut SimRng) -> Self {
+        Self {
+            id: format!("heur-{:016x}", rng.next_u64()),
+            description,
+            feature_weights: (0..num_features).map(|_| rng.gen_f64() - 0.5).collect(),
+            bias: 0.0,
+            learning_rate: 0.01,
+        }
+    }
+
     /// Predict score for a given feature vector
     pub fn predict(&self, features: &[f64]) -> f64 {
         let sum: f64 = features
@@ -217,30 +250,20 @@ impl CEGARState {
         }
     }
 
-    /// Add a counterexample and refine abstraction
+    /// Records a counterexample given as text and counts an iteration;
+    /// returns whether the iteration budget allows another one.
+    ///
+    /// A counterexample given as text carries no atoms, so nothing is
+    /// derived from it: the abstraction is not refined. Refinement from real
+    /// counterexamples is [`cegar::run_cegar`] (and [`cegar::CegarRun::to_state`]).
+    #[deprecated(
+        since = "0.1.7",
+        note = "a text counterexample cannot refine anything; use autonomous_agents::cegar::run_cegar"
+    )]
     pub fn add_counterexample(&mut self, counterexample: String) -> bool {
-        self.counterexamples.push(counterexample.clone());
+        self.counterexamples.push(counterexample);
         self.iterations += 1;
-
-        if self.iterations >= self.max_iterations {
-            return false;
-        }
-
-        // Extract predicates from counterexample
-        let new_predicates = self.extract_predicates(&counterexample);
-        self.current_abstraction.refine(new_predicates);
-
-        true
-    }
-
-    /// Extract predicates from a counterexample (simplified)
-    fn extract_predicates(&self, counterexample: &str) -> Vec<String> {
-        // In a real implementation, this would analyze the counterexample
-        // For now, we create synthetic predicates
-        vec![
-            format!("pred_{}", self.iterations),
-            format!("guard_{}", counterexample.len()),
-        ]
+        self.iterations < self.max_iterations
     }
 
     /// Check if refinement is complete
@@ -294,28 +317,18 @@ impl VerificationGoal {
         }
     }
 
-    /// Decompose goal into subgoals
-    pub fn decompose(&mut self, max_subgoals: usize) -> Vec<VerificationGoal> {
-        if self.complexity < 2.0 {
-            return vec![]; // Goal is simple enough
-        }
-
-        let num_subgoals = (self.complexity.sqrt().ceil() as usize).min(max_subgoals);
-        let subgoal_complexity = self.complexity / num_subgoals as f64;
-
-        let mut subgoals = Vec::new();
-        for i in 0..num_subgoals {
-            let mut subgoal = VerificationGoal::new(
-                format!("{} (part {})", self.description, i + 1),
-                subgoal_complexity,
-            );
-            subgoal.parent_id = Some(self.id.clone());
-            subgoals.push(subgoal);
-        }
-
-        self.subgoals = subgoals.clone();
-        self.status = GoalStatus::Decomposed;
-        subgoals
+    /// Decompose goal into subgoals.
+    ///
+    /// A goal given only by a description and a complexity has nothing to
+    /// decompose: this returns no subgoals and leaves the goal unchanged.
+    /// Goals of a statute are built and discharged by
+    /// [`VerificationGoal::for_statute`].
+    #[deprecated(
+        since = "0.1.7",
+        note = "a description cannot be decomposed; use VerificationGoal::for_statute"
+    )]
+    pub fn decompose(&mut self, _max_subgoals: usize) -> Vec<VerificationGoal> {
+        Vec::new()
     }
 
     /// Check if all subgoals are proven
@@ -325,9 +338,11 @@ impl VerificationGoal {
 
     /// Calculate total complexity including subgoals
     pub fn total_complexity(&self) -> f64 {
-        let mut total = self.complexity;
-        for subgoal in &self.subgoals {
-            total += subgoal.total_complexity();
+        let mut total = 0.0;
+        let mut stack = vec![self];
+        while let Some(goal) = stack.pop() {
+            total += goal.complexity;
+            stack.extend(goal.subgoals.iter());
         }
         total
     }
@@ -422,8 +437,8 @@ impl Default for AgentConfig {
     }
 }
 
-/// Autonomous verification agent
-#[derive(Debug, Clone)]
+/// Autonomous verification agent (see the [module documentation](self)).
+#[derive(Clone)]
 pub struct AutonomousAgent {
     /// Agent configuration
     config: AgentConfig,
@@ -433,6 +448,33 @@ pub struct AutonomousAgent {
     heuristics: Vec<ProofHeuristic>,
     /// Verification history
     history: VerificationHistory,
+    /// The verifier whose checks the agent runs.
+    verifier: Arc<crate::StatuteVerifier>,
+    /// The decider meta-verification tests.
+    decider: learning::ApplicabilityDecider,
+    /// The source of timestamps and durations.
+    clock: Arc<dyn Clock>,
+    /// The source of random orders and samples.
+    rng: SimRng,
+    /// UCB1 statistics, one per strategy.
+    arms: Vec<learning::ArmStats>,
+    /// Runs and failures per statute content digest.
+    experience: HashMap<String, (u64, u64)>,
+}
+
+impl std::fmt::Debug for AutonomousAgent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AutonomousAgent")
+            .field("config", &self.config)
+            .field("strategies", &self.strategies)
+            .field("heuristics", &self.heuristics)
+            .field("history", &self.history)
+            .field("clock", &self.clock)
+            .field("rng", &self.rng)
+            .field("arms", &self.arms)
+            .field("experience", &self.experience.len())
+            .finish_non_exhaustive()
+    }
 }
 
 /// Verification history for learning
@@ -455,7 +497,7 @@ pub struct VerificationHistory {
 pub struct StrategyPerformance {
     /// Strategy ID
     pub strategy_id: String,
-    /// Timestamp
+    /// When the result was recorded, in milliseconds since the Unix epoch
     pub timestamp: u64,
     /// Success flag
     pub success: bool,
@@ -464,8 +506,22 @@ pub struct StrategyPerformance {
 }
 
 impl VerificationHistory {
-    /// Record a verification result
+    /// Record a verification result, stamped with the system clock
+    /// (Unix milliseconds): [`VerificationHistory::record_at`] with
+    /// [`SystemClock`].
     pub fn record(&mut self, strategy_id: String, success: bool, time_ms: u64) {
+        self.record_at(strategy_id, success, time_ms, &SystemClock);
+    }
+
+    /// Record a verification result, stamped with `clock`'s time in Unix
+    /// milliseconds (0 for an instant before 1970).
+    pub fn record_at(
+        &mut self,
+        strategy_id: String,
+        success: bool,
+        time_ms: u64,
+        clock: &dyn Clock,
+    ) {
         self.total_verifications += 1;
         if success {
             self.successful_verifications += 1;
@@ -480,7 +536,7 @@ impl VerificationHistory {
 
         self.strategy_log.push(StrategyPerformance {
             strategy_id,
-            timestamp: 0, // Would be actual timestamp in production
+            timestamp: u64::try_from(clock.unix_millis()).unwrap_or(0),
             success,
             time_ms,
         });
@@ -497,9 +553,16 @@ impl VerificationHistory {
 }
 
 impl AutonomousAgent {
-    /// Create a new autonomous agent
+    /// Create a new autonomous agent with the default verifier, the system
+    /// clock and a generator seeded from the operating system.
     pub fn new(config: AgentConfig) -> Self {
-        // Initialize default strategies
+        Self::with_seed(config, rand::rng().random::<u64>())
+    }
+
+    /// Create an agent whose random choices (initial heuristic weights,
+    /// random orders, samples) are all determined by `seed`.
+    pub fn with_seed(config: AgentConfig, seed: u64) -> Self {
+        let mut rng = SimRng::seed_from_u64(seed);
         let strategies = vec![
             VerificationStrategy::new("Depth-First Search".to_string(), StrategyType::DepthFirst),
             VerificationStrategy::new(
@@ -515,40 +578,60 @@ impl AutonomousAgent {
                 StrategyType::ReinforcementLearning,
             ),
         ];
-
-        // Initialize heuristics
         let heuristics = vec![
-            ProofHeuristic::new(10, "Complexity-based heuristic".to_string()),
-            ProofHeuristic::new(10, "Size-based heuristic".to_string()),
+            ProofHeuristic::with_rng(10, "Complexity-based heuristic".to_string(), &mut rng),
+            ProofHeuristic::with_rng(10, "Size-based heuristic".to_string(), &mut rng),
         ];
-
+        let arms = vec![learning::ArmStats::default(); strategies.len()];
         Self {
             config,
             strategies,
             heuristics,
             history: VerificationHistory::default(),
+            verifier: Arc::new(crate::StatuteVerifier::new()),
+            decider: Arc::new(crate::checks::logic::can_apply),
+            clock: Arc::new(SystemClock),
+            rng,
+            arms,
+            experience: HashMap::new(),
         }
     }
 
-    /// Select best strategy based on learning
-    pub fn select_strategy(&self) -> &VerificationStrategy {
-        if !self.config.enable_strategy_learning || self.strategies.is_empty() {
-            return &self.strategies[0];
-        }
+    /// Runs the checks of `verifier` (its principles and predicates)
+    /// instead of the default verifier's.
+    #[must_use]
+    pub fn with_verifier(mut self, verifier: crate::StatuteVerifier) -> Self {
+        self.verifier = Arc::new(verifier);
+        self
+    }
 
-        // Select strategy with highest expected utility
-        self.strategies
-            .iter()
-            .max_by(|a, b| {
-                a.expected_utility()
-                    .partial_cmp(&b.expected_utility())
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            })
-            .expect("invariant: strategies.is_empty() checked above")
+    /// Stamps and times runs with `clock`.
+    #[must_use]
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    /// Meta-verifies `decider` instead of
+    /// [`crate::checks::logic::can_apply`] (to test another decision
+    /// procedure against brute force and CEGAR).
+    #[must_use]
+    pub fn with_decider(mut self, decider: learning::ApplicabilityDecider) -> Self {
+        self.decider = decider;
+        self
+    }
+
+    /// The strategy the next run will use: UCB1 over the rewards so far
+    /// (see [`learning`]); the first strategy when learning is disabled.
+    pub fn select_strategy(&self) -> &VerificationStrategy {
+        let i = self
+            .ucb_choice()
+            .min(self.strategies.len().saturating_sub(1));
+        &self.strategies[i]
     }
 
     /// Extract features from a statute for heuristic prediction
-    fn extract_features(&self, statute: &Statute) -> Vec<f64> {
+    fn extract_features(statute: &Statute) -> Vec<f64> {
         vec![
             statute.preconditions.len() as f64,
             statute.title.len() as f64 / 100.0,
@@ -561,7 +644,6 @@ impl AutonomousAgent {
             statute.derives_from.len() as f64,
             statute.applies_to.len() as f64,
             statute.exceptions.len() as f64,
-            // Complexity estimators
             (statute.preconditions.len() as f64).ln().max(0.0),
             if statute.jurisdiction.is_some() {
                 1.0
@@ -572,101 +654,11 @@ impl AutonomousAgent {
         ]
     }
 
-    /// Verify statutes with learning
+    /// Verify statutes with learning: [`AutonomousAgent::run`] without the
+    /// full record. `success` is the verifier's outcome (every check ran
+    /// and passed).
     pub fn verify_with_learning(&mut self, statutes: &[Statute]) -> AutonomousVerificationResult {
-        let start_time = std::time::Instant::now();
-
-        let mut cegar_states = Vec::new();
-        let mut goals = Vec::new();
-        let mut meta_result = MetaVerificationResult::new();
-
-        // Select strategy
-        let strategy = self.select_strategy();
-        let strategy_id = strategy.id.clone();
-
-        // CEGAR refinement
-        if self.config.enable_cegar {
-            for statute in statutes {
-                let initial_preds = vec![statute.id.clone()];
-                let cegar = CEGARState::new(initial_preds, self.config.max_cegar_iterations);
-                cegar_states.push(cegar);
-            }
-        }
-
-        // Goal decomposition
-        if self.config.enable_goal_decomposition {
-            for statute in statutes {
-                let complexity =
-                    statute.preconditions.len() as f64 + statute.exceptions.len() as f64;
-                let mut goal =
-                    VerificationGoal::new(format!("Verify statute {}", statute.id), complexity);
-                goal.decompose(self.config.max_decomposition_depth);
-                goals.push(goal);
-            }
-        }
-
-        // Proof heuristics
-        let mut heuristic_predictions = Vec::new();
-        if self.config.enable_proof_heuristics {
-            for statute in statutes {
-                let features = self.extract_features(statute);
-                let predictions: Vec<f64> = self
-                    .heuristics
-                    .iter()
-                    .map(|h| h.predict(&features))
-                    .collect();
-                heuristic_predictions.push(predictions);
-            }
-        }
-
-        // Meta-verification
-        if self.config.enable_meta_verification {
-            meta_result.add_property("Consistency check".to_string(), true);
-            meta_result.add_property("Termination guaranteed".to_string(), true);
-            meta_result.add_property("No circular dependencies".to_string(), statutes.len() < 100);
-        }
-
-        // Simulate verification
-        let success = statutes.len() < 50; // Simplified success condition
-        let elapsed = start_time.elapsed().as_millis() as u64;
-
-        // Update strategy performance
-        if let Some(strategy) = self.strategies.iter_mut().find(|s| s.id == strategy_id) {
-            strategy.update_metrics(success, elapsed);
-        }
-
-        // Record in history
-        self.history.record(strategy_id.clone(), success, elapsed);
-
-        // Train heuristics if we have ground truth
-        if self.config.enable_proof_heuristics {
-            let target = if success { 1.0 } else { -1.0 };
-            for (statute, predictions) in statutes.iter().zip(&heuristic_predictions) {
-                let features = self.extract_features(statute);
-                for (heuristic, &predicted) in self.heuristics.iter_mut().zip(predictions) {
-                    heuristic.train(&features, target, predicted);
-                }
-            }
-        }
-
-        AutonomousVerificationResult {
-            success,
-            strategy_used: strategy_id,
-            iterations: cegar_states.iter().map(|c| c.iterations).sum(),
-            goals_proven: goals
-                .iter()
-                .filter(|g| g.status == GoalStatus::Proven)
-                .count(),
-            goals_failed: goals
-                .iter()
-                .filter(|g| g.status == GoalStatus::Failed)
-                .count(),
-            cegar_states,
-            goals,
-            heuristic_predictions,
-            meta_verification: meta_result,
-            time_ms: elapsed,
-        }
+        self.run(statutes).result
     }
 
     /// Generate a learning report
@@ -712,9 +704,13 @@ impl AutonomousAgent {
         report
     }
 
-    /// Get the current best strategy
+    /// The strategy with the largest mean reward so far (the first one
+    /// before any run).
     pub fn best_strategy(&self) -> &VerificationStrategy {
-        self.select_strategy()
+        let i = self
+            .best_choice()
+            .min(self.strategies.len().saturating_sub(1));
+        &self.strategies[i]
     }
 
     /// Get verification history
@@ -749,246 +745,4 @@ pub struct AutonomousVerificationResult {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use legalis_core::{ComparisonOp, Condition, Effect, EffectType, TemporalValidity};
-
-    fn create_test_statute(id: &str, num_conditions: usize) -> Statute {
-        let preconditions = (0..num_conditions)
-            .map(|i| Condition::Age {
-                operator: ComparisonOp::GreaterOrEqual,
-                value: 18 + i as u32,
-            })
-            .collect();
-
-        Statute {
-            id: id.to_string(),
-            title: format!("Test Statute {}", id),
-            preconditions,
-            effect: Effect::new(EffectType::Grant, "Test effect"),
-            discretion_logic: None,
-            temporal_validity: TemporalValidity::default(),
-            version: 1,
-            jurisdiction: Some("US".to_string()),
-            derives_from: vec![],
-            applies_to: vec![],
-            exceptions: vec![],
-        }
-    }
-
-    #[test]
-    fn test_verification_strategy_creation() {
-        let strategy = VerificationStrategy::new("DFS".to_string(), StrategyType::DepthFirst);
-        assert_eq!(strategy.name, "DFS");
-        assert_eq!(strategy.strategy_type, StrategyType::DepthFirst);
-        assert_eq!(strategy.usage_count, 0);
-    }
-
-    #[test]
-    fn test_strategy_update_metrics() {
-        let mut strategy =
-            VerificationStrategy::new("Test".to_string(), StrategyType::BreadthFirst);
-
-        strategy.update_metrics(true, 100);
-        assert_eq!(strategy.usage_count, 1);
-        assert!(strategy.success_rate > 0.5);
-
-        strategy.update_metrics(false, 200);
-        assert_eq!(strategy.usage_count, 2);
-    }
-
-    #[test]
-    fn test_proof_heuristic_creation() {
-        let heuristic = ProofHeuristic::new(5, "Test heuristic".to_string());
-        assert_eq!(heuristic.feature_weights.len(), 5);
-        assert!(heuristic.bias == 0.0);
-    }
-
-    #[test]
-    fn test_proof_heuristic_prediction() {
-        let heuristic = ProofHeuristic::new(3, "Test".to_string());
-        let features = vec![1.0, 2.0, 3.0];
-        let prediction = heuristic.predict(&features);
-        assert!((-1.0..=1.0).contains(&prediction)); // tanh range
-    }
-
-    #[test]
-    fn test_proof_heuristic_training() {
-        let mut heuristic = ProofHeuristic::new(2, "Test".to_string());
-        let features = vec![1.0, 1.0];
-        let initial_prediction = heuristic.predict(&features);
-
-        heuristic.train(&features, 1.0, initial_prediction);
-        let new_prediction = heuristic.predict(&features);
-
-        // After training towards 1.0, prediction should increase
-        assert!(new_prediction >= initial_prediction - 0.1);
-    }
-
-    #[test]
-    fn test_abstraction_level_creation() {
-        let predicates = vec!["p1".to_string(), "p2".to_string()];
-        let abstraction = AbstractionLevel::new(0, predicates);
-        assert_eq!(abstraction.level, 0);
-        assert_eq!(abstraction.predicates.len(), 2);
-    }
-
-    #[test]
-    fn test_abstraction_refinement() {
-        let mut abstraction = AbstractionLevel::new(0, vec!["p1".to_string()]);
-        abstraction.refine(vec!["p2".to_string(), "p3".to_string()]);
-        assert_eq!(abstraction.predicates.len(), 3);
-    }
-
-    #[test]
-    fn test_cegar_state_creation() {
-        let predicates = vec!["init".to_string()];
-        let cegar = CEGARState::new(predicates, 5);
-        assert_eq!(cegar.iterations, 0);
-        assert_eq!(cegar.max_iterations, 5);
-    }
-
-    #[test]
-    fn test_cegar_add_counterexample() {
-        let mut cegar = CEGARState::new(vec!["init".to_string()], 10);
-        let can_continue = cegar.add_counterexample("counter1".to_string());
-        assert!(can_continue);
-        assert_eq!(cegar.iterations, 1);
-        assert_eq!(cegar.counterexamples.len(), 1);
-    }
-
-    #[test]
-    fn test_cegar_max_iterations() {
-        let mut cegar = CEGARState::new(vec!["init".to_string()], 2);
-        cegar.add_counterexample("c1".to_string());
-        let can_continue = cegar.add_counterexample("c2".to_string());
-        assert!(!can_continue); // Should stop after max iterations
-    }
-
-    #[test]
-    fn test_verification_goal_creation() {
-        let goal = VerificationGoal::new("Test goal".to_string(), 5.0);
-        assert_eq!(goal.description, "Test goal");
-        assert_eq!(goal.complexity, 5.0);
-        assert_eq!(goal.status, GoalStatus::Pending);
-    }
-
-    #[test]
-    fn test_goal_decomposition() {
-        let mut goal = VerificationGoal::new("Complex goal".to_string(), 10.0);
-        let subgoals = goal.decompose(5);
-        assert!(!subgoals.is_empty());
-        assert_eq!(goal.status, GoalStatus::Decomposed);
-    }
-
-    #[test]
-    fn test_goal_no_decomposition_for_simple() {
-        let mut goal = VerificationGoal::new("Simple goal".to_string(), 1.0);
-        let subgoals = goal.decompose(5);
-        assert!(subgoals.is_empty()); // Too simple to decompose
-    }
-
-    #[test]
-    fn test_meta_verification_result() {
-        let mut meta = MetaVerificationResult::new();
-        assert!(meta.is_sound);
-        assert!(meta.is_complete);
-
-        meta.add_property("Test property".to_string(), false);
-        assert!(!meta.inconsistencies.is_empty());
-        assert!(meta.confidence < 1.0);
-    }
-
-    #[test]
-    fn test_meta_verification_health_score() {
-        let mut meta = MetaVerificationResult::new();
-        meta.add_property("P1".to_string(), true);
-        meta.add_property("P2".to_string(), true);
-        let score = meta.health_score();
-        assert!(score > 0.9); // Should be high with no issues
-    }
-
-    #[test]
-    fn test_verification_history() {
-        let mut history = VerificationHistory::default();
-        history.record("strat1".to_string(), true, 100);
-        history.record("strat2".to_string(), false, 200);
-
-        assert_eq!(history.total_verifications, 2);
-        assert_eq!(history.successful_verifications, 1);
-        assert_eq!(history.success_rate(), 0.5);
-    }
-
-    #[test]
-    fn test_autonomous_agent_creation() {
-        let config = AgentConfig::default();
-        let agent = AutonomousAgent::new(config);
-        assert!(!agent.strategies.is_empty());
-        assert!(!agent.heuristics.is_empty());
-    }
-
-    #[test]
-    fn test_agent_select_strategy() {
-        let config = AgentConfig::default();
-        let agent = AutonomousAgent::new(config);
-        let strategy = agent.select_strategy();
-        assert!(!strategy.name.is_empty());
-    }
-
-    #[test]
-    fn test_agent_verify_with_learning() {
-        let config = AgentConfig::default();
-        let mut agent = AutonomousAgent::new(config);
-
-        let statutes = vec![create_test_statute("s1", 2), create_test_statute("s2", 3)];
-
-        let result = agent.verify_with_learning(&statutes);
-        // time_ms is unsigned, so it's always valid
-        let _ = result.time_ms;
-        assert_eq!(agent.history.total_verifications, 1);
-    }
-
-    #[test]
-    fn test_agent_learning_over_time() {
-        let config = AgentConfig::default();
-        let mut agent = AutonomousAgent::new(config);
-
-        let statute = create_test_statute("s1", 1);
-
-        // Run multiple verifications
-        for _ in 0..5 {
-            agent.verify_with_learning(std::slice::from_ref(&statute));
-        }
-
-        assert_eq!(agent.history.total_verifications, 5);
-        // avg_time_ms is unsigned, so it's always valid
-        let _ = agent.history.avg_time_ms;
-    }
-
-    #[test]
-    fn test_agent_generate_report() {
-        let config = AgentConfig::default();
-        let agent = AutonomousAgent::new(config);
-        let report = agent.generate_learning_report();
-
-        assert!(report.contains("Autonomous Agent Learning Report"));
-        assert!(report.contains("Strategy Performance"));
-    }
-
-    #[test]
-    fn test_strategy_expected_utility() {
-        let mut strategy =
-            VerificationStrategy::new("Test".to_string(), StrategyType::HeuristicGuided);
-        strategy.update_metrics(true, 50);
-        let utility = strategy.expected_utility();
-        assert!(utility > 0.0);
-    }
-
-    #[test]
-    fn test_goal_total_complexity() {
-        let mut goal = VerificationGoal::new("Main".to_string(), 10.0);
-        goal.decompose(3);
-        let total = goal.total_complexity();
-        assert!(total >= 10.0);
-    }
-}
+mod tests;

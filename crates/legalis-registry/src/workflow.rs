@@ -106,30 +106,61 @@ impl ApprovalRequest {
         self.updated_at = Utc::now();
     }
 
-    /// Adds an approval response.
+    /// Records a response as it is, whoever gave it. Only the responses of
+    /// assigned approvers count ([`Self::is_approved`],
+    /// [`Self::is_rejected`]); [`WorkflowManager::add_response`] refuses the
+    /// others.
     pub fn add_response(&mut self, response: ApprovalResponse) {
         self.responses.push(response);
         self.updated_at = Utc::now();
     }
 
-    /// Checks if the request is approved (all approvers approved).
-    pub fn is_approved(&self) -> bool {
-        if self.approvers.is_empty() {
-            return false;
-        }
-        let approved_count = self
-            .responses
-            .iter()
-            .filter(|r| r.decision == ApprovalDecision::Approved)
-            .count();
-        approved_count >= self.approvers.len()
+    /// Whether `user` may decide on this request: an assigned approver other
+    /// than the submitter (nobody approves their own request).
+    #[must_use]
+    pub fn may_decide(&self, user: &str) -> bool {
+        user != self.submitter && self.approvers.iter().any(|a| a == user)
     }
 
-    /// Checks if the request is rejected (any approver rejected).
-    pub fn is_rejected(&self) -> bool {
+    /// The latest response of `approver`.
+    #[must_use]
+    pub fn latest_response(&self, approver: &str) -> Option<&ApprovalResponse> {
+        self.responses.iter().rev().find(|r| r.approver == approver)
+    }
+
+    /// The responses that count: those of assigned approvers other than the
+    /// submitter.
+    pub fn counted_responses(&self) -> impl Iterator<Item = &ApprovalResponse> {
         self.responses
             .iter()
-            .any(|r| r.decision == ApprovalDecision::Rejected)
+            .filter(|r| self.may_decide(&r.approver))
+    }
+
+    /// Checks if the request is approved: the latest response of every
+    /// assigned approver is an approval. A submitter among the approvers does
+    /// not count; without another approver the request is never approved.
+    pub fn is_approved(&self) -> bool {
+        let mut deciding = self
+            .approvers
+            .iter()
+            .filter(|approver| self.may_decide(approver))
+            .peekable();
+        deciding.peek().is_some()
+            && deciding.all(|approver| {
+                self.latest_response(approver)
+                    .is_some_and(|r| r.decision == ApprovalDecision::Approved)
+            })
+    }
+
+    /// Checks if the request is rejected (the latest response of any assigned
+    /// approver is a rejection).
+    pub fn is_rejected(&self) -> bool {
+        self.approvers.iter().any(|approver| {
+            self.may_decide(approver)
+                && self
+                    .latest_response(approver)
+                    .is_some_and(|r| r.decision == ApprovalDecision::Rejected)
+        })
     }
 
     /// Checks if the request is overdue.
@@ -237,7 +268,16 @@ impl WorkflowManager {
         self.requests.get(&request_id)
     }
 
-    /// Adds a response to a request.
+    /// Adds a response to a request and updates its status.
+    ///
+    /// # Errors
+    ///
+    /// A description of why the response is refused (the request is then
+    /// unchanged): an unknown request, one that is not pending, a responder
+    /// who is the submitter or not an assigned approver, or a second
+    /// approval or rejection by the same approver
+    /// ([`ApprovalDecision::NeedsInfo`] is not a decision and may be followed
+    /// by one).
     pub fn add_response(
         &mut self,
         request_id: Uuid,
@@ -250,6 +290,26 @@ impl WorkflowManager {
 
         if request.status != WorkflowStatus::PendingApproval {
             return Err("Request is not pending approval".to_string());
+        }
+
+        if response.approver == request.submitter {
+            return Err(format!(
+                "{} submitted the request and cannot decide on it",
+                response.approver
+            ));
+        }
+        if !request.may_decide(&response.approver) {
+            return Err(format!(
+                "{} is not an assigned approver of the request",
+                response.approver
+            ));
+        }
+        if request
+            .responses
+            .iter()
+            .any(|r| r.approver == response.approver && r.decision != ApprovalDecision::NeedsInfo)
+        {
+            return Err(format!("{} has already decided", response.approver));
         }
 
         request.add_response(response);

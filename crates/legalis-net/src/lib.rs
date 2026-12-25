@@ -162,6 +162,8 @@
 //!   oxiarc-deflate; AES-GCM comes from legalis-crypto). Off by default.
 //! - `opentimestamps`: the `opentimestamps` module (no extra dependency).
 //!   Off by default.
+//! - `tls-server`: `tls::TlsServerOptions` and `tls::TlsListener`, the server
+//!   side of TLS.
 //! - `ipfs`: the `ipfs` module (adds `tokio-stream` for streamed uploads).
 //!   Off by default.
 

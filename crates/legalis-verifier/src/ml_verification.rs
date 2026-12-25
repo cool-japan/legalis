@@ -1,23 +1,65 @@
 //! Machine Learning Verification for Legalis-Verifier
 //!
-//! This module provides verification capabilities for AI-assisted legal rules,
-//! ensuring that machine learning models used in legal decision-making are:
-//! - Robust against adversarial attacks
-//! - Fair and non-discriminatory
-//! - Explainable and interpretable
-//! - Stable over time (drift detection)
+//! Checks of feed-forward neural networks used in legal decision-making.
+//! A [`NeuralNetworkModel`] is executed for real: it is validated and run by
+//! [`network::DenseNetwork`] (dense and activation layers; the format is
+//! documented there), and every number reported here comes from that
+//! execution:
 //!
-//! # Key Components
-//!
-//! - **Neural Network Verification**: Verify properties of neural networks used in legal rules
-//! - **Adversarial Robustness**: Check resistance to adversarial perturbations
-//! - **Fairness Verification**: Ensure ML models don't discriminate based on protected attributes
-//! - **Explainability**: Verify that model decisions can be explained
-//! - **Drift Detection**: Monitor for concept drift in learned policies
+//! - **Network verification** ([`NeuralNetworkVerifier`]): a certified upper
+//!   bound on the Lipschitz constant ([`spectral`]); local robustness at
+//!   given inputs only through interval bound propagation
+//!   ([`NeuralNetworkVerifier::verify_network_at`]).
+//! - **Adversarial robustness** ([`AdversarialRobustnessChecker`]): FGSM and
+//!   PGD attacks with analytic gradients ([`attack`]); a model counts as
+//!   robust only when no attack succeeds and every input is certified.
+//! - **Fairness** ([`FairnessVerifier`]): demographic parity of given
+//!   predictions; with true labels also equal opportunity, equalized odds
+//!   and calibration ([`fairness`]).
+//! - **Explainability** ([`ExplainabilityVerifier`]): gradient x input
+//!   attributions and their measured fidelity, consistency and stability
+//!   ([`explain`]).
+//! - **Statute fit** ([`MLVerifier::verify_ml_assisted_statute`]): the
+//!   statute's attributes must be model inputs and protected attributes
+//!   must not be ([`statute_inputs`]).
+//! - **Drift detection** ([`DriftDetector`]): covariate shift (a Gaussian
+//!   approximation per feature) and prior shift between two samples; with
+//!   the model's predictions also label drift and concept drift
+//!   ([`drift`]).
+
+pub mod attack;
+pub mod drift;
+pub mod explain;
+pub mod fairness;
+pub mod network;
+pub mod spectral;
+pub mod statute_inputs;
+#[cfg(test)]
+mod tests_real;
 
 use crate::Statute;
+use crate::error::VerifierError;
+use legalis_core::sim_rng::SimRng;
+use network::DenseNetwork;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::fmt::Write as _;
+
+/// The Lipschitz bound above which [`NeuralNetworkVerifier::verify_network`]
+/// reports an issue. An advisory threshold of this crate, not a standard:
+/// a bound this large means small input changes may move the outputs a lot.
+pub const LIPSCHITZ_ADVISORY_LIMIT: f64 = 10.0;
+
+/// The weight magnitude above which a layer is reported as possibly
+/// unstable (advisory threshold of this crate).
+pub const LARGE_WEIGHT_ADVISORY_LIMIT: f64 = 10.0;
+
+/// The largest number of inputs attacked by
+/// [`AdversarialRobustnessChecker::check_robustness`] (the first ones).
+pub const MAX_ROBUSTNESS_INPUTS: usize = 256;
+
+/// The default seed of the perturbations of [`ExplainabilityVerifier`].
+pub const DEFAULT_EXPLANATION_SEED: u64 = 0x1e9a_115e_ed00_0001;
 
 /// Represents a neural network layer for verification purposes
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -233,7 +275,8 @@ pub struct DriftDetectionResult {
     pub drift_detected: bool,
     /// Type of drift detected
     pub drift_type: Vec<DriftType>,
-    /// Drift magnitude (0.0 - 1.0)
+    /// The largest measure found (see [`drift`]); a divergence can exceed 1
+    /// and be infinite. NaN when the samples could not be compared.
     pub drift_magnitude: f64,
     /// Recommended action
     pub recommendation: String,
@@ -294,30 +337,49 @@ impl NeuralNetworkVerifier {
         Self { config }
     }
 
-    /// Verify properties of a neural network
+    /// Verify properties of a neural network.
+    ///
+    /// The model is validated first ([`DenseNetwork::from_model`]); a model
+    /// that cannot be executed fails with the reason as its only issue.
+    /// Otherwise the result carries
+    /// [`NetworkProperty::LipschitzContinuous`] with a certified upper bound
+    /// ([`spectral::lipschitz_upper_bound`]), and issues for weights above
+    /// [`LARGE_WEIGHT_ADVISORY_LIMIT`] and for a bound of at least
+    /// [`LIPSCHITZ_ADVISORY_LIMIT`]. Local robustness is not claimed here:
+    /// it needs inputs, see [`NeuralNetworkVerifier::verify_network_at`].
     pub fn verify_network(&self, model: &NeuralNetworkModel) -> NeuralNetworkVerificationResult {
         let mut properties = Vec::new();
         let mut issues = Vec::new();
 
-        // Calculate network statistics
         let total_parameters: usize = model
             .layers
             .iter()
             .map(|l| l.weights.len() + l.biases.len())
             .sum();
-
         let max_layer_width = model.layers.iter().map(|l| l.output_dim).max().unwrap_or(0);
+        let statistics = NetworkStatistics {
+            total_parameters,
+            num_layers: model.layers.len(),
+            max_layer_width,
+            depth: model.layers.len(),
+        };
 
-        // Check for exploding gradients (very large weights)
+        let network = match DenseNetwork::from_model(model) {
+            Ok(network) => network,
+            Err(err) => {
+                issues.push(format!("model cannot be executed: {err}"));
+                return NeuralNetworkVerificationResult {
+                    passed: false,
+                    properties,
+                    issues,
+                    statistics,
+                };
+            }
+        };
+
         for (i, layer) in model.layers.iter().enumerate() {
-            let max_weight = layer
-                .weights
-                .iter()
-                .map(|w| w.abs())
-                .max_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
-                .unwrap_or(0.0);
-
-            if max_weight > 10.0 {
+            let max_weight = layer.weights.iter().map(|w| w.abs()).fold(0.0, f64::max);
+            if max_weight > LARGE_WEIGHT_ADVISORY_LIMIT {
                 issues.push(format!(
                     "Layer {} has very large weights (max: {:.2}), may indicate instability",
                     i, max_weight
@@ -325,30 +387,16 @@ impl NeuralNetworkVerifier {
             }
         }
 
-        // Estimate Lipschitz constant (simplified)
-        let lipschitz_constant = self.estimate_lipschitz_constant(model);
+        let lipschitz_constant = spectral::lipschitz_upper_bound(&network);
         properties.push(NetworkProperty::LipschitzContinuous {
             constant: lipschitz_constant,
         });
-
-        // Check for local robustness
-        if lipschitz_constant < 10.0 {
-            properties.push(NetworkProperty::LocallyRobust {
-                epsilon: self.config.robustness_epsilon,
-            });
-        } else {
+        if lipschitz_constant >= LIPSCHITZ_ADVISORY_LIMIT {
             issues.push(format!(
-                "Network may not be locally robust (Lipschitz constant: {:.2})",
+                "Lipschitz bound {:.2} is at least {LIPSCHITZ_ADVISORY_LIMIT}: small input changes may change the output a lot",
                 lipschitz_constant
             ));
         }
-
-        let statistics = NetworkStatistics {
-            total_parameters,
-            num_layers: model.layers.len(),
-            max_layer_width,
-            depth: model.layers.len(),
-        };
 
         NeuralNetworkVerificationResult {
             passed: issues.is_empty(),
@@ -358,28 +406,58 @@ impl NeuralNetworkVerifier {
         }
     }
 
-    /// Estimate Lipschitz constant of the network (simplified)
-    fn estimate_lipschitz_constant(&self, model: &NeuralNetworkModel) -> f64 {
-        // Simplified: product of spectral norms of weight matrices
-        // In practice, this would use proper spectral norm computation
-        model
-            .layers
-            .iter()
-            .map(|layer| {
-                if layer.weights.is_empty() {
-                    1.0
-                } else {
-                    // Approximate spectral norm by max absolute weight * sqrt(dimension)
-                    let max_weight = layer
-                        .weights
-                        .iter()
-                        .map(|w| w.abs())
-                        .max_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
-                        .unwrap_or(1.0);
-                    max_weight * (layer.input_dim as f64).sqrt()
-                }
-            })
-            .product()
+    /// [`NeuralNetworkVerifier::verify_network`] plus local robustness at
+    /// `inputs`: [`NetworkProperty::LocallyRobust`] with the configured
+    /// `robustness_epsilon` is added only when interval bound propagation
+    /// certifies every input ([`DenseNetwork::certify_linf`]); each input
+    /// that is not certified is an issue.
+    ///
+    /// # Errors
+    ///
+    /// [`VerifierError::InvalidInput`] / [`VerifierError::Unsupported`] for
+    /// a model that cannot be executed or an input it cannot take, and for
+    /// no inputs.
+    pub fn verify_network_at(
+        &self,
+        model: &NeuralNetworkModel,
+        inputs: &[Vec<f64>],
+    ) -> Result<NeuralNetworkVerificationResult, VerifierError> {
+        let network = DenseNetwork::from_model(model)?;
+        if inputs.is_empty() {
+            return Err(VerifierError::invalid_input(
+                "local robustness needs at least one input",
+            ));
+        }
+        let mut result = self.verify_network(model);
+        let epsilon = self.config.robustness_epsilon;
+        let mut all = true;
+        for (i, x) in inputs.iter().enumerate() {
+            if !network.certify_linf(x, epsilon)? {
+                all = false;
+                result.issues.push(format!(
+                    "input {i}: robustness within L-infinity radius {epsilon} not certified"
+                ));
+            }
+        }
+        if all {
+            result
+                .properties
+                .push(NetworkProperty::LocallyRobust { epsilon });
+        }
+        result.passed = result.issues.is_empty();
+        Ok(result)
+    }
+
+    /// A certified upper bound on the Lipschitz constant of `model`
+    /// (Euclidean norms; see [`spectral`]).
+    ///
+    /// # Errors
+    ///
+    /// As for [`DenseNetwork::from_model`].
+    pub fn lipschitz_upper_bound(&self, model: &NeuralNetworkModel) -> Result<f64, VerifierError> {
+        Ok(spectral::lipschitz_upper_bound(&DenseNetwork::from_model(
+            model,
+        )?))
     }
 }
 
@@ -394,92 +472,124 @@ impl AdversarialRobustnessChecker {
         Self { config }
     }
 
-    /// Check adversarial robustness of a model
+    /// Check adversarial robustness of a model.
+    ///
+    /// The result of [`AdversarialRobustnessChecker::try_check_robustness`];
+    /// when the model or an input cannot be evaluated (or there are no
+    /// inputs) the model is not robust, no example is listed and the metrics
+    /// are NaN (nothing was measured).
     pub fn check_robustness(
         &self,
         model: &NeuralNetworkModel,
         test_inputs: &[Vec<f64>],
     ) -> AdversarialRobustnessResult {
+        self.try_check_robustness(model, test_inputs)
+            .unwrap_or(AdversarialRobustnessResult {
+                is_robust: false,
+                adversarial_examples: Vec::new(),
+                metrics: RobustnessMetrics {
+                    min_perturbation: f64::NAN,
+                    avg_perturbation: f64::NAN,
+                    attack_success_rate: f64::NAN,
+                },
+            })
+    }
+
+    /// Attacks the first [`MAX_ROBUSTNESS_INPUTS`] inputs within the
+    /// configured L∞ radius `robustness_epsilon` ([`attack::find_adversarial`])
+    /// and certifies those the attack does not break
+    /// ([`DenseNetwork::certify_linf`]).
+    ///
+    /// * `adversarial_examples`: inputs whose predicted class really changes;
+    /// * `attack_success_rate`: their share of the inputs attacked;
+    /// * `min_perturbation` / `avg_perturbation`: L∞ distances of the
+    ///   examples found (an upper bound of the smallest change that flips the
+    ///   decision); `min_perturbation` is infinite when none was found;
+    /// * `is_robust`: no example was found **and** every input is
+    ///   certified - a failed attack alone proves nothing.
+    ///
+    /// # Errors
+    ///
+    /// As for [`DenseNetwork::from_model`] and [`DenseNetwork::forward`];
+    /// [`VerifierError::InvalidInput`] for no inputs or an invalid epsilon.
+    pub fn try_check_robustness(
+        &self,
+        model: &NeuralNetworkModel,
+        test_inputs: &[Vec<f64>],
+    ) -> Result<AdversarialRobustnessResult, VerifierError> {
+        let network = DenseNetwork::from_model(model)?;
+        if test_inputs.is_empty() {
+            return Err(VerifierError::invalid_input(
+                "robustness needs at least one input",
+            ));
+        }
+        let epsilon = self.config.robustness_epsilon;
+        let used = &test_inputs[..test_inputs.len().min(MAX_ROBUSTNESS_INPUTS)];
         let mut adversarial_examples = Vec::new();
         let mut perturbations = Vec::new();
-
-        // Simulate adversarial attack (FGSM-like approach)
-        for input in test_inputs.iter().take(10) {
-            // Limit to 10 examples for performance
-            if let Some(adv_example) = self.generate_adversarial_example(model, input) {
-                perturbations.push(adv_example.perturbation_magnitude);
-                adversarial_examples.push(adv_example);
+        let mut all_certified = true;
+        for input in used {
+            match self.generate_adversarial_example(&network, input)? {
+                Some(example) => {
+                    perturbations.push(example.perturbation_magnitude);
+                    adversarial_examples.push(example);
+                }
+                None => {
+                    if !network.certify_linf(input, epsilon)? {
+                        all_certified = false;
+                    }
+                }
             }
         }
-
-        let attack_success_rate =
-            adversarial_examples.len() as f64 / test_inputs.len().min(10) as f64;
-        let min_perturbation = perturbations
-            .iter()
-            .min_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
-            .copied()
-            .unwrap_or(f64::INFINITY);
+        let attack_success_rate = adversarial_examples.len() as f64 / used.len() as f64;
+        let min_perturbation = perturbations.iter().copied().fold(f64::INFINITY, f64::min);
         let avg_perturbation = if perturbations.is_empty() {
             0.0
         } else {
             perturbations.iter().sum::<f64>() / perturbations.len() as f64
         };
-
-        let is_robust =
-            attack_success_rate < 0.1 && min_perturbation > self.config.robustness_epsilon;
-
-        AdversarialRobustnessResult {
-            is_robust,
+        Ok(AdversarialRobustnessResult {
+            is_robust: adversarial_examples.is_empty() && all_certified,
             adversarial_examples,
             metrics: RobustnessMetrics {
                 min_perturbation,
                 avg_perturbation,
                 attack_success_rate,
             },
-        }
+        })
     }
 
-    /// Generate an adversarial example (simplified)
+    /// An adversarial example for `input` found by FGSM / PGD, if any.
     fn generate_adversarial_example(
         &self,
-        _model: &NeuralNetworkModel,
+        network: &DenseNetwork,
         input: &[f64],
-    ) -> Option<AdversarialExample> {
-        // Simplified adversarial generation
-        // In practice, this would use gradient-based methods
-        let perturbation_magnitude = self.config.robustness_epsilon;
-        let adversarial_input: Vec<f64> = input
-            .iter()
-            .enumerate()
-            .map(|(i, &x)| {
-                // Add small perturbation
-                if i % 2 == 0 {
-                    x + perturbation_magnitude
-                } else {
-                    x - perturbation_magnitude
-                }
-            })
-            .collect();
-
-        // Simulate predictions (in practice, would run through model)
-        let original_prediction = "class_0".to_string();
-        let adversarial_prediction = "class_1".to_string();
-
-        if original_prediction != adversarial_prediction {
-            Some(AdversarialExample {
-                original_input: input.to_vec(),
-                adversarial_input,
-                original_prediction,
-                adversarial_prediction,
-                perturbation_magnitude,
-            })
-        } else {
-            None
-        }
+    ) -> Result<Option<AdversarialExample>, VerifierError> {
+        let found = attack::find_adversarial(
+            network,
+            input,
+            self.config.robustness_epsilon,
+            attack::DEFAULT_ATTACK_STEPS,
+        )?;
+        Ok(found.map(|outcome| AdversarialExample {
+            original_input: input.to_vec(),
+            original_prediction: class_name(network, outcome.original_class),
+            adversarial_prediction: class_name(network, outcome.adversarial_class),
+            perturbation_magnitude: outcome.linf_distance,
+            adversarial_input: outcome.input,
+        }))
     }
 }
 
-/// Fairness verifier for ML models
+fn class_name(network: &DenseNetwork, class: usize) -> String {
+    network
+        .classes()
+        .get(class)
+        .cloned()
+        .unwrap_or_else(|| format!("class {class}"))
+}
+
+/// Fairness verifier for ML models (see [`fairness`])
 pub struct FairnessVerifier {
     config: MLVerificationConfig,
 }
@@ -489,264 +599,179 @@ impl FairnessVerifier {
     pub fn new(config: MLVerificationConfig) -> Self {
         Self { config }
     }
-
-    /// Verify fairness of a model's predictions
-    pub fn verify_fairness(
-        &self,
-        predictions: &[(Vec<f64>, bool)],
-        protected_attributes: &[(String, Vec<bool>)],
-    ) -> FairnessVerificationResult {
-        let mut metrics = Vec::new();
-        let mut violations = Vec::new();
-
-        for (attr_name, attr_values) in protected_attributes {
-            // Calculate demographic parity
-            let group1_positive = predictions
-                .iter()
-                .zip(attr_values.iter())
-                .filter(|((_features, pred), attr)| !**attr && *pred)
-                .count();
-            let group1_total = attr_values.iter().filter(|&&a| !a).count();
-
-            let group2_positive = predictions
-                .iter()
-                .zip(attr_values.iter())
-                .filter(|((_features, pred), attr)| **attr && *pred)
-                .count();
-            let group2_total = attr_values.iter().filter(|&&a| a).count();
-
-            let group1_rate = if group1_total > 0 {
-                group1_positive as f64 / group1_total as f64
-            } else {
-                0.0
-            };
-            let group2_rate = if group2_total > 0 {
-                group2_positive as f64 / group2_total as f64
-            } else {
-                0.0
-            };
-
-            let difference = (group1_rate - group2_rate).abs();
-
-            metrics.push(FairnessMetric::DemographicParity {
-                attribute: attr_name.clone(),
-                group1_rate,
-                group2_rate,
-                difference,
-            });
-
-            if difference > self.config.fairness_threshold {
-                violations.push(FairnessViolation {
-                    fairness_type: "Demographic Parity".to_string(),
-                    attribute: attr_name.clone(),
-                    severity: (difference / self.config.fairness_threshold).min(1.0),
-                    description: format!(
-                        "Prediction rate differs by {:.1}% between groups for attribute '{}'",
-                        difference * 100.0,
-                        attr_name
-                    ),
-                });
-            }
-        }
-
-        FairnessVerificationResult {
-            is_fair: violations.is_empty(),
-            metrics,
-            violations,
-            protected_attributes: protected_attributes
-                .iter()
-                .map(|(name, _)| name.clone())
-                .collect(),
-        }
-    }
 }
 
-/// Explainability verifier
+/// Explainability verifier: gradient x input attributions of the model and
+/// their measured quality (see [`explain`]).
 pub struct ExplainabilityVerifier {
     config: MLVerificationConfig,
+    seed: u64,
 }
 
 impl ExplainabilityVerifier {
-    /// Create a new explainability verifier
+    /// Create a new explainability verifier (perturbations seeded with
+    /// [`DEFAULT_EXPLANATION_SEED`]).
     pub fn new(config: MLVerificationConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            seed: DEFAULT_EXPLANATION_SEED,
+        }
     }
 
-    /// Verify explainability of a model
+    /// The same verifier with the perturbations seeded by `seed`.
+    #[must_use]
+    pub fn with_seed(mut self, seed: u64) -> Self {
+        self.seed = seed;
+        self
+    }
+
+    /// Verify explainability of a model.
+    ///
+    /// The result of [`ExplainabilityVerifier::try_verify_explainability`];
+    /// when the model or an input cannot be evaluated (or there are no
+    /// inputs) the model is not explainable, the maps are empty and the
+    /// metrics are NaN (nothing was measured).
     pub fn verify_explainability(
         &self,
         model: &NeuralNetworkModel,
         test_inputs: &[Vec<f64>],
     ) -> ExplainabilityVerificationResult {
-        // Compute feature importance (simplified LIME-like approach)
-        let feature_importance = self.compute_feature_importance(model, test_inputs);
+        self.try_verify_explainability(model, test_inputs)
+            .unwrap_or(ExplainabilityVerificationResult {
+                is_explainable: false,
+                feature_importance: HashMap::new(),
+                quality_metrics: ExplainabilityMetrics {
+                    fidelity: f64::NAN,
+                    consistency: f64::NAN,
+                    stability: f64::NAN,
+                    comprehensibility: f64::NAN,
+                },
+                sample_explanations: Vec::new(),
+            })
+    }
 
-        // Generate sample explanations
-        let sample_explanations = test_inputs
+    /// Explains the model on `test_inputs` and measures the explanations:
+    ///
+    /// * `feature_importance`: the mean absolute gradient x input
+    ///   attribution of each feature over the inputs, divided by the largest
+    ///   (all 0 when every attribution is 0);
+    /// * `sample_explanations`: the first five inputs with the predicted
+    ///   class and their attributions by feature name;
+    /// * `fidelity`, `consistency`, `stability`: measured as documented in
+    ///   [`explain`], with perturbations of radius `robustness_epsilon`
+    ///   drawn from the verifier's seed;
+    /// * `comprehensibility`: an advisory score of this crate from the
+    ///   number of features with normalised importance above 0.1 (1.0 for at
+    ///   most 5, 0.8 for at most 10, 0.6 above);
+    /// * `is_explainable`: fidelity of at least `min_explanation_fidelity`
+    ///   and comprehensibility of at least 0.6.
+    ///
+    /// # Errors
+    ///
+    /// As for [`DenseNetwork::from_model`] and [`DenseNetwork::forward`];
+    /// [`VerifierError::InvalidInput`] for no inputs.
+    pub fn try_verify_explainability(
+        &self,
+        model: &NeuralNetworkModel,
+        test_inputs: &[Vec<f64>],
+    ) -> Result<ExplainabilityVerificationResult, VerifierError> {
+        let network = DenseNetwork::from_model(model)?;
+        if test_inputs.is_empty() {
+            return Err(VerifierError::invalid_input(
+                "explanations need at least one input",
+            ));
+        }
+        let used = &test_inputs[..test_inputs.len().min(explain::MAX_EXPLAINED_INPUTS)];
+        let feature_importance = self.compute_feature_importance(&network, used)?;
+        let sample_explanations = used
             .iter()
             .take(5)
-            .map(|input| self.generate_explanation(model, input, &feature_importance))
-            .collect();
+            .map(|input| self.generate_explanation(&network, input))
+            .collect::<Result<Vec<_>, _>>()?;
 
-        // Compute quality metrics
-        let fidelity = self.compute_fidelity(model, test_inputs, &feature_importance);
-        let consistency = self.compute_consistency(test_inputs, &feature_importance);
-        let stability = 0.85; // Simplified
+        let mut rng = SimRng::seed_from_u64(self.seed);
+        let quality =
+            explain::explanation_quality(&network, used, self.config.robustness_epsilon, &mut rng)?;
         let comprehensibility = self.compute_comprehensibility(&feature_importance);
-
         let quality_metrics = ExplainabilityMetrics {
-            fidelity,
-            consistency,
-            stability,
+            fidelity: quality.fidelity,
+            consistency: quality.consistency,
+            stability: quality.stability,
             comprehensibility,
         };
-
         let is_explainable =
-            fidelity >= self.config.min_explanation_fidelity && comprehensibility >= 0.6;
-
-        ExplainabilityVerificationResult {
+            quality.fidelity >= self.config.min_explanation_fidelity && comprehensibility >= 0.6;
+        Ok(ExplainabilityVerificationResult {
             is_explainable,
             feature_importance,
             quality_metrics,
             sample_explanations,
-        }
+        })
     }
 
-    /// Compute global feature importance
+    /// Mean absolute gradient x input attribution per feature, normalised
+    /// by the largest.
     fn compute_feature_importance(
         &self,
-        model: &NeuralNetworkModel,
+        network: &DenseNetwork,
         test_inputs: &[Vec<f64>],
-    ) -> HashMap<String, f64> {
-        let mut importance = HashMap::new();
-
-        // Simplified: Use first layer weights as proxy for importance
-        if let Some(first_layer) = model.layers.first() {
-            for (i, feature_name) in model.input_features.iter().enumerate() {
-                // Average absolute weight for each input feature
-                let weights_for_feature: Vec<f64> = first_layer
-                    .weights
-                    .iter()
-                    .skip(i)
-                    .step_by(first_layer.input_dim)
-                    .copied()
-                    .collect();
-
-                let avg_importance = if !weights_for_feature.is_empty() {
-                    weights_for_feature.iter().map(|w| w.abs()).sum::<f64>()
-                        / weights_for_feature.len() as f64
-                } else {
-                    0.0
-                };
-
-                importance.insert(feature_name.clone(), avg_importance);
+    ) -> Result<HashMap<String, f64>, VerifierError> {
+        let mut totals = vec![0.0; network.input_dim()];
+        for input in test_inputs {
+            let (_, attribution) = explain::gradient_times_input(network, input)?;
+            for (t, a) in totals.iter_mut().zip(&attribution) {
+                *t += a.abs();
             }
         }
-
-        // Normalize
-        let max_importance = importance
-            .values()
-            .max_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
-            .copied()
-            .unwrap_or(1.0);
-
-        if max_importance > 0.0 {
-            for value in importance.values_mut() {
-                *value /= max_importance;
-            }
-        }
-
-        // Add values from test inputs if importance map is empty
-        if importance.is_empty() && !test_inputs.is_empty() && !model.input_features.is_empty() {
-            for feature_name in model.input_features.iter() {
-                importance.insert(
-                    feature_name.clone(),
-                    1.0 / model.input_features.len() as f64,
-                );
-            }
-        }
-
-        importance
+        let max = totals.iter().copied().fold(0.0, f64::max);
+        Ok(network
+            .features()
+            .iter()
+            .zip(&totals)
+            .map(|(name, t)| (name.clone(), if max > 0.0 { t / max } else { 0.0 }))
+            .collect())
     }
 
-    /// Generate explanation for a single prediction
+    /// The explanation of one prediction: the predicted class and the
+    /// gradient x input attribution of each feature.
     fn generate_explanation(
         &self,
-        model: &NeuralNetworkModel,
+        network: &DenseNetwork,
         input: &[f64],
-        feature_importance: &HashMap<String, f64>,
-    ) -> Explanation {
-        let mut feature_contributions = HashMap::new();
-
-        for (i, (feature_name, &importance)) in model
-            .input_features
+    ) -> Result<Explanation, VerifierError> {
+        let (class, attribution) = explain::gradient_times_input(network, input)?;
+        let feature_contributions: HashMap<String, f64> = network
+            .features()
             .iter()
-            .zip(feature_importance.values())
-            .enumerate()
-        {
-            if i < input.len() {
-                let contribution = input[i] * importance;
-                feature_contributions.insert(feature_name.clone(), contribution);
-            }
+            .cloned()
+            .zip(attribution.iter().copied())
+            .collect();
+
+        // Largest absolute contribution first; ties in feature order.
+        let mut order: Vec<usize> = (0..attribution.len()).collect();
+        order.sort_by(|a, b| attribution[*b].abs().total_cmp(&attribution[*a].abs()));
+        let mut explanation_text = String::from("Top contributing features:");
+        for (n, i) in order.iter().take(3).enumerate() {
+            let sep = if n == 0 { " " } else { ", " };
+            let _ = write!(
+                explanation_text,
+                "{sep}{} ({:.4})",
+                network.features()[*i],
+                attribution[*i]
+            );
         }
-
-        // Generate text explanation
-        let mut top_features: Vec<_> = feature_contributions.iter().collect();
-        top_features.sort_by(|a, b| {
-            b.1.abs()
-                .partial_cmp(&a.1.abs())
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-
-        let explanation_text = if top_features.len() >= 3 {
-            format!(
-                "Top contributing features: {} ({:.2}), {} ({:.2}), {} ({:.2})",
-                top_features[0].0,
-                top_features[0].1,
-                top_features[1].0,
-                top_features[1].1,
-                top_features[2].0,
-                top_features[2].1
-            )
-        } else {
-            "Insufficient features for detailed explanation".to_string()
-        };
-
-        Explanation {
+        Ok(Explanation {
             input: input.to_vec(),
-            prediction: "predicted_class".to_string(),
+            prediction: class_name(network, class),
             feature_contributions,
             explanation_text,
-        }
+        })
     }
 
-    /// Compute fidelity of explanations
-    fn compute_fidelity(
-        &self,
-        _model: &NeuralNetworkModel,
-        _test_inputs: &[Vec<f64>],
-        _feature_importance: &HashMap<String, f64>,
-    ) -> f64 {
-        // Simplified: In practice, would compare explanation predictions with actual model
-        0.85
-    }
-
-    /// Compute consistency of explanations
-    fn compute_consistency(
-        &self,
-        _test_inputs: &[Vec<f64>],
-        _feature_importance: &HashMap<String, f64>,
-    ) -> f64 {
-        // Simplified: measure variance in explanations for similar inputs
-        0.80
-    }
-
-    /// Compute comprehensibility score
+    /// Advisory comprehensibility score (see
+    /// [`ExplainabilityVerifier::try_verify_explainability`]).
     fn compute_comprehensibility(&self, feature_importance: &HashMap<String, f64>) -> f64 {
-        // Simplified: based on number of important features
         let num_important = feature_importance.values().filter(|&&v| v > 0.1).count();
-
-        // Fewer important features = more comprehensible
         if num_important <= 5 {
             1.0
         } else if num_important <= 10 {
@@ -757,7 +782,7 @@ impl ExplainabilityVerifier {
     }
 }
 
-/// Drift detector for learned policies
+/// Drift detector for learned policies (see [`drift`])
 pub struct DriftDetector {
     config: MLVerificationConfig,
 }
@@ -767,104 +792,27 @@ impl DriftDetector {
     pub fn new(config: MLVerificationConfig) -> Self {
         Self { config }
     }
-
-    /// Detect drift between reference and current data
-    pub fn detect_drift(
-        &self,
-        reference_data: &[Vec<f64>],
-        current_data: &[Vec<f64>],
-        reference_labels: &[bool],
-        current_labels: &[bool],
-    ) -> DriftDetectionResult {
-        let mut drift_types = Vec::new();
-        let mut drift_magnitude: f64 = 0.0;
-
-        // Detect covariate shift (change in P(X))
-        let covariate_kl = self.compute_kl_divergence(reference_data, current_data);
-        if covariate_kl > self.config.drift_threshold {
-            drift_types.push(DriftType::CovariateShift {
-                kl_divergence: covariate_kl,
-            });
-            drift_magnitude = drift_magnitude.max(covariate_kl);
-        }
-
-        // Detect prior shift (change in P(Y))
-        let ref_positive_rate =
-            reference_labels.iter().filter(|&&l| l).count() as f64 / reference_labels.len() as f64;
-        let cur_positive_rate =
-            current_labels.iter().filter(|&&l| l).count() as f64 / current_labels.len() as f64;
-        let prior_kl = ((ref_positive_rate / cur_positive_rate).ln() * ref_positive_rate
-            + ((1.0 - ref_positive_rate) / (1.0 - cur_positive_rate)).ln()
-                * (1.0 - ref_positive_rate))
-            .abs();
-
-        if prior_kl > self.config.drift_threshold {
-            drift_types.push(DriftType::PriorShift {
-                kl_divergence: prior_kl,
-            });
-            drift_magnitude = drift_magnitude.max(prior_kl);
-        }
-
-        let drift_detected = !drift_types.is_empty();
-        let recommendation = if drift_detected {
-            "Model retraining recommended due to detected drift".to_string()
-        } else {
-            "No significant drift detected; model remains valid".to_string()
-        };
-
-        DriftDetectionResult {
-            drift_detected,
-            drift_type: drift_types,
-            drift_magnitude,
-            recommendation,
-        }
-    }
-
-    /// Compute KL divergence between two distributions (simplified)
-    fn compute_kl_divergence(&self, data1: &[Vec<f64>], data2: &[Vec<f64>]) -> f64 {
-        if data1.is_empty() || data2.is_empty() {
-            return 0.0;
-        }
-
-        // Simplified: Compare means and variances
-        let num_features = data1[0].len().min(data2[0].len());
-        let mut total_divergence = 0.0;
-
-        for feature_idx in 0..num_features {
-            let mean1: f64 = data1.iter().map(|x| x[feature_idx]).sum::<f64>() / data1.len() as f64;
-            let mean2: f64 = data2.iter().map(|x| x[feature_idx]).sum::<f64>() / data2.len() as f64;
-
-            let var1: f64 = data1
-                .iter()
-                .map(|x| (x[feature_idx] - mean1).powi(2))
-                .sum::<f64>()
-                / data1.len() as f64;
-            let var2: f64 = data2
-                .iter()
-                .map(|x| (x[feature_idx] - mean2).powi(2))
-                .sum::<f64>()
-                / data2.len() as f64;
-
-            // Simplified KL divergence for Gaussians
-            let kl = ((var2 / var1).ln() + (var1 + (mean1 - mean2).powi(2)) / var2 - 1.0) / 2.0;
-            total_divergence += kl.abs();
-        }
-
-        total_divergence / num_features as f64
-    }
 }
 
-/// Unified ML verification coordinator
+/// Unified ML verification coordinator: network, robustness, explainability
+/// and statute fit. Fairness ([`FairnessVerifier`]) and drift
+/// ([`DriftDetector`]) need predictions and labels and are run on their own.
 pub struct MLVerifier {
-    #[allow(dead_code)]
     config: MLVerificationConfig,
     network_verifier: NeuralNetworkVerifier,
     robustness_checker: AdversarialRobustnessChecker,
-    #[allow(dead_code)]
-    fairness_verifier: FairnessVerifier,
     explainability_verifier: ExplainabilityVerifier,
-    #[allow(dead_code)]
-    drift_detector: DriftDetector,
+}
+
+/// [`MLVerificationReport`] together with the statute check behind its
+/// `overall_passed`.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct MlStatuteVerification {
+    /// The report.
+    pub report: MLVerificationReport,
+    /// How the model's inputs fit the statute.
+    pub statute_check: statute_inputs::StatuteModelCheck,
 }
 
 impl MLVerifier {
@@ -873,32 +821,67 @@ impl MLVerifier {
         Self {
             network_verifier: NeuralNetworkVerifier::new(config.clone()),
             robustness_checker: AdversarialRobustnessChecker::new(config.clone()),
-            fairness_verifier: FairnessVerifier::new(config.clone()),
             explainability_verifier: ExplainabilityVerifier::new(config.clone()),
-            drift_detector: DriftDetector::new(config.clone()),
             config,
         }
     }
 
-    /// Perform comprehensive ML verification
-    #[allow(dead_code)]
+    /// The same verifier with the explanation perturbations seeded by
+    /// `seed`.
+    #[must_use]
+    pub fn with_seed(mut self, seed: u64) -> Self {
+        self.explainability_verifier = self.explainability_verifier.with_seed(seed);
+        self
+    }
+
+    /// Perform comprehensive ML verification.
+    ///
+    /// `overall_passed` is true only when the network verification passed,
+    /// the model is robust and explainable on `test_data`, and the model
+    /// fits the statute (see
+    /// [`MLVerifier::verify_ml_assisted_statute_detailed`]).
     pub fn verify_ml_assisted_statute(
         &self,
-        _statute: &Statute,
+        statute: &Statute,
         model: &NeuralNetworkModel,
         test_data: &[Vec<f64>],
     ) -> MLVerificationReport {
+        self.verify_ml_assisted_statute_detailed(statute, model, test_data)
+            .report
+    }
+
+    /// [`MLVerifier::verify_ml_assisted_statute`] with the statute check:
+    /// every attribute the statute reads must be a model input, and no
+    /// configured protected attribute may be one
+    /// ([`statute_inputs::check_model_against_statute`]).
+    pub fn verify_ml_assisted_statute_detailed(
+        &self,
+        statute: &Statute,
+        model: &NeuralNetworkModel,
+        test_data: &[Vec<f64>],
+    ) -> MlStatuteVerification {
         let network_result = self.network_verifier.verify_network(model);
         let robustness_result = self.robustness_checker.check_robustness(model, test_data);
         let explainability_result = self
             .explainability_verifier
             .verify_explainability(model, test_data);
-
-        MLVerificationReport {
-            network_verification: network_result,
-            robustness_verification: robustness_result,
-            explainability_verification: explainability_result,
-            overall_passed: true, // Set based on individual results
+        let statute_check = statute_inputs::check_model_against_statute(
+            statute,
+            model,
+            &self.config.protected_attributes,
+        );
+        let overall_passed = network_result.passed
+            && robustness_result.is_robust
+            && explainability_result.is_explainable
+            && statute_check.passed();
+        MlStatuteVerification {
+            report: MLVerificationReport {
+                network_verification: network_result,
+                robustness_verification: robustness_result,
+                explainability_verification: explainability_result,
+                overall_passed,
+            },
+            statute_check,
         }
     }
 }

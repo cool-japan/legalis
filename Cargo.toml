@@ -135,6 +135,8 @@ rayon = "1.12"
 rand = "0.10.5"
 hex = "0.4"
 tempfile = "3.27"
+# legalis-verifier (Unix): safe kill(2) of a prover's process group.
+rustix = { version = "1.1", default-features = false, features = ["std", "process"] }
 sha2 = "0.11"
 lru = "0.19"
 base64 = "0.23"
@@ -146,6 +148,9 @@ oxiarc-zstd = "0.4.2"
 quick-xml = { package = "oxixml-quickxml-compat", version = "0.1.3", features = ["serialize"] }
 # legalis-net `saml`: the XML pull parser under its own strict tree builder.
 oxixml-xml = { version = "0.1.3", default-features = false }
+# legalis-registry `skos`: RDF/XML parsing of SKOS thesauri (EuroVoc).
+oxixml-rdfxml = { version = "0.1.3", default-features = false }
+oxixml-model = { version = "0.1.3", default-features = false }
 
 # Pure-Rust SQLite-compatible storage (OxiSQL — COOLJAPAN, replaces rusqlite/libsqlite3-sys)
 oxisql-core = "0.4.1"
@@ -176,6 +181,9 @@ proptest = "1.12"
 
 # PDF Export (fop-render — COOLJAPAN pure-Rust PDF backend)
 fop-render = "0.1.2"
+# Units of fop-render pages, and glyph metrics of caller-supplied PDF fonts.
+fop-types = "0.1.2"
+ttf-parser = "0.25.1"
 
 # Tracing/Logging
 tracing = "0.1"
@@ -329,6 +337,9 @@ oxistore-blob-azure = "0.3.0"
 
 # Pure-Rust PostgreSQL pooling (OxiSQL), used by legalis-registry
 oxisql-pool = { version = "0.4.1", features = ["postgres"] }
+# Pure-Rust PostgreSQL client (OxiSQL): TLS connections of legalis-registry's
+# PostgreSQL back end (oxisql-pool has no TLS constructor).
+oxisql-postgres = "0.4.1"
 
 # GPU (OxiCUDA — COOLJAPAN, Pure Rust CUDA driver / NVRTC bindings), used by legalis-sim
 oxicuda-driver = "0.5.5"
@@ -358,6 +369,7 @@ legalis-diff = { version = "0.1.7", path = "crates/legalis-diff" }
 legalis-interop = { version = "0.1.7", path = "crates/legalis-interop" }
 legalis-lod = { version = "0.1.7", path = "crates/legalis-lod" }
 legalis-net = { version = "0.1.7", path = "crates/legalis-net" }
+legalis-formal = { version = "0.1.7", path = "crates/legalis-formal" }
 legalis-crypto = { version = "0.1.7", path = "crates/legalis-crypto" }
 legalis-jp = { version = "0.1.7", path = "jurisdictions/jp" }
 legalis-de = { version = "0.1.7", path = "jurisdictions/de" }
@@ -435,15 +447,10 @@ syn = { version = "3.0.10", default-features = false, features = ["full", "parsi
 oxilean-export = "0.1.7"
 oxilean-verify = "0.1.7"
 
-# Pure-Rust PostgreSQL client (OxiSQL)
-oxisql-postgres = "0.4.1"
-
-# Internal crates no member depends on yet (legalis-formal is the 0.1.7 stub
-# for the formal track; the CLI binary crate `legalis` and these jurisdiction
-# crates are leaves). legalis-adapter-lua is the FFI quarantine crate:
+# Internal crates no member depends on: the CLI binary crate `legalis` and
+# these jurisdiction crates are leaves. legalis-adapter-lua is the FFI quarantine crate:
 # nothing in the workspace may depend on it (see deny.toml).
 legalis = { version = "0.1.7", path = "crates/legalis-cli" }
-legalis-formal = { version = "0.1.7", path = "crates/legalis-formal" }
 legalis-adapter-lua = { version = "0.1.7", path = "crates/legalis-adapter-lua" }
 legalis-sg = { version = "0.1.7", path = "jurisdictions/sg" }
 legalis-uk = { version = "0.1.7", path = "jurisdictions/uk" }

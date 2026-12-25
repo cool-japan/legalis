@@ -98,6 +98,25 @@ impl SimEngine {
             }
         }
 
+        // An exception takes the case out of the statute
+        for exception in &law.exceptions {
+            match Self::evaluate_condition(agent, &exception.condition) {
+                ConditionResult::False => continue,
+                ConditionResult::True => {
+                    return LegalResult::Void {
+                        reason: format!("Exception applies: {}", exception.id),
+                    };
+                }
+                ConditionResult::Indeterminate(reason) => {
+                    return LegalResult::JudicialDiscretion {
+                        issue: reason,
+                        context_id: agent.id(),
+                        narrative_hint: law.discretion_logic.clone(),
+                    };
+                }
+            }
+        }
+
         // If discretion logic is specified, flag for human review
         if law.discretion_logic.is_some() {
             return LegalResult::JudicialDiscretion {
@@ -787,6 +806,30 @@ mod tests {
 
         let result = SimEngine::apply_law(&entity, &statute);
         assert!(result.is_deterministic());
+    }
+
+    #[test]
+    fn an_exception_takes_the_case_out() {
+        let statute = |condition| {
+            let mut statute = Statute::new("s", "S", Effect::new(EffectType::Grant, "g"));
+            statute.exceptions = vec![legalis_core::StatuteException::new("e", "", condition)];
+            statute
+        };
+        let mut entity = BasicEntity::new();
+        entity.set_attribute("exempt", "true".to_string());
+
+        let holds = statute(Condition::has_attribute("exempt"));
+        assert!(SimEngine::apply_law(&entity, &holds).is_void());
+        let fails = statute(Condition::has_attribute("other"));
+        assert!(SimEngine::apply_law(&entity, &fails).is_deterministic());
+        // Known only by its text: nobody but a person can decide it.
+        let text = statute(Condition::Custom {
+            description: "Emergencies".to_string(),
+        });
+        assert!(matches!(
+            SimEngine::apply_law(&entity, &text),
+            LegalResult::JudicialDiscretion { .. }
+        ));
     }
 
     #[test]

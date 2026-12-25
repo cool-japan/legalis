@@ -266,6 +266,24 @@ impl TestCa {
         })
     }
 
+    /// The CA of `certificate` with an already generated key.
+    pub(crate) fn from_parts(
+        certificate: &[u8],
+        pkcs8: &[u8],
+        spki: Vec<u8>,
+    ) -> Result<Self, NetError> {
+        Ok(Self {
+            certificate: Certificate::from_der(certificate)?,
+            key: Arc::new(TestKey {
+                signer: Arc::new(SoftwareSigner::from_pkcs8_der(pkcs8)?),
+                spki,
+                pkcs8: Zeroizing::new(pkcs8.to_vec()),
+            }),
+            serials: Arc::new(AtomicU64::new(1)),
+            crl_url: None,
+        })
+    }
+
     /// Put `url` in the CRL distribution points of every certificate this
     /// CA issues from now on.
     #[must_use]

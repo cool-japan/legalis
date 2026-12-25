@@ -1228,6 +1228,7 @@ impl ContractGenerator {
         statute: &Statute,
         config: &ZkCircuitConfig,
     ) -> ChainResult<GeneratedContract> {
+        let statute = &*self.with_exceptions_as_conditions(statute)?;
         let circuit_name = format!("{}Circuit", to_pascal_case(&statute.id));
         let proof_system_name = match config.proof_system {
             ZkProofSystem::Groth16 => "Groth16",
@@ -1437,6 +1438,7 @@ impl ContractGenerator {
         statute: &Statute,
         _config: &ZkCircuitConfig,
     ) -> ChainResult<GeneratedContract> {
+        let statute = &*self.with_exceptions_as_conditions(statute)?;
         let circuit_name = format!("{}PlonkCircuit", to_pascal_case(&statute.id));
         let mut source = String::from("// SPDX-License-Identifier: MIT\n");
         source.push_str(&format!("// Plonk Universal Circuit for: {}\n", statute.id));

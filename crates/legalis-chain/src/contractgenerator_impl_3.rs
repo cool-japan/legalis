@@ -14,6 +14,7 @@ use super::contractgenerator_type::ContractGenerator;
 
 impl ContractGenerator {
     pub fn generate_vyper(&self, statute: &Statute) -> ChainResult<GeneratedContract> {
+        let statute = &*self.with_exceptions_as_conditions(statute)?;
         let contract_name = to_snake_case(&statute.id);
         let mut source = String::new();
         source.push_str("# @version ^0.3.0\n");
@@ -123,6 +124,7 @@ impl ContractGenerator {
         }
     }
     pub fn generate_move(&self, statute: &Statute) -> ChainResult<GeneratedContract> {
+        let statute = &*self.with_exceptions_as_conditions(statute)?;
         let module_name = to_snake_case(&statute.id);
         let mut source = String::new();
         source.push_str("module legalis::");
@@ -204,6 +206,7 @@ impl ContractGenerator {
         }
     }
     pub fn generate_cairo(&self, statute: &Statute) -> ChainResult<GeneratedContract> {
+        let statute = &*self.with_exceptions_as_conditions(statute)?;
         let contract_name = to_snake_case(&statute.id);
         let mut source = String::new();
         source.push_str("#[starknet::contract]\n");
@@ -294,6 +297,7 @@ impl ContractGenerator {
         }
     }
     pub fn generate_cosmwasm(&self, statute: &Statute) -> ChainResult<GeneratedContract> {
+        let statute = &*self.with_exceptions_as_conditions(statute)?;
         let contract_name = to_snake_case(&statute.id);
         let mut source = String::new();
         source.push_str("use cosmwasm_std::{\n");
@@ -816,6 +820,7 @@ impl ContractGenerator {
         Ok(script)
     }
     pub fn generate_ton(&self, statute: &Statute) -> ChainResult<GeneratedContract> {
+        let statute = &*self.with_exceptions_as_conditions(statute)?;
         let contract_name = to_snake_case(&statute.id);
         let mut source = String::new();
         source.push_str(";; FunC contract for TON\n");
@@ -867,24 +872,14 @@ impl ContractGenerator {
     pub fn condition_to_ton(&self, condition: &Condition) -> ChainResult<String> {
         match condition {
             Condition::Age { operator, value } => {
-                let op = match operator {
-                    ComparisonOp::GreaterOrEqual => ">=",
-                    ComparisonOp::LessThan => "<",
-                    ComparisonOp::Equal => "==",
-                    _ => ">=",
-                };
+                let op = self.comparison_to_rust(*operator);
                 Ok(format!(
                     "    throw_unless(101, age {} {});  ;; Age requirement\n",
                     op, value
                 ))
             }
             Condition::Income { operator, value } => {
-                let op = match operator {
-                    ComparisonOp::GreaterOrEqual => ">=",
-                    ComparisonOp::LessThan => "<",
-                    ComparisonOp::Equal => "==",
-                    _ => ">=",
-                };
+                let op = self.comparison_to_rust(*operator);
                 Ok(format!(
                     "    throw_unless(102, income {} {});  ;; Income requirement\n",
                     op, value
@@ -899,6 +894,7 @@ impl ContractGenerator {
         }
     }
     pub fn generate_teal(&self, statute: &Statute) -> ChainResult<GeneratedContract> {
+        let statute = &*self.with_exceptions_as_conditions(statute)?;
         let contract_name = to_snake_case(&statute.id);
         let mut source = String::new();
         source.push_str("#pragma version 8\n");
@@ -939,24 +935,14 @@ impl ContractGenerator {
     pub fn condition_to_teal(&self, condition: &Condition) -> ChainResult<String> {
         match condition {
             Condition::Age { operator, value } => {
-                let op = match operator {
-                    ComparisonOp::GreaterOrEqual => ">=",
-                    ComparisonOp::LessThan => "<",
-                    ComparisonOp::Equal => "==",
-                    _ => ">=",
-                };
+                let op = self.comparison_to_rust(*operator);
                 Ok(format!(
                     "    txna ApplicationArgs 0\n    btoi\n    int {}\n    {}\n    assert\n",
                     value, op
                 ))
             }
             Condition::Income { operator, value } => {
-                let op = match operator {
-                    ComparisonOp::GreaterOrEqual => ">=",
-                    ComparisonOp::LessThan => "<",
-                    ComparisonOp::Equal => "==",
-                    _ => ">=",
-                };
+                let op = self.comparison_to_rust(*operator);
                 Ok(format!(
                     "    txna ApplicationArgs 1\n    btoi\n    int {}\n    {}\n    assert\n",
                     value, op
@@ -971,6 +957,7 @@ impl ContractGenerator {
         }
     }
     pub fn generate_sway(&self, statute: &Statute) -> ChainResult<GeneratedContract> {
+        let statute = &*self.with_exceptions_as_conditions(statute)?;
         let contract_name = to_pascal_case(&statute.id);
         let mut source = String::new();
         source.push_str("contract;\n\n");
@@ -1024,24 +1011,14 @@ impl ContractGenerator {
     pub fn condition_to_sway(&self, condition: &Condition) -> ChainResult<String> {
         match condition {
             Condition::Age { operator, value } => {
-                let op = match operator {
-                    ComparisonOp::GreaterOrEqual => ">=",
-                    ComparisonOp::LessThan => "<",
-                    ComparisonOp::Equal => "==",
-                    _ => ">=",
-                };
+                let op = self.comparison_to_rust(*operator);
                 Ok(format!(
                     "        require(age {} {}, \"Age requirement not met\");\n",
                     op, value
                 ))
             }
             Condition::Income { operator, value } => {
-                let op = match operator {
-                    ComparisonOp::GreaterOrEqual => ">=",
-                    ComparisonOp::LessThan => "<",
-                    ComparisonOp::Equal => "==",
-                    _ => ">=",
-                };
+                let op = self.comparison_to_rust(*operator);
                 Ok(format!(
                     "        require(income {} {}, \"Income requirement not met\");\n",
                     op, value
@@ -1059,28 +1036,10 @@ impl ContractGenerator {
     pub fn condition_to_sway_comment(&self, condition: &Condition) -> String {
         match condition {
             Condition::Age { operator, value } => {
-                format!(
-                    "Age {} {}",
-                    match operator {
-                        ComparisonOp::GreaterOrEqual => ">=",
-                        ComparisonOp::LessThan => "<",
-                        ComparisonOp::Equal => "==",
-                        _ => ">=",
-                    },
-                    value
-                )
+                format!("Age {} {}", self.comparison_to_rust(*operator), value)
             }
             Condition::Income { operator, value } => {
-                format!(
-                    "Income {} {}",
-                    match operator {
-                        ComparisonOp::GreaterOrEqual => ">=",
-                        ComparisonOp::LessThan => "<",
-                        ComparisonOp::Equal => "==",
-                        _ => ">=",
-                    },
-                    value
-                )
+                format!("Income {} {}", self.comparison_to_rust(*operator), value)
             }
             Condition::And(left, right) => {
                 format!(
@@ -1093,6 +1052,7 @@ impl ContractGenerator {
         }
     }
     pub fn generate_clarity(&self, statute: &Statute) -> ChainResult<GeneratedContract> {
+        let statute = &*self.with_exceptions_as_conditions(statute)?;
         let contract_name = to_snake_case(&statute.id);
         let mut source = String::new();
         source.push_str(&format!(";; {}\n", statute.title));
@@ -1135,28 +1095,12 @@ impl ContractGenerator {
     pub fn condition_to_clarity(&self, condition: &Condition) -> ChainResult<String> {
         match condition {
             Condition::Age { operator, value } => {
-                let op = match operator {
-                    ComparisonOp::GreaterOrEqual => ">=",
-                    ComparisonOp::LessThan => "<",
-                    ComparisonOp::Equal => "is-eq",
-                    _ => ">=",
-                };
-                Ok(format!(
-                    "    (asserts! ({} age u{}) ERR-INVALID-PARAM)\n",
-                    op, value
-                ))
+                let test = clarity_comparison("age", *operator, u64::from(*value));
+                Ok(format!("    (asserts! {test} ERR-INVALID-PARAM)\n"))
             }
             Condition::Income { operator, value } => {
-                let op = match operator {
-                    ComparisonOp::GreaterOrEqual => ">=",
-                    ComparisonOp::LessThan => "<",
-                    ComparisonOp::Equal => "is-eq",
-                    _ => ">=",
-                };
-                Ok(format!(
-                    "    (asserts! ({} income u{}) ERR-INVALID-PARAM)\n",
-                    op, value
-                ))
+                let test = clarity_comparison("income", *operator, *value);
+                Ok(format!("    (asserts! {test} ERR-INVALID-PARAM)\n"))
             }
             Condition::And(left, right) => {
                 let mut result = self.condition_to_clarity(left)?;
@@ -1170,28 +1114,10 @@ impl ContractGenerator {
     pub fn condition_to_clarity_comment(&self, condition: &Condition) -> String {
         match condition {
             Condition::Age { operator, value } => {
-                format!(
-                    "Age {} {}",
-                    match operator {
-                        ComparisonOp::GreaterOrEqual => ">=",
-                        ComparisonOp::LessThan => "<",
-                        ComparisonOp::Equal => "==",
-                        _ => ">=",
-                    },
-                    value
-                )
+                format!("Age {} {}", self.comparison_to_rust(*operator), value)
             }
             Condition::Income { operator, value } => {
-                format!(
-                    "Income {} {}",
-                    match operator {
-                        ComparisonOp::GreaterOrEqual => ">=",
-                        ComparisonOp::LessThan => "<",
-                        ComparisonOp::Equal => "==",
-                        _ => ">=",
-                    },
-                    value
-                )
+                format!("Income {} {}", self.comparison_to_rust(*operator), value)
             }
             Condition::And(left, right) => {
                 format!(
@@ -1204,6 +1130,7 @@ impl ContractGenerator {
         }
     }
     pub fn generate_noir(&self, statute: &Statute) -> ChainResult<GeneratedContract> {
+        let statute = &*self.with_exceptions_as_conditions(statute)?;
         let contract_name = to_snake_case(&statute.id);
         let mut source = String::new();
         source.push_str(&format!("// {}\n", statute.title));
@@ -1244,21 +1171,11 @@ impl ContractGenerator {
     pub fn condition_to_noir(&self, condition: &Condition) -> ChainResult<String> {
         match condition {
             Condition::Age { operator, value } => {
-                let op = match operator {
-                    ComparisonOp::GreaterOrEqual => ">=",
-                    ComparisonOp::LessThan => "<",
-                    ComparisonOp::Equal => "==",
-                    _ => ">=",
-                };
+                let op = self.comparison_to_rust(*operator);
                 Ok(format!("    assert(age {} {});\n", op, value))
             }
             Condition::Income { operator, value } => {
-                let op = match operator {
-                    ComparisonOp::GreaterOrEqual => ">=",
-                    ComparisonOp::LessThan => "<",
-                    ComparisonOp::Equal => "==",
-                    _ => ">=",
-                };
+                let op = self.comparison_to_rust(*operator);
                 Ok(format!("    assert(income {} {});\n", op, value))
             }
             Condition::And(left, right) => {
@@ -1273,28 +1190,10 @@ impl ContractGenerator {
     pub fn condition_to_noir_comment(&self, condition: &Condition) -> String {
         match condition {
             Condition::Age { operator, value } => {
-                format!(
-                    "Age {} {}",
-                    match operator {
-                        ComparisonOp::GreaterOrEqual => ">=",
-                        ComparisonOp::LessThan => "<",
-                        ComparisonOp::Equal => "==",
-                        _ => ">=",
-                    },
-                    value
-                )
+                format!("Age {} {}", self.comparison_to_rust(*operator), value)
             }
             Condition::Income { operator, value } => {
-                format!(
-                    "Income {} {}",
-                    match operator {
-                        ComparisonOp::GreaterOrEqual => ">=",
-                        ComparisonOp::LessThan => "<",
-                        ComparisonOp::Equal => "==",
-                        _ => ">=",
-                    },
-                    value
-                )
+                format!("Income {} {}", self.comparison_to_rust(*operator), value)
             }
             Condition::And(left, right) => {
                 format!(
@@ -1307,6 +1206,7 @@ impl ContractGenerator {
         }
     }
     pub fn generate_leo(&self, statute: &Statute) -> ChainResult<GeneratedContract> {
+        let statute = &*self.with_exceptions_as_conditions(statute)?;
         let contract_name = to_snake_case(&statute.id);
         let mut source = String::new();
         source.push_str(&format!("// {}\n", statute.title));
@@ -1344,21 +1244,11 @@ impl ContractGenerator {
     pub fn condition_to_leo(&self, condition: &Condition) -> ChainResult<String> {
         match condition {
             Condition::Age { operator, value } => {
-                let op = match operator {
-                    ComparisonOp::GreaterOrEqual => ">=",
-                    ComparisonOp::LessThan => "<",
-                    ComparisonOp::Equal => "==",
-                    _ => ">=",
-                };
+                let op = self.comparison_to_rust(*operator);
                 Ok(format!("        assert(age {} {}u64);\n", op, value))
             }
             Condition::Income { operator, value } => {
-                let op = match operator {
-                    ComparisonOp::GreaterOrEqual => ">=",
-                    ComparisonOp::LessThan => "<",
-                    ComparisonOp::Equal => "==",
-                    _ => ">=",
-                };
+                let op = self.comparison_to_rust(*operator);
                 Ok(format!("        assert(income {} {}u64);\n", op, value))
             }
             Condition::And(left, right) => {
@@ -1373,28 +1263,10 @@ impl ContractGenerator {
     pub fn condition_to_leo_comment(&self, condition: &Condition) -> String {
         match condition {
             Condition::Age { operator, value } => {
-                format!(
-                    "Age {} {}",
-                    match operator {
-                        ComparisonOp::GreaterOrEqual => ">=",
-                        ComparisonOp::LessThan => "<",
-                        ComparisonOp::Equal => "==",
-                        _ => ">=",
-                    },
-                    value
-                )
+                format!("Age {} {}", self.comparison_to_rust(*operator), value)
             }
             Condition::Income { operator, value } => {
-                format!(
-                    "Income {} {}",
-                    match operator {
-                        ComparisonOp::GreaterOrEqual => ">=",
-                        ComparisonOp::LessThan => "<",
-                        ComparisonOp::Equal => "==",
-                        _ => ">=",
-                    },
-                    value
-                )
+                format!("Income {} {}", self.comparison_to_rust(*operator), value)
             }
             Condition::And(left, right) => {
                 format!(
@@ -1407,6 +1279,7 @@ impl ContractGenerator {
         }
     }
     pub fn generate_circom(&self, statute: &Statute) -> ChainResult<GeneratedContract> {
+        let statute = &*self.with_exceptions_as_conditions(statute)?;
         let contract_name = to_pascal_case(&statute.id);
         let mut source = String::new();
         source.push_str("pragma circom 2.0.0;\n\n");
@@ -1461,28 +1334,14 @@ impl ContractGenerator {
     #[allow(clippy::only_used_in_recursion)]
     pub fn condition_to_circom(&self, condition: &Condition, idx: usize) -> ChainResult<String> {
         match condition {
-            Condition::Age { operator, value } => match operator {
-                ComparisonOp::GreaterOrEqual => {
-                    Ok(format!("    condition_{} <== age >= {};\n", idx, value))
-                }
-                ComparisonOp::LessThan => {
-                    Ok(format!("    condition_{} <== age < {};\n", idx, value))
-                }
-                ComparisonOp::Equal => Ok(format!("    condition_{} <== age == {};\n", idx, value)),
-                _ => Ok(format!("    condition_{} <== age >= {};\n", idx, value)),
-            },
-            Condition::Income { operator, value } => match operator {
-                ComparisonOp::GreaterOrEqual => {
-                    Ok(format!("    condition_{} <== income >= {};\n", idx, value))
-                }
-                ComparisonOp::LessThan => {
-                    Ok(format!("    condition_{} <== income < {};\n", idx, value))
-                }
-                ComparisonOp::Equal => {
-                    Ok(format!("    condition_{} <== income == {};\n", idx, value))
-                }
-                _ => Ok(format!("    condition_{} <== income >= {};\n", idx, value)),
-            },
+            Condition::Age { operator, value } => Ok(format!(
+                "    condition_{idx} <== age {} {value};\n",
+                self.comparison_to_rust(*operator)
+            )),
+            Condition::Income { operator, value } => Ok(format!(
+                "    condition_{idx} <== income {} {value};\n",
+                self.comparison_to_rust(*operator)
+            )),
             _ => Ok(format!(
                 "    condition_{} <== 1; // Custom condition\n",
                 idx
@@ -1493,28 +1352,10 @@ impl ContractGenerator {
     pub fn condition_to_circom_comment(&self, condition: &Condition) -> String {
         match condition {
             Condition::Age { operator, value } => {
-                format!(
-                    "Age {} {}",
-                    match operator {
-                        ComparisonOp::GreaterOrEqual => ">=",
-                        ComparisonOp::LessThan => "<",
-                        ComparisonOp::Equal => "==",
-                        _ => ">=",
-                    },
-                    value
-                )
+                format!("Age {} {}", self.comparison_to_rust(*operator), value)
             }
             Condition::Income { operator, value } => {
-                format!(
-                    "Income {} {}",
-                    match operator {
-                        ComparisonOp::GreaterOrEqual => ">=",
-                        ComparisonOp::LessThan => "<",
-                        ComparisonOp::Equal => "==",
-                        _ => ">=",
-                    },
-                    value
-                )
+                format!("Income {} {}", self.comparison_to_rust(*operator), value)
             }
             Condition::And(left, right) => {
                 format!(
@@ -1527,6 +1368,7 @@ impl ContractGenerator {
         }
     }
     pub fn generate_zksync_era(&self, statute: &Statute) -> ChainResult<GeneratedContract> {
+        let statute = &*self.with_exceptions_as_conditions(statute)?;
         let contract_name = to_pascal_case(&statute.id);
         let mut source = String::new();
         source.push_str("// SPDX-License-Identifier: MIT\n");
@@ -1572,4 +1414,17 @@ impl ContractGenerator {
             deployment_script: None,
         })
     }
+}
+
+/// A Clarity test of a variable against an unsigned constant.
+fn clarity_comparison(variable: &str, operator: ComparisonOp, value: u64) -> String {
+    let op = match operator {
+        ComparisonOp::GreaterOrEqual => ">=",
+        ComparisonOp::GreaterThan => ">",
+        ComparisonOp::LessOrEqual => "<=",
+        ComparisonOp::LessThan => "<",
+        ComparisonOp::Equal => "is-eq",
+        ComparisonOp::NotEqual => return format!("(not (is-eq {variable} u{value}))"),
+    };
+    format!("({op} {variable} u{value})")
 }

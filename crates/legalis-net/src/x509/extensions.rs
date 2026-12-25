@@ -112,17 +112,34 @@ impl KeyUsage {
         self.0 & (1 << bit.bit()) != 0
     }
 
+    /// Parses the extension value.
+    ///
+    /// DER drops trailing zero bits of a named BIT STRING. One deviation
+    /// is accepted here: a last octet that is not zero but announces fewer
+    /// unused bits than it has. AMD's SEV signing keys (ASK) carry
+    /// `03 02 01 04`, `keyCertSign` with one unused bit instead of two.
+    /// The bits asserted are the same either way, and the certificate's
+    /// signature covers the bytes as received. Set unused bits, unknown
+    /// bits and a zero last octet are refused as everywhere else.
     pub(crate) fn parse(value: &[u8]) -> Result<Self, Asn1Error> {
         let mut outer = Reader::new(value, Rules::Der);
         let bits = outer.primitive(Tag::BIT_STRING, "KeyUsage")?;
         outer.finish("KeyUsage")?;
-        Ok(Self(parse_named_bits(bits, 9).map_err(|r| outer.error(r))?))
+        Ok(Self(
+            decode_named_bits(bits, 9, false).map_err(|r| outer.error(r))?,
+        ))
     }
 }
 
 /// Decode a DER named BIT STRING of at most `max_bits` bits into a mask
 /// (bit 0 = least significant).
 pub(crate) fn parse_named_bits(content: &[u8], max_bits: u16) -> Result<u16, &'static str> {
+    decode_named_bits(content, max_bits, true)
+}
+
+/// [`parse_named_bits`]; without `minimal`, trailing zero bits in the last
+/// octet are accepted (see [`KeyUsage::parse`]).
+fn decode_named_bits(content: &[u8], max_bits: u16, minimal: bool) -> Result<u16, &'static str> {
     let (&unused, bytes) = content.split_first().ok_or("empty BIT STRING")?;
     if unused > 7 || (bytes.is_empty() && unused != 0) {
         return Err("invalid BIT STRING");
@@ -132,7 +149,7 @@ pub(crate) fn parse_named_bits(content: &[u8], max_bits: u16) -> Result<u16, &'s
         if last & ((1_u8 << unused) - 1) != 0 || last == 0 {
             return Err("BIT STRING not in DER form");
         }
-        if last & (1_u8 << unused) == 0 {
+        if minimal && last & (1_u8 << unused) == 0 {
             return Err("BIT STRING not in DER form");
         }
     }
@@ -771,6 +788,26 @@ mod tests {
         // decipherOnly (bit 8).
         assert_eq!(parse_named_bits(&[0x07, 0x00, 0x80], 9), Ok(1 << 8));
         assert!(parse_named_bits(&[0x06, 0x00, 0x40], 9).is_err());
+    }
+
+    #[test]
+    fn key_usage_accepts_an_untrimmed_last_octet_only() -> Result<(), Asn1Error> {
+        // AMD's ASK: keyCertSign with one unused bit instead of two.
+        let amd = KeyUsage::parse(&[0x03, 0x02, 0x01, 0x04])?;
+        assert_eq!(amd, KeyUsage::parse(&[0x03, 0x02, 0x02, 0x04])?);
+        assert!(amd.contains(KeyUsageBit::KeyCertSign));
+        assert!(!amd.contains(KeyUsageBit::CrlSign));
+        // A set unused bit, a zero last octet, an unknown bit, a bad count.
+        for bad in [
+            &[0x03, 0x02, 0x03, 0x04][..],
+            &[0x03, 0x02, 0x00, 0x00],
+            &[0x03, 0x03, 0x07, 0x04, 0x00],
+            &[0x03, 0x03, 0x06, 0x00, 0x40],
+            &[0x03, 0x02, 0x08, 0x04],
+        ] {
+            assert!(KeyUsage::parse(bad).is_err(), "{bad:02x?}");
+        }
+        Ok(())
     }
 
     #[test]

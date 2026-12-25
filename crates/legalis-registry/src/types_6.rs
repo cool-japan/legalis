@@ -609,7 +609,11 @@ impl StatuteEntry {
     }
     /// Returns whether this statute is currently active.
     pub fn is_active(&self) -> bool {
-        let now = Utc::now();
+        self.is_active_at(Utc::now())
+    }
+    /// Returns whether this statute is active at `now`.
+    #[must_use]
+    pub fn is_active_at(&self, now: DateTime<Utc>) -> bool {
         self.status == StatuteStatus::Active
             && self.effective_date.is_none_or(|d| d <= now)
             && self.expiry_date.is_none_or(|d| d > now)

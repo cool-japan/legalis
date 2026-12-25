@@ -11,6 +11,7 @@ use rcgen::{
 use crate::asn1::Writer;
 use crate::civil_time::CivilTime;
 use crate::error::NetError;
+use crate::test_util::x509::TestCa;
 use crate::tsa::{HashAlgorithm, oids};
 
 const DAY: Duration = Duration::from_secs(86_400);
@@ -161,6 +162,8 @@ fn params(
 pub(super) struct MockPki {
     pub(super) key: SignerKey,
     pub(super) ca: Vec<u8>,
+    /// The CA of `ca` as a signer of CRLs.
+    pub(super) crl_issuer: TestCa,
     pub(super) signer: Vec<u8>,
     pub(super) expired: Vec<u8>,
     pub(super) wrong_purpose: Vec<u8>,
@@ -203,6 +206,8 @@ impl MockPki {
             .map_err(|e| pki_error("CA certificate", e))?
             .der()
             .to_vec();
+        let crl_issuer =
+            TestCa::from_parts(&ca, ca_key.pkcs8_der(), ca_key.subject_public_key_info())?;
         let other_params = ca_params("Untrusted TSA Root", &other_ca_key)?;
         let issuer = Issuer::from_params(&root_params, &ca_key);
         let other_issuer = Issuer::from_params(&other_params, &other_ca_key);
@@ -239,6 +244,7 @@ impl MockPki {
         Ok(Self {
             key,
             ca,
+            crl_issuer,
             signer,
             expired,
             wrong_purpose,

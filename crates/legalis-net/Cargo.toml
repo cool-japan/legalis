@@ -84,6 +84,9 @@ http2 = ["reqwest/http2"]
 # every crate that talks to the network. Enable it as a dev-dependency
 # feature only.
 test-util = ["dep:oxitls-rcgen", "dep:rcgen", "legalis-crypto/test-util"]
+# The server side of TLS: `tls::TlsServerOptions` and `tls::TlsListener`.
+# Adds no dependency.
+tls-server = []
 # Object storage backends for `blob::BlobClient`, each off by default. All
 # three are implemented on this crate's HTTP client (SigV4, Shared Key, and
 # OAuth 2.0 service-account tokens signed with legalis-crypto); none adds a

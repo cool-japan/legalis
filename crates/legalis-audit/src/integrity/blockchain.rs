@@ -1,9 +1,46 @@
-//! Blockchain anchoring for audit trail immutability.
+//! Blockchain anchoring of audit records.
 //!
-//! This module provides functionality to anchor audit records to blockchains
-//! for immutable timestamping and third-party verification.
+//! An anchor commits a batch of records to a public chain:
+//!
+//! 1. [`AnchorBatch`] builds an RFC 6962 Merkle tree (SHA-256) over the
+//!    records' leaves ([`anchor_leaf_hash`]: record id and record hash under
+//!    the domain [`crate::contexts::BLOCKCHAIN_ANCHOR_LEAF_DOMAIN`]) and gives
+//!    every record an inclusion proof.
+//! 2. The root is anchored once: in Bitcoin through OpenTimestamps
+//!    calendars ([`OtsAnchorer`], feature `opentimestamps`) or in the
+//!    calldata of an Ethereum transaction ([`EthereumAnchorer`], feature
+//!    `net`).
+//! 3. [`AnchorVerifier`] checks an anchor for a record: the record binding
+//!    locally ([`BlockchainAnchor::check_binding`]), then the root on the
+//!    chain. See its documentation for what the chain sources are trusted
+//!    for.
+//!
+//! The per-record data (format version, method, inclusion proof, `.ots`
+//! proof, Ethereum sender) is stored in [`BlockchainAnchor::metadata`]
+//! under the keys of [`batch`] (`legalis.anchor.*`), so serialised anchors
+//! keep their 0.1.6 shape. Anchors made by 0.1.6 carry a fabricated
+//! transaction hash and no proof; every check refuses them.
+//!
+//! [`SimpleBlockchainAnchorer`] does not contact any chain: its anchors are
+//! not anchored (empty transaction hash, 0 confirmations).
 
-use crate::AuditRecord;
+pub mod batch;
+#[cfg(feature = "net")]
+mod ethereum;
+#[cfg(feature = "opentimestamps")]
+mod ots;
+#[cfg(test)]
+mod tests;
+mod verify;
+
+pub use batch::{AnchorBatch, anchor_leaf_hash};
+#[cfg(feature = "net")]
+pub use ethereum::{ETHEREUM_MAINNET_CHAIN_ID, EthereumAnchorer, SEPOLIA_CHAIN_ID};
+#[cfg(feature = "opentimestamps")]
+pub use ots::{OtsAnchorer, OtsUpgrade};
+pub use verify::{AnchorConfirmation, AnchorStatus, AnchorVerifier};
+
+use crate::{AuditRecord, AuditResult};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -121,19 +158,31 @@ impl BlockchainAnchor {
         self
     }
 
-    /// Checks if the anchor is confirmed (has at least N confirmations).
+    /// Whether the anchor *states* a block and at least `min_confirmations`
+    /// confirmations. Anyone can write that into an anchor: it says nothing
+    /// about the chain.
+    #[deprecated(
+        since = "0.1.7",
+        note = "believes what the anchor says; use AnchorVerifier::verify, or AnchorRegistry::verify_anchors with is_record_anchored"
+    )]
     pub fn is_confirmed(&self, min_confirmations: u32) -> bool {
-        self.confirmations >= min_confirmations
+        self.block_number.is_some()
+            && self.confirmations > 0
+            && self.confirmations >= min_confirmations
     }
 
-    /// Verifies this anchor against a record.
+    /// Checks the local binding of this anchor to `record` only
+    /// ([`Self::check_binding`]: record id and hash, the record's own hash,
+    /// the inclusion proof to the anchored root). It does not contact the
+    /// chain, so `true` does not mean the record is on a chain; 0.1.6
+    /// accepted any anchor with the record's hash and a non-empty
+    /// transaction hash, including fabricated ones, which are now refused.
+    #[deprecated(
+        since = "0.1.7",
+        note = "checks only the record binding; use check_binding, and AnchorVerifier::verify for the chain"
+    )]
     pub fn verify(&self, record: &AuditRecord) -> bool {
-        if record.id != self.record_id {
-            return false;
-        }
-
-        // Verify the record hash matches
-        self.record_hash == record.record_hash && !self.transaction_hash.is_empty()
+        self.check_binding(record).is_ok()
     }
 
     /// Gets the blockchain explorer URL for this transaction.
@@ -162,18 +211,31 @@ impl BlockchainAnchor {
 }
 
 /// Registry of blockchain anchors for audit records.
+///
+/// The confirmations written in an anchor are not believed: an anchor counts
+/// as confirmed only after [`AnchorRegistry::verify_anchors`] has found it on
+/// its chain. The registry does not serialise that knowledge, so a registry
+/// read from a file has no confirmed anchors until they are verified again.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AnchorRegistry {
     /// Anchors indexed by record ID
     anchors: HashMap<Uuid, Vec<BlockchainAnchor>>,
+    /// Confirmations found by a verifier, by the digest of the whole anchor.
+    #[serde(skip)]
+    verified: HashMap<[u8; 32], u64>,
+}
+
+/// The digest of every field of an anchor.
+fn anchor_digest(anchor: &BlockchainAnchor) -> AuditResult<[u8; 32]> {
+    legalis_crypto::canonical::canonical_digest(crate::contexts::ANCHOR_STATE_DOMAIN, anchor)
+        .map(|d| d.into_bytes())
+        .map_err(|e| crate::AuditError::InvalidRecord(format!("the anchor cannot be hashed: {e}")))
 }
 
 impl AnchorRegistry {
     /// Creates a new anchor registry.
     pub fn new() -> Self {
-        Self {
-            anchors: HashMap::new(),
-        }
+        Self::default()
     }
 
     /// Adds a blockchain anchor to the registry.
@@ -201,14 +263,26 @@ impl AnchorRegistry {
             .collect()
     }
 
-    /// Verifies all anchors for a specific record.
+    /// Whether every anchor of `record` is bound to it
+    /// ([`BlockchainAnchor::check_binding`]; no chain is contacted). `true`
+    /// for a record without anchors (nothing contradicts it); use
+    /// [`Self::try_verify_record`] to tell the cases apart.
     pub fn verify_record(&self, record: &AuditRecord) -> bool {
-        let anchors = self.get_anchors(record.id);
-        if anchors.is_empty() {
-            return true; // No anchors to verify
-        }
+        self.try_verify_record(record).is_ok()
+    }
 
-        anchors.iter().all(|anchor| anchor.verify(record))
+    /// Checks the binding of every anchor of `record` and returns how many
+    /// were checked (0 when the record has no anchor).
+    ///
+    /// # Errors
+    ///
+    /// The first error of [`BlockchainAnchor::check_binding`].
+    pub fn try_verify_record(&self, record: &AuditRecord) -> AuditResult<usize> {
+        let anchors = self.get_anchors(record.id);
+        for anchor in &anchors {
+            anchor.check_binding(record)?;
+        }
+        Ok(anchors.len())
     }
 
     /// Gets the total number of anchors.
@@ -216,21 +290,71 @@ impl AnchorRegistry {
         self.anchors.values().map(|v| v.len()).sum()
     }
 
-    /// Gets the number of confirmed anchors (with at least N confirmations).
+    /// Verifies every anchor of `record` on its chain
+    /// ([`AnchorVerifier::confirm`]), writes the block and the confirmations
+    /// into the confirmed ones, and remembers them for
+    /// [`Self::is_record_anchored`] and [`Self::confirmed_anchor_count`].
+    /// Returns one status per anchor, in the order of [`Self::get_anchors`].
+    ///
+    /// # Errors
+    ///
+    /// The first error of [`AnchorVerifier::verify`]. The failed anchor and
+    /// those after it do not count as confirmed then.
+    pub async fn verify_anchors(
+        &mut self,
+        verifier: &AnchorVerifier,
+        record: &AuditRecord,
+    ) -> AuditResult<Vec<AnchorStatus>> {
+        let Some(anchors) = self.anchors.get_mut(&record.id) else {
+            return Ok(Vec::new());
+        };
+        for anchor in anchors.iter() {
+            self.verified.remove(&anchor_digest(anchor)?);
+        }
+        let mut statuses = Vec::with_capacity(anchors.len());
+        for anchor in anchors {
+            let status = verifier.confirm(anchor, record).await?;
+            if let AnchorStatus::Confirmed(c) = &status {
+                // The including block is one confirmation when the source
+                // gives no number.
+                self.verified
+                    .insert(anchor_digest(anchor)?, c.confirmations.unwrap_or(1).max(1));
+            }
+            statuses.push(status);
+        }
+        Ok(statuses)
+    }
+
+    /// The confirmations found by [`Self::verify_anchors`]; `None` for an
+    /// anchor that was not verified.
+    fn verified_confirmations(&self, anchor: &BlockchainAnchor) -> Option<u64> {
+        self.verified.get(&anchor_digest(anchor).ok()?).copied()
+    }
+
+    fn is_verified(&self, anchor: &BlockchainAnchor, min_confirmations: u32) -> bool {
+        self.verified_confirmations(anchor)
+            .is_some_and(|n| n >= u64::from(min_confirmations))
+    }
+
+    /// The number of anchors that [`Self::verify_anchors`] has found on their
+    /// chain with at least `min_confirmations` confirmations.
     pub fn confirmed_anchor_count(&self, min_confirmations: u32) -> usize {
         self.anchors
             .values()
             .flatten()
-            .filter(|a| a.is_confirmed(min_confirmations))
+            .filter(|a| self.is_verified(a, min_confirmations))
             .count()
     }
 
-    /// Checks if a record has at least one confirmed anchor.
+    /// Whether [`Self::verify_anchors`] has found an anchor of the record on
+    /// its chain with at least `min_confirmations` confirmations (as of that
+    /// call).
     pub fn is_record_anchored(&self, record_id: Uuid, min_confirmations: u32) -> bool {
-        self.anchors
-            .get(&record_id)
-            .map(|anchors| anchors.iter().any(|a| a.is_confirmed(min_confirmations)))
-            .unwrap_or(false)
+        self.anchors.get(&record_id).is_some_and(|anchors| {
+            anchors
+                .iter()
+                .any(|a| self.is_verified(a, min_confirmations))
+        })
     }
 }
 
@@ -241,9 +365,14 @@ pub struct AnchorConfig {
     pub network: BlockchainNetwork,
     /// Batch size for anchoring multiple records
     pub batch_size: usize,
-    /// Minimum confirmations required
+    /// Minimum confirmations required. Kept for 0.1.6 compatibility: no
+    /// anchorer reads it, and a verifier's depth is set with
+    /// [`AnchorVerifier::with_min_confirmations`].
     pub min_confirmations: u32,
-    /// Maximum fee willing to pay (in smallest unit)
+    /// Maximum fee willing to pay, in the smallest unit. Enforced by
+    /// [`EthereumAnchorer`] (wei: gas limit times maximum fee per gas,
+    /// checked before signing). OpenTimestamps submission is free, so
+    /// [`OtsAnchorer`] has no fee to limit.
     pub max_fee: Option<u64>,
 }
 
@@ -286,7 +415,14 @@ impl AnchorConfig {
     }
 }
 
-/// Simple blockchain anchor generator for testing (not actual blockchain interaction).
+/// Prepares anchors without contacting any chain.
+///
+/// 0.1.6 returned a fabricated transaction hash (a 64-bit polynomial hash
+/// of the record) with the configured confirmations, so its anchors looked
+/// confirmed. The anchors it returns now are not anchored: empty
+/// transaction hash, 0 confirmations, method `none`, but with a real
+/// Merkle root and inclusion proof. Submit roots with [`OtsAnchorer`] or
+/// [`EthereumAnchorer`].
 pub struct SimpleBlockchainAnchorer {
     config: AnchorConfig,
 }
@@ -297,248 +433,74 @@ impl SimpleBlockchainAnchorer {
         Self { config }
     }
 
-    /// Anchors an audit record to the blockchain.
+    /// An unsubmitted anchor for `record` (see the type documentation). A
+    /// record whose hash does not verify gets an anchor without root or
+    /// proof, which every check refuses.
+    #[deprecated(
+        since = "0.1.7",
+        note = "does not anchor anything; use try_prepare_batch, then OtsAnchorer or EthereumAnchorer"
+    )]
     pub fn anchor(&self, record: &AuditRecord) -> BlockchainAnchor {
-        // Generate a fake transaction hash
-        let tx_hash = format!(
-            "{:x}",
-            Self::simple_hash(&format!("{}{}", record.id, record.record_hash))
-        );
+        self.try_prepare_batch(std::slice::from_ref(record))
+            .ok()
+            .and_then(|mut anchors| anchors.pop())
+            .unwrap_or_else(|| self.unprovable(record))
+    }
 
+    /// Unsubmitted anchors for `records`, sharing one Merkle root (see the
+    /// type documentation). When the batch cannot be built (no records, a
+    /// record that does not verify, a repeated id, more than the batch
+    /// size), every anchor lacks root and proof.
+    #[deprecated(
+        since = "0.1.7",
+        note = "does not anchor anything; use try_prepare_batch, then OtsAnchorer or EthereumAnchorer"
+    )]
+    pub fn anchor_batch(&self, records: &[AuditRecord]) -> Vec<BlockchainAnchor> {
+        self.try_prepare_batch(records)
+            .unwrap_or_else(|_| records.iter().map(|r| self.unprovable(r)).collect())
+    }
+
+    /// Unsubmitted anchors for `records` with their Merkle root and
+    /// inclusion proofs ([`AnchorBatch`]), dated now.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`AnchorBatch::build`], and
+    /// [`crate::AuditError::InvalidRecord`] above the configured batch size.
+    pub fn try_prepare_batch(&self, records: &[AuditRecord]) -> AuditResult<Vec<BlockchainAnchor>> {
+        self.try_prepare_batch_at(records, Utc::now())
+    }
+
+    /// [`Self::try_prepare_batch`] dated `now`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::try_prepare_batch`].
+    pub fn try_prepare_batch_at(
+        &self,
+        records: &[AuditRecord],
+        now: DateTime<Utc>,
+    ) -> AuditResult<Vec<BlockchainAnchor>> {
+        if records.len() > self.config.batch_size {
+            return Err(crate::AuditError::InvalidRecord(format!(
+                "{} records exceed the batch size of {}",
+                records.len(),
+                self.config.batch_size
+            )));
+        }
+        AnchorBatch::build(records)?.unsubmitted_anchors(self.config.network, now)
+    }
+
+    fn unprovable(&self, record: &AuditRecord) -> BlockchainAnchor {
         BlockchainAnchor::new(
             record.id,
             self.config.network,
-            tx_hash,
+            String::new(),
             record.record_hash.clone(),
         )
-        .with_confirmations(self.config.min_confirmations)
-    }
-
-    /// Batch anchors multiple records using a Merkle tree.
-    pub fn anchor_batch(&self, records: &[AuditRecord]) -> Vec<BlockchainAnchor> {
-        // Calculate Merkle root
-        let hashes: Vec<String> = records.iter().map(|r| r.record_hash.clone()).collect();
-        let merkle_root = self.calculate_merkle_root(&hashes);
-
-        // Generate single transaction for the batch
-        let tx_hash = format!("{:x}", Self::simple_hash(&merkle_root));
-
-        // Create anchors for each record
-        records
-            .iter()
-            .map(|record| {
-                BlockchainAnchor::new(
-                    record.id,
-                    self.config.network,
-                    tx_hash.clone(),
-                    record.record_hash.clone(),
-                )
-                .with_merkle_root(merkle_root.clone())
-                .with_confirmations(self.config.min_confirmations)
-            })
-            .collect()
-    }
-
-    fn calculate_merkle_root(&self, hashes: &[String]) -> String {
-        if hashes.is_empty() {
-            return String::new();
-        }
-        if hashes.len() == 1 {
-            return hashes[0].clone();
-        }
-
-        // Simple Merkle root calculation
-        let combined = hashes.join("");
-        format!("{:x}", Self::simple_hash(&combined))
-    }
-
-    fn simple_hash(input: &str) -> u64 {
-        let mut hash: u64 = 0;
-        for byte in input.bytes() {
-            hash = hash.wrapping_mul(31).wrapping_add(byte as u64);
-        }
-        hash
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{Actor, DecisionContext, DecisionResult, EventType};
-    use std::collections::HashMap;
-
-    fn create_test_record() -> AuditRecord {
-        AuditRecord::new(
-            EventType::AutomaticDecision,
-            Actor::System {
-                component: "test".to_string(),
-            },
-            "statute-123".to_string(),
-            Uuid::new_v4(),
-            DecisionContext::default(),
-            DecisionResult::Deterministic {
-                effect_applied: "approved".to_string(),
-                parameters: HashMap::new(),
-            },
-            None,
+        .with_metadata(
+            batch::ANCHOR_METHOD_KEY.into(),
+            batch::ANCHOR_METHOD_NONE.into(),
         )
-    }
-
-    #[test]
-    fn test_blockchain_anchor_creation() {
-        let record = create_test_record();
-        let anchor = BlockchainAnchor::new(
-            record.id,
-            BlockchainNetwork::Bitcoin,
-            "abc123".to_string(),
-            record.record_hash.clone(),
-        );
-
-        assert_eq!(anchor.record_id, record.id);
-        assert_eq!(anchor.network, BlockchainNetwork::Bitcoin);
-        assert_eq!(anchor.transaction_hash, "abc123");
-    }
-
-    #[test]
-    fn test_anchor_registry() {
-        let record = create_test_record();
-        let mut registry = AnchorRegistry::new();
-
-        let anchor1 = BlockchainAnchor::new(
-            record.id,
-            BlockchainNetwork::Bitcoin,
-            "tx1".to_string(),
-            record.record_hash.clone(),
-        );
-
-        let anchor2 = BlockchainAnchor::new(
-            record.id,
-            BlockchainNetwork::Ethereum,
-            "tx2".to_string(),
-            record.record_hash.clone(),
-        );
-
-        registry.add_anchor(anchor1);
-        registry.add_anchor(anchor2);
-
-        assert_eq!(registry.anchor_count(), 2);
-        assert_eq!(registry.get_anchors(record.id).len(), 2);
-    }
-
-    #[test]
-    fn test_anchor_confirmations() {
-        let record = create_test_record();
-        let anchor = BlockchainAnchor::new(
-            record.id,
-            BlockchainNetwork::Bitcoin,
-            "tx1".to_string(),
-            record.record_hash.clone(),
-        )
-        .with_confirmations(6);
-
-        assert!(anchor.is_confirmed(6));
-        assert!(!anchor.is_confirmed(7));
-    }
-
-    #[test]
-    fn test_simple_anchorer() {
-        let record = create_test_record();
-        let config = AnchorConfig::new(BlockchainNetwork::Bitcoin);
-        let anchorer = SimpleBlockchainAnchorer::new(config);
-
-        let anchor = anchorer.anchor(&record);
-        assert_eq!(anchor.record_id, record.id);
-        assert_eq!(anchor.network, BlockchainNetwork::Bitcoin);
-        assert!(!anchor.transaction_hash.is_empty());
-        assert!(anchor.verify(&record));
-    }
-
-    #[test]
-    fn test_batch_anchoring() {
-        let records = vec![create_test_record(), create_test_record()];
-        let config = AnchorConfig::new(BlockchainNetwork::Ethereum);
-        let anchorer = SimpleBlockchainAnchorer::new(config);
-
-        let anchors = anchorer.anchor_batch(&records);
-        assert_eq!(anchors.len(), 2);
-        assert!(anchors[0].merkle_root.is_some());
-        assert_eq!(anchors[0].transaction_hash, anchors[1].transaction_hash);
-    }
-
-    #[test]
-    fn test_explorer_url() {
-        let record = create_test_record();
-        let anchor = BlockchainAnchor::new(
-            record.id,
-            BlockchainNetwork::Bitcoin,
-            "abc123".to_string(),
-            record.record_hash.clone(),
-        );
-
-        let url = anchor.explorer_url();
-        assert!(url.contains("blockchain.info"));
-        assert!(url.contains("abc123"));
-    }
-
-    #[test]
-    fn test_network_anchors() {
-        let record = create_test_record();
-        let mut registry = AnchorRegistry::new();
-
-        let anchor1 = BlockchainAnchor::new(
-            record.id,
-            BlockchainNetwork::Bitcoin,
-            "tx1".to_string(),
-            record.record_hash.clone(),
-        );
-
-        let anchor2 = BlockchainAnchor::new(
-            record.id,
-            BlockchainNetwork::Ethereum,
-            "tx2".to_string(),
-            record.record_hash.clone(),
-        );
-
-        registry.add_anchor(anchor1);
-        registry.add_anchor(anchor2);
-
-        assert_eq!(
-            registry
-                .get_network_anchors(BlockchainNetwork::Bitcoin)
-                .len(),
-            1
-        );
-        assert_eq!(
-            registry
-                .get_network_anchors(BlockchainNetwork::Ethereum)
-                .len(),
-            1
-        );
-    }
-
-    #[test]
-    fn test_confirmed_anchor_count() {
-        let record = create_test_record();
-        let mut registry = AnchorRegistry::new();
-
-        let anchor = BlockchainAnchor::new(
-            record.id,
-            BlockchainNetwork::Bitcoin,
-            "tx1".to_string(),
-            record.record_hash.clone(),
-        )
-        .with_confirmations(10);
-
-        registry.add_anchor(anchor);
-
-        assert_eq!(registry.confirmed_anchor_count(6), 1);
-        assert_eq!(registry.confirmed_anchor_count(11), 0);
-    }
-
-    #[test]
-    fn test_blockchain_network_as_str() {
-        assert_eq!(BlockchainNetwork::Bitcoin.as_str(), "bitcoin");
-        assert_eq!(BlockchainNetwork::Ethereum.as_str(), "ethereum");
-        assert_eq!(BlockchainNetwork::Custom.as_str(), "custom");
     }
 }

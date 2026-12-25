@@ -1,13 +1,33 @@
 //! ServiceNow integration for audit trail export.
 //!
-//! This module provides integration with ServiceNow for incident management and table API.
+//! [`ServiceNowExporter`] formats records as incidents and as rows of a
+//! table and, with the feature `net`, creates them through the Table API
+//! with Basic authentication ([`ServiceNowExporter::create_incident`],
+//! [`ServiceNowExporter::insert_table_entry`]).
+//!
+//! The Table API silently ignores fields that the table does not have. An
+//! inserted row is therefore accepted only when the answer shows the audit
+//! columns with the values that were sent. Columns created in the global
+//! scope are called `u_...`: use
+//! [`ServiceNowExporter::with_column_prefix`].
+//!
+//! The base system of ServiceNow defines the impact and urgency values 1 to
+//! 3; [`IncidentSeverity::Low`] sends 4, which an instance must define.
+
+#[cfg(feature = "net")]
+mod client;
+
+#[cfg(feature = "net")]
+pub use client::CreatedServiceNowRecord;
 
 use crate::{AuditError, AuditRecord, AuditResult};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 /// Configuration for ServiceNow API.
-#[derive(Debug, Clone, Default)]
+///
+/// `Debug` output hides the secrets.
+#[derive(Clone, Default)]
 pub struct ServiceNowConfig {
     /// ServiceNow instance URL (e.g., "<https://instance.service-now.com>")
     pub instance_url: String,
@@ -19,6 +39,22 @@ pub struct ServiceNowConfig {
     pub caller_id: Option<String>,
     /// Default assignment group
     pub assignment_group: Option<String>,
+}
+
+impl std::fmt::Debug for ServiceNowConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServiceNowConfig")
+            .field("instance_url", &self.instance_url)
+            .field("username", &self.username)
+            .field("password", &redacted(&self.password))
+            .field("caller_id", &self.caller_id)
+            .field("assignment_group", &self.assignment_group)
+            .finish()
+    }
+}
+
+fn redacted(secret: &str) -> &'static str {
+    if secret.is_empty() { "" } else { "REDACTED" }
 }
 
 impl ServiceNowConfig {
@@ -119,12 +155,36 @@ pub struct ServiceNowTableEntry {
 /// ServiceNow exporter for audit records.
 pub struct ServiceNowExporter {
     config: ServiceNowConfig,
+    column_prefix: String,
+    #[cfg(feature = "net")]
+    http: crate::net_export::HttpSettings,
+}
+
+impl std::fmt::Debug for ServiceNowExporter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServiceNowExporter")
+            .field("config", &self.config)
+            .finish_non_exhaustive()
+    }
 }
 
 impl ServiceNowExporter {
     /// Creates a new ServiceNow exporter.
     pub fn new(config: ServiceNowConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            column_prefix: String::new(),
+            #[cfg(feature = "net")]
+            http: crate::net_export::HttpSettings::default(),
+        }
+    }
+
+    /// Puts `prefix` before the name of every audit column of a table entry
+    /// (`u_` for columns created in the global scope).
+    #[must_use]
+    pub fn with_column_prefix(mut self, prefix: impl Into<String>) -> Self {
+        self.column_prefix = prefix.into();
+        self
     }
 
     /// Converts an audit record to ServiceNow incident format.
@@ -202,7 +262,11 @@ impl ServiceNowExporter {
                 crate::EventType::SimulationRun => "SimulationRun",
             }),
         );
-        fields.insert("actor".to_string(), serde_json::json!(record.actor));
+        // A nested object is not a column value: the actor travels as text.
+        fields.insert(
+            "actor".to_string(),
+            serde_json::json!(serde_json::json!(record.actor).to_string()),
+        );
         fields.insert(
             "statute_id".to_string(),
             serde_json::json!(&record.statute_id),
@@ -220,6 +284,10 @@ impl ServiceNowExporter {
             fields.insert("previous_hash".to_string(), serde_json::json!(prev_hash));
         }
 
+        let fields = fields
+            .into_iter()
+            .map(|(name, value): (String, _)| (format!("{}{name}", self.column_prefix), value))
+            .collect();
         ServiceNowTableEntry { fields }
     }
 
@@ -249,12 +317,15 @@ impl ServiceNowExporter {
 
     /// Returns the incident API endpoint URL.
     pub fn incident_endpoint(&self) -> String {
-        format!("{}/api/now/table/incident", self.config.instance_url)
+        self.table_endpoint("incident")
     }
 
     /// Returns the table API endpoint URL for a specific table.
     pub fn table_endpoint(&self, table_name: &str) -> String {
-        format!("{}/api/now/table/{}", self.config.instance_url, table_name)
+        format!(
+            "{}/api/now/table/{table_name}",
+            self.config.instance_url.trim_end_matches('/')
+        )
     }
 }
 

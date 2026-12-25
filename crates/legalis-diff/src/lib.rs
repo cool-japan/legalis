@@ -64,6 +64,7 @@ pub mod cross_jurisdiction;
 pub mod distributed;
 pub mod dsl;
 pub mod enterprise;
+mod exceptions;
 pub mod export;
 pub mod export_plugins;
 pub mod formats;
@@ -333,6 +334,9 @@ pub fn diff(old: &Statute, new: &Statute) -> DiffResult<StatuteDiff> {
         &mut changes,
         &mut impact,
     );
+
+    // Check exceptions
+    exceptions::diff_exceptions(&old.exceptions, &new.exceptions, &mut changes, &mut impact);
 
     // Check effect
     if old.effect != new.effect {

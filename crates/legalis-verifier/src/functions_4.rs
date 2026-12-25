@@ -1060,79 +1060,22 @@ pub fn quality_report_template() -> ReportTemplate {
 }
 /// Executes a scheduled report generation
 ///
-/// This function generates a report based on the schedule configuration
-/// and saves it to the specified output directory.
+/// Generates the report of the schedule and saves it in its output
+/// directory, with the file name and execution time taken from the system
+/// clock:
+/// [`crate::report_scheduling::execute_scheduled_report_at`] with
+/// [`legalis_core::clock::SystemClock`].
 pub fn execute_scheduled_report(
     schedule: &ReportSchedule,
     statutes: &[Statute],
     result: &VerificationResult,
 ) -> ScheduledReportResult {
-    let execution_time = chrono::Utc::now().to_rfc3339();
-    let report_content = generate_custom_report(&schedule.template, statutes, result);
-    let timestamp = chrono::Utc::now().format("%Y%m%d_%H%M%S");
-    let extension = match schedule.output_format {
-        ReportOutputFormat::Markdown => "md",
-        ReportOutputFormat::Html => "html",
-        ReportOutputFormat::Json => "json",
-        #[cfg(feature = "pdf")]
-        ReportOutputFormat::Pdf => "pdf",
-    };
-    let filename = format!(
-        "{}_{}.{}",
-        schedule.name.replace(' ', "_"),
-        timestamp,
-        extension
-    );
-    let output_path = format!("{}/{}", schedule.output_directory, filename);
-    let formatted_content = match schedule.output_format {
-        ReportOutputFormat::Markdown => report_content,
-        ReportOutputFormat::Html => {
-            format!(
-                "<!DOCTYPE html>\n<html>\n<head><title>{}</title></head>\n<body>\n<pre>{}</pre>\n</body>\n</html>",
-                schedule.name, report_content
-            )
-        }
-        ReportOutputFormat::Json => serde_json::json!(
-            { "schedule_id" : schedule.id, "generation_time" : execution_time,
-            "report_content" : report_content, "statute_count" : statutes.len(),
-            "has_errors" : ! result.errors.is_empty(), "error_count" : result.errors
-            .len(), "warning_count" : result.warnings.len(), }
-        )
-        .to_string(),
-        #[cfg(feature = "pdf")]
-        ReportOutputFormat::Pdf => report_content,
-    };
-    match std::fs::create_dir_all(&schedule.output_directory) {
-        Ok(_) => match std::fs::write(&output_path, formatted_content.as_bytes()) {
-            Ok(_) => {
-                let file_size = std::fs::metadata(&output_path).ok().map(|m| m.len());
-                ScheduledReportResult {
-                    schedule_id: schedule.id.clone(),
-                    execution_time,
-                    success: true,
-                    output_path: Some(output_path),
-                    error: None,
-                    file_size_bytes: file_size,
-                }
-            }
-            Err(e) => ScheduledReportResult {
-                schedule_id: schedule.id.clone(),
-                execution_time,
-                success: false,
-                output_path: None,
-                error: Some(format!("Failed to write report file: {}", e)),
-                file_size_bytes: None,
-            },
-        },
-        Err(e) => ScheduledReportResult {
-            schedule_id: schedule.id.clone(),
-            execution_time,
-            success: false,
-            output_path: None,
-            error: Some(format!("Failed to create output directory: {}", e)),
-            file_size_bytes: None,
-        },
-    }
+    crate::report_scheduling::execute_scheduled_report_at(
+        schedule,
+        statutes,
+        result,
+        &legalis_core::clock::SystemClock,
+    )
 }
 /// Creates a daily compliance report schedule
 pub fn daily_compliance_schedule() -> ReportSchedule {
@@ -1178,7 +1121,7 @@ pub fn analyze_graph_metrics(statutes: &[Statute]) -> GraphMetrics {
     } else {
         0.0
     };
-    let max_edges = node_count * (node_count - 1);
+    let max_edges = node_count * node_count.saturating_sub(1);
     let density = if max_edges > 0 {
         (edge_count as f64) / (max_edges as f64)
     } else {

@@ -3,228 +3,52 @@
 //! 🤖 Generated with [SplitRS](https://github.com/cool-japan/splitrs)
 
 use legalis_core::Statute;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use super::functions::{analyze_complexity, detect_statute_conflicts};
+use super::functions_2::extract_statute_references_from_conditions;
 use super::functions_2::verify_ctl;
-use super::functions_2::{check_ctl_star_state, extract_statute_references_from_conditions};
 use super::types::{NotificationMessage, QualityMetrics};
 #[cfg(feature = "smt-solver")]
 use super::types_3::OptimizationSuggestion;
 use super::types_3::{AmbiguityType, CtlFormula, TimedAutomaton};
 use super::types_4::{
-    Ambiguity, ChangeImpact, CoverageGap, CtlStarPathFormula, LtlFormula, Severity, TemporalState,
-    TransitionSystem,
+    Ambiguity, ChangeImpact, CoverageGap, LtlFormula, Severity, TransitionSystem,
 };
-use super::types_5::{NotificationConfig, StatuteChange, TimedConfiguration};
+use super::types_5::{NotificationConfig, StatuteChange};
 
-#[allow(dead_code)]
-pub(super) fn check_ctl_star_path(
-    system: &TransitionSystem,
-    state: &TemporalState,
-    path: &CtlStarPathFormula,
-    visited: &mut HashSet<String>,
-    path_visited: &mut HashSet<String>,
-) -> bool {
-    match path {
-        CtlStarPathFormula::State(formula) => check_ctl_star_state(system, state, formula, visited),
-        CtlStarPathFormula::Not(p) => !check_ctl_star_path(system, state, p, visited, path_visited),
-        CtlStarPathFormula::And(left, right) => {
-            check_ctl_star_path(system, state, left, visited, path_visited)
-                && check_ctl_star_path(system, state, right, visited, path_visited)
-        }
-        CtlStarPathFormula::Or(left, right) => {
-            check_ctl_star_path(system, state, left, visited, path_visited)
-                || check_ctl_star_path(system, state, right, visited, path_visited)
-        }
-        CtlStarPathFormula::Next(p) => {
-            let successors = system.successors(&state.id);
-            if successors.is_empty() {
-                return false;
-            }
-            successors
-                .iter()
-                .any(|s| check_ctl_star_path(system, s, p, visited, path_visited))
-        }
-        CtlStarPathFormula::Eventually(p) => {
-            if path_visited.contains(&state.id) {
-                return false;
-            }
-            let mut new_path_visited = path_visited.clone();
-            new_path_visited.insert(state.id.clone());
-            if check_ctl_star_path(system, state, p, visited, &mut new_path_visited) {
-                return true;
-            }
-            let successors = system.successors(&state.id);
-            successors.iter().any(|s| {
-                check_ctl_star_path(
-                    system,
-                    s,
-                    &CtlStarPathFormula::Eventually(p.clone()),
-                    visited,
-                    &mut new_path_visited,
-                )
-            })
-        }
-        CtlStarPathFormula::Always(p) => {
-            if !check_ctl_star_path(system, state, p, visited, path_visited) {
-                return false;
-            }
-            if path_visited.contains(&state.id) {
-                return true;
-            }
-            let mut new_path_visited = path_visited.clone();
-            new_path_visited.insert(state.id.clone());
-            let successors = system.successors(&state.id);
-            if successors.is_empty() {
-                return true;
-            }
-            successors.iter().any(|s| {
-                check_ctl_star_path(
-                    system,
-                    s,
-                    &CtlStarPathFormula::Always(p.clone()),
-                    visited,
-                    &mut new_path_visited,
-                )
-            })
-        }
-        CtlStarPathFormula::Until(left, right) => {
-            if path_visited.contains(&state.id) {
-                return false;
-            }
-            let mut new_path_visited = path_visited.clone();
-            new_path_visited.insert(state.id.clone());
-            if check_ctl_star_path(system, state, right, visited, &mut new_path_visited.clone()) {
-                return true;
-            }
-            if !check_ctl_star_path(system, state, left, visited, &mut new_path_visited.clone()) {
-                return false;
-            }
-            let successors = system.successors(&state.id);
-            successors.iter().any(|s| {
-                check_ctl_star_path(
-                    system,
-                    s,
-                    &CtlStarPathFormula::Until(left.clone(), right.clone()),
-                    visited,
-                    &mut new_path_visited,
-                )
-            })
-        }
-        CtlStarPathFormula::Release(left, right) => {
-            let not_left = CtlStarPathFormula::Not(left.clone());
-            let not_right = CtlStarPathFormula::Not(right.clone());
-            !check_ctl_star_path(
-                system,
-                state,
-                &CtlStarPathFormula::Until(Box::new(not_left), Box::new(not_right)),
-                visited,
-                path_visited,
-            )
-        }
-    }
-}
-#[allow(dead_code)]
-pub(super) fn check_ctl_star_path_universal(
-    system: &TransitionSystem,
-    state: &TemporalState,
-    path: &CtlStarPathFormula,
-    visited: &mut HashSet<String>,
-    path_visited: &mut HashSet<String>,
-) -> bool {
-    match path {
-        CtlStarPathFormula::State(formula) => check_ctl_star_state(system, state, formula, visited),
-        CtlStarPathFormula::Next(p) => {
-            let successors = system.successors(&state.id);
-            if successors.is_empty() {
-                return true;
-            }
-            successors
-                .iter()
-                .all(|s| check_ctl_star_path_universal(system, s, p, visited, path_visited))
-        }
-        CtlStarPathFormula::Always(p) => {
-            if !check_ctl_star_path_universal(system, state, p, visited, path_visited) {
-                return false;
-            }
-            if path_visited.contains(&state.id) {
-                return true;
-            }
-            let mut new_path_visited = path_visited.clone();
-            new_path_visited.insert(state.id.clone());
-            let successors = system.successors(&state.id);
-            if successors.is_empty() {
-                return true;
-            }
-            successors.iter().all(|s| {
-                check_ctl_star_path_universal(
-                    system,
-                    s,
-                    &CtlStarPathFormula::Always(p.clone()),
-                    visited,
-                    &mut new_path_visited,
-                )
-            })
-        }
-        _ => check_ctl_star_path(system, state, path, visited, path_visited),
-    }
-}
 /// Verifies reachability in a timed automaton.
 ///
-/// Returns true if an accepting location is reachable from the initial location
-/// within the given time bound.
+/// Returns true if an accepting location is reachable from the initial
+/// location within `time_bound` time units of dense time (delays included),
+/// decided on the zone graph by
+/// [`crate::model_checking::zones::accepting_reachable_within`]. Returns
+/// false when the question cannot be decided (a constant above
+/// [`crate::model_checking::zones::MAX_TIME_CONSTANT`], a constraint on an
+/// undeclared clock); use [`try_verify_timed_reachability`] to tell that
+/// apart from "not reachable".
+#[deprecated(
+    since = "0.1.7",
+    note = "returns false for undecidable input; use try_verify_timed_reachability"
+)]
 pub fn verify_timed_reachability(automaton: &TimedAutomaton, time_bound: u64) -> bool {
-    let mut queue = std::collections::VecDeque::new();
-    let mut visited = HashSet::new();
-    let mut initial_config = TimedConfiguration::new(automaton.initial.clone());
-    for clock in &automaton.clocks {
-        initial_config.valuations.insert(clock.name.clone(), 0);
-    }
-    queue.push_back((initial_config, 0u64));
-    while let Some((config, time)) = queue.pop_front() {
-        if time > time_bound {
-            continue;
-        }
-        let state_key = format!("{:?}", (&config.location, &config.valuations));
-        if visited.contains(&state_key) {
-            continue;
-        }
-        visited.insert(state_key);
-        if let Some(location) = automaton.locations.get(&config.location) {
-            if location.accepting {
-                return true;
-            }
-            if let Some(ref invariant) = location.invariant
-                && !invariant.satisfied(&config.valuations)
-            {
-                continue;
-            }
-        }
-        for transition in &automaton.transitions {
-            if transition.from != config.location {
-                continue;
-            }
-            if let Some(ref guard) = transition.guard
-                && !guard.satisfied(&config.valuations)
-            {
-                continue;
-            }
-            let mut new_valuations = config.valuations.clone();
-            for clock in &transition.resets {
-                new_valuations.insert(clock.name.clone(), 0);
-            }
-            for (_, val) in new_valuations.iter_mut() {
-                *val += 1;
-            }
-            let new_config = TimedConfiguration {
-                location: transition.to.clone(),
-                valuations: new_valuations,
-            };
-            queue.push_back((new_config, time + 1));
-        }
-    }
-    false
+    try_verify_timed_reachability(automaton, time_bound).unwrap_or(false)
+}
+/// Whether an accepting location is reachable within `time_bound` time
+/// units of dense time, with an error for input the zone analysis cannot
+/// handle. See
+/// [`crate::model_checking::zones::accepting_reachable_within`].
+///
+/// # Errors
+///
+/// [`crate::VerificationError::LogicalContradiction`] for a constant above
+/// [`crate::model_checking::zones::MAX_TIME_CONSTANT`] or a constraint or
+/// reset on an undeclared clock.
+pub fn try_verify_timed_reachability(
+    automaton: &TimedAutomaton,
+    time_bound: u64,
+) -> Result<bool, crate::VerificationError> {
+    crate::model_checking::zones::accepting_reachable_within(automaton, time_bound)
 }
 /// Synthesizes a temporal property from positive and negative examples.
 ///
@@ -386,15 +210,21 @@ pub fn synthesize_ctl_property(
     }
     None
 }
-/// Sends a notification based on configuration.
+/// Sends a notification based on configuration - except that it cannot:
+/// it is given no transport, no webhook secret, no SMTP server and no
+/// callback, so it sends nothing and returns false.
 ///
-/// This is a mock implementation. In production, this would actually send
-/// webhooks, emails, or invoke callbacks.
-pub fn send_notification(config: &NotificationConfig, message: &NotificationMessage) -> bool {
-    if !config.trigger_on.contains(&message.notification_type) {
-        return false;
-    }
-    !config.channels.is_empty()
+/// 0.1.6 returned true whenever the trigger matched and a channel was
+/// configured, without sending anything. Use
+/// [`crate::notifications::NotificationDispatcher::dispatch`], which
+/// delivers over signed webhooks and SMTP (feature `notifications`) and
+/// registered callbacks and reports each channel's outcome.
+#[deprecated(
+    since = "0.1.7",
+    note = "sends nothing; use notifications::NotificationDispatcher::dispatch"
+)]
+pub fn send_notification(_config: &NotificationConfig, _message: &NotificationMessage) -> bool {
+    false
 }
 #[cfg(feature = "watch")]
 pub mod watch {
@@ -587,28 +417,31 @@ pub fn suggest_optimizations(statutes: &[Statute]) -> Vec<OptimizationSuggestion
     let mut suggestions = Vec::new();
     for statute in statutes {
         for condition in &statute.preconditions {
-            let (complexity, smt_suggestions) = verifier.analyze_complexity(condition);
-            if (!smt_suggestions.is_empty() || complexity > 10)
-                && let Ok((simplified, changed)) = verifier.simplify(condition)
-            {
-                let optimized_complexity = if changed {
-                    let (opt_comp, _) = verifier.analyze_complexity(&simplified);
-                    opt_comp
-                } else {
-                    complexity
-                };
-                suggestions.push(OptimizationSuggestion {
-                    statute_id: statute.id.clone(),
-                    current_complexity: complexity,
-                    suggested_condition: if changed {
-                        Some(format!("{}", simplified))
-                    } else {
-                        None
-                    },
-                    suggestions: smt_suggestions,
-                    optimized_complexity,
-                });
+            let (complexity, mut smt_suggestions) = verifier.analyze_complexity(condition);
+            if smt_suggestions.is_empty() && complexity <= 10 {
+                continue;
             }
+            let (suggested_condition, optimized_complexity) = match verifier.simplify(condition) {
+                Ok((simplified, true)) => (
+                    Some(simplified.to_string()),
+                    verifier.analyze_complexity(&simplified).0,
+                ),
+                Ok((_, false)) => (None, complexity),
+                Err(e) => {
+                    smt_suggestions.push(format!(
+                        "{}no simplification was looked for: {e}",
+                        crate::checks::NOT_CHECKED_PREFIX
+                    ));
+                    (None, complexity)
+                }
+            };
+            suggestions.push(OptimizationSuggestion {
+                statute_id: statute.id.clone(),
+                current_complexity: complexity,
+                suggested_condition,
+                suggestions: smt_suggestions,
+                optimized_complexity,
+            });
         }
     }
     suggestions
@@ -810,11 +643,23 @@ pub fn export_dependency_graph(statutes: &[Statute]) -> String {
 /// Exports statute dependencies with conflict highlighting.
 ///
 /// Conflicting statutes are colored in red, and conflict edges are dashed.
+/// Statutes whose only findings are undecided are colored in orange, with
+/// edges labelled "undecided".
 pub fn export_dependency_graph_with_conflicts(statutes: &[Statute]) -> String {
     let conflicts = detect_statute_conflicts(statutes);
-    let mut conflict_pairs: HashSet<(String, String)> = HashSet::new();
+    let mut conflict_pairs: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut undecided_pairs: BTreeSet<(String, String)> = BTreeSet::new();
     let mut conflicting_statute_ids: HashSet<String> = HashSet::new();
+    let mut undecided_statute_ids: HashSet<String> = HashSet::new();
     for conflict in &conflicts {
+        let undecided = conflict
+            .description
+            .starts_with(crate::checks::UNDECIDED_PREFIX);
+        let (conflict_pairs, conflicting_statute_ids) = if undecided {
+            (&mut undecided_pairs, &mut undecided_statute_ids)
+        } else {
+            (&mut conflict_pairs, &mut conflicting_statute_ids)
+        };
         for statute_id in &conflict.statute_ids {
             conflicting_statute_ids.insert(statute_id.clone());
         }
@@ -831,6 +676,8 @@ pub fn export_dependency_graph_with_conflicts(statutes: &[Statute]) -> String {
     for statute in statutes {
         let color = if conflicting_statute_ids.contains(&statute.id) {
             "lightcoral"
+        } else if undecided_statute_ids.contains(&statute.id) {
+            "orange"
         } else {
             "lightblue"
         };
@@ -853,12 +700,16 @@ pub fn export_dependency_graph_with_conflicts(statutes: &[Statute]) -> String {
             }
         }
     }
-    for (id1, id2) in &conflict_pairs {
-        if statute_ids.contains(id1) && statute_ids.contains(id2) {
-            dot.push_str(&format!(
-                "  \"{}\" -> \"{}\" [style=dashed, color=red, label=\"conflicts\"];\n",
-                id1, id2
-            ));
+    for (pairs, color, label) in [
+        (&conflict_pairs, "red", "conflicts"),
+        (&undecided_pairs, "orange", "undecided"),
+    ] {
+        for (id1, id2) in pairs {
+            if statute_ids.contains(id1) && statute_ids.contains(id2) {
+                dot.push_str(&format!(
+                    "  \"{id1}\" -> \"{id2}\" [style=dashed, color={color}, label=\"{label}\"];\n"
+                ));
+            }
         }
     }
     dot.push_str("}\n");
@@ -1084,51 +935,25 @@ fn count_all_conditions(conditions: &[legalis_core::Condition]) -> usize {
     }
     count
 }
-/// Recursively counts a single condition and its children.
+/// Counts a single condition and every condition nested in it (without
+/// recursion).
 fn count_condition_recursive(condition: &legalis_core::Condition) -> usize {
-    use legalis_core::Condition;
-    match condition {
-        Condition::And(left, right) | Condition::Or(left, right) => {
-            1 + count_condition_recursive(left) + count_condition_recursive(right)
-        }
-        Condition::Not(inner) => 1 + count_condition_recursive(inner),
-        Condition::Composite { conditions, .. } => {
-            1 + conditions
-                .iter()
-                .map(|(_, c)| count_condition_recursive(c))
-                .sum::<usize>()
-        }
-        Condition::Probabilistic { condition, .. } => 1 + count_condition_recursive(condition),
-        _ => 1,
-    }
+    let mut count = 0usize;
+    crate::checks::walk::for_each_node([condition], |_| count += 1);
+    count
 }
-/// Checks if a condition is testable (has concrete, measurable criteria).
+/// Checks if a condition is testable (has concrete, measurable criteria):
+/// no `Fuzzy` or `Custom` condition anywhere in it (checked without
+/// recursion).
 fn is_testable_condition(condition: &legalis_core::Condition) -> bool {
     use legalis_core::Condition;
-    match condition {
-        Condition::Age { .. }
-        | Condition::Income { .. }
-        | Condition::DateRange { .. }
-        | Condition::ResidencyDuration { .. }
-        | Condition::Duration { .. }
-        | Condition::Percentage { .. }
-        | Condition::SetMembership { .. }
-        | Condition::Pattern { .. }
-        | Condition::Calculation { .. }
-        | Condition::Threshold { .. }
-        | Condition::Temporal { .. } => true,
-        Condition::HasAttribute { .. } | Condition::AttributeEquals { .. } => true,
-        Condition::Geographic { .. } | Condition::EntityRelationship { .. } => true,
-        Condition::And(left, right) | Condition::Or(left, right) => {
-            is_testable_condition(left) && is_testable_condition(right)
+    let mut testable = true;
+    crate::checks::walk::for_each_node([condition], |node| {
+        if matches!(node, Condition::Fuzzy { .. } | Condition::Custom { .. }) {
+            testable = false;
         }
-        Condition::Not(inner) => is_testable_condition(inner),
-        Condition::Composite { conditions, .. } => {
-            conditions.iter().all(|(_, c)| is_testable_condition(c))
-        }
-        Condition::Probabilistic { condition, .. } => is_testable_condition(condition),
-        Condition::Fuzzy { .. } | Condition::Custom { .. } => false,
-    }
+    });
+    testable
 }
 /// Analyzes statute quality and returns comprehensive metrics.
 pub fn analyze_quality(statute: &Statute) -> QualityMetrics {
@@ -1319,7 +1144,6 @@ pub fn detect_ambiguities(statute: &Statute) -> Vec<Ambiguity> {
             ));
         }
     }
-    #[cfg(feature = "smt-solver")]
     {
         if let Some(overlaps) = detect_overlapping_conditions(&statute.preconditions) {
             ambiguities.push(Ambiguity::new(
@@ -1376,23 +1200,24 @@ fn contains_ambiguous_quantifiers(text: &str) -> bool {
         .iter()
         .any(|quant| text_lower.contains(&format!(" {} ", quant)) || text_lower.starts_with(quant))
 }
-/// Detects overlapping conditions using SMT solver.
-#[cfg(feature = "smt-solver")]
+/// Detects a precondition implied by another one, with the exact decider of
+/// [`crate::checks::logic::entails`] (the SMT encoding abstracts some
+/// conditions, so it is not used to claim an implication); pairs it cannot
+/// decide are not reported.
 fn detect_overlapping_conditions(conditions: &[legalis_core::Condition]) -> Option<String> {
-    use crate::smt::SmtVerifier;
+    use crate::checks::logic::entails;
     if conditions.len() < 2 {
         return None;
     }
-    let mut verifier = SmtVerifier::new();
     for i in 0..conditions.len() {
         for j in (i + 1)..conditions.len() {
-            if let Ok(true) = verifier.implies(&conditions[i], &conditions[j]) {
+            if entails(&conditions[i], &conditions[j]).is_yes() {
                 return Some(format!(
                     "Condition {} implies condition {} (redundant)",
                     i, j
                 ));
             }
-            if let Ok(true) = verifier.implies(&conditions[j], &conditions[i]) {
+            if entails(&conditions[j], &conditions[i]).is_yes() {
                 return Some(format!(
                     "Condition {} implies condition {} (redundant)",
                     j, i
@@ -1607,11 +1432,10 @@ pub fn compare_statutes(old: &Statute, new: &Statute) -> Vec<StatuteChange> {
             new: new_effect_str,
         });
     }
-    if old.preconditions.len() != new.preconditions.len() || old.preconditions != new.preconditions
-    {
+    if old.preconditions != new.preconditions || old.exceptions != new.exceptions {
         changes.push(StatuteChange::PreconditionsChanged {
-            old_count: old.preconditions.len(),
-            new_count: new.preconditions.len(),
+            old_count: old.preconditions.len() + old.exceptions.len(),
+            new_count: new.preconditions.len() + new.exceptions.len(),
         });
     }
     let old_enacted = old

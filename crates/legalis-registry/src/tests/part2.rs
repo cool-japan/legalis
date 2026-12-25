@@ -213,9 +213,9 @@ fn test_registry_statistics() {
     assert_eq!(stats.total_jurisdictions, 2); // JP, US
 
     // Verify by_status
-    // Note: update() resets status to Draft, so statute-1 becomes Draft after update
-    assert_eq!(stats.by_status.get(&StatuteStatus::Active), Some(&1)); // Only statute-3
-    assert_eq!(stats.by_status.get(&StatuteStatus::Draft), Some(&2)); // statute-1 and statute-2
+    // update() keeps the status: statute-1 stays Active.
+    assert_eq!(stats.by_status.get(&StatuteStatus::Active), Some(&2)); // statute-1 and statute-3
+    assert_eq!(stats.by_status.get(&StatuteStatus::Draft), Some(&1)); // statute-2
 
     // Verify by_jurisdiction
     assert_eq!(stats.by_jurisdiction.get("JP"), Some(&2));
@@ -553,14 +553,7 @@ fn test_merge_metadata_override() {
     );
 }
 
-#[test]
-fn test_registry_metrics() {
-    let registry = StatuteRegistry::new();
-    let metrics = registry.metrics();
-
-    // Currently returns default metrics (placeholder)
-    assert_eq!(metrics.total_operations(), 0);
-}
+// `StatuteRegistry::metrics` is tested in `registry_insights::tests`.
 
 #[test]
 #[cfg(feature = "yaml")]
@@ -1374,17 +1367,14 @@ fn test_retention_policy_by_status() {
 fn test_retention_policy_superseded() {
     let mut registry = StatuteRegistry::new();
 
-    // Add a superseded statute
-    let statute1 = test_statute("old-law");
-    let mut entry1 = StatuteEntry::new(statute1, "US");
-    entry1.supersedes.push("even-older-law".to_string());
-
-    registry.register(entry1).unwrap();
-
-    // Add a normal statute
-    let statute2 = test_statute("normal-law");
-    let entry2 = StatuteEntry::new(statute2, "US");
-    registry.register(entry2).unwrap();
+    // The law in force and the one it replaced
+    registry
+        .register(StatuteEntry::new(test_statute("old-law"), "US"))
+        .unwrap();
+    let new_law = StatuteEntry::new(test_statute("new-law"), "US")
+        .with_status(StatuteStatus::Active)
+        .with_supersedes("old-law");
+    registry.register(new_law).unwrap();
 
     // Archive superseded statutes
     let policy = RetentionPolicy::new().add_rule(RetentionRule::SupersededStatutes {
@@ -1396,6 +1386,7 @@ fn test_retention_policy_superseded() {
 
     assert_eq!(result.archived_count(), 1);
     assert!(result.archived_ids.contains(&"old-law".to_string()));
+    assert!(registry.contains("new-law"));
 }
 
 #[test]

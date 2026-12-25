@@ -3,19 +3,15 @@
 //! 🤖 Generated with [SplitRS](https://github.com/cool-japan/splitrs)
 
 use legalis_core::Statute;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use super::functions::analyze_complexity;
 use super::functions_3::compare_statutes;
-#[cfg(feature = "smt-solver")]
-use super::smt;
 use super::types_3::{
     ConflictType, EvolutionMetrics, NotificationType, PrincipleCheck, ProofStepType, StatuteVersion,
 };
 use super::types_4::{ImpactLevel, IncrementalState, Severity};
-use super::types_5::{
-    ConstitutionalPrinciple, StatuteChange, VerificationError, VerificationResult,
-};
+use super::types_5::{ConstitutionalPrinciple, StatuteChange, VerificationResult};
 
 /// Types of cross-reference errors.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -402,6 +398,9 @@ impl WhatIfScenario {
         if original.preconditions != modified.preconditions {
             changes.push("Preconditions modified".to_string());
         }
+        if original.exceptions != modified.exceptions {
+            changes.push("Exceptions modified".to_string());
+        }
         if original.jurisdiction != modified.jurisdiction {
             changes.push("Jurisdiction changed".to_string());
         }
@@ -699,6 +698,15 @@ pub struct EncryptedVerificationResult {
 impl EncryptedVerificationResult {
     /// Generates a report (without decrypting)
     pub fn report(&self) -> String {
+        if self.encrypted_result.is_empty() {
+            return format!(
+                "Encrypted Verification Result\n\
+                 =============================\n\
+                 Scheme: {}\n\
+                 no result (nothing was computed)\n",
+                self.scheme
+            );
+        }
         format!(
             "Encrypted Verification Result\n\
              =============================\n\
@@ -1037,32 +1045,68 @@ pub struct ScheduledReportResult {
     pub file_size_bytes: Option<u64>,
 }
 /// Verifier for legal statutes.
+///
+/// Runs the checks of [`crate::checks`]: reference cycles, statutes that can
+/// never apply, constitutional principles, contradictions between statutes,
+/// redundant preconditions and unreachable branches. Every check decides
+/// exactly or reports that it did not decide; [`StatuteVerifier::verify_report`]
+/// keeps the checks that were not carried out apart, and
+/// [`StatuteVerifier::verify`] turns them into failures (see
+/// [`crate::checks::outcome`]).
 pub struct StatuteVerifier {
     /// Constitutional principles to check against
     constitutional_principles: Vec<ConstitutionalPrinciple>,
-    /// Cache for verification results
-    cache: std::sync::Arc<std::sync::Mutex<HashMap<String, VerificationResult>>>,
+    /// Predicates registered for principles, by principle id
+    principle_predicates: HashMap<String, crate::checks::principles::PrinciplePredicate>,
+    /// Cache of per-statute check results, keyed by check and content digest
+    cache: std::sync::Arc<
+        std::sync::Mutex<
+            HashMap<(crate::checks::CheckKind, String), crate::checks::VerificationReport>,
+        >,
+    >,
     /// Whether caching is enabled
     caching_enabled: bool,
 }
 impl StatuteVerifier {
-    /// Creates a new verifier.
+    /// Creates a new verifier with the default principles (equal treatment
+    /// and due process, see [`crate::checks::principles`]).
     pub fn new() -> Self {
-        Self {
-            constitutional_principles: Self::default_principles(),
-            cache: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
-            caching_enabled: false,
-        }
+        Self::with_principles(Self::default_principles())
     }
     /// Creates a verifier with custom principles.
     pub fn with_principles(principles: Vec<ConstitutionalPrinciple>) -> Self {
         Self {
             constitutional_principles: principles,
+            principle_predicates: HashMap::new(),
             cache: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
             caching_enabled: false,
         }
     }
-    /// Enables verification caching.
+    /// Registers the predicate that decides the principle with id
+    /// `principle_id` (a `PrincipleCheck::Custom` principle, or one whose
+    /// built-in rule the application replaces). Without a predicate such a
+    /// principle is reported as not checked.
+    pub fn with_principle_predicate<F>(
+        mut self,
+        principle_id: impl Into<String>,
+        predicate: F,
+    ) -> Self
+    where
+        F: Fn(&Statute) -> crate::checks::principles::PrincipleFinding
+            + Send
+            + Sync
+            + std::panic::UnwindSafe
+            + std::panic::RefUnwindSafe
+            + 'static,
+    {
+        self.principle_predicates
+            .insert(principle_id.into(), std::sync::Arc::new(predicate));
+        self.clear_cache();
+        self
+    }
+    /// Enables caching of the per-statute checks. Entries are keyed by the
+    /// check and the statute's canonical content digest, so an edited statute
+    /// is checked again.
     pub fn with_caching(mut self) -> Self {
         self.caching_enabled = true;
         self
@@ -1076,15 +1120,6 @@ impl StatuteVerifier {
     /// Returns the number of cached results.
     pub fn cache_size(&self) -> usize {
         self.cache.lock().map(|c| c.len()).unwrap_or(0)
-    }
-    /// Generates a cache key for a statute.
-    fn cache_key(statute: &Statute) -> String {
-        use std::collections::hash_map::DefaultHasher;
-        use std::hash::{Hash, Hasher};
-        let mut hasher = DefaultHasher::new();
-        statute.id.hash(&mut hasher);
-        statute.preconditions.len().hash(&mut hasher);
-        format!("{:x}", hasher.finish())
     }
     /// Returns default constitutional principles.
     fn default_principles() -> Vec<ConstitutionalPrinciple> {
@@ -1104,29 +1139,63 @@ impl StatuteVerifier {
         ]
     }
     /// Verifies a set of statutes.
+    ///
+    /// A check that was not carried out makes the result fail with a
+    /// [`crate::VerificationError::Ambiguity`] (see [`crate::checks::outcome`]);
+    /// [`StatuteVerifier::verify_report`] reports it separately.
     pub fn verify(&self, statutes: &[Statute]) -> VerificationResult {
-        let mut result = VerificationResult::pass();
-        result.merge(self.check_circular_references(statutes));
-        result.merge(self.check_dead_statutes(statutes));
+        self.verify_report(statutes).into_result()
+    }
+    /// Verifies a set of statutes and reports the checks that were not
+    /// carried out apart from the findings.
+    pub fn verify_report(&self, statutes: &[Statute]) -> crate::checks::VerificationReport {
+        use crate::checks::{CheckKind, pipeline};
+        let mut report = pipeline::circular_references(statutes);
         for statute in statutes {
-            result.merge(
-                self.verify_statute_cached(statute, |s| self.check_constitutional_compliance(s)),
+            report.merge(self.cached(CheckKind::DeadStatutes, statute, pipeline::dead_statute));
+        }
+        for statute in statutes {
+            report.merge(
+                self.cached(CheckKind::ConstitutionalCompliance, statute, |s| {
+                    self.constitutional_report(s)
+                }),
             );
         }
-        result.merge(self.check_contradictions(statutes));
+        report.merge(pipeline::contradictions(statutes));
         for statute in statutes {
-            result
-                .merge(self.verify_statute_cached(statute, |s| self.check_redundant_conditions(s)));
+            report.merge(self.cached(
+                CheckKind::RedundantConditions,
+                statute,
+                pipeline::redundant_conditions,
+            ));
         }
         for statute in statutes {
-            result.merge(self.verify_statute_cached(statute, |s| self.check_unreachable_code(s)));
+            report.merge(self.cached(
+                CheckKind::UnreachableBranches,
+                statute,
+                pipeline::unreachable_branches,
+            ));
         }
-        result
+        report
+    }
+    pub(crate) fn constitutional_report(
+        &self,
+        statute: &Statute,
+    ) -> crate::checks::VerificationReport {
+        crate::checks::pipeline::constitutional(
+            statute,
+            &self.constitutional_principles,
+            &self.principle_predicates,
+        )
     }
     /// Performs incremental verification, only re-checking changed statutes.
     ///
     /// This method uses an IncrementalState to track which statutes have changed
     /// and only re-verifies those statutes, reusing previous results for unchanged ones.
+    ///
+    /// Only the per-statute checks are reused. Reference cycles and
+    /// contradictions are properties of the set, so they are checked over all
+    /// of `statutes` on every call, also when no statute changed.
     pub fn verify_incremental(
         &self,
         statutes: &[Statute],
@@ -1152,26 +1221,33 @@ impl StatuteVerifier {
             state.update(statute, statute_result.clone());
             result.merge(statute_result);
         }
-        if !changed_statutes.is_empty() {
-            result.merge(self.check_circular_references(statutes));
-            result.merge(self.check_contradictions(statutes));
-        }
+        let mut cross = crate::checks::pipeline::circular_references(statutes);
+        cross.merge(crate::checks::pipeline::contradictions(statutes));
+        result.merge(cross.into_result());
         result
+    }
+    /// The per-statute checks of one statute as a report.
+    pub fn verify_single_report(&self, statute: &Statute) -> crate::checks::VerificationReport {
+        use crate::checks::{CheckKind, pipeline};
+        let mut report = self.cached(CheckKind::ConstitutionalCompliance, statute, |s| {
+            self.constitutional_report(s)
+        });
+        report.merge(self.cached(
+            CheckKind::RedundantConditions,
+            statute,
+            pipeline::redundant_conditions,
+        ));
+        report.merge(self.cached(
+            CheckKind::UnreachableBranches,
+            statute,
+            pipeline::unreachable_branches,
+        ));
+        report.merge(self.cached(CheckKind::DeadStatutes, statute, pipeline::dead_statute));
+        report
     }
     /// Verifies a single statute in isolation.
     fn verify_single_statute(&self, statute: &Statute) -> VerificationResult {
-        let mut result = VerificationResult::pass();
-        result.merge(self.check_constitutional_compliance(statute));
-        result.merge(self.check_redundant_conditions(statute));
-        result.merge(self.check_unreachable_code(statute));
-        if self.is_dead_statute(statute) {
-            result.merge(VerificationResult::fail(vec![
-                VerificationError::DeadStatute {
-                    statute_id: statute.id.clone(),
-                },
-            ]));
-        }
-        result
+        self.verify_single_report(statute).into_result()
     }
     /// Verifies a single statute in isolation (public wrapper).
     ///
@@ -1187,17 +1263,19 @@ impl StatuteVerifier {
     ///
     /// This method respects the verification budget and stops early if limits are reached.
     /// Returns a tuple of (result, statutes_verified, checks_performed, budget_exceeded).
+    /// When the budget stops the run, the checks that did not run make the
+    /// result fail (a stopped verification is not a pass).
     pub fn verify_with_budget(
         &self,
         statutes: &[Statute],
         budget: VerificationBudget,
     ) -> (VerificationResult, usize, usize, bool) {
+        use crate::checks::{CheckKind, Unchecked, pipeline};
         use std::time::Instant;
         let start_time = Instant::now();
-        let mut result = VerificationResult::pass();
+        let mut report = crate::checks::VerificationReport::new();
         let mut statutes_verified = 0;
         let mut checks_performed = 0;
-        let mut budget_exceeded = false;
         let check_budget = |verified: usize, checks: usize, start: Instant| -> bool {
             if budget.statute_limit_reached(verified) {
                 return true;
@@ -1205,458 +1283,117 @@ impl StatuteVerifier {
             if budget.check_limit_reached(checks) {
                 return true;
             }
-            let elapsed = start.elapsed().as_millis() as u64;
-            if budget.time_limit_reached(elapsed) {
-                return true;
-            }
-            false
+            let elapsed = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+            budget.time_limit_reached(elapsed)
+        };
+        let ids = || statutes.iter().map(|s| s.id.clone()).collect::<Vec<_>>();
+        let stopped = |report: &mut crate::checks::VerificationReport, check: CheckKind| {
+            report.push_unchecked(Unchecked::not_checked(
+                check,
+                ids(),
+                "the verification budget was exhausted before this check ran",
+            ));
         };
         if check_budget(statutes_verified, checks_performed, start_time) {
-            budget_exceeded = true;
-            return (result, statutes_verified, checks_performed, budget_exceeded);
+            stopped(&mut report, CheckKind::CircularReferences);
+            return (report.into_result(), 0, 0, true);
         }
-        result.merge(self.check_circular_references(statutes));
+        report.merge(pipeline::circular_references(statutes));
         checks_performed += 1;
-        if check_budget(statutes_verified, checks_performed, start_time) {
-            budget_exceeded = true;
-            return (result, statutes_verified, checks_performed, budget_exceeded);
-        }
-        result.merge(self.check_dead_statutes(statutes));
-        checks_performed += 1;
-        for statute in statutes {
+        let mut budget_exceeded = false;
+        for (position, statute) in statutes.iter().enumerate() {
             if check_budget(statutes_verified, checks_performed, start_time) {
                 budget_exceeded = true;
+                report.push_unchecked(Unchecked::not_checked(
+                    CheckKind::DeadStatutes,
+                    statutes[position..].iter().map(|s| s.id.clone()).collect(),
+                    "the verification budget was exhausted before these statutes were checked",
+                ));
                 break;
             }
-            result.merge(self.verify_single_statute(statute));
+            report.merge(self.verify_single_report(statute));
             statutes_verified += 1;
-            checks_performed += 3;
+            checks_performed += 4;
         }
-        if !check_budget(statutes_verified, checks_performed, start_time) {
-            result.merge(self.check_contradictions(statutes));
+        if !budget_exceeded && !check_budget(statutes_verified, checks_performed, start_time) {
+            report.merge(pipeline::contradictions(statutes));
             checks_performed += 1;
         } else {
             budget_exceeded = true;
+            stopped(&mut report, CheckKind::Contradictions);
         }
-        (result, statutes_verified, checks_performed, budget_exceeded)
+        (
+            report.into_result(),
+            statutes_verified,
+            checks_performed,
+            budget_exceeded,
+        )
     }
     /// Verifies a set of statutes in parallel (requires 'parallel' feature).
     ///
-    /// This method processes independent verification checks concurrently,
-    /// which can significantly speed up verification for large statute sets.
+    /// The per-statute checks run concurrently; the result is the same as
+    /// [`StatuteVerifier::verify`]'s.
     #[cfg(feature = "parallel")]
     pub fn verify_parallel(&self, statutes: &[Statute]) -> VerificationResult {
+        use crate::checks::{CheckKind, pipeline};
         use rayon::prelude::*;
-        let mut result = VerificationResult::pass();
-        result.merge(self.check_circular_references(statutes));
-        result.merge(self.check_dead_statutes(statutes));
-        let constitutional_results: Vec<_> = statutes
-            .par_iter()
-            .map(|statute| {
-                self.verify_statute_cached(statute, |s| self.check_constitutional_compliance(s))
-            })
-            .collect();
-        for res in constitutional_results {
-            result.merge(res);
+        let mut report = pipeline::circular_references(statutes);
+        let per_statute = |check: CheckKind| -> Vec<crate::checks::VerificationReport> {
+            statutes
+                .par_iter()
+                .map(|statute| match check {
+                    CheckKind::DeadStatutes => self.cached(check, statute, pipeline::dead_statute),
+                    CheckKind::ConstitutionalCompliance => {
+                        self.cached(check, statute, |s| self.constitutional_report(s))
+                    }
+                    CheckKind::RedundantConditions => {
+                        self.cached(check, statute, pipeline::redundant_conditions)
+                    }
+                    _ => self.cached(check, statute, pipeline::unreachable_branches),
+                })
+                .collect()
+        };
+        for part in per_statute(CheckKind::DeadStatutes) {
+            report.merge(part);
         }
-        result.merge(self.check_contradictions(statutes));
-        let redundancy_results: Vec<_> = statutes
-            .par_iter()
-            .map(|statute| {
-                self.verify_statute_cached(statute, |s| self.check_redundant_conditions(s))
-            })
-            .collect();
-        for res in redundancy_results {
-            result.merge(res);
+        for part in per_statute(CheckKind::ConstitutionalCompliance) {
+            report.merge(part);
         }
-        let unreachable_results: Vec<_> = statutes
-            .par_iter()
-            .map(|statute| self.verify_statute_cached(statute, |s| self.check_unreachable_code(s)))
-            .collect();
-        for res in unreachable_results {
-            result.merge(res);
+        report.merge(pipeline::contradictions(statutes));
+        for part in per_statute(CheckKind::RedundantConditions) {
+            report.merge(part);
         }
-        result
+        for part in per_statute(CheckKind::UnreachableBranches) {
+            report.merge(part);
+        }
+        report.into_result()
     }
-    /// Verifies a single statute with caching support.
-    fn verify_statute_cached<F>(&self, statute: &Statute, verify_fn: F) -> VerificationResult
+    /// Runs one per-statute check, through the cache when it is enabled.
+    fn cached<F>(
+        &self,
+        check: crate::checks::CheckKind,
+        statute: &Statute,
+        run: F,
+    ) -> crate::checks::VerificationReport
     where
-        F: FnOnce(&Statute) -> VerificationResult,
+        F: FnOnce(&Statute) -> crate::checks::VerificationReport,
     {
         if !self.caching_enabled {
-            return verify_fn(statute);
+            return run(statute);
         }
-        let key = Self::cache_key(statute);
+        let Some(key) = crate::checks::cache_key(check, statute) else {
+            return run(statute);
+        };
         if let Ok(cache) = self.cache.lock()
-            && let Some(cached_result) = cache.get(&key)
+            && let Some(hit) = cache.get(&key)
         {
-            return cached_result.clone();
+            return hit.clone();
         }
-        let result = verify_fn(statute);
+        let report = run(statute);
         if let Ok(mut cache) = self.cache.lock() {
-            cache.insert(key, result.clone());
+            cache.insert(key, report.clone());
         }
-        result
-    }
-    /// Checks for circular references between statutes.
-    fn check_circular_references(&self, statutes: &[Statute]) -> VerificationResult {
-        let mut graph: HashMap<&str, HashSet<&str>> = HashMap::new();
-        for statute in statutes {
-            let deps = self.extract_statute_references(&statute.preconditions);
-            graph.insert(&statute.id, deps);
-        }
-        let mut visited = HashSet::new();
-        let mut rec_stack = HashSet::new();
-        let mut errors = Vec::new();
-        let mut cycles_found = HashSet::new();
-        for statute in statutes {
-            if !visited.contains(statute.id.as_str())
-                && let Some(cycle) = Self::find_cycle_path(
-                    &statute.id,
-                    &graph,
-                    &mut visited,
-                    &mut rec_stack,
-                    &mut Vec::new(),
-                )
-            {
-                let mut cycle_sorted = cycle.clone();
-                cycle_sorted.sort();
-                let cycle_key = cycle_sorted.join("->");
-                if cycles_found.insert(cycle_key) {
-                    errors.push(VerificationError::CircularReference {
-                        message: format!(
-                            "Circular reference detected: {} -> {}",
-                            cycle.join(" -> "),
-                            cycle[0]
-                        ),
-                    });
-                }
-            }
-        }
-        if errors.is_empty() {
-            VerificationResult::pass()
-        } else {
-            VerificationResult::fail(errors)
-        }
-    }
-    /// Extracts statute references from conditions.
-    fn extract_statute_references<'a>(
-        &self,
-        conditions: &'a [legalis_core::Condition],
-    ) -> HashSet<&'a str> {
-        let mut refs = HashSet::new();
-        for condition in conditions {
-            Self::extract_refs_from_condition(condition, &mut refs);
-        }
-        refs
-    }
-    /// Recursively extracts references from a single condition.
-    fn extract_refs_from_condition<'a>(
-        condition: &'a legalis_core::Condition,
-        refs: &mut HashSet<&'a str>,
-    ) {
-        use legalis_core::Condition;
-        match condition {
-            Condition::Custom { description } => {
-                if let Some(statute_ref) = description.strip_prefix("statute:") {
-                    refs.insert(statute_ref.trim());
-                }
-            }
-            Condition::And(left, right) | Condition::Or(left, right) => {
-                Self::extract_refs_from_condition(left, refs);
-                Self::extract_refs_from_condition(right, refs);
-            }
-            Condition::Not(inner) => {
-                Self::extract_refs_from_condition(inner, refs);
-            }
-            _ => {}
-        }
-    }
-    /// Finds a cycle path in the graph, if one exists.
-    fn find_cycle_path<'a>(
-        node: &'a str,
-        graph: &HashMap<&'a str, HashSet<&'a str>>,
-        visited: &mut HashSet<&'a str>,
-        rec_stack: &mut HashSet<&'a str>,
-        path: &mut Vec<String>,
-    ) -> Option<Vec<String>> {
-        visited.insert(node);
-        rec_stack.insert(node);
-        path.push(node.to_string());
-        if let Some(deps) = graph.get(node) {
-            for dep in deps {
-                if !visited.contains(dep) {
-                    if let Some(cycle) = Self::find_cycle_path(dep, graph, visited, rec_stack, path)
-                    {
-                        return Some(cycle);
-                    }
-                } else if rec_stack.contains(dep) {
-                    let cycle_start_idx = path
-                        .iter()
-                        .position(|p| p == dep)
-                        .expect("invariant: rec_stack.contains(dep) guarantees dep is in path");
-                    return Some(path[cycle_start_idx..].to_vec());
-                }
-            }
-        }
-        rec_stack.remove(node);
-        path.pop();
-        None
-    }
-    /// Checks for "dead" statutes that can never be satisfied.
-    fn check_dead_statutes(&self, statutes: &[Statute]) -> VerificationResult {
-        let mut result = VerificationResult::pass();
-        for statute in statutes {
-            if self.is_dead_statute(statute) {
-                result.merge(VerificationResult::fail(vec![
-                    VerificationError::DeadStatute {
-                        statute_id: statute.id.clone(),
-                    },
-                ]));
-            }
-        }
-        result
-    }
-    fn is_dead_statute(&self, statute: &Statute) -> bool {
-        if statute.preconditions.is_empty() {
-            return false;
-        }
-        #[cfg(feature = "smt-solver")]
-        {
-            let mut smt_verifier = smt::SmtVerifier::new();
-            let mut combined = statute.preconditions[0].clone();
-            for condition in &statute.preconditions[1..] {
-                combined =
-                    legalis_core::Condition::And(Box::new(combined), Box::new(condition.clone()));
-            }
-            if let Ok(satisfiable) = smt_verifier.is_satisfiable(&combined) {
-                return !satisfiable;
-            }
-        }
-        for i in 0..statute.preconditions.len() {
-            for j in (i + 1)..statute.preconditions.len() {
-                if self.conditions_contradict(&statute.preconditions[i], &statute.preconditions[j])
-                {
-                    return true;
-                }
-            }
-        }
-        false
-    }
-    fn conditions_contradict(
-        &self,
-        cond1: &legalis_core::Condition,
-        cond2: &legalis_core::Condition,
-    ) -> bool {
-        #[cfg(feature = "smt-solver")]
-        {
-            let mut smt_verifier = smt::SmtVerifier::new();
-            if let Ok(contradicts) = smt_verifier.contradict(cond1, cond2) {
-                return contradicts;
-            }
-        }
-        #[cfg(not(feature = "smt-solver"))]
-        {
-            let _ = (cond1, cond2);
-        }
-        false
-    }
-    /// Checks constitutional compliance.
-    fn check_constitutional_compliance(&self, statute: &Statute) -> VerificationResult {
-        let mut result = VerificationResult::pass();
-        for principle in &self.constitutional_principles {
-            if !self.complies_with_principle(statute, principle) {
-                result.merge(VerificationResult::fail(vec![
-                    VerificationError::ConstitutionalConflict {
-                        statute_id: statute.id.clone(),
-                        principle: principle.name.clone(),
-                    },
-                ]));
-            }
-        }
-        if statute.discretion_logic.is_some() {
-            result = result.with_warning(format!(
-                "Statute '{}' contains discretionary elements that require human review",
-                statute.id
-            ));
-        }
-        result
-    }
-    fn complies_with_principle(
-        &self,
-        _statute: &Statute,
-        _principle: &ConstitutionalPrinciple,
-    ) -> bool {
-        true
-    }
-    /// Checks for logical contradictions between statutes.
-    fn check_contradictions(&self, statutes: &[Statute]) -> VerificationResult {
-        let mut result = VerificationResult::pass();
-        for i in 0..statutes.len() {
-            for j in (i + 1)..statutes.len() {
-                if self.statutes_contradict(&statutes[i], &statutes[j]) {
-                    result.merge(VerificationResult::fail(vec![
-                        VerificationError::LogicalContradiction {
-                            message: format!(
-                                "Statutes '{}' and '{}' have contradictory effects",
-                                statutes[i].id, statutes[j].id
-                            ),
-                        },
-                    ]));
-                }
-            }
-        }
-        result
-    }
-    fn statutes_contradict(&self, statute1: &Statute, statute2: &Statute) -> bool {
-        if statute1.preconditions.is_empty() || statute2.preconditions.is_empty() {
-            return false;
-        }
-        #[cfg(feature = "smt-solver")]
-        {
-            let mut smt_verifier = smt::SmtVerifier::new();
-            let mut combined1 = statute1.preconditions[0].clone();
-            for condition in &statute1.preconditions[1..] {
-                combined1 =
-                    legalis_core::Condition::And(Box::new(combined1), Box::new(condition.clone()));
-            }
-            let mut combined2 = statute2.preconditions[0].clone();
-            for condition in &statute2.preconditions[1..] {
-                combined2 =
-                    legalis_core::Condition::And(Box::new(combined2), Box::new(condition.clone()));
-            }
-            match smt_verifier.contradict(&combined1, &combined2) {
-                Ok(true) => return false,
-                Ok(false) => {
-                    use legalis_core::EffectType;
-                    return matches!(
-                        (&statute1.effect.effect_type, &statute2.effect.effect_type),
-                        (EffectType::Grant, EffectType::Revoke)
-                            | (EffectType::Revoke, EffectType::Grant)
-                            | (EffectType::Obligation, EffectType::Prohibition)
-                            | (EffectType::Prohibition, EffectType::Obligation)
-                    );
-                }
-                Err(_) => {}
-            }
-        }
-        false
-    }
-    /// Checks for redundant conditions within a statute.
-    ///
-    /// A condition is redundant if it's always implied by another condition.
-    /// For example, "age >= 21" makes "age >= 18" redundant.
-    fn check_redundant_conditions(&self, statute: &Statute) -> VerificationResult {
-        if statute.preconditions.len() < 2 {
-            return VerificationResult::pass();
-        }
-        #[cfg(feature = "smt-solver")]
-        {
-            use crate::smt;
-            let mut smt_verifier = smt::SmtVerifier::new();
-            for i in 0..statute.preconditions.len() {
-                for j in 0..statute.preconditions.len() {
-                    if i == j {
-                        continue;
-                    }
-                    if let Ok(implies) =
-                        smt_verifier.implies(&statute.preconditions[i], &statute.preconditions[j])
-                        && implies
-                    {
-                        let suggestion = format!(
-                            "In statute '{}': condition '{}' is redundant (implied by '{}')",
-                            statute.id,
-                            format!("{:?}", statute.preconditions[j]),
-                            format!("{:?}", statute.preconditions[i])
-                        );
-                        return VerificationResult::pass().with_suggestion(suggestion);
-                    }
-                }
-            }
-        }
-        VerificationResult::pass()
-    }
-    /// Checks for unreachable code (dead branches) in conditions.
-    ///
-    /// Detects conditions that can never be satisfied, making parts of the logic unreachable.
-    fn check_unreachable_code(&self, statute: &Statute) -> VerificationResult {
-        let mut result = VerificationResult::pass();
-        for (idx, condition) in statute.preconditions.iter().enumerate() {
-            if let Some(message) = self.find_unreachable_branch(condition) {
-                result = result.with_warning(format!(
-                    "In statute '{}', precondition {}: {}",
-                    statute.id,
-                    idx + 1,
-                    message
-                ));
-            }
-        }
-        result
-    }
-    /// Recursively finds unreachable branches in a condition tree.
-    fn find_unreachable_branch(&self, condition: &legalis_core::Condition) -> Option<String> {
-        #[cfg(feature = "smt-solver")]
-        {
-            use crate::smt;
-            use legalis_core::Condition;
-            let mut smt_verifier = smt::SmtVerifier::new();
-            if let Ok(satisfiable) = smt_verifier.is_satisfiable(condition)
-                && !satisfiable
-            {
-                return Some(format!(
-                    "Unreachable branch: condition {:?} can never be satisfied",
-                    condition
-                ));
-            }
-            match condition {
-                Condition::Or(left, right) => {
-                    if let Ok(left_sat) = smt_verifier.is_satisfiable(left)
-                        && !left_sat
-                    {
-                        return Some(
-                            "Left branch of OR is always false, making it redundant".to_string(),
-                        );
-                    }
-                    if let Ok(right_sat) = smt_verifier.is_satisfiable(right)
-                        && !right_sat
-                    {
-                        return Some(
-                            "Right branch of OR is always false, making it redundant".to_string(),
-                        );
-                    }
-                    if let Some(msg) = self.find_unreachable_branch(left) {
-                        return Some(msg);
-                    }
-                    if let Some(msg) = self.find_unreachable_branch(right) {
-                        return Some(msg);
-                    }
-                }
-                Condition::And(left, right) => {
-                    if let Some(msg) = self.find_unreachable_branch(left) {
-                        return Some(msg);
-                    }
-                    if let Some(msg) = self.find_unreachable_branch(right) {
-                        return Some(msg);
-                    }
-                }
-                Condition::Not(inner) => {
-                    if let Ok(is_tautology) = smt_verifier.is_tautology(inner)
-                        && is_tautology
-                    {
-                        return Some("NOT of a tautology is always false".to_string());
-                    }
-                    if let Some(msg) = self.find_unreachable_branch(inner) {
-                        return Some(msg);
-                    }
-                }
-                _ => {}
-            }
-        }
-        #[cfg(not(feature = "smt-solver"))]
-        {
-            let _ = condition;
-        }
-        None
+        report
     }
 }
 /// A complete verification proof

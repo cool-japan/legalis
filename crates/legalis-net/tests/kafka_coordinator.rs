@@ -166,3 +166,37 @@ async fn other_find_coordinator_errors_are_not_retried_until_the_deadline() -> T
     assert_eq!(broker.request_count(MockKafkaApi::FindCoordinator), 1);
     Ok(())
 }
+
+/// Regression: once the member was given up for not polling, the heartbeat
+/// task went round its loop without ever yielding when the clock is manual
+/// (its sleeps are over at once). It could then not be aborted, and dropping
+/// the runtime waited for it for ever. `close()` usually won the race, so the
+/// test above hung only now and then, on a loaded machine.
+#[test]
+fn regression_a_given_up_member_does_not_block_the_runtime() -> TestResult {
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let result = (|| -> TestResult {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()?;
+            runtime.block_on(async {
+                let broker = MockKafkaBroker::builder().topic("t", 1).start()?;
+                let clock = Arc::new(ManualClock::new());
+                let client = builder(&broker, &clock).connect().await?;
+                let consumer = client.group_consumer(group_options("g"), &["t"]).await?;
+                // The first heartbeat finds the last poll 60 s ago.
+                while consumer.generation() >= 0 {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                consumer.close().await?;
+                Ok::<(), Box<dyn std::error::Error>>(())
+            })
+            // The runtime is dropped here.
+        })();
+        let _ = done.send(result.map_err(|e| e.to_string()));
+    });
+    finished.recv_timeout(Duration::from_secs(30))??;
+    Ok(())
+}

@@ -1,9 +1,19 @@
 //! SIEM (Security Information and Event Management) integration.
 //!
-//! This module provides integration with SIEM systems through standard formats:
-//! - Syslog (RFC 5424)
-//! - Common Event Format (CEF)
-//! - LEEF (Log Event Extended Format)
+//! [`SiemExporter`] formats records as syslog (RFC 5424), CEF or LEEF 2.0
+//! text. [`SyslogSender`] sends them to a syslog collector (feature `net`)
+//! over UDP, TCP or TLS; CEF and LEEF events travel as the message of a
+//! syslog record.
+//!
+//! Syslog has no acknowledgement. A successful send means that the operating
+//! system accepted the data: a UDP datagram can be lost without a trace,
+//! and data written to a TCP or TLS connection can be lost when the
+//! collector fails. Only TLS protects the records from being read and
+//! changed on the way. Where every record must arrive, use a service that
+//! confirms, for example [`crate::splunk`].
+//!
+//! The structured data element is `audit@32473`. 32473 is the enterprise
+//! number reserved for examples (RFC 5612), as the project has none.
 
 use crate::{AuditRecord, AuditResult, EventType};
 use serde::{Deserialize, Serialize};
@@ -95,6 +105,35 @@ impl Default for SiemConfig {
     }
 }
 
+const SD_ID: &str = "audit@32473";
+
+/// `text` without control characters.
+fn one_line(text: &str) -> String {
+    text.replace(char::is_control, " ")
+}
+
+/// A syslog header field: printable ASCII without spaces, `-` when empty.
+fn header(text: &str, max: usize) -> String {
+    let clean: String = text
+        .chars()
+        .take(max)
+        .map(|c| if c.is_ascii_graphic() { c } else { '_' })
+        .collect();
+    if clean.is_empty() { "-".into() } else { clean }
+}
+
+fn cef_header(text: &str) -> String {
+    one_line(text).replace('\\', "\\\\").replace('|', "\\|")
+}
+
+fn cef_value(text: &str) -> String {
+    text.replace('\\', "\\\\")
+        .replace('=', "\\=")
+        .replace('\r', "\\r")
+        .replace('\n', "\\n")
+        .replace(char::is_control, " ")
+}
+
 /// SIEM event exporter.
 pub struct SiemExporter {
     config: SiemConfig,
@@ -133,20 +172,16 @@ impl SiemExporter {
     fn to_syslog(&self, record: &AuditRecord) -> AuditResult<String> {
         let severity = self.event_type_to_severity(&record.event_type);
         let priority = (self.config.facility as u8) * 8 + (severity as u8);
-
-        let timestamp = record.timestamp.to_rfc3339();
-        let msg_id = format!("{:?}", record.event_type);
-        let structured_data = self.build_structured_data(record);
-
         Ok(format!(
-            "<{}> 1 {} {} {} - {} {} {}",
-            priority,
-            timestamp,
-            self.config.hostname,
-            self.config.app_name,
-            msg_id,
-            structured_data,
-            self.build_syslog_message(record)
+            "<{priority}>1 {} {} {} - {} {} {}",
+            record
+                .timestamp
+                .to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
+            header(&self.config.hostname, 255),
+            header(&self.config.app_name, 48),
+            header(&format!("{:?}", record.event_type), 32),
+            self.build_structured_data(record),
+            one_line(&self.build_syslog_message(record))
         ))
     }
 
@@ -158,23 +193,32 @@ impl SiemExporter {
         let mut extensions = Vec::new();
         extensions.push(format!("rt={}", record.timestamp.timestamp_millis()));
         extensions.push(format!("suid={}", record.id));
-        extensions.push(format!("cs1Label=StatuteID cs1={}", record.statute_id));
+        extensions.push(format!(
+            "cs1Label=StatuteID cs1={}",
+            cef_value(&record.statute_id)
+        ));
         extensions.push(format!("cs2Label=SubjectID cs2={}", record.subject_id));
         extensions.push(format!(
             "cs3Label=Actor cs3={}",
-            self.format_actor(&record.actor)
+            cef_value(&self.format_actor(&record.actor))
         ));
 
         if let Some(ref prev_hash) = record.previous_hash {
-            extensions.push(format!("cs4Label=PreviousHash cs4={}", prev_hash));
+            extensions.push(format!(
+                "cs4Label=PreviousHash cs4={}",
+                cef_value(prev_hash)
+            ));
         }
-        extensions.push(format!("cs5Label=RecordHash cs5={}", record.record_hash));
+        extensions.push(format!(
+            "cs5Label=RecordHash cs5={}",
+            cef_value(&record.record_hash)
+        ));
 
         Ok(format!(
             "CEF:0|{}|{}|{}|{}|{}|{}|{}",
-            self.config.vendor,
-            self.config.product,
-            self.config.version,
+            cef_header(&self.config.vendor),
+            cef_header(&self.config.product),
+            cef_header(&self.config.version),
             record.id,
             event_name,
             severity,
@@ -186,42 +230,65 @@ impl SiemExporter {
     fn to_leef(&self, record: &AuditRecord) -> AuditResult<String> {
         let event_id = format!("{:?}", record.event_type);
 
-        let mut fields = Vec::new();
-        fields.push(format!("devTime={}", record.timestamp.to_rfc3339()));
-        fields.push("devTimeFormat=ISO8601".to_string());
-        fields.push(format!("cat={}", event_id));
-        fields.push(format!(
-            "sev={}",
-            self.event_type_to_leef_severity(&record.event_type)
-        ));
-        fields.push(format!("usrName={}", self.format_actor(&record.actor)));
-        fields.push(format!("src={}", record.subject_id));
-        fields.push(format!("dst={}", record.statute_id));
-        fields.push(format!("identSrc={}", record.id));
-
-        if let Some(ref prev_hash) = record.previous_hash {
-            fields.push(format!("proto={}", prev_hash));
+        let mut fields = vec![
+            ("devTime", record.timestamp.timestamp_millis().to_string()),
+            ("cat", event_id.clone()),
+            (
+                "sev",
+                self.event_type_to_leef_severity(&record.event_type)
+                    .to_string(),
+            ),
+            ("usrName", self.format_actor(&record.actor)),
+            ("auditId", record.id.to_string()),
+            ("statuteId", record.statute_id.clone()),
+            ("subjectId", record.subject_id.to_string()),
+            ("recordHash", record.record_hash.clone()),
+        ];
+        if let Some(prev_hash) = &record.previous_hash {
+            fields.push(("previousHash", prev_hash.clone()));
         }
-
+        // LEEF has no escape for its delimiter (a tab), so it is replaced.
+        let fields: Vec<String> = fields
+            .into_iter()
+            .map(|(name, value)| format!("{name}={}", one_line(&value)))
+            .collect();
+        let head = |text: &str| one_line(text).replace('|', " ");
         Ok(format!(
-            "LEEF:2.0|{}|{}|{}|{}|{}",
-            self.config.vendor,
-            self.config.product,
-            self.config.version,
-            event_id,
+            "LEEF:2.0|{}|{}|{}|{event_id}|x09|{}",
+            head(&self.config.vendor),
+            head(&self.config.product),
+            head(&self.config.version),
             fields.join("\t")
         ))
     }
 
     /// Builds structured data for syslog.
     fn build_structured_data(&self, record: &AuditRecord) -> String {
-        format!(
-            "[audit@legalis id=\"{}\" statute=\"{}\" subject=\"{}\" actor=\"{}\"]",
-            record.id,
-            record.statute_id,
-            record.subject_id,
-            self.format_actor(&record.actor)
-        )
+        let params: Vec<String> = self
+            .structured_params(record)
+            .iter()
+            .map(|(name, value)| {
+                let mut escaped = String::with_capacity(value.len());
+                for c in value.chars() {
+                    if matches!(c, '"' | '\\' | ']') {
+                        escaped.push('\\');
+                    }
+                    escaped.push(if c.is_control() { ' ' } else { c });
+                }
+                format!("{name}=\"{escaped}\"")
+            })
+            .collect();
+        format!("[{SD_ID} {}]", params.join(" "))
+    }
+
+    fn structured_params(&self, record: &AuditRecord) -> [(&'static str, String); 5] {
+        [
+            ("id", record.id.to_string()),
+            ("statute", record.statute_id.clone()),
+            ("subject", record.subject_id.to_string()),
+            ("actor", self.format_actor(&record.actor)),
+            ("hash", record.record_hash.clone()),
+        ]
     }
 
     /// Builds the syslog message part.
@@ -274,43 +341,88 @@ impl SiemExporter {
     }
 }
 
-/// Syslog sender for real-time streaming to SIEM.
+/// Sends audit records to a syslog collector (see the module documentation
+/// for what a successful send means).
 pub struct SyslogSender {
+    #[cfg_attr(not(feature = "net"), allow(dead_code))]
     exporter: SiemExporter,
-    #[allow(dead_code)]
+    #[cfg_attr(not(feature = "net"), allow(dead_code))]
     destination: String,
+    #[cfg(feature = "net")]
+    client: std::sync::Mutex<net::Connection>,
 }
 
 impl SyslogSender {
-    /// Creates a new syslog sender.
+    /// Creates a syslog sender over UDP, unencrypted.
     ///
-    /// `destination` should be in the format "host:port" (e.g., "localhost:514").
+    /// `destination` is `host:port`, `host` (port 514) or, for an IPv6
+    /// address, `[address]:port`. It is checked by the first send.
     pub fn new(destination: String, config: SiemConfig) -> Self {
         Self {
             exporter: SiemExporter::new(config),
             destination,
+            #[cfg(feature = "net")]
+            client: std::sync::Mutex::new(net::Connection::new(net::Transport::Udp)),
         }
     }
 
-    /// Sends an audit record to the syslog destination.
+    /// Creates a syslog sender over TCP, unencrypted (RFC 6587 octet
+    /// counting; default port 514).
+    pub fn tcp(destination: String, config: SiemConfig) -> Self {
+        Self {
+            exporter: SiemExporter::new(config),
+            destination,
+            #[cfg(feature = "net")]
+            client: std::sync::Mutex::new(net::Connection::new(net::Transport::Tcp)),
+        }
+    }
+
+    /// Creates a syslog sender over TLS (RFC 5425; default port 6514),
+    /// which verifies the collector against the roots in `tls`.
+    #[cfg(feature = "net")]
+    pub fn tls(destination: String, config: SiemConfig, tls: legalis_net::TlsOptions) -> Self {
+        Self {
+            exporter: SiemExporter::new(config),
+            destination,
+            client: std::sync::Mutex::new(net::Connection::new(net::Transport::Tls(tls))),
+        }
+    }
+
+    /// Sends an audit record, blocking the calling thread.
+    ///
+    /// # Errors
+    ///
+    /// A not-configured error for an empty destination;
+    /// [`crate::AuditError::ExportError`] when the destination cannot be
+    /// parsed or resolved, the connection fails or the message is too large;
+    /// an unsupported error without the feature `net`.
     pub fn send(&self, record: &AuditRecord) -> AuditResult<()> {
-        let message = self.exporter.export_record(record)?;
-
-        // In a real implementation, this would send via UDP/TCP to the syslog server
-        // For now, we just log it
-        tracing::info!("Syslog message: {}", message);
-
-        Ok(())
+        self.send_batch(std::slice::from_ref(record))
     }
 
-    /// Sends multiple audit records to the syslog destination.
+    /// Sends multiple audit records in order and stops at the first error,
+    /// which says how many were sent before.
+    ///
+    /// # Errors
+    ///
+    /// As [`SyslogSender::send`].
     pub fn send_batch(&self, records: &[AuditRecord]) -> AuditResult<()> {
-        for record in records {
-            self.send(record)?;
+        #[cfg(feature = "net")]
+        {
+            self.send_all(records)
         }
-        Ok(())
+        #[cfg(not(feature = "net"))]
+        {
+            let _ = records;
+            Err(crate::AuditError::unsupported(
+                "sending syslog messages (build with the feature `net`)",
+            ))
+        }
     }
 }
+
+#[cfg(feature = "net")]
+mod net;
 
 #[cfg(test)]
 mod tests {
@@ -385,14 +497,50 @@ mod tests {
         assert!(exported.iter().all(|s| s.starts_with("<")));
     }
 
-    #[test]
-    fn test_syslog_sender() {
-        let config = SiemConfig::default();
-        let sender = SyslogSender::new("localhost:514".to_string(), config);
-        let record = create_test_record();
+    /// A record whose fields try to break out of each format.
+    fn hostile() -> AuditRecord {
+        let mut record = crate::chain::tests::sample(1);
+        record.statute_id = "a]b\"c\\d=e|f\tg\nCEF:0|x".into();
+        record
+    }
 
-        // Should not fail (just logs internally in test mode)
-        assert!(sender.send(&record).is_ok());
+    #[test]
+    fn syslog_text_follows_rfc_5424() {
+        let config = SiemConfig {
+            hostname: "my host".into(),
+            app_name: String::new(),
+            ..SiemConfig::default()
+        };
+        let text = SiemExporter::new(config).export_record(&hostile()).unwrap();
+        // local0 (16) * 8 + informational (6).
+        assert!(text.starts_with("<134>1 "), "{text}");
+        let fields: Vec<&str> = text.splitn(7, ' ').collect();
+        assert_eq!(&fields[2..6], ["my_host", "-", "-", "AutomaticDecision"]);
+        assert!(
+            text.contains(r#"statute="a\]b\"c\\d=e|f g CEF:0|x""#),
+            "{text}"
+        );
+        assert!(!text.contains(char::is_control));
+    }
+
+    #[test]
+    fn cef_and_leef_fields_cannot_be_forged() {
+        let cef = SiemExporter::with_format(SiemFormat::Cef)
+            .export_record(&hostile())
+            .unwrap();
+        assert!(!cef.contains(char::is_control));
+        assert!(
+            cef.contains(r#"cs1=a]b"c\\d\=e|f g\nCEF:0|x cs2Label"#),
+            "{cef}"
+        );
+        let leef = SiemExporter::with_format(SiemFormat::Leef)
+            .export_record(&hostile())
+            .unwrap();
+        assert!(!leef.contains('\n'));
+        assert_eq!(
+            leef.split('\t').count(),
+            8 + usize::from(hostile().previous_hash.is_some())
+        );
     }
 
     #[test]

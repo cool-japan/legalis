@@ -21,34 +21,132 @@ chrono.workspace = true
 indexmap.workspace = true
 lru.workspace = true
 fuzzy-matcher.workspace = true
+# Linear-time patterns of the personal-data detector (`PiiDetector`).
+regex.workspace = true
 serde_yaml = { workspace = true, optional = true }
-csv = { workspace = true, optional = true }
-oxiarc-deflate = { workspace = true, optional = true }
-tokio = { workspace = true, optional = true }
+# Tables and XML of `government_import` (always; the features below still gate
+# the exports).
+csv.workspace = true
+oxiarc-deflate.workspace = true
+# Runtime of the dedicated-thread bridge (`runtime::block_on_dedicated`) that
+# lets the synchronous APIs of this crate drive legalis-net's async clients.
+tokio.workspace = true
 futures = { workspace = true, optional = true }
 async-stream = { workspace = true, optional = true }
-quick-xml = { workspace = true, optional = true }
+quick-xml.workspace = true
 oxisql-core = { workspace = true, optional = true }
 oxisql-sqlite-compat = { workspace = true, optional = true }
 oxisql-pool = { workspace = true, features = ["postgres"], optional = true }
 async-graphql = { workspace = true, optional = true }
 async-graphql-axum = { workspace = true, optional = true }
 async-trait = { workspace = true, optional = true }
-sha2.workspace = true
-hex.workspace = true
+# Every hash, MAC, signature, AEAD envelope, hash chain and encoding of this
+# crate (see `crypto_contexts`).
+legalis-crypto.workspace = true
+# Every network client of this crate (LDAP, OpenID Connect, SAML, Neo4j,
+# webhooks, SMTP, cloud key services, TLS options for PostgreSQL).
+legalis-net.workspace = true
+# PostgreSQL over TLS (feature `postgres`): oxisql-pool has no TLS
+# constructor, so TLS connections go through oxisql-postgres directly.
+oxisql-postgres = { workspace = true, optional = true }
+# SQL back ends: reports a failed operation that could not be undone.
+tracing = { workspace = true, optional = true }
+# Feature `pdf`: PDF export of `templates`.
+fop-render = { workspace = true, optional = true }
+fop-types = { workspace = true, optional = true }
+ttf-parser = { workspace = true, optional = true }
+# Feature `skos`: SKOS thesauri in RDF/XML for `ai_features::QueryExpander`.
+oxixml-rdfxml = { workspace = true, optional = true }
+oxixml-model = { workspace = true, optional = true }
+
+# gRPC server and client of `api_extensions::grpc` (feature `grpc`).
+tonic = { workspace = true, optional = true }
+tonic-prost = { workspace = true, optional = true }
+prost = { workspace = true, optional = true }
+
+[build-dependencies]
+# Pure Rust protobuf pipeline of the `grpc` feature: protox parses
+# proto/registry.proto (no protoc binary), tonic-prost-build emits the stubs.
+protox = { workspace = true, optional = true }
+tonic-prost-build = { workspace = true, optional = true }
 
 [features]
 default = []
 async = ["tokio", "futures", "async-stream", "async-trait"]
+# Kept for compatibility: 0.1.6 had an implicit `tokio` feature (tokio was an
+# optional dependency). tokio is always a dependency now; the feature adds
+# nothing.
+tokio = []
 akoma-ntoso = ["quick-xml"]
 yaml = ["serde_yaml"]
 csv-export = ["csv"]
+# Kept for compatibility: 0.1.6 had implicit `csv` and `quick-xml` features (the
+# dependencies were optional). Both are always dependencies now; the features
+# add nothing.
+csv = []
+quick-xml = []
+# Kept for compatibility: 0.1.6 had an implicit `sqlx` feature (the dependency
+# of the storage back ends was optional). They are built on OxiSQL now; the
+# feature adds nothing.
+sqlx = []
+# Kept for compatibility: `oxiarc-deflate` (Pure Rust gzip) is always a
+# dependency since 0.1.7 (the cold-storage archive files of
+# `event_sourcing_v2::EventArchiver` need it). The feature still gates the
+# gzip paths of `export_compressed` and of backups.
 compression = ["oxiarc-deflate"]
-sqlite = ["dep:oxisql-core", "dep:oxisql-sqlite-compat", "async"]
-postgres = ["dep:oxisql-core", "dep:oxisql-pool", "async"]
+# Kept for compatibility: 0.1.6 had an implicit `oxiarc-deflate` feature
+# (the dependency was optional). It is always a dependency now; the feature
+# adds nothing.
+oxiarc-deflate = []
+sqlite = [
+    "sqlx",
+    "dep:oxisql-core",
+    "dep:oxisql-sqlite-compat",
+    "dep:tracing",
+    "async",
+]
+postgres = [
+    "sqlx",
+    "dep:oxisql-core",
+    "dep:oxisql-pool",
+    "dep:oxisql-postgres",
+    "dep:tracing",
+    "async",
+]
 graphql = ["async-graphql", "async-graphql-axum", "async"]
 all-backends = ["sqlite", "postgres"]
 all-formats = ["yaml", "csv-export", "compression", "akoma-ntoso"]
+# `templates`: PDF export (`TemplateManager::export_bytes`) through fop-render.
+pdf = ["dep:fop-render", "dep:fop-types", "dep:ttf-parser"]
+# `enterprise_security`: SAML 2.0 sign-on (`SsoManager::complete_saml_login`)
+# and the AWS KMS / Azure Key Vault back ends of `HsmClient`.
+saml = ["legalis-net/saml"]
+kms-aws = ["legalis-net/kms-aws"]
+kms-azure = ["legalis-net/kms-azure"]
+# `blockchain`: OpenTimestamps calendars, upgrades and verification of
+# `BitcoinTimestamp` proofs against Bitcoin block headers.
+opentimestamps = ["legalis-net/opentimestamps"]
+# `ai_features`: `Thesaurus::from_skos_rdf_xml` (SKOS thesauri such as
+# EuroVoc in RDF/XML) for query expansion.
+skos = ["dep:oxixml-rdfxml", "dep:oxixml-model"]
+# `api_extensions::streaming`: the Kafka, NATS JetStream and Kinesis
+# publishers of `EventStreamManager` (legalis-net's own clients; none adds a
+# C dependency). Signed webhooks need no feature.
+stream-kafka = ["legalis-net/kafka"]
+stream-nats = ["legalis-net/nats"]
+stream-kinesis = ["legalis-net/kinesis"]
+streams = ["stream-kafka", "stream-nats", "stream-kinesis"]
+# `api_extensions::grpc`: a tonic gRPC server (read-only unless a write
+# authenticator is configured) and the generated client.
+grpc = [
+    "dep:tonic",
+    "dep:tonic-prost",
+    "dep:prost",
+    "dep:protox",
+    "dep:tonic-prost-build",
+    "futures",
+    "legalis-net/tls-server",
+]
 
 [dev-dependencies]
 criterion.workspace = true
@@ -56,6 +154,14 @@ proptest.workspace = true
 tokio-test.workspace = true
 tokio.workspace = true
 tempfile.workspace = true
+# Parses the Rust clients generated by `api_extensions::sdk_gen` in tests.
+syn.workspace = true
+# In-process mock servers (HTTP, LDAP, OpenID Connect, SAML, Neo4j, SMTP, ...)
+# and the test PKI for the network tests of this crate.
+legalis-net = { workspace = true, features = ["test-util"] }
+
+# TLS client of the gRPC server's TLS tests.
+tokio-rustls.workspace = true
 
 [[bench]]
 name = "registry_benchmarks"

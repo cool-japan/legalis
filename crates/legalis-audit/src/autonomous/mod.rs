@@ -22,7 +22,7 @@
 //!    findings to [`RemediationAction`]s via [`RemediationRule`]s under a strict
 //!    dry-run/apply model, emitting a hash-chained [`RemediationRecord`].
 //! 5. [`attestation`] — **continuous compliance attestation**: an
-//!    [`AttestationEngine`] emits signed, fingerprinted, hash-chained
+//!    [`AttestationEngine`] emits hash-chained and, when configured, signed
 //!    [`ComplianceAttestation`]s pinning the exact records covered by each
 //!    window.
 //!
@@ -36,10 +36,13 @@ pub mod monitor;
 pub mod policy;
 pub mod predictive;
 pub mod remediation;
+pub mod signed;
 
+#[allow(deprecated)]
+pub use attestation::verify_attestation_chain;
 pub use attestation::{
     AttestationCheck, AttestationEngine, AttestationSignature, AttestationVerdict, CheckOutcome,
-    ComplianceAttestation, coverage_digest, verify_attestation_chain,
+    ComplianceAttestation, coverage_digest, verify_attestation_chain_with_keys,
 };
 pub use monitor::{
     Comparator, ComplianceMonitor, Invariant, MonitorFinding, MonitorMetrics, MonitorReport,
@@ -53,11 +56,13 @@ pub use predictive::{
     ComplianceForecaster, DriftConfig, DriftDirection, DriftForecast, DriftReport, TrendFit,
 };
 pub use remediation::{
-    ActionStatus, ExecutionMode, RecordingExecutor, RemediationAction, RemediationEngine,
-    RemediationExecutor, RemediationKind, RemediationRecord, RemediationRule, RuleTrigger,
-    verify_remediation_chain,
+    ActionOutcome, ActionStatus, ExecutionMode, RecordingExecutor, RemediationAction,
+    RemediationEngine, RemediationExecutor, RemediationKind, RemediationRecord, RemediationRule,
+    RuleTrigger, verify_remediation_chain,
 };
+pub use signed::{SignedAttestation, verify_signed_attestation_chain};
 
+use crate::response::{Delivery, Notifier, TicketClient};
 use crate::{AuditRecord, AuditResult};
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
@@ -124,6 +129,8 @@ pub struct AutonomousComplianceEngine {
     policy: AdaptiveAuditPolicy,
     remediation: RemediationEngine,
     attestation: AttestationEngine,
+    notifier: Option<Box<dyn Notifier>>,
+    tickets: Option<Box<dyn TicketClient>>,
 }
 
 impl AutonomousComplianceEngine {
@@ -142,6 +149,8 @@ impl AutonomousComplianceEngine {
             remediation,
             attestation: AttestationEngine::with_defaults(),
             config,
+            notifier: None,
+            tickets: None,
         }
     }
 
@@ -175,6 +184,20 @@ impl AutonomousComplianceEngine {
         self
     }
 
+    /// Sends the alerts of apply-mode remediation through `notifier`.
+    /// Without one, `RaiseAlert` actions are skipped.
+    pub fn with_notifier(mut self, notifier: Box<dyn Notifier>) -> Self {
+        self.notifier = Some(notifier);
+        self
+    }
+
+    /// Opens the tickets of apply-mode remediation with `tickets`. Without
+    /// one, `OpenTicket` actions are skipped.
+    pub fn with_ticket_client(mut self, tickets: Box<dyn TicketClient>) -> Self {
+        self.tickets = Some(tickets);
+        self
+    }
+
     /// Read-only access to the current adaptive policy (e.g. to observe the
     /// evolving sampling rate / thresholds).
     pub fn policy(&self) -> &AdaptiveAuditPolicy {
@@ -184,11 +207,15 @@ impl AutonomousComplianceEngine {
     /// Runs one full autonomous cycle over `records`.
     ///
     /// Pipeline: monitor → (forecast) → assess risk → adapt policy →
-    /// remediate → (attest). A [`RecordingExecutor`] is used for apply-mode
-    /// remediation; supply a custom executor via [`Self::run_with_executor`].
+    /// remediate → (attest). In apply mode the engine carries the actions out
+    /// itself: thresholds and the sampling rate of its own policy are changed,
+    /// an integrity check verifies the hash chain of `records`, and alerts and
+    /// tickets go to the channels configured with
+    /// [`Self::with_notifier`] / [`Self::with_ticket_client`]. An action it
+    /// cannot carry out (quarantine, or no channel) is recorded as skipped.
+    /// Supply a custom executor with [`Self::run_with_executor`].
     pub fn run(&mut self, records: &[AuditRecord]) -> AuditResult<AutonomousCycleReport> {
-        let mut exec = RecordingExecutor::default();
-        self.run_with_executor(records, &mut exec)
+        self.run_cycle(records, None)
     }
 
     /// Like [`Self::run`] but with a caller-supplied remediation executor
@@ -197,6 +224,14 @@ impl AutonomousComplianceEngine {
         &mut self,
         records: &[AuditRecord],
         executor: &mut dyn RemediationExecutor,
+    ) -> AuditResult<AutonomousCycleReport> {
+        self.run_cycle(records, Some(executor))
+    }
+
+    fn run_cycle(
+        &mut self,
+        records: &[AuditRecord],
+        executor: Option<&mut dyn RemediationExecutor>,
     ) -> AuditResult<AutonomousCycleReport> {
         let now = Utc::now();
 
@@ -220,9 +255,21 @@ impl AutonomousComplianceEngine {
         let policy_adjustment = self.policy.adapt(&risk);
 
         // 5. Remediate (dry-run or apply per config).
-        let remediation = self
-            .remediation
-            .remediate(&monitor_report.findings, executor);
+        let remediation = match executor {
+            Some(executor) => self
+                .remediation
+                .remediate(&monitor_report.findings, executor),
+            None => {
+                let mut own = EngineExecutor {
+                    policy: &mut self.policy,
+                    records,
+                    notifier: self.notifier.as_deref(),
+                    tickets: self.tickets.as_deref(),
+                };
+                self.remediation
+                    .remediate(&monitor_report.findings, &mut own)
+            }
+        };
 
         // 6. Attest (optional).
         let attestation = if self.config.attest {
@@ -252,6 +299,105 @@ impl AutonomousComplianceEngine {
 impl Default for AutonomousComplianceEngine {
     fn default() -> Self {
         Self::with_defaults()
+    }
+}
+
+/// The executor of [`AutonomousComplianceEngine::run`].
+struct EngineExecutor<'a> {
+    policy: &'a mut AdaptiveAuditPolicy,
+    records: &'a [AuditRecord],
+    notifier: Option<&'a dyn Notifier>,
+    tickets: Option<&'a dyn TicketClient>,
+}
+
+impl RemediationExecutor for EngineExecutor<'_> {
+    fn execute(&mut self, action: &RemediationAction) -> Result<String, String> {
+        match self.execute_outcome(action) {
+            ActionOutcome::Applied(detail) => Ok(detail),
+            ActionOutcome::Declined(detail) | ActionOutcome::Failed(detail) => Err(detail),
+        }
+    }
+
+    fn execute_outcome(&mut self, action: &RemediationAction) -> ActionOutcome {
+        match &action.kind {
+            RemediationKind::TightenPolicyThreshold { metric, delta } => {
+                match self.policy.tighten_threshold(*metric, *delta) {
+                    Some(adjustment) => {
+                        let change = adjustment.threshold_changes.get(metric.label());
+                        ActionOutcome::Applied(match change {
+                            Some((from, to)) => {
+                                format!("threshold {} tightened {from} -> {to}", metric.label())
+                            }
+                            None => format!("threshold {} tightened", metric.label()),
+                        })
+                    }
+                    None => ActionOutcome::Declined(format!(
+                        "no threshold of {} can be tightened further",
+                        metric.label()
+                    )),
+                }
+            }
+            RemediationKind::IncreaseSamplingRate { new_rate } => {
+                match self.policy.raise_sampling_rate(*new_rate) {
+                    Some(a) => ActionOutcome::Applied(format!(
+                        "sampling rate raised {} -> {}",
+                        a.previous_sampling_rate, a.new_sampling_rate
+                    )),
+                    None => ActionOutcome::Declined(format!(
+                        "the sampling rate is already at least {new_rate}"
+                    )),
+                }
+            }
+            RemediationKind::TriggerIntegrityCheck => {
+                // The action is the check; its verdict is in the detail.
+                ActionOutcome::Applied(match crate::chain::verify_chain(self.records) {
+                    Ok(_) => format!(
+                        "integrity check of {} records: hash chain verified",
+                        self.records.len()
+                    ),
+                    Err(e) => format!("integrity check FAILED: {e}"),
+                })
+            }
+            RemediationKind::RaiseAlert { severity } => {
+                let Some(notifier) = self.notifier else {
+                    return ActionOutcome::Declined("no alert channel is configured".to_string());
+                };
+                let title = format!("Compliance alert: {}", action.invariant_id);
+                match notifier.notify(notification_severity(*severity), &title, &title) {
+                    Ok(Delivery::Sent) => {
+                        ActionOutcome::Applied(format!("alert sent via {}", notifier.channel()))
+                    }
+                    Ok(Delivery::Skipped(why)) => ActionOutcome::Declined(why),
+                    Err(e) => ActionOutcome::Failed(e.to_string()),
+                }
+            }
+            RemediationKind::OpenTicket { subject } => {
+                let Some(tickets) = self.tickets else {
+                    return ActionOutcome::Declined("no ticket client is configured".to_string());
+                };
+                let body = format!(
+                    "Invariant '{}' was violated (finding {}).",
+                    action.invariant_id, action.finding_id
+                );
+                match tickets.open_ticket(subject, &body) {
+                    Ok(id) => ActionOutcome::Applied(format!("ticket {id} opened")),
+                    Err(e) => ActionOutcome::Failed(e.to_string()),
+                }
+            }
+            RemediationKind::Quarantine { scope } => ActionOutcome::Declined(format!(
+                "quarantine of '{scope}' needs an executor of your own"
+            )),
+            RemediationKind::NoOp => ActionOutcome::Declined("nothing to do".to_string()),
+        }
+    }
+}
+
+fn notification_severity(severity: MonitorSeverity) -> crate::notifications::Severity {
+    use crate::notifications::Severity;
+    match severity {
+        MonitorSeverity::Info => Severity::Low,
+        MonitorSeverity::Warning => Severity::Medium,
+        MonitorSeverity::Critical => Severity::Critical,
     }
 }
 
@@ -423,29 +569,126 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_apply_mode_executes_remediation() {
+    fn voided_engine() -> (AutonomousComplianceEngine, Vec<AuditRecord>) {
         let now = Utc::now();
         let mut records: Vec<AuditRecord> =
             (0..10).map(|i| voided(now - Duration::hours(i))).collect();
+        records.reverse();
         chain(&mut records);
         let config = AutonomousConfig {
             apply_remediation: true,
             ..Default::default()
         };
-        let mut engine = AutonomousComplianceEngine::new(config);
+        (AutonomousComplianceEngine::new(config), records)
+    }
+
+    #[test]
+    fn test_apply_mode_executes_remediation() {
+        let (mut engine, records) = voided_engine();
+        let report = engine.run(&records).expect("run");
+        assert_eq!(report.remediation.mode, ExecutionMode::Apply);
+        let check = report
+            .remediation
+            .actions
+            .iter()
+            .find(|a| a.kind == RemediationKind::TriggerIntegrityCheck)
+            .expect("void ceiling asks for an integrity check");
+        assert_eq!(check.status, ActionStatus::Applied);
+        assert!(
+            check.detail.ends_with("hash chain verified"),
+            "{}",
+            check.detail
+        );
+    }
+
+    #[test]
+    fn a_recording_executor_applies_nothing() {
+        let (mut engine, records) = voided_engine();
         let mut exec = RecordingExecutor::default();
         let report = engine.run_with_executor(&records, &mut exec).expect("run");
-        assert_eq!(report.remediation.mode, ExecutionMode::Apply);
-        // Void ceiling is critical -> integrity-check remediation should apply.
-        assert!(
-            report
-                .remediation
-                .actions
-                .iter()
-                .any(|a| a.status == ActionStatus::Applied)
-        );
         assert!(!exec.executed.is_empty());
+        assert_eq!(report.remediation.count_status(ActionStatus::Applied), 0);
+        assert!(report.remediation.count_status(ActionStatus::Skipped) > 0);
+    }
+
+    fn rule(action: RemediationKind) -> RemediationEngine {
+        RemediationEngine::new()
+            .add_rule(RemediationRule::new(
+                "r",
+                "r",
+                RuleTrigger::any(MonitorSeverity::Info),
+                action,
+            ))
+            .with_mode(ExecutionMode::Apply)
+    }
+
+    fn statuses(
+        engine: &mut AutonomousComplianceEngine,
+        records: &[AuditRecord],
+    ) -> Vec<ActionStatus> {
+        engine
+            .run(records)
+            .expect("run")
+            .remediation
+            .actions
+            .iter()
+            .map(|a| a.status)
+            .collect()
+    }
+
+    #[test]
+    fn an_applied_threshold_changes_the_policy() {
+        let (engine, records) = voided_engine();
+        let mut engine = engine.with_remediation(rule(RemediationKind::TightenPolicyThreshold {
+            metric: MonitoredMetric::OverrideRate,
+            delta: 0.5,
+        }));
+        let report = engine.run(&records).expect("run");
+        assert_eq!(report.remediation.actions[0].status, ActionStatus::Applied);
+        assert_eq!(
+            engine.policy().threshold(MonitoredMetric::OverrideRate),
+            Some(0.1),
+            "clamped at the floor"
+        );
+    }
+
+    #[test]
+    fn a_ticket_is_applied_only_with_a_client_that_accepts_it() {
+        use crate::response::test_support::ScriptedNotifier;
+        let ticket = || {
+            rule(RemediationKind::OpenTicket {
+                subject: "s".to_string(),
+            })
+        };
+        let (engine, records) = voided_engine();
+        let mut without = engine.with_remediation(ticket());
+        assert!(
+            statuses(&mut without, &records)
+                .iter()
+                .all(|s| *s == ActionStatus::Skipped)
+        );
+
+        let client = ScriptedNotifier::default();
+        let sent = client.sent.clone();
+        let mut with = voided_engine()
+            .0
+            .with_remediation(ticket())
+            .with_ticket_client(Box::new(client));
+        assert_eq!(statuses(&mut with, &records)[0], ActionStatus::Applied);
+        assert_eq!(sent.lock().expect("lock")[0], "s");
+
+        let mut failing = voided_engine()
+            .0
+            .with_remediation(ticket())
+            .with_ticket_client(Box::new(ScriptedNotifier {
+                fail: true,
+                ..Default::default()
+            }));
+        assert!(
+            statuses(&mut failing, &records)
+                .iter()
+                .all(|s| *s == ActionStatus::Failed)
+        );
     }
 
     #[test]
@@ -456,11 +699,12 @@ mod tests {
         let att_engine = AttestationEngine::with_defaults()
             .with_signing(4)
             .expect("sign");
+        let key = att_engine.public_key().expect("key");
         let mut engine = AutonomousComplianceEngine::with_defaults().with_attestation(att_engine);
         let report = engine.run(&records).expect("run");
         let att = report.attestation.expect("attestation");
         assert!(att.signature.is_some());
-        assert!(att.verify_signature().expect("verify"));
+        att.verify_with_key(&key).expect("verify");
     }
 
     #[test]
@@ -471,6 +715,7 @@ mod tests {
         let att_engine = AttestationEngine::with_defaults()
             .with_signing(4)
             .expect("sign");
+        let key = att_engine.public_key().expect("key");
         let mut engine = AutonomousComplianceEngine::with_defaults().with_attestation(att_engine);
 
         let r1 = engine.run(&records).expect("run1");
@@ -481,7 +726,7 @@ mod tests {
             a2.previous_hash.as_deref(),
             Some(a1.attestation_hash.as_str())
         );
-        assert!(verify_attestation_chain(&[a1, a2]).expect("chain"));
+        verify_attestation_chain_with_keys(&[a1, a2], &[key]).expect("chain");
     }
 
     #[test]

@@ -14,6 +14,10 @@
 //! * a hash-based [`super::signatures::MerkleSignature`] (from the
 //!   [`super::key_management::QuantumKeyStore`]) over a digest binding both
 //!   roots and the record count.
+//!
+//! The signature is this crate's own construction and stateful
+//! ([`super::signatures`]). [`super::standard::SignedHybridProof`] binds the
+//! same two digests with a standardised signature.
 
 use super::key_management::QuantumKeyStore;
 use super::pq_hash::{PqHashAlgorithm, PqHashChain, pq_hash, to_hex};
@@ -71,11 +75,29 @@ fn binding_digest(
 impl HybridProof {
     /// Builds a hybrid proof over `records`, signing with the next one-time leaf
     /// of `signing_key_id` in `store`.
+    ///
+    /// For a `store` that is saved anywhere, use [`Self::build_with`].
     pub fn build(
         records: &[AuditRecord],
         algorithm: PqHashAlgorithm,
         store: &mut QuantumKeyStore,
         signing_key_id: Uuid,
+    ) -> AuditResult<Self> {
+        Self::build_with(records, algorithm, store, signing_key_id, |_| Ok(()))
+    }
+
+    /// As [`Self::build`], but `persist` saves the store before the leaf
+    /// signs ([`QuantumKeyStore::sign_next_with`]).
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`QuantumKeyStore::sign_next_with`].
+    pub fn build_with(
+        records: &[AuditRecord],
+        algorithm: PqHashAlgorithm,
+        store: &mut QuantumKeyStore,
+        signing_key_id: Uuid,
+        persist: impl FnOnce(&QuantumKeyStore) -> AuditResult<()>,
     ) -> AuditResult<Self> {
         let classical_root = MerkleTree::from_records(records).root_hash();
         let pq_chain = PqHashChain::from_records(records, algorithm);
@@ -83,7 +105,7 @@ impl HybridProof {
         let record_count = records.len();
 
         let message = binding_digest(algorithm, &classical_root, &pq_chain_head, record_count);
-        let pq_signature = store.sign_next(signing_key_id, &message)?;
+        let pq_signature = store.sign_next_with(signing_key_id, &message, persist)?;
         let pq_public_key = store.public_key(signing_key_id)?;
 
         Ok(Self {
@@ -98,16 +120,30 @@ impl HybridProof {
         })
     }
 
-    /// Verifies the proof against `records`.
+    /// Always `false`: anyone can make a proof with a key of their own, so
+    /// one cannot be accepted without a trusted key (0.1.6 did).
+    #[deprecated(
+        since = "0.1.7",
+        note = "cannot know the signer; use verify_with_pinned_key or QuantumIntegrityEngine::verify (verify_consistency checks the proof against itself only)"
+    )]
+    pub fn verify(&self, _records: &[AuditRecord]) -> bool {
+        false
+    }
+
+    /// Whether the proof and `records` fit together; **not** whether to trust
+    /// them.
     ///
-    /// Returns `true` only if the classical Merkle root recomputes, the
-    /// post-quantum chain head recomputes, *and* the post-quantum signature over
-    /// the binding digest verifies under the embedded public key.
+    /// Returns `true` only if every record matches its own hash, the classical
+    /// Merkle root and the post-quantum chain head recompute, *and* the
+    /// signature over both verifies under the embedded public key.
+    /// [`Self::created_at`] is not signed.
     ///
-    /// Note: the embedded public key must still be trusted out-of-band (pinned),
-    /// exactly as for any signature scheme.
-    pub fn verify(&self, records: &[AuditRecord]) -> bool {
-        if records.len() != self.record_count {
+    /// This does not show who made the proof: anyone can embed a key of their
+    /// own. Use [`Self::verify_with_pinned_key`] with a key obtained over a
+    /// trusted way.
+    #[must_use]
+    pub fn verify_consistency(&self, records: &[AuditRecord]) -> bool {
+        if records.len() != self.record_count || !super::pq_hash::hashes_match(records) {
             return false;
         }
         let classical_root = MerkleTree::from_records(records).root_hash();
@@ -134,7 +170,7 @@ impl HybridProof {
         records: &[AuditRecord],
         trusted_key: &MerklePublicKey,
     ) -> bool {
-        &self.pq_public_key == trusted_key && self.verify(records)
+        &self.pq_public_key == trusted_key && self.verify_consistency(records)
     }
 
     /// Post-quantum chain head as a hex string.
@@ -184,7 +220,7 @@ mod tests {
         let key = store.generate(PqHashAlgorithm::Sha256, 3).expect("key");
         let proof =
             HybridProof::build(&records, PqHashAlgorithm::Sha256, &mut store, key).expect("build");
-        assert!(proof.verify(&records));
+        assert!(proof.verify_consistency(&records));
         assert_eq!(proof.record_count, 5);
         assert!(proof.classical_root.is_some());
         assert!(!proof.pq_chain_head_hex().is_empty());
@@ -198,11 +234,11 @@ mod tests {
         let key = store.generate(PqHashAlgorithm::Sha256, 3).expect("key");
         let proof =
             HybridProof::build(&records, PqHashAlgorithm::Sha256, &mut store, key).expect("build");
-        assert!(proof.verify(&records));
+        assert!(proof.verify_consistency(&records));
 
         // Tamper with a record: both classical root and pq head change.
         records[1].statute_id = "evil".to_string();
-        assert!(!proof.verify(&records));
+        assert!(!proof.verify_consistency(&records));
     }
 
     #[test]
@@ -214,7 +250,7 @@ mod tests {
         let proof =
             HybridProof::build(&records, PqHashAlgorithm::Sha256, &mut store, key).expect("build");
         records.pop();
-        assert!(!proof.verify(&records));
+        assert!(!proof.verify_consistency(&records));
     }
 
     #[test]
@@ -242,8 +278,42 @@ mod tests {
         let key = store.generate(PqHashAlgorithm::Sha256, 2).expect("key");
         let proof =
             HybridProof::build(&records, PqHashAlgorithm::Sha256, &mut store, key).expect("build");
-        assert!(proof.verify(&records));
+        assert!(proof.verify_consistency(&records));
         assert_eq!(proof.record_count, 0);
         assert!(proof.classical_root.is_none());
+    }
+
+    /// Anyone can seal records of their own with a key of their own, so the
+    /// check without a trusted key never says yes.
+    #[test]
+    fn a_proof_is_never_accepted_without_a_trusted_key() {
+        let mut forged: Vec<_> = (0..3).map(|i| record(&format!("forged-{i}"))).collect();
+        chain(&mut forged);
+        let mut attacker = QuantumKeyStore::new();
+        let key = attacker.generate(PqHashAlgorithm::Sha256, 1).expect("key");
+        let proof = HybridProof::build(&forged, PqHashAlgorithm::Sha256, &mut attacker, key)
+            .expect("build");
+        #[allow(deprecated)]
+        let answer = proof.verify(&forged);
+        assert!(!answer);
+        // It fits its own records, and only that.
+        assert!(proof.verify_consistency(&forged));
+        let mut own = QuantumKeyStore::new();
+        let own_key = own.generate(PqHashAlgorithm::Sha256, 1).expect("key");
+        let trusted = own.public_key(own_key).expect("public");
+        assert!(!proof.verify_with_pinned_key(&forged, &trusted));
+    }
+
+    #[test]
+    fn no_proof_is_made_when_the_key_store_cannot_be_saved() {
+        let records = [record("s")];
+        let mut store = QuantumKeyStore::new();
+        let key = store.generate(PqHashAlgorithm::Sha256, 1).expect("key");
+        let refused =
+            HybridProof::build_with(&records, PqHashAlgorithm::Sha256, &mut store, key, |_| {
+                Err(crate::AuditError::StorageError("disk full".to_string()))
+            });
+        assert!(refused.is_err());
+        assert_eq!(store.get(key).expect("key").used_leaves, 1);
     }
 }

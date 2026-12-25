@@ -3,11 +3,12 @@
 //! This module provides a real-time dashboard for monitoring audit trail activities,
 //! decision patterns, and compliance metrics with live updates.
 
+use crate::storage::cached::CacheStatsHandle;
 use crate::{AuditRecord, AuditResult, DecisionResult};
 use chrono::{DateTime, Duration, Timelike, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, PoisonError, RwLock};
 use uuid::Uuid;
 
 /// Configuration for the live dashboard.
@@ -137,25 +138,38 @@ pub enum AlertType {
     Custom(String),
 }
 
-/// Performance statistics.
+/// Performance statistics. A figure without data is NaN (written as `null`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PerformanceStats {
-    /// Average processing time in milliseconds
+    /// Average processing time in milliseconds of the recorded samples
+    #[serde(deserialize_with = "nan_from_null")]
     pub avg_processing_time_ms: f64,
     /// P95 processing time in milliseconds
+    #[serde(deserialize_with = "nan_from_null")]
     pub p95_processing_time_ms: f64,
     /// P99 processing time in milliseconds
+    #[serde(deserialize_with = "nan_from_null")]
     pub p99_processing_time_ms: f64,
-    /// Memory usage in bytes
+    /// Estimated heap bytes held by the dashboard's state (events, alerts,
+    /// history and samples; not the memory of the process)
     pub memory_usage_bytes: usize,
-    /// Cache hit rate
+    /// Hit rate, 0-1, of the cache attached with
+    /// [`LiveDashboard::with_cache_stats`]; NaN without one or before its
+    /// first lookup
+    #[serde(deserialize_with = "nan_from_null")]
     pub cache_hit_rate: f64,
+}
+
+/// serde_json writes NaN as `null`.
+fn nan_from_null<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<f64, D::Error> {
+    Ok(Option::<f64>::deserialize(deserializer)?.unwrap_or(f64::NAN))
 }
 
 /// Live audit dashboard.
 pub struct LiveDashboard {
     config: DashboardConfig,
     state: Arc<RwLock<DashboardState>>,
+    cache: Option<CacheStatsHandle>,
 }
 
 /// Internal dashboard state.
@@ -165,6 +179,46 @@ struct DashboardState {
     active_alerts: Vec<AlertInfo>,
     metrics_history: Vec<(DateTime<Utc>, DashboardMetrics)>,
     performance_samples: Vec<f64>,
+}
+
+/// The heap held by the vectors and strings of the state (the hash maps of the
+/// metric history are counted by their entries).
+fn heap_bytes(state: &DashboardState) -> usize {
+    use std::mem::size_of;
+    let events: usize = state
+        .recent_events
+        .iter()
+        .map(|e| {
+            e.event_type.capacity()
+                + e.actor.capacity()
+                + e.statute_id.capacity()
+                + e.result_type.capacity()
+        })
+        .sum();
+    let alerts: usize = state
+        .active_alerts
+        .iter()
+        .map(|a| a.message.capacity() + a.related_records.capacity() * size_of::<Uuid>())
+        .sum();
+    let history: usize = state
+        .metrics_history
+        .iter()
+        .map(|(_, m)| {
+            m.statute_distribution
+                .keys()
+                .chain(m.actor_distribution.keys())
+                .map(|k| k.capacity() + size_of::<(String, usize)>())
+                .sum::<usize>()
+                + m.hourly_trends.capacity() * size_of::<HourlyMetric>()
+        })
+        .sum();
+    events
+        + alerts
+        + history
+        + state.recent_events.capacity() * size_of::<EventSummary>()
+        + state.active_alerts.capacity() * size_of::<AlertInfo>()
+        + state.metrics_history.capacity() * size_of::<(DateTime<Utc>, DashboardMetrics)>()
+        + state.performance_samples.capacity() * size_of::<f64>()
 }
 
 impl LiveDashboard {
@@ -183,12 +237,23 @@ impl LiveDashboard {
                 metrics_history: Vec::new(),
                 performance_samples: Vec::new(),
             })),
+            cache: None,
         }
+    }
+
+    /// Reports the hit rate of the cache behind `stats`
+    /// ([`crate::storage::cached::CachedStorage::stats_handle`]).
+    pub fn with_cache_stats(mut self, stats: CacheStatsHandle) -> Self {
+        self.cache = Some(stats);
+        self
     }
 
     /// Updates the dashboard with new audit records.
     pub fn update(&self, records: &[AuditRecord]) -> AuditResult<()> {
-        let cutoff = Utc::now() - Duration::hours(self.config.history_window_hours);
+        let cutoff = crate::timespan::before(
+            Utc::now(),
+            crate::timespan::hours(self.config.history_window_hours),
+        );
         let recent_records: Vec<_> = records.iter().filter(|r| r.timestamp >= cutoff).collect();
 
         // Generate event summaries
@@ -206,7 +271,7 @@ impl LiveDashboard {
         let alerts = self.detect_alerts(&recent_records, &metrics);
 
         // Update state
-        let mut state = self.state.write().expect("rwlock write poisoned");
+        let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
         state.recent_events = events;
         state.active_alerts = alerts;
         state.metrics_history.push((Utc::now(), metrics));
@@ -227,7 +292,7 @@ impl LiveDashboard {
 
     /// Gets the current dashboard snapshot.
     pub fn snapshot(&self) -> DashboardSnapshot {
-        let state = self.state.read().expect("rwlock read poisoned");
+        let state = self.state.read().unwrap_or_else(PoisonError::into_inner);
 
         let metrics = if let Some((_, latest)) = state.metrics_history.last() {
             latest.clone()
@@ -261,7 +326,7 @@ impl LiveDashboard {
 
     /// Adds a performance sample.
     pub fn record_performance(&self, processing_time_ms: f64) {
-        let mut state = self.state.write().expect("rwlock write poisoned");
+        let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
         state.performance_samples.push(processing_time_ms);
 
         // Keep only recent samples
@@ -272,13 +337,13 @@ impl LiveDashboard {
 
     /// Clears all alerts.
     pub fn clear_alerts(&self) {
-        let mut state = self.state.write().expect("rwlock write poisoned");
+        let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
         state.active_alerts.clear();
     }
 
     /// Clears a specific alert.
     pub fn clear_alert(&self, alert_id: Uuid) {
-        let mut state = self.state.write().expect("rwlock write poisoned");
+        let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
         state.active_alerts.retain(|a| a.id != alert_id);
     }
 
@@ -404,13 +469,16 @@ impl LiveDashboard {
 
         for record in records {
             // Round to hour
-            // hour() is 0..23 and minutes/seconds are 0 — and_hms_opt is infallible here
-            let hour = record
-                .timestamp
-                .date_naive()
-                .and_hms_opt(record.timestamp.time().hour(), 0, 0)
-                .expect("invariant: hour() is 0-23, minute/second are 0")
-                .and_utc();
+            // Every hour of an existing day exists in UTC.
+            let Some(start) =
+                record
+                    .timestamp
+                    .date_naive()
+                    .and_hms_opt(record.timestamp.time().hour(), 0, 0)
+            else {
+                continue;
+            };
+            let hour = start.and_utc();
 
             let (count, overrides) = hourly_data.entry(hour).or_insert((0, 0));
             *count += 1;
@@ -510,35 +578,30 @@ impl LiveDashboard {
 
     /// Calculates performance statistics.
     fn calculate_performance(&self, state: &DashboardState) -> PerformanceStats {
-        let samples = &state.performance_samples;
-
-        if samples.is_empty() {
-            return PerformanceStats {
-                avg_processing_time_ms: 0.0,
-                p95_processing_time_ms: 0.0,
-                p99_processing_time_ms: 0.0,
-                memory_usage_bytes: 0,
-                cache_hit_rate: 0.0,
-            };
-        }
-
-        let avg = samples.iter().sum::<f64>() / samples.len() as f64;
-
-        let mut sorted = samples.clone();
-        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-
-        let p95_idx = (sorted.len() as f64 * 0.95) as usize;
-        let p99_idx = (sorted.len() as f64 * 0.99) as usize;
-
-        let p95 = sorted.get(p95_idx).copied().unwrap_or(0.0);
-        let p99 = sorted.get(p99_idx).copied().unwrap_or(0.0);
+        let mut sorted = state.performance_samples.clone();
+        sorted.sort_by(f64::total_cmp);
+        let percentile = |share: f64| {
+            let index = (sorted.len() as f64 * share) as usize;
+            sorted.get(index).copied().unwrap_or(f64::NAN)
+        };
+        let average = if sorted.is_empty() {
+            f64::NAN
+        } else {
+            sorted.iter().sum::<f64>() / sorted.len() as f64
+        };
+        let cache_hit_rate = self
+            .cache
+            .as_ref()
+            .map(CacheStatsHandle::stats)
+            .filter(|s| s.hits + s.misses > 0)
+            .map_or(f64::NAN, |s| s.hit_ratio());
 
         PerformanceStats {
-            avg_processing_time_ms: avg,
-            p95_processing_time_ms: p95,
-            p99_processing_time_ms: p99,
-            memory_usage_bytes: std::mem::size_of_val(state),
-            cache_hit_rate: 0.0, // Placeholder
+            avg_processing_time_ms: average,
+            p95_processing_time_ms: percentile(0.95),
+            p99_processing_time_ms: percentile(0.99),
+            memory_usage_bytes: heap_bytes(state),
+            cache_hit_rate,
         }
     }
 
@@ -551,7 +614,7 @@ impl LiveDashboard {
     pub fn active_alert_count(&self) -> usize {
         self.state
             .read()
-            .expect("rwlock read poisoned")
+            .unwrap_or_else(PoisonError::into_inner)
             .active_alerts
             .len()
     }
@@ -697,5 +760,33 @@ mod tests {
 
         let snapshot = dashboard.snapshot();
         assert!(!snapshot.metrics.hourly_trends.is_empty());
+    }
+
+    #[test]
+    fn the_cache_hit_rate_is_the_caches() {
+        use crate::storage::AuditStorage;
+        use crate::storage::cached::{CacheConfig, CachedStorage};
+        use crate::storage::memory::MemoryStorage;
+        let mut cached = CachedStorage::new(Box::new(MemoryStorage::new()), CacheConfig::default());
+        let record = crate::chain::tests::sample(1);
+        let id = record.id;
+        cached.store(record).expect("store");
+        let dashboard = LiveDashboard::new().with_cache_stats(cached.stats_handle());
+        let empty = LiveDashboard::new()
+            .snapshot()
+            .performance
+            .expect("performance");
+        assert!(empty.cache_hit_rate.is_nan() && empty.avg_processing_time_ms.is_nan());
+        cached.clear_cache();
+        for _ in 0..4 {
+            cached.get(id).expect("get");
+        }
+        let stats = cached.stats();
+        let performance = dashboard.snapshot().performance.expect("performance");
+        assert_eq!((stats.hits, stats.misses), (3, 1));
+        assert_eq!(performance.cache_hit_rate, 0.75);
+        let json = serde_json::to_string(&performance).expect("json");
+        let back: PerformanceStats = serde_json::from_str(&json).expect("back");
+        assert!(back.p95_processing_time_ms.is_nan());
     }
 }

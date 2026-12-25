@@ -466,10 +466,13 @@ impl InsightsEngine {
         });
 
         // Cross-cutting strategic recommendation.
-        let pressing = prioritized
+        let pressing_likelihoods: Vec<f64> = prioritized
             .iter()
             .filter(|pf| pf.score.tier >= PriorityTier::High)
-            .count();
+            .map(|pf| pf.finding.likelihood.normalized())
+            .collect();
+        let pressing = pressing_likelihoods.len();
+        let pressing_confidence = pressing_likelihoods.iter().sum::<f64>() / pressing.max(1) as f64;
         if pressing >= 3 {
             recommendations.insert(
                 0,
@@ -482,7 +485,8 @@ impl InsightsEngine {
                     priority: PriorityTier::Urgent,
                     finding_kind: None,
                     supporting_findings: pressing,
-                    confidence: 0.9,
+                    // The mean likelihood of the findings behind it.
+                    confidence: pressing_confidence,
                     remediation: Vec::new(),
                 },
             );
@@ -757,5 +761,33 @@ mod tests {
         let report = engine.analyze(&records).expect("ok");
         assert!(report.findings.is_empty());
         assert!(report.anomalies.is_empty());
+    }
+
+    #[test]
+    fn the_sprint_recommendation_is_as_confident_as_its_findings_are_likely() {
+        use crate::insights::finding::{BlastRadius, ImpactScope, Likelihood, Severity};
+        let prioritized: Vec<PrioritizedFinding> =
+            [Likelihood::Possible, Likelihood::Likely, Likelihood::Likely]
+                .into_iter()
+                .map(|likelihood| {
+                    let finding = AuditFinding::new(
+                        FindingKind::VolumeSpike,
+                        "spike",
+                        Severity::Critical,
+                        likelihood,
+                        BlastRadius {
+                            affected_records: 100,
+                            affected_subjects: 100,
+                            affected_statutes: 10,
+                            scope: ImpactScope::Systemic,
+                        },
+                    );
+                    let score = FindingPrioritizer::new().score(&finding);
+                    PrioritizedFinding { finding, score }
+                })
+                .collect();
+        let recommendations = InsightsEngine::new().synthesize_recommendations(&prioritized);
+        // (3 + 4 + 4) / 5 / 3
+        assert!((recommendations[0].confidence - 11.0 / 15.0).abs() < 1e-12);
     }
 }

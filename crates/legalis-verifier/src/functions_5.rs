@@ -2,14 +2,15 @@
 //!
 //! 🤖 Generated with [SplitRS](https://github.com/cool-japan/splitrs)
 
+use crate::checks::UNDECIDED_PREFIX;
+use crate::checks::logic::{Decision, can_apply_together};
+use legalis_core::contradiction::effects_conflict;
 use legalis_core::{EffectType, Statute};
 use std::collections::{HashMap, HashSet};
 
 use super::functions::detect_statute_conflicts;
 use super::functions::{analyze_complexity, analyze_coverage};
-use super::functions::{
-    conditions_overlap, effects_contradict, temporal_validity_overlaps, title_similarity,
-};
+use super::functions::{temporal_validity_overlaps, title_similarity};
 use super::functions_2::extract_statute_references_from_conditions;
 use super::functions_2::semantic_similarity;
 use super::functions_3::analyze_quality;
@@ -18,9 +19,7 @@ use super::functions_6::{
     check_budget_balance, check_incentive_compatibility, check_individual_rationality,
     check_non_dictatorship, check_strategy_proofness,
 };
-use super::types::{
-    ConflictCascade, OverlapArea, ProofStep, StatuteConflict, Strategy, VerificationProof,
-};
+use super::types::{ConflictCascade, OverlapArea, ProofStep, StatuteConflict, VerificationProof};
 use super::types_3::{
     Coalition, ConflictNature, GapType, MechanismAnalysis, MetricsDashboard, ProofStepType,
     RedundancyInstance, Stakeholder, StatuteInteraction,
@@ -166,23 +165,13 @@ fn has_negation(conditions: &[legalis_core::Condition]) -> bool {
             check_condition_recursive(c, |cond| matches!(cond, legalis_core::Condition::Not(_)))
         })
 }
-/// Helper: recursively checks a condition with a predicate
+/// Helper: checks a condition and its sub-conditions (through `And`, `Or`
+/// and `Not`, without recursion) with a predicate
 fn check_condition_recursive<F>(condition: &legalis_core::Condition, predicate: F) -> bool
 where
     F: Fn(&legalis_core::Condition) -> bool + Copy,
 {
-    use legalis_core::Condition;
-    if predicate(condition) {
-        return true;
-    }
-    match condition {
-        Condition::And(left, right) | Condition::Or(left, right) => {
-            check_condition_recursive(left, predicate)
-                || check_condition_recursive(right, predicate)
-        }
-        Condition::Not(inner) => check_condition_recursive(inner, predicate),
-        _ => false,
-    }
+    crate::checks::walk::find_through_connectives(condition, predicate)
 }
 /// Generates a pattern mining report
 pub fn pattern_mining_report(statutes: &[Statute]) -> String {
@@ -312,7 +301,10 @@ pub fn export_dashboard_json(dashboard: &MetricsDashboard) -> Result<String, ser
 pub fn export_dashboard_html(dashboard: &MetricsDashboard, title: &str) -> String {
     let mut html = String::new();
     html.push_str("<!DOCTYPE html>\n<html>\n<head>\n");
-    html.push_str(&format!("<title>{}</title>\n", title));
+    html.push_str(&format!(
+        "<title>{}</title>\n",
+        crate::functions::html_escape(title)
+    ));
     html.push_str("<style>\n");
     html.push_str("body { font-family: Arial, sans-serif; margin: 20px; background: #f5f5f5; }\n");
     html.push_str("h1 { color: #333; border-bottom: 2px solid #007bff; padding-bottom: 10px; }\n");
@@ -331,7 +323,10 @@ pub fn export_dashboard_html(dashboard: &MetricsDashboard, title: &str) -> Strin
     html.push_str(".warning { color: #ffc107; }\n");
     html.push_str(".success { color: #28a745; }\n");
     html.push_str("</style>\n</head>\n<body>\n");
-    html.push_str(&format!("<h1>{}</h1>\n", title));
+    html.push_str(&format!(
+        "<h1>{}</h1>\n",
+        crate::functions::html_escape(title)
+    ));
     html.push_str(&format!(
         "<p><em>Generated: {}</em></p>\n",
         dashboard.generated_at
@@ -597,18 +592,32 @@ pub fn analyze_statute_interactions(statutes: &[Statute]) -> Vec<StatuteInteract
                         .to_string(),
                 });
             }
-            if effects_contradict(&statute_a.effect, &statute_b.effect)
-                && conditions_overlap(&statute_a.preconditions, &statute_b.preconditions)
-            {
+            let contradiction = match crate::checks::pairs::contradict(statute_a, statute_b) {
+                Decision::Yes { evidence } => Some((
+                    format!(
+                        "{} and {} have contradictory effects and can apply together{}",
+                        statute_a.id,
+                        statute_b.id,
+                        evidence.map(|e| format!(": {e}")).unwrap_or_default()
+                    ),
+                    Severity::Critical,
+                )),
+                Decision::Undecided { reason } => Some((
+                    format!(
+                        "{UNDECIDED_PREFIX}{} and {} have contradictory effects; whether they can apply together was not established: {reason}",
+                        statute_a.id, statute_b.id
+                    ),
+                    Severity::Warning,
+                )),
+                Decision::No { .. } => None,
+            };
+            if let Some((description, severity)) = contradiction {
                 interactions.push(StatuteInteraction {
                     statute_a: statute_a.id.clone(),
                     statute_b: statute_b.id.clone(),
                     interaction_type: InteractionType::Contradiction,
-                    description: format!(
-                        "{} and {} have contradictory effects with overlapping conditions",
-                        statute_a.id, statute_b.id
-                    ),
-                    severity: Severity::Critical,
+                    description,
+                    severity,
                     recommendation:
                         "Resolve contradiction by clarifying precedence or narrowing conditions"
                             .to_string(),
@@ -633,7 +642,7 @@ pub fn analyze_statute_interactions(statutes: &[Statute]) -> Vec<StatuteInteract
                 }
             }
             if statute_a.jurisdiction == statute_b.jurisdiction
-                && !effects_contradict(&statute_a.effect, &statute_b.effect)
+                && !effects_conflict(&statute_a.effect, &statute_b.effect)
                 && (a_refs_b || b_refs_a)
             {
                 interactions.push(StatuteInteraction {
@@ -728,16 +737,22 @@ pub fn detect_regulatory_overlaps(statutes: &[Statute]) -> Vec<RegulatoryOverlap
                 let a_has_income = has_income_condition(&statute_a.preconditions);
                 let b_has_income = has_income_condition(&statute_b.preconditions);
                 if (a_has_age && b_has_age) || (a_has_income && b_has_income) {
-                    let cond_overlap =
-                        conditions_overlap(&statute_a.preconditions, &statute_b.preconditions);
-                    if cond_overlap {
+                    let overlap = match can_apply_together(statute_a, statute_b) {
+                        Decision::Yes { .. } => Some(format!(
+                            "{} and {} target overlapping populations",
+                            statute_a.id, statute_b.id
+                        )),
+                        Decision::Undecided { reason } => Some(format!(
+                            "{UNDECIDED_PREFIX}whether {} and {} target overlapping populations: {reason}",
+                            statute_a.id, statute_b.id
+                        )),
+                        Decision::No { .. } => None,
+                    };
+                    if let Some(description) = overlap {
                         overlaps.push(RegulatoryOverlap {
                             statute_ids: vec![statute_a.id.clone(), statute_b.id.clone()],
                             overlap_area: OverlapArea::Population,
-                            description: format!(
-                                "{} and {} target overlapping populations",
-                                statute_a.id, statute_b.id
-                            ),
+                            description,
                             severity: Severity::Info,
                             resolution: "Verify that overlapping coverage is intentional"
                                 .to_string(),
@@ -1077,8 +1092,9 @@ pub fn suggest_redundancy_elimination(statutes: &[Statute]) -> Vec<RedundancyIns
                     potential_savings: 10.0,
                 });
             }
-            if conditions_overlap(&statute_a.preconditions, &statute_b.preconditions)
-                && statute_a.effect.effect_type == statute_b.effect.effect_type
+            // Reported only when a common case is established.
+            if statute_a.effect.effect_type == statute_b.effect.effect_type
+                && can_apply_together(statute_a, statute_b).is_yes()
             {
                 redundancies.push(RedundancyInstance {
                     statute_ids: vec![statute_a.id.clone(), statute_b.id.clone()],
@@ -1154,17 +1170,20 @@ fn extract_age_threshold(conditions: &[legalis_core::Condition]) -> Option<i32> 
     }
     None
 }
-/// Helper to extract age from a single condition (recursively)
+/// Helper to extract the first age of a condition (through `And`, `Or` and
+/// `Not`, without recursion)
 fn extract_age_from_condition(cond: &legalis_core::Condition) -> Option<i32> {
     use legalis_core::Condition;
-    match cond {
-        Condition::Age { value, .. } => Some(*value as i32),
-        Condition::And(left, right) | Condition::Or(left, right) => {
-            extract_age_from_condition(left).or_else(|| extract_age_from_condition(right))
+    let mut found = None;
+    crate::checks::walk::find_through_connectives(cond, |node| {
+        if let Condition::Age { value, .. } = node {
+            found = Some(i32::try_from(*value).unwrap_or(i32::MAX));
+            true
+        } else {
+            false
         }
-        Condition::Not(inner) => extract_age_from_condition(inner),
-        _ => None,
-    }
+    });
+    found
 }
 /// Extracts income threshold from conditions
 fn extract_income_threshold(conditions: &[legalis_core::Condition]) -> Option<i32> {
@@ -1175,67 +1194,49 @@ fn extract_income_threshold(conditions: &[legalis_core::Condition]) -> Option<i3
     }
     None
 }
-/// Helper to extract income from a single condition (recursively)
+/// Helper to extract the first income of a condition (through `And`, `Or`
+/// and `Not`, without recursion)
 fn extract_income_from_condition(cond: &legalis_core::Condition) -> Option<i32> {
     use legalis_core::Condition;
-    match cond {
-        Condition::Income { value, .. } => Some(*value as i32),
-        Condition::And(left, right) | Condition::Or(left, right) => {
-            extract_income_from_condition(left).or_else(|| extract_income_from_condition(right))
+    let mut found = None;
+    crate::checks::walk::find_through_connectives(cond, |node| {
+        if let Condition::Income { value, .. } = node {
+            found = Some(i32::try_from(*value).unwrap_or(i32::MAX));
+            true
+        } else {
+            false
         }
-        Condition::Not(inner) => extract_income_from_condition(inner),
-        _ => None,
-    }
+    });
+    found
 }
-/// Generates a proof for circular reference detection
+/// Generates a proof for circular reference detection.
+///
+/// Every edge of `cycle` is checked against `statutes` by
+/// [`crate::try_generate_circular_reference_proof`] (with the system
+/// clock). When the cycle is not one the statutes contain, the returned
+/// proof is **not complete** ([`VerificationProof::is_complete`] is false)
+/// and its claim says why; it has no steps.
+#[deprecated(
+    since = "0.1.7",
+    note = "returns an incomplete proof for a cycle that is not in the statutes; \
+            use try_generate_circular_reference_proof"
+)]
 pub fn generate_circular_reference_proof(
-    _statutes: &[Statute],
+    statutes: &[Statute],
     cycle: &[String],
 ) -> VerificationProof {
-    let mut proof = VerificationProof::new(
-        cycle.first().cloned().unwrap_or_default(),
-        format!(
-            "Circular reference detected in statutes: {}",
-            cycle.join(" → ")
-        ),
-    );
-    proof.add_step(ProofStep {
-        step_number: 1,
-        step_type: ProofStepType::Premise,
-        description: "Statutes involved in potential cycle".to_string(),
-        formula: format!("Cycle = [{}]", cycle.join(", ")),
-        justification: "Identified through dependency graph analysis".to_string(),
-        depends_on: vec![],
-    });
-    for (i, (from, to)) in cycle
-        .iter()
-        .zip(cycle.iter().cycle().skip(1))
-        .enumerate()
-        .take(cycle.len())
-    {
-        proof.add_step(ProofStep {
-            step_number: i + 2,
-            step_type: ProofStepType::Deduction,
-            description: format!("Reference from {} to {}", from, to),
-            formula: format!("{} → {}", from, to),
-            justification: "Extracted from statute preconditions".to_string(),
-            depends_on: vec![1],
-        });
+    let clock = legalis_core::clock::SystemClock;
+    match crate::circular_proof::try_generate_circular_reference_proof(statutes, cycle, &clock) {
+        Ok(proof) => proof,
+        Err(err) => {
+            let mut proof = VerificationProof::new(
+                cycle.first().cloned().unwrap_or_default(),
+                format!("Circular reference not established: {err}"),
+            );
+            proof.is_complete = false;
+            proof
+        }
     }
-    let final_step = cycle.len() + 2;
-    proof
-        .add_step(ProofStep {
-            step_number: final_step,
-            step_type: ProofStepType::Contradiction,
-            description: "Circular reference detected".to_string(),
-            formula: format!("{} → {} → ... → {}", cycle[0], cycle[1], cycle[0]),
-            justification: format!(
-                "The chain of references forms a cycle, violating acyclicity requirement. {} steps in cycle.",
-                cycle.len()
-            ),
-            depends_on: (2..final_step).collect(),
-        });
-    proof.complete()
 }
 /// Exports proof in DOT format for visualization
 pub fn export_proof_dot(proof: &VerificationProof) -> String {
@@ -1482,61 +1483,36 @@ pub fn stakeholder_conflict_report(conflicts: &[StakeholderConflict]) -> String 
     }
     report
 }
-/// Detects Nash equilibria in statute interactions
+/// Detects the pure Nash equilibria of a game model, computed from the
+/// payoffs by best-response enumeration (the `is_nash_equilibrium` flags of
+/// the outcomes are not read).
+///
+/// An outcome is returned only when the table decides it: when an outcome
+/// lacks a unilateral deviation needed to decide it, it is left out. Use
+/// [`crate::game_theory::try_detect_nash_equilibria`] to get an error for
+/// such a table instead.
 pub fn detect_nash_equilibria(model: &GameTheoreticModel) -> Vec<&GameOutcome> {
-    model
-        .outcomes
-        .iter()
-        .filter(|outcome| outcome.is_nash_equilibrium)
-        .collect()
+    crate::game_theory::decided_equilibria(model)
 }
-/// Predicts game-theoretic outcomes from statute interactions
+/// Predicts game-theoretic outcomes from statute interactions.
+///
+/// Delegates to [`crate::game_theory::try_predict_game_outcomes`], which
+/// derives the payoffs from the statutes' effect parameters. When that
+/// fails (a statute without payoff parameters, an unknown statute id), the
+/// model has the stakeholders and **no strategies and no outcomes**: no
+/// prediction is made.
+#[deprecated(
+    since = "0.1.7",
+    note = "returns an empty model when no payoff can be derived; use \
+            game_theory::try_predict_game_outcomes"
+)]
 pub fn predict_game_outcomes(
     stakeholders: &[Stakeholder],
-    _statutes: &[Statute],
+    statutes: &[Statute],
 ) -> GameTheoreticModel {
-    let stakeholder_ids: Vec<String> = stakeholders.iter().map(|s| s.id.clone()).collect();
-    let mut model = GameTheoreticModel::new(stakeholder_ids);
-    for (idx, stakeholder) in stakeholders.iter().enumerate() {
-        let comply_strategy = Strategy::new(&stakeholder.id, "Full Compliance")
-            .with_description("Comply with all applicable statutes");
-        model.add_strategy(idx, comply_strategy);
-        if !stakeholder.affected_by.is_empty() {
-            let selective = Strategy::new(&stakeholder.id, "Selective Compliance")
-                .with_description("Comply only with high-priority statutes");
-            model.add_strategy(idx, selective);
-        }
-        let non_comply = Strategy::new(&stakeholder.id, "Non-Compliance")
-            .with_description("Minimal or no compliance");
-        model.add_strategy(idx, non_comply);
-    }
-    if stakeholders.len() == 2 {
-        model.add_outcome(GameOutcome {
-            strategies: vec!["Full Compliance".to_string(), "Full Compliance".to_string()],
-            payoffs: vec![5, 5],
-            is_nash_equilibrium: true,
-            description: "Both stakeholders comply, creating stable equilibrium".to_string(),
-        });
-        model.add_outcome(GameOutcome {
-            strategies: vec!["Full Compliance".to_string(), "Non-Compliance".to_string()],
-            payoffs: vec![2, 7],
-            is_nash_equilibrium: false,
-            description: "Asymmetric compliance creates instability".to_string(),
-        });
-        model.add_outcome(GameOutcome {
-            strategies: vec!["Non-Compliance".to_string(), "Full Compliance".to_string()],
-            payoffs: vec![7, 2],
-            is_nash_equilibrium: false,
-            description: "Asymmetric compliance creates instability".to_string(),
-        });
-        model.add_outcome(GameOutcome {
-            strategies: vec!["Non-Compliance".to_string(), "Non-Compliance".to_string()],
-            payoffs: vec![1, 1],
-            is_nash_equilibrium: true,
-            description: "Both stakeholders defect, creating suboptimal equilibrium".to_string(),
-        });
-    }
-    model
+    crate::game_theory::try_predict_game_outcomes(stakeholders, statutes).unwrap_or_else(|_| {
+        GameTheoreticModel::new(stakeholders.iter().map(|s| s.id.clone()).collect())
+    })
 }
 /// Generates a game-theoretic analysis report
 pub fn game_theoretic_report(model: &GameTheoreticModel) -> String {

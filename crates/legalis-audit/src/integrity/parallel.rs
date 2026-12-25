@@ -4,9 +4,11 @@
 //! - Parallel hash verification
 //! - Early termination on errors
 //! - Batch verification
-//! - Merkle tree integration for O(log n) verification
+//! - Sampling, and re-verification of a trail that has grown
 
 use crate::{AuditError, AuditRecord, AuditResult};
+use legalis_crypto::rand::{SecureRandom, SystemRandom};
+use rayon::prelude::*;
 
 /// Number of worker threads available to this process (at least 1).
 fn default_thread_count() -> usize {
@@ -18,7 +20,6 @@ fn default_thread_count() -> usize {
 /// Parallel integrity verifier for audit trails.
 pub struct ParallelVerifier {
     batch_size: usize,
-    #[allow(dead_code)]
     max_threads: usize,
 }
 
@@ -49,39 +50,25 @@ impl ParallelVerifier {
 
     /// Verifies the integrity of records using parallel verification.
     ///
-    /// This method:
-    /// 1. Verifies individual record hashes in parallel
-    /// 2. Checks the hash chain sequentially (must be sequential)
-    /// 3. Uses early termination on first error
+    /// The record hashes are recomputed on a pool of
+    /// [`ParallelVerifier::with_threads`] threads in batches of
+    /// [`ParallelVerifier::with_batch_size`] records; the chain links are then
+    /// checked in order. The error names the first failing record.
     pub fn verify(&self, records: &[AuditRecord]) -> AuditResult<bool> {
         if records.is_empty() {
             return Ok(true);
         }
-
-        // Step 1: Verify individual record hashes in parallel
-        let chunks: Vec<_> = records.chunks(self.batch_size).collect();
-
-        // Use simple parallel iteration instead of rayon
-        let results: Vec<bool> = chunks
-            .iter()
-            .map(|chunk| {
-                for record in *chunk {
-                    if !record.verify() {
-                        return false;
-                    }
-                }
-                true
-            })
-            .collect();
-
-        // Check if any chunk failed
-        if !results.iter().all(|&r| r) {
-            return Err(AuditError::TamperDetected(
-                "One or more records have invalid hashes".to_string(),
-            ));
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(self.max_threads.max(1))
+            .build()
+            .map_err(|e| AuditError::StorageError(format!("cannot start verifier threads: {e}")))?;
+        if let Some(index) = first_failure(&pool, records, self.batch_size, AuditRecord::verify) {
+            return Err(AuditError::TamperDetected(format!(
+                "Record {} has an invalid hash",
+                records[index].id
+            )));
         }
 
-        // Step 2: Verify hash chain (must be sequential)
         self.verify_chain(records)?;
 
         Ok(true)
@@ -124,6 +111,29 @@ impl ParallelVerifier {
     }
 }
 
+/// The index of the first item for which `check` is false, checking batches
+/// of `batch_size` in parallel on `pool`.
+fn first_failure<T: Sync>(
+    pool: &rayon::ThreadPool,
+    items: &[T],
+    batch_size: usize,
+    check: impl Fn(&T) -> bool + Send + Sync,
+) -> Option<usize> {
+    let batch = batch_size.max(1);
+    pool.install(|| {
+        items
+            .par_chunks(batch)
+            .enumerate()
+            .filter_map(|(chunk_index, chunk)| {
+                chunk
+                    .iter()
+                    .position(|item| !check(item))
+                    .map(|position| chunk_index * batch + position)
+            })
+            .min()
+    })
+}
+
 impl Default for ParallelVerifier {
     fn default() -> Self {
         Self::new()
@@ -147,22 +157,37 @@ impl SamplingVerifier {
 
     /// Verifies a random sample of records.
     ///
-    /// This is useful for quick integrity checks on very large datasets.
-    /// For full verification, use `ParallelVerifier` instead.
+    /// `ceil(rate * n)` (at least one) distinct positions are drawn from the
+    /// operating system's CSPRNG, so nobody can tell in advance which records
+    /// will be looked at. For each, the record's own hash and its link to the
+    /// record before it are checked. A damaged record that is not drawn goes
+    /// unnoticed: for full verification, use `ParallelVerifier`.
     pub fn verify_sample(&self, records: &[AuditRecord]) -> AuditResult<bool> {
+        self.verify_sample_with(records, &mut SystemRandom)
+    }
+
+    /// [`SamplingVerifier::verify_sample`] with the given random source.
+    pub fn verify_sample_with(
+        &self,
+        records: &[AuditRecord],
+        rng: &mut dyn SecureRandom,
+    ) -> AuditResult<bool> {
         if records.is_empty() {
             return Ok(true);
         }
 
         let sample_size = ((records.len() as f64) * self.sample_rate).ceil() as usize;
-        let sample_size = sample_size.max(1);
+        let sample_size = sample_size.clamp(1, records.len());
 
-        // Simple deterministic sampling using stride
-        let stride = records.len() / sample_size;
-        let stride = stride.max(1);
-
-        for (i, record) in records.iter().enumerate() {
-            if i % stride == 0 && !record.verify() {
+        for index in sample_indices(records.len(), sample_size, rng)? {
+            let record = &records[index];
+            let linked = match index.checked_sub(1) {
+                Some(before) => {
+                    record.previous_hash.as_deref() == Some(records[before].record_hash.as_str())
+                }
+                None => record.previous_hash.is_none(),
+            };
+            if !record.verify() || !linked {
                 return Err(AuditError::TamperDetected(format!(
                     "Sampled record {} failed verification",
                     record.id
@@ -174,7 +199,40 @@ impl SamplingVerifier {
     }
 }
 
-/// Cached verifier that remembers verification results.
+/// A uniform number in `0..bound` (`bound > 0`) by rejection sampling.
+fn uniform_below(bound: u64, rng: &mut dyn SecureRandom) -> AuditResult<u64> {
+    // Values of the last, incomplete block of size `bound` are refused.
+    let limit = u64::MAX - u64::MAX % bound;
+    loop {
+        let mut bytes = [0u8; 8];
+        rng.fill_bytes(&mut bytes)?;
+        let value = u64::from_le_bytes(bytes);
+        if value < limit {
+            return Ok(value % bound);
+        }
+    }
+}
+
+/// `count <= n` distinct indices below `n`, uniformly (Floyd's algorithm).
+fn sample_indices(
+    n: usize,
+    count: usize,
+    rng: &mut dyn SecureRandom,
+) -> AuditResult<std::collections::BTreeSet<usize>> {
+    let mut chosen = std::collections::BTreeSet::new();
+    for j in n - count..n {
+        let t = uniform_below(j as u64 + 1, rng)? as usize;
+        if !chosen.insert(t) {
+            chosen.insert(j);
+        }
+    }
+    Ok(chosen)
+}
+
+/// Verifier of a growing trail that remembers how far it got, so that it
+/// notices when records it has verified are replaced or removed. That is more
+/// than one verification can show: a shortened or wholly rewritten trail is a
+/// valid chain of its own.
 pub struct CachedVerifier {
     last_verified_count: usize,
     last_root_hash: Option<String>,
@@ -189,69 +247,39 @@ impl CachedVerifier {
         }
     }
 
-    /// Verifies records, only checking new records if the base hasn't changed.
+    /// Verifies `records`, which must begin with the records verified by
+    /// the last successful call.
     ///
-    /// This is useful when records are only appended and never modified.
+    /// Every record hash is recomputed (in parallel), those verified before
+    /// too: whether an old record has been edited cannot be known otherwise.
+    /// What is remembered between calls is the number of records and the
+    /// hash of the last one. After an error the memory is unchanged; use
+    /// [`CachedVerifier::reset`] before verifying another trail.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::TamperDetected`] for fewer records than before, for
+    /// another record in the last verified position, and for a changed
+    /// record or a broken link anywhere.
     pub fn verify_incremental(&mut self, records: &[AuditRecord]) -> AuditResult<bool> {
-        if records.is_empty() {
-            self.last_verified_count = 0;
-            self.last_root_hash = None;
-            return Ok(true);
-        }
-
-        // If we have fewer records than before, full verify is needed
-        if records.len() < self.last_verified_count {
-            self.last_verified_count = 0;
-            self.last_root_hash = None;
-        }
-
-        // Verify from last verified position
-        let start_idx = if self.last_verified_count > 0 {
-            // Verify the link between old and new
-            if self.last_verified_count < records.len() {
-                let last_old_hash = records[self.last_verified_count - 1].record_hash.clone();
-                let first_new_prev = records[self.last_verified_count].previous_hash.clone();
-
-                if Some(last_old_hash) != first_new_prev {
-                    return Err(AuditError::TamperDetected(
-                        "Chain broken at incremental boundary".to_string(),
-                    ));
-                }
-            }
-            self.last_verified_count
-        } else {
-            0
-        };
-
-        // Verify new records
-        let mut expected_prev_hash = if start_idx > 0 {
-            Some(records[start_idx - 1].record_hash.clone())
-        } else {
-            None
-        };
-
-        for record in &records[start_idx..] {
-            if !record.verify() {
+        if let Some(position) = self.last_verified_count.checked_sub(1) {
+            let Some(base) = records.get(position) else {
                 return Err(AuditError::TamperDetected(format!(
-                    "Record {} has invalid hash",
-                    record.id
+                    "{} records were verified before, only {} are left",
+                    self.last_verified_count,
+                    records.len()
+                )));
+            };
+            if self.last_root_hash.as_deref() != Some(base.record_hash.as_str()) {
+                return Err(AuditError::TamperDetected(format!(
+                    "record {} at position {position} is not the one verified before",
+                    base.id
                 )));
             }
-
-            if record.previous_hash != expected_prev_hash {
-                return Err(AuditError::TamperDetected(format!(
-                    "Record {} has broken chain link",
-                    record.id
-                )));
-            }
-
-            expected_prev_hash = Some(record.record_hash.clone());
         }
-
-        // Update cache
+        ParallelVerifier::new().verify(records)?;
         self.last_verified_count = records.len();
-        self.last_root_hash = expected_prev_hash;
-
+        self.last_root_hash = records.last().map(|r| r.record_hash.clone());
         Ok(true)
     }
 
@@ -380,7 +408,7 @@ mod tests {
             records.push(record);
         }
 
-        // Incremental verification should only check new records
+        // The longer trail continues the one verified before
         assert!(verifier.verify_incremental(&records).is_ok());
         assert_eq!(verifier.last_verified_count, 15);
     }
@@ -396,6 +424,65 @@ mod tests {
         verifier.reset();
         assert_eq!(verifier.last_verified_count, 0);
         assert!(verifier.last_root_hash.is_none());
+    }
+
+    #[test]
+    fn batches_really_run_in_parallel() {
+        // Four batches wait for each other: this only returns when four
+        // threads run them at the same time.
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .expect("pool");
+        let barrier = std::sync::Barrier::new(4);
+        let items = [0usize, 1, 2, 3];
+        let failed = first_failure(&pool, &items, 1, |_| {
+            barrier.wait();
+            true
+        });
+        assert_eq!(failed, None);
+    }
+
+    #[test]
+    fn the_first_failure_is_reported_for_any_batching() {
+        let records = create_test_records(40);
+        let mut damaged = records.clone();
+        damaged[31].statute_id = "x".to_string();
+        damaged[17].statute_id = "x".to_string();
+        for (threads, batch) in [(1, 0), (4, 3), (8, 100)] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .expect("pool");
+            assert_eq!(
+                first_failure(&pool, &damaged, batch, AuditRecord::verify),
+                Some(17)
+            );
+        }
+        assert!(
+            ParallelVerifier::with_batch_size(0)
+                .verify(&records)
+                .is_ok()
+        );
+        assert!(ParallelVerifier::with_threads(0).verify(&damaged).is_err());
+    }
+
+    #[test]
+    fn sampling_finds_damage_about_as_often_as_the_rate() {
+        let records = create_test_records(20);
+        let mut damaged = records.clone();
+        damaged[7].statute_id = "x".to_string();
+        let mut broken_link = records.clone();
+        let earlier = broken_link[2].previous_hash.clone();
+        broken_link[7].relink(earlier);
+        let verifier = SamplingVerifier::new(0.25);
+        let mut rng = legalis_crypto::rand::DeterministicRng::from_seed([7; 32]);
+        for (records, at_least, at_most) in [(&damaged, 200, 300), (&broken_link, 330, 560)] {
+            let caught = (0..1000)
+                .filter(|_| verifier.verify_sample_with(records, &mut rng).is_err())
+                .count();
+            assert!((at_least..=at_most).contains(&caught), "{caught}");
+        }
     }
 
     #[test]

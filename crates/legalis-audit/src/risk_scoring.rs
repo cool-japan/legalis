@@ -110,7 +110,8 @@ pub struct ActorRiskProfile {
     pub risk_factors: Vec<RiskFactorScore>,
     /// Total decisions analyzed
     pub total_decisions: usize,
-    /// High-risk decisions count
+    /// Decisions whose own risk score (override or compliance outcome,
+    /// night time, rapid succession) reaches the high-risk threshold
     pub high_risk_decisions: usize,
     /// Profile generated at
     pub generated_at: DateTime<Utc>,
@@ -293,18 +294,15 @@ impl RiskScorer {
         }
 
         let mut profiles = Vec::new();
+        let baseline = self.baseline_stats.as_ref().ok_or_else(|| {
+            AuditError::InvalidRecord("Baseline must be established before assessment".to_string())
+        })?;
 
         for (actor_id, actor_recs) in actor_records {
             let owned_recs: Vec<AuditRecord> = actor_recs.iter().map(|&r| r.clone()).collect();
             let assessment = self.assess_risk(&owned_recs)?;
 
-            let high_risk_decisions = owned_recs
-                .iter()
-                .filter(|r| {
-                    // Simplified: consider overrides as high-risk
-                    matches!(r.result, DecisionResult::Overridden { .. })
-                })
-                .count();
+            let high_risk_decisions = self.count_high_risk(&actor_recs, baseline);
 
             profiles.push(ActorRiskProfile {
                 actor_id,
@@ -325,6 +323,47 @@ impl RiskScorer {
         });
 
         Ok(profiles)
+    }
+
+    /// The number of decisions whose own risk score reaches
+    /// [`RiskScoringConfig::high_risk_threshold`].
+    ///
+    /// A decision's score uses the factors that one decision has: its override
+    /// or compliance outcome, whether it was taken at night, and whether it
+    /// followed the actor's previous decision within five seconds. It is the
+    /// weighted sum divided by the largest sum one decision can reach (volume
+    /// is a property of a set and takes no part).
+    fn count_high_risk(&self, records: &[&AuditRecord], baseline: &BaselineStats) -> usize {
+        let mut sorted = records.to_vec();
+        sorted.sort_by_key(|r| r.timestamp);
+        let largest = self
+            .config
+            .override_weight
+            .max(self.config.compliance_weight)
+            + self.config.temporal_weight
+            + self.config.pattern_weight;
+        if largest <= 0.0 {
+            return 0;
+        }
+        let mut previous: Option<DateTime<Utc>> = None;
+        sorted
+            .iter()
+            .filter(|record| {
+                let one = std::slice::from_ref(**record);
+                let rapid = previous
+                    .replace(record.timestamp)
+                    .is_some_and(|at| (record.timestamp - at).num_seconds() < 5);
+                let score = self.assess_override_risk(one, baseline).contribution
+                    + self.assess_temporal_risk(one, baseline).contribution
+                    + self.assess_compliance_risk(one).contribution
+                    + if rapid {
+                        self.config.pattern_weight
+                    } else {
+                        0.0
+                    };
+                score / largest >= self.config.high_risk_threshold
+            })
+            .count()
     }
 
     /// Generates statute risk profiles.
@@ -795,5 +834,41 @@ mod tests {
 
         let result = scorer.assess_risk(&records);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn high_risk_decisions_are_scored_one_by_one() {
+        let at = |text: &str| {
+            DateTime::parse_from_rfc3339(text)
+                .expect("time")
+                .with_timezone(&Utc)
+        };
+        let decision = |when: &str, result: DecisionResult| {
+            let mut record = crate::chain::tests::sample(1);
+            record.actor = Actor::System {
+                component: "a".to_string(),
+            };
+            record.timestamp = at(when);
+            record.result = result;
+            record
+        };
+        let void = || DecisionResult::Void {
+            reason: "r".to_string(),
+        };
+        let fine = || DecisionResult::Deterministic {
+            effect_applied: "ok".to_string(),
+            parameters: HashMap::new(),
+        };
+        let records = vec![
+            decision("2025-03-03T12:00:00Z", fine()),
+            decision("2025-03-03T13:00:00Z", void()), // 0.20 / 0.60
+            decision("2025-03-03T23:00:00Z", void()), // 0.35 / 0.60
+            decision("2025-03-03T23:00:01Z", void()), // 0.55 / 0.60
+        ];
+        let mut scorer = RiskScorer::new();
+        scorer.establish_baseline(&records).expect("baseline");
+        let profiles = scorer.profile_actor_risks(&records).expect("profiles");
+        assert_eq!(profiles[0].high_risk_decisions, 1);
+        assert_eq!(profiles[0].total_decisions, 4);
     }
 }

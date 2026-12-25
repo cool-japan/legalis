@@ -123,34 +123,69 @@ impl MutationRoot {
 #[Object]
 impl MutationRoot {
     /// Sets the status of a statute.
+    ///
+    /// `status` is one of the names the `status` field prints (`Draft`,
+    /// `UnderReview`, `Approved`, `Active`, `Repealed`, `Superseded`).
+    /// Returns `true` once the status is stored; an unknown status name or
+    /// statute is a GraphQL error and nothing changes.
     async fn set_status(&self, id: String, status: String) -> FieldResult<bool> {
+        let status_enum = parse_status(&status)?;
         let mut registry = self.registry.write().await;
-        let status_enum = match status.as_str() {
-            "Draft" => StatuteStatus::Draft,
-            "UnderReview" => StatuteStatus::UnderReview,
-            "Approved" => StatuteStatus::Approved,
-            "Active" => StatuteStatus::Active,
-            "Repealed" => StatuteStatus::Repealed,
-            "Superseded" => StatuteStatus::Superseded,
-            _ => return Ok(false),
-        };
-        registry.set_status(&id, status_enum).ok();
+        registry.set_status(&id, status_enum).map_err(field_error)?;
         Ok(true)
     }
 
     /// Adds a tag to a statute.
+    ///
+    /// Returns `true` when the tag was added and `false` when the statute
+    /// already had it; an unknown statute is a GraphQL error.
     async fn add_tag(&self, id: String, tag: String) -> FieldResult<bool> {
         let mut registry = self.registry.write().await;
-        registry.add_tag(&id, tag).ok();
-        Ok(true)
+        let had_tag = statute_has_tag(&registry, &id, &tag)?;
+        registry.add_tag(&id, tag).map_err(field_error)?;
+        Ok(!had_tag)
     }
 
     /// Removes a tag from a statute.
+    ///
+    /// Returns `true` when the tag was removed and `false` when the statute
+    /// did not have it; an unknown statute is a GraphQL error.
     async fn remove_tag(&self, id: String, tag: String) -> FieldResult<bool> {
         let mut registry = self.registry.write().await;
-        registry.remove_tag(&id, &tag).ok();
-        Ok(true)
+        let had_tag = statute_has_tag(&registry, &id, &tag)?;
+        registry.remove_tag(&id, &tag).map_err(field_error)?;
+        Ok(had_tag)
     }
+}
+
+/// The status named as the `status` field prints it.
+fn parse_status(status: &str) -> FieldResult<StatuteStatus> {
+    match status {
+        "Draft" => Ok(StatuteStatus::Draft),
+        "UnderReview" => Ok(StatuteStatus::UnderReview),
+        "Approved" => Ok(StatuteStatus::Approved),
+        "Active" => Ok(StatuteStatus::Active),
+        "Repealed" => Ok(StatuteStatus::Repealed),
+        "Superseded" => Ok(StatuteStatus::Superseded),
+        other => Err(async_graphql::Error::new(format!(
+            "unknown statute status {other:?}; expected one of Draft, UnderReview, \
+             Approved, Active, Repealed, Superseded"
+        ))),
+    }
+}
+
+/// Whether statute `id` carries `tag`; an unknown statute is an error.
+fn statute_has_tag(registry: &StatuteRegistry, id: &str, tag: &str) -> FieldResult<bool> {
+    registry
+        .list()
+        .into_iter()
+        .find(|entry| entry.statute.id == id)
+        .map(|entry| entry.tags.iter().any(|t| t == tag))
+        .ok_or_else(|| field_error(RegistryError::StatuteNotFound(id.to_string())))
+}
+
+fn field_error(err: RegistryError) -> async_graphql::Error {
+    async_graphql::Error::new(err.to_string())
 }
 
 /// Creates a GraphQL schema for the registry.
@@ -164,3 +199,7 @@ pub fn create_schema(
     )
     .finish()
 }
+
+#[cfg(test)]
+#[path = "graphql_tests.rs"]
+mod tests;

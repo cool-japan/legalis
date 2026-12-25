@@ -225,6 +225,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "Paso 2: Verificacion {}\n",
         if result.passed { "APROBADA" } else { "FALLIDA" }
     );
+    for error in &result.errors {
+        println!("   - {error}");
+    }
 
     println!("Paso 3: Evaluando obligaciones fiscales...\n");
 
@@ -339,6 +342,10 @@ fn check_applicability(entity: &BasicEntity, statute: &Statute) -> bool {
         .preconditions
         .iter()
         .all(|c| evaluate_condition(entity, c))
+        && !statute
+            .exceptions
+            .iter()
+            .any(|e| evaluate_condition(entity, &e.condition))
 }
 
 fn evaluate_condition(entity: &BasicEntity, condition: &Condition) -> bool {

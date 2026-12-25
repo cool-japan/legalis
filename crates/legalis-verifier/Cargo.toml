@@ -13,6 +13,10 @@ documentation = "https://docs.rs/legalis-verifier"
 
 [dependencies]
 legalis-core.workspace = true
+legalis-crypto.workspace = true
+# RFC 3161 time-stamps of evidence digests (feature `timestamp`), X.509
+# paths of TEE attestation evidence (feature `tee-attestation`).
+legalis-net = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -23,24 +27,52 @@ fop-render = { workspace = true, optional = true }
 notify = { workspace = true, optional = true }
 crossbeam-channel = { workspace = true, optional = true }
 rand.workspace = true
-sha2.workspace = true
 uuid.workspace = true
 
 # SMT Solver (OxiZ - Pure Rust Z3 alternative)
+# The obligation engine (feature `lean`: OxiLean kernel checks; with
+# `smt-solver`: OxiZ witness search for the formal-methods generators).
+legalis-formal = { workspace = true, optional = true }
 oxiz-solver = { workspace = true, optional = true }
 oxiz-core = { workspace = true, optional = true }
 num-bigint = { workspace = true, optional = true }
 
+# Ending an external prover together with the processes it started.
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true
+
 [dev-dependencies]
+legalis-net = { workspace = true, features = ["test-util"] }
+# Seeded randomness (DeterministicRng) for reproducible proofs in tests.
+legalis-crypto = { workspace = true, features = ["test-util"] }
+tokio.workspace = true
 criterion.workspace = true
 proptest.workspace = true
 
 [features]
 default = []
-smt-solver = ["oxiz-solver", "oxiz-core", "num-bigint"]
+smt-solver = ["oxiz-solver", "oxiz-core", "num-bigint", "dep:legalis-formal", "legalis-formal/smt"]
+# Lean 4 consistency proofs, made and kernel-checked in process by
+# legalis-formal (OxiLean, Pure Rust).
+lean = ["dep:legalis-formal", "legalis-formal/lean"]
 parallel = ["rayon"]
 pdf = ["fop-render"]
 watch = ["notify", "crossbeam-channel"]
+# RFC 3161 time-stamps of evidence digests through legalis-net (TSA client,
+# token verification, certificate path and CRL revocation checks).
+timestamp = ["dep:legalis-net"]
+# OpenTimestamps anchoring of evidence digests in the Bitcoin block chain
+# through legalis-net (calendar client, proof verification against block
+# headers).
+opentimestamps = ["dep:legalis-net", "legalis-net/opentimestamps"]
+# Verification of TEE attestation evidence (Intel SGX DCAP quotes, AMD
+# SEV-SNP reports): certificate paths, CRLs and signatures through
+# legalis-net's X.509 module and legalis-crypto (pure data checks; running
+# inside a TEE is the TeeBackend seam and needs no feature).
+tee-attestation = ["dep:legalis-net", "serde_json/raw_value"]
+# Delivery of verification notifications over signed webhooks and SMTP
+# through legalis-net (callbacks work without it).
+notifications = ["dep:legalis-net"]
 
 [[bench]]
 name = "verifier_benchmarks"

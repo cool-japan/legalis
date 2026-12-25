@@ -353,6 +353,32 @@ fn analyze_semantic_change(change: &Change) -> SemanticChange {
             }
         }
 
+        target if crate::exceptions::is_exception(target) => {
+            let (semantic_type, explanation, confidence) = match change.change_type {
+                ChangeType::Added => (
+                    SemanticChangeType::ScopeReduction,
+                    "New exception added, taking cases out of the statute",
+                    0.9,
+                ),
+                ChangeType::Removed => (
+                    SemanticChangeType::ScopeExpansion,
+                    "Exception removed, bringing its cases under the statute",
+                    0.9,
+                ),
+                ChangeType::Modified | ChangeType::Reordered => (
+                    SemanticChangeType::Clarification,
+                    "Exception modified, impact depends on specific changes",
+                    0.5,
+                ),
+            };
+            SemanticChange {
+                structural_change: change.clone(),
+                semantic_type,
+                explanation: explanation.to_string(),
+                confidence,
+            }
+        }
+
         ChangeTarget::Metadata { .. } => SemanticChange {
             structural_change: change.clone(),
             semantic_type: SemanticChangeType::TechnicalCorrection,
@@ -625,6 +651,14 @@ pub fn are_semantically_equivalent(old: &Statute, new: &Statute) -> bool {
 
     // Check if preconditions are semantically equivalent
     if !preconditions_equivalent(&old.preconditions, &new.preconditions) {
+        return false;
+    }
+
+    // Check if exceptions are the same (order independent)
+    if old.exceptions.len() != new.exceptions.len()
+        || !old.exceptions.iter().all(|e| new.exceptions.contains(e))
+        || !new.exceptions.iter().all(|e| old.exceptions.contains(e))
+    {
         return false;
     }
 

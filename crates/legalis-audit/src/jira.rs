@@ -1,13 +1,31 @@
 //! Jira integration for audit trail export.
 //!
-//! This module provides integration with Jira for issue tracking and audit logging.
+//! [`JiraExporter`] formats records as issues of the Jira Cloud REST API v3
+//! and, with the feature `net`, creates them
+//! ([`JiraExporter::create_issue`], [`JiraExporter::create_issues`]) with
+//! Basic authentication (e-mail address and API token).
+//!
+//! The description is an Atlassian Document Format document, as v3 demands.
+//! Jira refuses fields that do not exist on the create screen, so the audit
+//! id and time are sent as custom fields only where
+//! [`JiraExporter::with_custom_field`] names one; both are always part of the
+//! description. The public [`JiraIssue`] types describe the plain-text shape
+//! of API v2.
+
+#[cfg(feature = "net")]
+mod client;
+
+#[cfg(feature = "net")]
+pub use client::{CreatedIssue, JiraBulkOutcome, JiraIssueFailure, MAX_BULK_ISSUES};
 
 use crate::{AuditError, AuditRecord, AuditResult};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 /// Configuration for Jira API.
-#[derive(Debug, Clone)]
+///
+/// `Debug` output hides the secrets.
+#[derive(Clone)]
 pub struct JiraConfig {
     /// Jira base URL (e.g., "<https://company.atlassian.net>")
     pub base_url: String,
@@ -19,6 +37,22 @@ pub struct JiraConfig {
     pub project_key: String,
     /// Default issue type (e.g., "Task", "Bug", "Story")
     pub default_issue_type: String,
+}
+
+impl std::fmt::Debug for JiraConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JiraConfig")
+            .field("base_url", &self.base_url)
+            .field("username", &self.username)
+            .field("api_token", &redacted(&self.api_token))
+            .field("project_key", &self.project_key)
+            .field("default_issue_type", &self.default_issue_type)
+            .finish()
+    }
+}
+
+fn redacted(secret: &str) -> &'static str {
+    if secret.is_empty() { "" } else { "REDACTED" }
 }
 
 impl JiraConfig {
@@ -118,94 +152,206 @@ pub struct JiraPriority {
     pub name: String,
 }
 
+/// A value of the audit record for a custom field
+/// ([`JiraExporter::with_custom_field`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum JiraAuditField {
+    /// The record's id (a text field).
+    RecordId,
+    /// The record's time in RFC 3339 (a text or date-time field).
+    Timestamp,
+    /// The record's hash (a text field).
+    RecordHash,
+}
+
+impl JiraAuditField {
+    fn of(self, record: &AuditRecord) -> String {
+        match self {
+            // Jira's date-time fields take milliseconds and an offset
+            // without a colon.
+            Self::Timestamp => record
+                .timestamp
+                .format("%Y-%m-%dT%H:%M:%S%.3f%z")
+                .to_string(),
+            Self::RecordId => record.id.to_string(),
+            Self::RecordHash => record.record_hash.clone(),
+        }
+    }
+}
+
+/// Jira's limit for a summary and for a label.
+const MAX_SUMMARY_CHARS: usize = 255;
+
+/// `text` on one line, cut to `max` characters.
+fn one_line(text: &str, max: usize) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(max)
+        .collect()
+}
+
+/// A label: no white space, at most 255 characters.
+fn label(text: &str) -> String {
+    one_line(text, MAX_SUMMARY_CHARS).replace(char::is_whitespace, "_")
+}
+
+fn event_title(event: &crate::EventType) -> &'static str {
+    match event {
+        crate::EventType::AutomaticDecision => "Automatic Decision",
+        crate::EventType::DiscretionaryReview => "Discretionary Review",
+        crate::EventType::HumanOverride => "Human Override",
+        crate::EventType::Appeal => "Appeal",
+        crate::EventType::StatuteModified => "Statute Modified",
+        crate::EventType::SimulationRun => "Simulation Run",
+    }
+}
+
+/// The record as an Atlassian Document Format document: a table of its
+/// fields and the context and result as JSON.
+fn describe(record: &AuditRecord) -> serde_json::Value {
+    use serde_json::json;
+    // ADF refuses empty text nodes.
+    let text = |t: &str| {
+        let t = if t.is_empty() { "-" } else { t };
+        json!({ "type": "text", "text": t })
+    };
+    let cell = |kind: &str, t: &str| {
+        json!({
+            "type": kind,
+            "attrs": {},
+            "content": [{ "type": "paragraph", "content": [text(t)] }]
+        })
+    };
+    let rows: Vec<serde_json::Value> = [
+        ("ID", record.id.to_string()),
+        ("Timestamp", record.timestamp.to_rfc3339()),
+        ("Event Type", event_title(&record.event_type).to_string()),
+        ("Actor", json!(record.actor).to_string()),
+        ("Statute ID", record.statute_id.clone()),
+        ("Subject ID", record.subject_id.to_string()),
+        ("Record Hash", record.record_hash.clone()),
+        (
+            "Previous Hash",
+            record
+                .previous_hash
+                .clone()
+                .unwrap_or_else(|| "None".into()),
+        ),
+    ]
+    .iter()
+    .map(|(name, value)| {
+        json!({
+            "type": "tableRow",
+            "content": [cell("tableHeader", name), cell("tableCell", value)]
+        })
+    })
+    .collect();
+    let heading =
+        |t: &str| json!({ "type": "heading", "attrs": { "level": 3 }, "content": [text(t)] });
+    let code = |value: serde_json::Value| {
+        json!({
+            "type": "codeBlock",
+            "attrs": { "language": "json" },
+            "content": [text(&format!("{value:#}"))]
+        })
+    };
+    json!({
+        "version": 1,
+        "type": "doc",
+        "content": [
+            heading("Audit Record Details"),
+            { "type": "table", "content": rows },
+            heading("Context"),
+            code(json!(record.context)),
+            heading("Result"),
+            code(json!(record.result)),
+        ]
+    })
+}
+
 /// Jira exporter for audit records.
 pub struct JiraExporter {
     config: JiraConfig,
+    custom_fields: Vec<(String, JiraAuditField)>,
+    #[cfg(feature = "net")]
+    http: crate::net_export::HttpSettings,
+}
+
+impl std::fmt::Debug for JiraExporter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JiraExporter")
+            .field("config", &self.config)
+            .finish_non_exhaustive()
+    }
 }
 
 impl JiraExporter {
     /// Creates a new Jira exporter.
     pub fn new(config: JiraConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            custom_fields: Vec::new(),
+            #[cfg(feature = "net")]
+            http: crate::net_export::HttpSettings::default(),
+        }
     }
 
-    /// Converts an audit record to Jira issue format.
-    fn to_jira_issue(&self, record: &AuditRecord, priority: IssuePriority) -> JiraIssue {
-        let summary = format!(
-            "Audit Event: {} - {}",
-            match record.event_type {
-                crate::EventType::AutomaticDecision => "Automatic Decision",
-                crate::EventType::DiscretionaryReview => "Discretionary Review",
-                crate::EventType::HumanOverride => "Human Override",
-                crate::EventType::Appeal => "Appeal",
-                crate::EventType::StatuteModified => "Statute Modified",
-                crate::EventType::SimulationRun => "Simulation Run",
-            },
-            record.statute_id
-        );
+    /// Fills the custom field `id` (`customfield_10042`) of every issue with
+    /// `value`.
+    #[must_use]
+    pub fn with_custom_field(mut self, id: impl Into<String>, value: JiraAuditField) -> Self {
+        self.custom_fields.push((id.into(), value));
+        self
+    }
 
-        let description = format!(
-            "h2. Audit Record Details\n\
-             \n\
-             ||Field||Value||\n\
-             |ID|{}|\n\
-             |Timestamp|{}|\n\
-             |Event Type|{:?}|\n\
-             |Actor|{:?}|\n\
-             |Statute ID|{}|\n\
-             |Subject ID|{}|\n\
-             |Record Hash|{{monospace}}{}{{monospace}}|\n\
-             |Previous Hash|{{monospace}}{}{{monospace}}|\n\
-             \n\
-             h3. Context\n\
-             {{code:json}}\n\
-             {}\n\
-             {{code}}\n\
-             \n\
-             h3. Result\n\
-             {{code:json}}\n\
-             {}\n\
-             {{code}}",
-            record.id,
-            record.timestamp,
-            record.event_type,
-            record.actor,
-            record.statute_id,
-            record.subject_id,
-            record.record_hash,
-            record.previous_hash.as_ref().unwrap_or(&"None".to_string()),
-            serde_json::to_string_pretty(&record.context).unwrap_or_default(),
-            serde_json::to_string_pretty(&record.result).unwrap_or_default()
-        );
-
-        let mut custom_fields = HashMap::new();
-        custom_fields.insert("audit_id".to_string(), serde_json::json!(record.id));
-        custom_fields.insert(
-            "audit_timestamp".to_string(),
-            serde_json::json!(record.timestamp.to_rfc3339()),
-        );
-
-        JiraIssue {
-            fields: JiraIssueFields {
-                project: JiraProject {
-                    key: self.config.project_key.clone(),
-                },
-                summary,
-                description,
-                issuetype: JiraIssueType {
-                    name: self.config.default_issue_type.clone(),
-                },
-                priority: Some(JiraPriority {
-                    name: priority.as_str().to_string(),
-                }),
-                labels: Some(vec![
-                    "audit".to_string(),
-                    "legalis".to_string(),
-                    format!("statute:{}", record.statute_id),
-                ]),
-                custom_fields,
-            },
+    /// The create request for one record.
+    fn to_jira_issue(&self, record: &AuditRecord, priority: IssuePriority) -> serde_json::Value {
+        let mut fields = serde_json::json!({
+            "project": { "key": self.config.project_key },
+            "summary": one_line(
+                &format!(
+                    "Audit Event: {} - {}",
+                    event_title(&record.event_type),
+                    record.statute_id
+                ),
+                MAX_SUMMARY_CHARS,
+            ),
+            "description": describe(record),
+            "issuetype": { "name": self.config.default_issue_type },
+            "priority": { "name": priority.as_str() },
+            "labels": ["audit", "legalis", label(&format!("statute:{}", record.statute_id))],
+        });
+        if let Some(fields) = fields.as_object_mut() {
+            for (id, value) in &self.custom_fields {
+                fields.insert(id.clone(), value.of(record).into());
+            }
         }
+        serde_json::json!({ "fields": fields })
+    }
+
+    /// The create request for an issue that is not about one record.
+    #[cfg(feature = "net")]
+    fn ticket_request(&self, summary: &str, description: &str) -> serde_json::Value {
+        let description = if description.is_empty() {
+            "-"
+        } else {
+            description
+        };
+        serde_json::json!({ "fields": {
+            "project": { "key": self.config.project_key },
+            "summary": one_line(summary, MAX_SUMMARY_CHARS),
+            "description": {
+                "type": "doc",
+                "version": 1,
+                "content": [{
+                    "type": "paragraph",
+                    "content": [{ "type": "text", "text": description }]
+                }]
+            },
+            "issuetype": { "name": self.config.default_issue_type },
+            "labels": ["audit", "legalis"],
+        } })
     }
 
     /// Exports an audit record as a Jira issue JSON.
@@ -236,7 +382,7 @@ impl JiraExporter {
         records: &[AuditRecord],
         priority: IssuePriority,
     ) -> AuditResult<String> {
-        let issues: Vec<JiraIssue> = records
+        let issues: Vec<serde_json::Value> = records
             .iter()
             .map(|record| self.to_jira_issue(record, priority))
             .collect();
@@ -248,19 +394,23 @@ impl JiraExporter {
         serde_json::to_string(&payload).map_err(|e| AuditError::ExportError(e.to_string()))
     }
 
+    fn base_url(&self) -> &str {
+        self.config.base_url.trim_end_matches('/')
+    }
+
     /// Returns the issue creation API endpoint URL.
     pub fn issue_endpoint(&self) -> String {
-        format!("{}/rest/api/3/issue", self.config.base_url)
+        format!("{}/rest/api/3/issue", self.base_url())
     }
 
     /// Returns the bulk issue creation API endpoint URL.
     pub fn bulk_issue_endpoint(&self) -> String {
-        format!("{}/rest/api/3/issue/bulk", self.config.base_url)
+        format!("{}/rest/api/3/issue/bulk", self.base_url())
     }
 
     /// Returns the search API endpoint URL.
     pub fn search_endpoint(&self) -> String {
-        format!("{}/rest/api/3/search", self.config.base_url)
+        format!("{}/rest/api/3/search", self.base_url())
     }
 }
 
@@ -390,13 +540,14 @@ mod tests {
 
         let issue = exporter.to_jira_issue(&record, IssuePriority::High);
 
-        assert_eq!(issue.fields.project.key, "LEG");
-        assert!(!issue.fields.summary.is_empty());
-        assert!(!issue.fields.description.is_empty());
-        assert_eq!(issue.fields.issuetype.name, "Task");
-        assert_eq!(issue.fields.priority.as_ref().unwrap().name, "High");
-        assert!(issue.fields.labels.is_some());
-        assert!(issue.fields.custom_fields.contains_key("audit_id"));
+        let fields = &issue["fields"];
+        assert_eq!(fields["project"]["key"], "LEG");
+        assert!(fields["summary"].as_str().is_some_and(|s| !s.is_empty()));
+        assert_eq!(fields["description"]["type"], "doc");
+        assert_eq!(fields["description"]["version"], 1);
+        assert_eq!(fields["issuetype"]["name"], "Task");
+        assert_eq!(fields["priority"]["name"], "High");
+        assert_eq!(fields["labels"][2], "statute:statute-123");
     }
 
     #[test]
@@ -465,10 +616,10 @@ mod tests {
         let issue = exporter.to_jira_issue(&record, IssuePriority::Low);
 
         // Verify Jira Wiki markup is used
-        assert!(issue.fields.description.contains("h2."));
-        assert!(issue.fields.description.contains("||Field||Value||"));
-        assert!(issue.fields.description.contains("{code:json}"));
-        assert!(issue.fields.description.contains("{monospace}"));
+        let content = &issue["fields"]["description"]["content"];
+        assert_eq!(content[0]["type"], "heading");
+        assert_eq!(content[1]["type"], "table");
+        assert_eq!(content[3]["type"], "codeBlock");
     }
 
     #[test]
@@ -484,7 +635,8 @@ mod tests {
 
         let issue = exporter.to_jira_issue(&record, IssuePriority::Medium);
 
-        let labels = issue.fields.labels.unwrap();
+        let labels: Vec<String> =
+            serde_json::from_value(issue["fields"]["labels"].clone()).unwrap();
         assert!(labels.contains(&"audit".to_string()));
         assert!(labels.contains(&"legalis".to_string()));
         assert!(labels.iter().any(|l| l.starts_with("statute:")));

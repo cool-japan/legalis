@@ -1,10 +1,15 @@
 //! Certification Framework Module
 //!
-//! This module provides comprehensive certification and compliance verification
-//! for legal statutes against various regulatory frameworks including:
+//! Checks what legal statutes state against the controls of:
 //! - ISO 27001 (Information Security Management)
 //! - SOC 2 Type II (Service Organization Controls)
 //! - GDPR (General Data Protection Regulation)
+//!
+//! [`controls`] documents how each control is decided: from named effect
+//! parameters, required attributes and declared mappings, never from the
+//! absence of a finding. A control that could not be judged is reported as
+//! not checked and prevents compliance. This is a check of statute texts,
+//! not an audit of an organisation.
 //!
 //! # Examples
 //!
@@ -25,6 +30,12 @@ use legalis_core::Statute;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+pub mod attestation;
+pub mod controls;
+mod lexicon;
+
+pub use controls::{ControlAssessment, ControlStatus};
+
 /// Configuration for certification framework
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CertificationConfig {
@@ -34,10 +45,14 @@ pub struct CertificationConfig {
     pub enable_soc2: bool,
     /// Enable GDPR verification
     pub enable_gdpr: bool,
-    /// Strictness level (0.0-1.0, higher is stricter)
+    /// Strictness level (0.0-1.0). Without effect since 0.1.7: compliance
+    /// needs every control to be satisfied (0.1.6 accepted a score of 80
+    /// times this level in spite of violations).
     pub strictness_level: f64,
-    /// Custom control mappings
-    #[allow(dead_code)]
+    /// Declared controls: a control id (such as `ISO27001:A.7`, see
+    /// [`ISO27001Control::control_id`], [`SOC2Criteria::control_id`] and
+    /// [`GDPRPrinciple::control_id`]) and the ids of the statutes that
+    /// implement it (see [`controls`])
     pub custom_controls: HashMap<String, Vec<String>>,
 }
 
@@ -266,7 +281,9 @@ pub struct ThirdPartyAttestation {
     pub framework: String,
     /// Attestation statement
     pub statement: String,
-    /// Digital signature (simplified as string)
+    /// The auditor's signature in legalis-crypto's text form (empty when
+    /// unsigned); see [`attestation`] for what it covers and
+    /// [`ThirdPartyAttestation::verify_at`] for checking it.
     pub signature: String,
     /// Validity period in days
     pub validity_days: u32,
@@ -284,137 +301,106 @@ impl CertificationFramework {
         Self { config }
     }
 
-    /// Verify ISO 27001 compliance
+    /// ISO 27001 as far as the statutes state it: the outcome of
+    /// [`Self::assess_iso27001`] in the 0.1.x shape.
+    ///
+    /// A control that was not checked is not in `satisfied_controls`; it has
+    /// one entry of severity 0 in `violations` whose description starts with
+    /// "not checked: ". `is_compliant` is true only when every
+    /// control is satisfied.
     pub fn verify_iso27001(&self, statutes: &[Statute]) -> ISO27001Result {
-        let mut violations: HashMap<ISO27001Control, Vec<ComplianceViolation>> = HashMap::new();
-        let mut satisfied_controls = Vec::new();
-        let mut total_score = 0.0;
-        let controls = vec![
-            ISO27001Control::InformationSecurityPolicies,
-            ISO27001Control::OrganizationOfInformationSecurity,
-            ISO27001Control::HumanResourceSecurity,
-            ISO27001Control::AssetManagement,
-            ISO27001Control::AccessControl,
-            ISO27001Control::Cryptography,
-            ISO27001Control::PhysicalAndEnvironmentalSecurity,
-            ISO27001Control::OperationsSecurity,
-            ISO27001Control::CommunicationsSecurity,
-            ISO27001Control::SystemAcquisitionDevelopmentMaintenance,
-            ISO27001Control::SupplierRelationships,
-            ISO27001Control::InformationSecurityIncidentManagement,
-            ISO27001Control::BusinessContinuityManagement,
-            ISO27001Control::Compliance,
-        ];
-
-        for control in &controls {
-            let control_violations = self.check_iso27001_control(control, statutes);
-            if control_violations.is_empty() {
-                satisfied_controls.push(control.clone());
-                total_score += 100.0 / controls.len() as f64;
-            } else {
-                let penalty =
-                    (control_violations.len() as f64 * 10.0).min(100.0 / controls.len() as f64);
-                total_score += (100.0 / controls.len() as f64) - penalty;
-                violations.insert(control.clone(), control_violations);
-            }
-        }
-
-        let compliance_threshold = 80.0 * self.config.strictness_level;
+        let summary = self.summarise(self.assess_iso27001(statutes));
         ISO27001Result {
-            compliance_score: total_score.max(0.0),
-            satisfied_controls,
-            violations,
-            is_compliant: total_score >= compliance_threshold,
+            compliance_score: summary.score,
+            satisfied_controls: summary.satisfied,
+            violations: summary.violations,
+            is_compliant: summary.passed,
             timestamp: chrono::Utc::now().to_rfc3339(),
         }
     }
 
-    /// Verify SOC 2 Type II compliance
+    /// SOC 2 as far as the statutes state it: the outcome of
+    /// [`Self::assess_soc2`] in the shape described at
+    /// [`Self::verify_iso27001`].
+    ///
+    /// A Type II report attests that controls *operated* over a period.
+    /// Statutes show no operation, so `evaluation_period_days` is 0 and
+    /// `is_compliant` is false here; use [`Self::verify_soc2_type2_over`]
+    /// when the period of operation is known.
     pub fn verify_soc2_type2(&self, statutes: &[Statute]) -> SOC2Type2Result {
-        let mut violations: HashMap<SOC2Criteria, Vec<ComplianceViolation>> = HashMap::new();
-        let mut satisfied_criteria = Vec::new();
-        let mut total_score = 0.0;
-        let criteria = vec![
-            SOC2Criteria::Security,
-            SOC2Criteria::Availability,
-            SOC2Criteria::ProcessingIntegrity,
-            SOC2Criteria::Confidentiality,
-            SOC2Criteria::Privacy,
-        ];
+        self.verify_soc2_type2_over(statutes, 0)
+    }
 
-        for criterion in &criteria {
-            let criterion_violations = self.check_soc2_criterion(criterion, statutes);
-            if criterion_violations.is_empty() {
-                satisfied_criteria.push(criterion.clone());
-                total_score += 100.0 / criteria.len() as f64;
-            } else {
-                let penalty =
-                    (criterion_violations.len() as f64 * 10.0).min(100.0 / criteria.len() as f64);
-                total_score += (100.0 / criteria.len() as f64) - penalty;
-                violations.insert(criterion.clone(), criterion_violations);
-            }
-        }
-
-        let compliance_threshold = 80.0 * self.config.strictness_level;
+    /// As [`Self::verify_soc2_type2`], for controls that the caller states
+    /// to have operated for `evaluation_period_days` days. The period is the
+    /// caller's statement and is only recorded; with 0 days the result is
+    /// not compliant.
+    pub fn verify_soc2_type2_over(
+        &self,
+        statutes: &[Statute],
+        evaluation_period_days: u32,
+    ) -> SOC2Type2Result {
+        let summary = self.summarise(self.assess_soc2(statutes));
         SOC2Type2Result {
-            compliance_score: total_score.max(0.0),
-            satisfied_criteria,
-            violations,
-            is_compliant: total_score >= compliance_threshold,
-            evaluation_period_days: 365, // Type II requires at least 6 months, default to 1 year
+            compliance_score: summary.score,
+            satisfied_criteria: summary.satisfied,
+            violations: summary.violations,
+            is_compliant: summary.passed && evaluation_period_days > 0,
+            evaluation_period_days,
             timestamp: chrono::Utc::now().to_rfc3339(),
         }
     }
 
-    /// Verify GDPR compliance
+    /// The principles of Article 5 GDPR as far as the statutes state them:
+    /// the outcome of [`Self::assess_gdpr`] in the shape described at
+    /// [`Self::verify_iso27001`].
     pub fn verify_gdpr(&self, statutes: &[Statute]) -> GDPRResult {
-        let mut violations: HashMap<GDPRPrinciple, Vec<ComplianceViolation>> = HashMap::new();
-        let mut satisfied_principles = Vec::new();
-        let mut total_score = 0.0;
-        let mut data_processing_activities = Vec::new();
-
-        let principles = vec![
-            GDPRPrinciple::LawfulnessFairnessTransparency,
-            GDPRPrinciple::PurposeLimitation,
-            GDPRPrinciple::DataMinimization,
-            GDPRPrinciple::Accuracy,
-            GDPRPrinciple::StorageLimitation,
-            GDPRPrinciple::IntegrityAndConfidentiality,
-            GDPRPrinciple::Accountability,
-        ];
-
-        // Identify data processing activities
-        for statute in statutes {
-            if self.involves_data_processing(statute) {
-                data_processing_activities.push(statute.id.clone());
-            }
-        }
-
-        for principle in &principles {
-            let principle_violations = self.check_gdpr_principle(principle, statutes);
-            if principle_violations.is_empty() {
-                satisfied_principles.push(principle.clone());
-                total_score += 100.0 / principles.len() as f64;
-            } else {
-                let penalty =
-                    (principle_violations.len() as f64 * 10.0).min(100.0 / principles.len() as f64);
-                total_score += (100.0 / principles.len() as f64) - penalty;
-                violations.insert(principle.clone(), principle_violations);
-            }
-        }
-
-        let compliance_threshold = 80.0 * self.config.strictness_level;
+        let summary = self.summarise(self.assess_gdpr(statutes));
         GDPRResult {
-            compliance_score: total_score.max(0.0),
-            satisfied_principles,
-            violations,
-            is_compliant: total_score >= compliance_threshold,
-            data_processing_activities,
+            compliance_score: summary.score,
+            satisfied_principles: summary.satisfied,
+            violations: summary.violations,
+            is_compliant: summary.passed,
+            data_processing_activities: statutes
+                .iter()
+                .filter(|s| controls::about_personal_data(s))
+                .map(|s| s.id.clone())
+                .collect(),
             timestamp: chrono::Utc::now().to_rfc3339(),
         }
     }
 
-    /// Generate third-party attestation
+    fn summarise<C: Clone + Eq + std::hash::Hash>(
+        &self,
+        assessments: Vec<ControlAssessment<C>>,
+    ) -> Summary<C> {
+        let (score, passed) = controls::score(&assessments);
+        let mut satisfied = Vec::new();
+        let mut violations = HashMap::new();
+        for assessment in assessments {
+            if assessment.is_satisfied() {
+                satisfied.push(assessment.control);
+            } else {
+                let entries = assessment.legacy_violations();
+                violations.insert(assessment.control, entries);
+            }
+        }
+        Summary {
+            score,
+            satisfied,
+            violations,
+            passed,
+        }
+    }
+
+    /// The 0.1.6 entry point of attestations. It has no auditor key, so the
+    /// attestation it returns is **unsigned** (`signature` empty, proves
+    /// nothing; 0.1.6 wrote `SIG-<auditor>-<unix time>` there) and its id is
+    /// `ATT-<framework>-<unix time>`. The date is read from the system clock.
+    #[deprecated(
+        since = "0.1.7",
+        note = "unsigned; use CertificationFramework::issue_attestation with the auditor's Signer and a Clock"
+    )]
     pub fn generate_attestation(
         &self,
         framework: &str,
@@ -422,433 +408,36 @@ impl CertificationFramework {
         auditor: &str,
         is_compliant: bool,
     ) -> ThirdPartyAttestation {
-        let attestation_id = format!(
-            "ATT-{}-{}",
-            framework.to_uppercase().replace(' ', "-"),
-            chrono::Utc::now().timestamp()
-        );
-
-        let statement = if is_compliant {
-            format!(
-                "This is to attest that {} has been audited for {} compliance and meets all required controls and criteria as of {}.",
-                organization,
-                framework,
-                chrono::Utc::now().format("%Y-%m-%d")
-            )
-        } else {
-            format!(
-                "This is to attest that {} has been audited for {} compliance. Non-compliance issues have been identified and documented as of {}.",
-                organization,
-                framework,
-                chrono::Utc::now().format("%Y-%m-%d")
-            )
-        };
-
-        // Simplified signature (in production, use actual cryptographic signing)
-        let signature = format!(
-            "SIG-{}-{}",
-            auditor.to_uppercase().replace(' ', "-"),
-            chrono::Utc::now().timestamp()
-        );
-
+        let now = chrono::Utc::now();
         ThirdPartyAttestation {
-            attestation_id,
+            attestation_id: format!(
+                "{}{}-{}",
+                attestation::ATTESTATION_ID_PREFIX,
+                attestation::framework_tag(framework),
+                now.timestamp()
+            ),
             attesting_organization: organization.to_string(),
             auditor_name: auditor.to_string(),
-            attestation_date: chrono::Utc::now().to_rfc3339(),
+            attestation_date: now.to_rfc3339(),
             framework: framework.to_string(),
-            statement,
-            signature,
-            validity_days: 365,
+            statement: attestation::statement_text(
+                framework,
+                organization,
+                is_compliant,
+                &now.format("%Y-%m-%d").to_string(),
+            ),
+            signature: String::new(),
+            validity_days: attestation::ATTESTATION_VALIDITY_DAYS,
         }
     }
+}
 
-    // Helper methods for checking specific controls/criteria/principles
-
-    fn check_iso27001_control(
-        &self,
-        control: &ISO27001Control,
-        statutes: &[Statute],
-    ) -> Vec<ComplianceViolation> {
-        let mut violations = Vec::new();
-
-        match control {
-            ISO27001Control::AccessControl => {
-                // Check for access control violations
-                for statute in statutes {
-                    if self.mentions_access(statute) && !self.has_access_controls(statute) {
-                        violations.push(ComplianceViolation {
-                            statute_id: statute.id.clone(),
-                            description: "Statute mentions access but lacks explicit access control mechanisms".to_string(),
-                            severity: 7,
-                            recommendation: "Add access control preconditions (e.g., role-based, attribute-based)".to_string(),
-                            references: vec!["ISO/IEC 27001:2013 A.9".to_string()],
-                        });
-                    }
-                }
-            }
-            ISO27001Control::Compliance => {
-                // Check for compliance-related violations
-                for statute in statutes {
-                    if statute.jurisdiction.is_none() {
-                        violations.push(ComplianceViolation {
-                            statute_id: statute.id.clone(),
-                            description: "Missing jurisdiction specification required for compliance verification".to_string(),
-                            severity: 6,
-                            recommendation: "Specify jurisdiction to ensure legal compliance".to_string(),
-                            references: vec!["ISO/IEC 27001:2013 A.18".to_string()],
-                        });
-                    }
-                }
-            }
-            ISO27001Control::Cryptography => {
-                // Check for cryptography-related violations
-                for statute in statutes {
-                    if self.mentions_encryption(statute)
-                        && !self.specifies_crypto_standards(statute)
-                    {
-                        violations.push(ComplianceViolation {
-                            statute_id: statute.id.clone(),
-                            description:
-                                "Encryption mentioned but cryptographic standards not specified"
-                                    .to_string(),
-                            severity: 8,
-                            recommendation:
-                                "Specify cryptographic algorithms and key management procedures"
-                                    .to_string(),
-                            references: vec!["ISO/IEC 27001:2013 A.10".to_string()],
-                        });
-                    }
-                }
-            }
-            _ => {
-                // Generic checks for other controls
-                for statute in statutes {
-                    if statute.discretion_logic.is_none() && statute.preconditions.len() > 3 {
-                        violations.push(ComplianceViolation {
-                            statute_id: statute.id.clone(),
-                            description: format!(
-                                "Complex statute lacks discretion logic for {} control",
-                                control
-                            ),
-                            severity: 5,
-                            recommendation: "Add discretion logic to clarify implementation"
-                                .to_string(),
-                            references: vec![format!("ISO/IEC 27001:2013 {}", control)],
-                        });
-                    }
-                }
-            }
-        }
-
-        violations
-    }
-
-    fn check_soc2_criterion(
-        &self,
-        criterion: &SOC2Criteria,
-        statutes: &[Statute],
-    ) -> Vec<ComplianceViolation> {
-        let mut violations = Vec::new();
-
-        match criterion {
-            SOC2Criteria::Security => {
-                for statute in statutes {
-                    if self.mentions_security(statute) && !self.has_security_controls(statute) {
-                        violations.push(ComplianceViolation {
-                            statute_id: statute.id.clone(),
-                            description:
-                                "Security-related statute lacks explicit security controls"
-                                    .to_string(),
-                            severity: 8,
-                            recommendation:
-                                "Add authentication, authorization, or encryption requirements"
-                                    .to_string(),
-                            references: vec!["SOC 2 CC6 - Security".to_string()],
-                        });
-                    }
-                }
-            }
-            SOC2Criteria::Availability => {
-                for statute in statutes {
-                    if self.mentions_availability(statute)
-                        && !self.has_availability_requirements(statute)
-                    {
-                        violations.push(ComplianceViolation {
-                            statute_id: statute.id.clone(),
-                            description:
-                                "Availability mentioned but no uptime or redundancy requirements"
-                                    .to_string(),
-                            severity: 6,
-                            recommendation: "Specify availability SLAs and redundancy mechanisms"
-                                .to_string(),
-                            references: vec!["SOC 2 CC7 - Availability".to_string()],
-                        });
-                    }
-                }
-            }
-            SOC2Criteria::Privacy => {
-                for statute in statutes {
-                    if self.involves_personal_data(statute)
-                        && !self.has_privacy_protections(statute)
-                    {
-                        violations.push(ComplianceViolation {
-                            statute_id: statute.id.clone(),
-                            description: "Personal data processing without explicit privacy protections".to_string(),
-                            severity: 9,
-                            recommendation: "Add data protection measures, consent mechanisms, and retention policies".to_string(),
-                            references: vec!["SOC 2 CC9 - Privacy".to_string()],
-                        });
-                    }
-                }
-            }
-            _ => {
-                // Generic checks for other criteria
-                for statute in statutes {
-                    if statute
-                        .title
-                        .to_lowercase()
-                        .contains(&criterion.to_string().to_lowercase())
-                        && statute.discretion_logic.is_none()
-                    {
-                        violations.push(ComplianceViolation {
-                            statute_id: statute.id.clone(),
-                            description: format!(
-                                "Statute related to {} lacks implementation details",
-                                criterion
-                            ),
-                            severity: 5,
-                            recommendation: "Add discretion logic to clarify {} implementation"
-                                .to_string(),
-                            references: vec![format!("SOC 2 - {}", criterion)],
-                        });
-                    }
-                }
-            }
-        }
-
-        violations
-    }
-
-    fn check_gdpr_principle(
-        &self,
-        principle: &GDPRPrinciple,
-        statutes: &[Statute],
-    ) -> Vec<ComplianceViolation> {
-        let mut violations = Vec::new();
-
-        match principle {
-            GDPRPrinciple::LawfulnessFairnessTransparency => {
-                for statute in statutes {
-                    if self.involves_personal_data(statute) && !self.specifies_legal_basis(statute)
-                    {
-                        violations.push(ComplianceViolation {
-                            statute_id: statute.id.clone(),
-                            description: "Personal data processing without specified legal basis"
-                                .to_string(),
-                            severity: 9,
-                            recommendation:
-                                "Specify legal basis (consent, contract, legal obligation, etc.)"
-                                    .to_string(),
-                            references: vec!["GDPR Article 6".to_string()],
-                        });
-                    }
-                }
-            }
-            GDPRPrinciple::PurposeLimitation => {
-                for statute in statutes {
-                    if self.involves_personal_data(statute) && self.has_vague_purpose(statute) {
-                        violations.push(ComplianceViolation {
-                            statute_id: statute.id.clone(),
-                            description: "Data processing purpose is vague or overly broad"
-                                .to_string(),
-                            severity: 7,
-                            recommendation:
-                                "Clearly specify the specific, explicit, and legitimate purpose"
-                                    .to_string(),
-                            references: vec!["GDPR Article 5(1)(b)".to_string()],
-                        });
-                    }
-                }
-            }
-            GDPRPrinciple::DataMinimization => {
-                for statute in statutes {
-                    if self.involves_personal_data(statute) && self.collects_excessive_data(statute)
-                    {
-                        violations.push(ComplianceViolation {
-                            statute_id: statute.id.clone(),
-                            description: "Data collection appears excessive for stated purpose"
-                                .to_string(),
-                            severity: 6,
-                            recommendation:
-                                "Limit data collection to what is necessary and relevant"
-                                    .to_string(),
-                            references: vec!["GDPR Article 5(1)(c)".to_string()],
-                        });
-                    }
-                }
-            }
-            GDPRPrinciple::StorageLimitation => {
-                for statute in statutes {
-                    if self.involves_personal_data(statute) && !self.has_retention_policy(statute) {
-                        violations.push(ComplianceViolation {
-                            statute_id: statute.id.clone(),
-                            description: "No data retention period or deletion policy specified"
-                                .to_string(),
-                            severity: 7,
-                            recommendation: "Specify retention period and deletion procedures"
-                                .to_string(),
-                            references: vec!["GDPR Article 5(1)(e)".to_string()],
-                        });
-                    }
-                }
-            }
-            GDPRPrinciple::IntegrityAndConfidentiality => {
-                for statute in statutes {
-                    if self.involves_personal_data(statute) && !self.has_security_measures(statute)
-                    {
-                        violations.push(ComplianceViolation {
-                            statute_id: statute.id.clone(),
-                            description: "Personal data processing without security measures"
-                                .to_string(),
-                            severity: 9,
-                            recommendation:
-                                "Implement encryption, access controls, and security monitoring"
-                                    .to_string(),
-                            references: vec!["GDPR Article 5(1)(f), Article 32".to_string()],
-                        });
-                    }
-                }
-            }
-            GDPRPrinciple::Accountability => {
-                for statute in statutes {
-                    if self.involves_personal_data(statute)
-                        && !self.has_accountability_measures(statute)
-                    {
-                        violations.push(ComplianceViolation {
-                            statute_id: statute.id.clone(),
-                            description: "Lack of accountability measures (logging, auditing, DPO)".to_string(),
-                            severity: 6,
-                            recommendation: "Implement logging, auditing, and data protection impact assessments".to_string(),
-                            references: vec!["GDPR Article 5(2), Article 24".to_string()],
-                        });
-                    }
-                }
-            }
-            _ => {}
-        }
-
-        violations
-    }
-
-    // Detection helper methods
-
-    fn mentions_access(&self, statute: &Statute) -> bool {
-        let desc = statute.discretion_logic.as_deref().unwrap_or("");
-        let text = format!("{} {} {}", statute.title, statute.effect.description, desc);
-        text.to_lowercase().contains("access")
-    }
-
-    fn has_access_controls(&self, statute: &Statute) -> bool {
-        // Check for role, permission, authentication-related conditions
-        statute.preconditions.iter().any(|c| {
-            let desc = format!("{:?}", c).to_lowercase();
-            desc.contains("role") || desc.contains("permission") || desc.contains("auth")
-        })
-    }
-
-    fn mentions_encryption(&self, statute: &Statute) -> bool {
-        let desc = statute.discretion_logic.as_deref().unwrap_or("");
-        let text = format!("{} {} {}", statute.title, statute.effect.description, desc);
-        let lower = text.to_lowercase();
-        lower.contains("encrypt") || lower.contains("crypto")
-    }
-
-    fn specifies_crypto_standards(&self, _statute: &Statute) -> bool {
-        // Check if cryptographic standards are mentioned (simplified check)
-        // In a real implementation, check for specific algorithms (AES, RSA, etc.)
-        false
-    }
-
-    fn mentions_security(&self, statute: &Statute) -> bool {
-        let desc = statute.discretion_logic.as_deref().unwrap_or("");
-        let text = format!("{} {} {}", statute.title, statute.effect.description, desc);
-        text.to_lowercase().contains("security")
-    }
-
-    fn has_security_controls(&self, statute: &Statute) -> bool {
-        !statute.preconditions.is_empty() || statute.discretion_logic.is_some()
-    }
-
-    fn mentions_availability(&self, statute: &Statute) -> bool {
-        let desc = statute.discretion_logic.as_deref().unwrap_or("");
-        let text = format!("{} {} {}", statute.title, statute.effect.description, desc);
-        let lower = text.to_lowercase();
-        lower.contains("availab") || lower.contains("uptime") || lower.contains("redundan")
-    }
-
-    fn has_availability_requirements(&self, _statute: &Statute) -> bool {
-        // Check for SLA or availability requirements (simplified)
-        false
-    }
-
-    fn involves_personal_data(&self, statute: &Statute) -> bool {
-        let desc = statute.discretion_logic.as_deref().unwrap_or("");
-        let text = format!("{} {} {}", statute.title, statute.effect.description, desc);
-        let lower = text.to_lowercase();
-        lower.contains("personal")
-            || lower.contains("data")
-            || lower.contains("privacy")
-            || lower.contains("pii")
-    }
-
-    fn has_privacy_protections(&self, statute: &Statute) -> bool {
-        let text = format!("{:?}", statute).to_lowercase();
-        text.contains("consent") || text.contains("encrypt") || text.contains("anonym")
-    }
-
-    fn involves_data_processing(&self, statute: &Statute) -> bool {
-        self.involves_personal_data(statute)
-    }
-
-    fn specifies_legal_basis(&self, statute: &Statute) -> bool {
-        let text = format!("{:?}", statute).to_lowercase();
-        text.contains("consent")
-            || text.contains("contract")
-            || text.contains("legal obligation")
-            || text.contains("legitimate interest")
-    }
-
-    fn has_vague_purpose(&self, statute: &Statute) -> bool {
-        // Check if purpose description is too short or contains vague terms
-        let desc = &statute.effect.description;
-        desc.len() < 20
-            || desc.to_lowercase().contains("various")
-            || desc.to_lowercase().contains("general")
-    }
-
-    fn collects_excessive_data(&self, statute: &Statute) -> bool {
-        // Heuristic: More than 5 preconditions might indicate excessive data collection
-        statute.preconditions.len() > 5
-    }
-
-    fn has_retention_policy(&self, statute: &Statute) -> bool {
-        let text = format!("{:?}", statute).to_lowercase();
-        text.contains("retention")
-            || text.contains("delete")
-            || text.contains("duration")
-            || text.contains("period")
-    }
-
-    fn has_security_measures(&self, statute: &Statute) -> bool {
-        let text = format!("{:?}", statute).to_lowercase();
-        text.contains("encrypt") || text.contains("secure") || text.contains("protect")
-    }
-
-    fn has_accountability_measures(&self, statute: &Statute) -> bool {
-        let text = format!("{:?}", statute).to_lowercase();
-        text.contains("log") || text.contains("audit") || text.contains("monitor")
-    }
+/// Assessments in the parts of the 0.1.x result types.
+struct Summary<C> {
+    score: f64,
+    satisfied: Vec<C>,
+    violations: HashMap<C, Vec<ComplianceViolation>>,
+    passed: bool,
 }
 
 /// Generate comprehensive certification report
@@ -920,10 +509,16 @@ pub fn certification_report(
                 "✗ NON-COMPLIANT"
             }
         ));
-        report.push_str(&format!(
-            "**Evaluation Period:** {} days\n",
-            soc2.evaluation_period_days
-        ));
+        if soc2.evaluation_period_days == 0 {
+            report.push_str(
+                "**Evaluation Period:** none (no operation of the controls was observed)\n",
+            );
+        } else {
+            report.push_str(&format!(
+                "**Evaluation Period:** {} days (as stated by the caller)\n",
+                soc2.evaluation_period_days
+            ));
+        }
         report.push_str(&format!(
             "**Satisfied Criteria:** {}\n",
             soc2.satisfied_criteria.len()
@@ -1005,7 +600,14 @@ pub fn certification_report(
             report.push_str(&format!("- **Date:** {}\n", att.attestation_date));
             report.push_str(&format!("- **Validity:** {} days\n", att.validity_days));
             report.push_str(&format!("- **Statement:** {}\n", att.statement));
-            report.push_str(&format!("- **Signature:** `{}`\n\n", att.signature));
+            if att.is_signed() {
+                report.push_str(&format!(
+                    "- **Signature:** `{}` (not verified by this report; see ThirdPartyAttestation::verify_at)\n\n",
+                    att.signature
+                ));
+            } else {
+                report.push_str("- **Signature:** none (unsigned: not evidence)\n\n");
+            }
         }
     }
 
@@ -1092,10 +694,10 @@ mod tests {
 
         let result = framework.verify_iso27001(&[statute]);
 
-        // Should have some violations for access control
-        if let Some(violations) = result.violations.get(&ISO27001Control::AccessControl) {
-            assert!(!violations.is_empty());
-        }
+        assert_eq!(
+            result.violations[&ISO27001Control::AccessControl][0].severity,
+            7
+        );
     }
 
     #[test]
@@ -1110,7 +712,9 @@ mod tests {
 
         let result = framework.verify_soc2_type2(&statutes);
         assert!(result.compliance_score >= 0.0 && result.compliance_score <= 100.0);
-        assert_eq!(result.evaluation_period_days, 365);
+        assert_eq!(result.evaluation_period_days, 0);
+        // The words "security" and "controls" state no control.
+        assert!(result.violations.contains_key(&SOC2Criteria::Security));
     }
 
     #[test]
@@ -1142,13 +746,27 @@ mod tests {
         assert_eq!(result.data_processing_activities[0], "S1");
     }
 
+    fn test_clock() -> legalis_core::clock::FixedClock {
+        // 2026-06-01T00:00:00Z
+        legalis_core::clock::FixedClock::new(
+            chrono::DateTime::from_timestamp(1_780_272_000, 0).unwrap_or_default(),
+        )
+    }
+
     #[test]
-    fn test_generate_attestation_compliant() {
+    fn test_generate_attestation_compliant() -> Result<(), crate::error::VerifierError> {
         let config = CertificationConfig::default();
         let framework = CertificationFramework::new(config);
+        let key = legalis_crypto::sign::SigningKey::generate(Default::default())?;
 
-        let attestation =
-            framework.generate_attestation("ISO 27001", "Test Organization", "Test Auditor", true);
+        let attestation = framework.issue_attestation(
+            "ISO 27001",
+            "Test Organization",
+            "Test Auditor",
+            true,
+            &key,
+            &test_clock(),
+        )?;
 
         assert!(attestation.attestation_id.starts_with("ATT-ISO-27001-"));
         assert_eq!(attestation.framework, "ISO 27001");
@@ -1160,21 +778,55 @@ mod tests {
                 .contains("meets all required controls")
         );
         assert_eq!(attestation.validity_days, 365);
+        assert!(attestation.is_signed());
+        Ok(())
     }
 
     #[test]
-    fn test_generate_attestation_non_compliant() {
+    fn test_generate_attestation_non_compliant() -> Result<(), crate::error::VerifierError> {
         let config = CertificationConfig::default();
         let framework = CertificationFramework::new(config);
+        let key = legalis_crypto::sign::SigningKey::generate(Default::default())?;
 
-        let attestation =
-            framework.generate_attestation("SOC 2", "Test Org", "Auditor Name", false);
+        let attestation = framework.issue_attestation(
+            "SOC 2",
+            "Test Org",
+            "Auditor Name",
+            false,
+            &key,
+            &test_clock(),
+        )?;
 
         assert!(attestation.statement.contains("Non-compliance issues"));
+        Ok(())
+    }
+
+    /// The 0.1.6 entry point has no key: its attestation is unsigned and
+    /// never verifies (0.1.6 wrote "SIG-<auditor>-<time>" as a signature).
+    #[test]
+    #[allow(deprecated)]
+    fn legacy_attestation_is_unsigned_and_never_verifies() -> Result<(), crate::error::VerifierError>
+    {
+        let framework = CertificationFramework::new(CertificationConfig::default());
+        let attestation = framework.generate_attestation("SOC 2", "Org", "Auditor", true);
+        assert!(!attestation.is_signed());
+        assert!(attestation.signature.is_empty());
+        let key = legalis_crypto::sign::SigningKey::generate(Default::default())?;
+        assert!(
+            attestation
+                .verify_with_key(
+                    key.public_key(),
+                    chrono::DateTime::from_timestamp(1_780_272_000, 0).unwrap_or_default(),
+                )
+                .is_err()
+        );
+        let report = certification_report(&None, &None, &None, &[attestation]);
+        assert!(report.contains("none (unsigned: not evidence)"));
+        Ok(())
     }
 
     #[test]
-    fn test_certification_report_generation() {
+    fn test_certification_report_generation() -> Result<(), crate::error::VerifierError> {
         let config = CertificationConfig::default();
         let framework = CertificationFramework::new(config);
         let statutes = vec![create_test_statute("S1", "Test", "Test statute")];
@@ -1183,7 +835,15 @@ mod tests {
         let soc2_result = framework.verify_soc2_type2(&statutes);
         let gdpr_result = framework.verify_gdpr(&statutes);
 
-        let attestation = framework.generate_attestation("ISO 27001", "Test Org", "Auditor", true);
+        let key = legalis_crypto::sign::SigningKey::generate(Default::default())?;
+        let attestation = framework.issue_attestation(
+            "ISO 27001",
+            "Test Org",
+            "Auditor",
+            true,
+            &key,
+            &test_clock(),
+        )?;
 
         let report = certification_report(
             &Some(iso_result),
@@ -1197,6 +857,64 @@ mod tests {
         assert!(report.contains("SOC 2 Type II Compliance"));
         assert!(report.contains("GDPR Compliance"));
         assert!(report.contains("Third-Party Attestations"));
+        assert!(report.contains("not verified by this report"));
+        Ok(())
+    }
+
+    /// 0.1.6 answered "no standard specified" for every statute, so every
+    /// encryption statute was a violation whatever it said.
+    #[test]
+    fn named_cipher_satisfies_the_cryptography_control() {
+        let framework = CertificationFramework::new(CertificationConfig::default());
+        let named = create_test_statute(
+            "S1",
+            "Data encryption",
+            "Records are encrypted with AES-256-GCM",
+        );
+        let result = framework.verify_iso27001(&[named]);
+        assert!(
+            result
+                .satisfied_controls
+                .contains(&ISO27001Control::Cryptography),
+            "{:?}",
+            result.violations
+        );
+
+        let vague = create_test_statute("S2", "Data encryption", "Records are encrypted");
+        let weak = create_test_statute("S3", "Data encryption", "Records are encrypted with DES");
+        let result = framework.verify_iso27001(&[vague, weak]);
+        let violations = result
+            .violations
+            .get(&ISO27001Control::Cryptography)
+            .cloned()
+            .unwrap_or_default();
+        assert_eq!(violations.len(), 2, "{violations:?}");
+        assert!(violations[1].description.contains("des"), "{violations:?}");
+    }
+
+    #[test]
+    fn stated_uptime_satisfies_the_availability_criterion() {
+        let framework = CertificationFramework::new(CertificationConfig::default());
+        let measured = create_test_statute(
+            "S1",
+            "Service availability",
+            "The registry shall have 99.9% uptime per month",
+        );
+        let result = framework.verify_soc2_type2(&[measured]);
+        assert!(
+            result
+                .satisfied_criteria
+                .contains(&SOC2Criteria::Availability),
+            "{:?}",
+            result.violations
+        );
+        let vague = create_test_statute(
+            "S2",
+            "Service availability",
+            "The registry shall offer redundancy",
+        );
+        let result = framework.verify_soc2_type2(&[vague]);
+        assert!(result.violations.contains_key(&SOC2Criteria::Availability));
     }
 
     #[test]

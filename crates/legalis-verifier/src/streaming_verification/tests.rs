@@ -22,7 +22,7 @@ fn conflicting_pair() -> (Statute, Statute) {
         "GUN-A",
         "Permit firearm carry for adults",
         EffectType::Grant,
-        "Grant the right to carry a firearm to adult residents",
+        "Right to carry a firearm",
         "US-CA",
     );
     a.preconditions
@@ -32,7 +32,7 @@ fn conflicting_pair() -> (Statute, Statute) {
         "GUN-B",
         "Revoke firearm carry for adults",
         EffectType::Revoke,
-        "Revoke the right to carry a firearm from adult residents",
+        "Right to carry a firearm",
         "US-CA",
     );
     b.preconditions

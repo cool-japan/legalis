@@ -4,13 +4,24 @@
 //!
 //! ## Core Features
 //! - **Decision recording** with full context (actor, statute, subject, etc.)
-//! - **Hash chain integrity** for tamper detection
-//! - **Immutable audit trails** with cryptographic verification
+//! - **Hash chain integrity**: every record carries a SHA-256 digest
+//!   (`sha256:<hex>`, through legalis-crypto) over the canonical encoding of
+//!   all of its fields and the previous record's digest, so a change to any
+//!   field of any record, or a removed, inserted or reordered record, is
+//!   detected by [`AuditTrail::verify_integrity`]. See [`chain`] for the
+//!   format, its limits (truncation of the newest records needs an anchored
+//!   head) and the read-only check of logs written by 0.1.6, whose hash was
+//!   not cryptographic.
 //! - **Compliance reporting** with detailed statistics
 //!
 //! ## Storage Backends
 //! - **In-memory**: Fast, ephemeral storage for testing/development
-//! - **JSONL**: Durable file-based storage with human-readable format
+//! - **JSONL**: Durable file-based storage with human-readable format;
+//!   appends are atomic across processes (file lock, one write per record,
+//!   fsync) and corrupt lines are reported by line number
+//!   ([`storage::jsonl`])
+//! - **SQLite** (Pure Rust) and **PostgreSQL** (TLS) with a monotonic
+//!   sequence per record and atomic appends
 //! - **Custom**: Implement `AuditStorage` trait for your own backend
 //!
 //! ## Query System
@@ -115,10 +126,13 @@ pub mod batch;
 pub mod behavioral;
 pub mod bias;
 pub mod bloom;
+pub(crate) mod bridge;
+pub mod chain;
 pub mod clustering;
 pub mod comparison;
 pub mod compliance;
 pub mod compression;
+pub mod contexts;
 pub mod custody;
 pub mod dashboard;
 pub mod datadog;
@@ -126,6 +140,7 @@ pub mod delivery;
 pub mod distributed;
 pub mod elasticsearch;
 pub mod encryption;
+mod errors;
 pub mod evidence;
 pub mod export;
 #[cfg(feature = "pdf")]
@@ -141,10 +156,28 @@ pub mod jira;
 pub mod join;
 pub mod lineage;
 pub mod ml_anomaly;
+#[cfg(feature = "net")]
+mod net_export;
 pub mod newrelic;
 pub mod notifications;
 pub mod predictive;
 pub mod privacy;
+#[cfg(test)]
+mod probes_review;
+#[cfg(test)]
+mod probes_review_hashes;
+#[cfg(test)]
+mod probes_review_peers;
+#[cfg(test)]
+mod probes_review_reports;
+#[cfg(test)]
+mod probes_review_storage;
+#[cfg(test)]
+mod probes_s06;
+#[cfg(test)]
+mod probes_s07;
+#[cfg(test)]
+mod probes_s08;
 pub mod quantum;
 pub mod query;
 pub mod query_plan;
@@ -152,6 +185,7 @@ pub mod realtime_alert;
 pub mod regulator;
 pub mod regulatory_automation;
 pub mod replay;
+pub mod response;
 pub mod retention;
 pub mod risk_scoring;
 pub mod scale;
@@ -162,13 +196,16 @@ pub mod search;
 pub mod servicenow;
 pub mod siem;
 pub mod splunk;
+pub(crate) mod stats;
 pub mod storage;
 pub mod streaming;
 pub mod telemetry;
 pub mod templates;
 pub mod tenant;
+mod text;
 pub mod timeline;
 pub mod timeseries;
+mod timespan;
 pub mod trend_forecast;
 pub mod watchdog;
 pub mod webhook;
@@ -266,25 +303,52 @@ impl AuditRecord {
         record
     }
 
-    /// Computes the hash for this record.
+    /// Computes the current-format hash of this record (see [`chain`]).
+    ///
+    /// A record that cannot be canonically encoded gets an empty hash, which
+    /// never verifies; [`AuditRecord::try_relink`] reports the error.
     fn compute_hash(&self) -> String {
-        // Simple hash implementation - in production, use a proper cryptographic hash
-        let data = format!(
-            "{}{}{}{}{}{}",
-            self.id,
-            self.timestamp.timestamp(),
-            self.statute_id,
-            self.subject_id,
-            self.previous_hash.as_deref().unwrap_or(""),
-            serde_json::to_string(&self.result).unwrap_or_default()
-        );
-        format!("{:x}", md5_hash(&data))
+        match chain::compute_record_hash(self) {
+            Ok(hash) => hash,
+            Err(e) => {
+                tracing::error!(record = %self.id, error = %e, "record hash not computable");
+                String::new()
+            }
+        }
     }
 
-    /// Verifies the integrity of this record.
+    /// Verifies the hash of this record: `true` exactly when `record_hash`
+    /// is a current-format digest (`sha256:<hex>`) of every field of the
+    /// record.
+    ///
+    /// Records written by 0.1.6 carry a non-cryptographic hash and answer
+    /// `false` here (0.1.6 answered `true`); check them read-only with
+    /// [`AuditRecord::verify_legacy_v016`]. [`AuditRecord::try_verify`] says
+    /// why a record does not verify.
     pub fn verify(&self) -> bool {
-        let computed = self.compute_hash();
-        computed == self.record_hash
+        chain::verify_record(self).is_ok()
+    }
+
+    /// Verifies the hash of this record, with the reason when it does not
+    /// verify (see [`chain::verify_record`]).
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::TamperDetected`] for a hash that does not match; an
+    /// [`AuditError::InvalidRecord`] with [`AuditError::is_legacy_hash`] for
+    /// a 0.1.6 hash; [`AuditError::InvalidRecord`] for an unrecognised hash.
+    pub fn try_verify(&self) -> AuditResult<()> {
+        chain::verify_record(self)
+    }
+
+    /// Read-only check of a hash written by 0.1.6. NOT tamper-proof: see
+    /// [`chain::legacy_v016_hash_matches`].
+    ///
+    /// # Errors
+    ///
+    /// As [`chain::legacy_v016_hash_matches`].
+    pub fn verify_legacy_v016(&self) -> AuditResult<bool> {
+        chain::legacy_v016_hash_matches(self)
     }
 
     /// Re-links this record onto the given previous hash and recomputes its
@@ -293,20 +357,33 @@ impl AuditRecord {
     /// This is for callers outside the default [`AuditTrail::record`] path that
     /// need to (re-)insert a record into a hash chain — for example the
     /// per-tenant chains maintained by [`crate::tenant`], or chain re-anchoring
-    /// after a retention purge.
+    /// after a retention purge. A record that cannot be hashed is left with an
+    /// empty hash that never verifies; use [`AuditRecord::try_relink`] to see
+    /// the error.
     pub fn relink(&mut self, previous_hash: Option<String>) {
         self.previous_hash = previous_hash;
         self.record_hash = self.compute_hash();
     }
-}
 
-/// Simple MD5-like hash (for demonstration - use proper crypto in production).
-fn md5_hash(input: &str) -> u64 {
-    let mut hash: u64 = 0;
-    for byte in input.bytes() {
-        hash = hash.wrapping_mul(31).wrapping_add(byte as u64);
+    /// [`AuditRecord::relink`] that reports a record that cannot be hashed.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::InvalidRecord`] when the record cannot be canonically
+    /// encoded; the record is then left with an empty hash.
+    pub fn try_relink(&mut self, previous_hash: Option<String>) -> AuditResult<()> {
+        self.previous_hash = previous_hash;
+        match chain::compute_record_hash(self) {
+            Ok(hash) => {
+                self.record_hash = hash;
+                Ok(())
+            }
+            Err(e) => {
+                self.record_hash = String::new();
+                Err(e)
+            }
+        }
     }
-    hash
 }
 
 /// Type of audit event.
@@ -455,20 +532,16 @@ impl AuditTrail {
     }
 
     /// Records a new decision.
-    pub fn record(&mut self, mut record: AuditRecord) -> AuditResult<Uuid> {
-        // Get last hash and set previous hash
-        let last_hash = self.storage.get_last_hash()?;
-        record.previous_hash = last_hash;
-        record.record_hash = record.compute_hash();
-
-        let id = record.id;
-        let hash = record.record_hash.clone();
-
-        self.storage.store(record)?;
-        self.storage.set_last_hash(Some(hash))?;
-
-        tracing::info!("Audit record created: {}", id);
-        Ok(id)
+    ///
+    /// The record is linked onto the storage's current chain head and stored
+    /// in one step ([`storage::AuditStorage::append_linked`]): the storage
+    /// back ends of this crate do this atomically (a transaction, or a file
+    /// lock), so a crash or a concurrent writer cannot leave a stored record
+    /// without its head or two records on the same predecessor.
+    pub fn record(&mut self, record: AuditRecord) -> AuditResult<Uuid> {
+        let stored = self.storage.append_linked(record)?;
+        tracing::info!("Audit record created: {}", stored.id);
+        Ok(stored.id)
     }
 
     /// Gets a record by ID.
@@ -502,80 +575,176 @@ impl AuditTrail {
     }
 
     /// Verifies the integrity of the entire audit trail.
+    ///
+    /// Checks every record's hash (current format only, see [`chain`]), every
+    /// link, that the storage's recorded head is the last record, and that
+    /// the storage reports no unreadable entries
+    /// ([`storage::AuditStorage::storage_faults`]). Returns `Ok(true)` or an
+    /// error; never `Ok(false)`.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::TamperDetected`] for a changed, removed, inserted or
+    /// reordered record, a head that is not the last record, or unreadable
+    /// entries; an [`AuditError::InvalidRecord`] with
+    /// [`AuditError::is_legacy_hash`] for a trail that still contains records
+    /// written by 0.1.6 (use [`AuditTrail::verify_integrity_legacy_v016`] and
+    /// [`AuditTrail::migrate_chain_into`]).
     pub fn verify_integrity(&self) -> AuditResult<bool> {
+        self.check_storage_faults()?;
         let records = self.storage.get_all()?;
-        let mut expected_prev_hash: Option<String> = None;
-
-        for record in records.iter() {
-            // Verify record hash
-            if !record.verify() {
-                return Err(AuditError::TamperDetected(format!(
-                    "Record {} has invalid hash",
-                    record.id
-                )));
-            }
-
-            // Verify chain
-            if record.previous_hash != expected_prev_hash {
-                return Err(AuditError::TamperDetected(format!(
-                    "Record {} has broken chain link",
-                    record.id
-                )));
-            }
-
-            expected_prev_hash = Some(record.record_hash.clone());
-        }
-
+        let report = chain::verify_chain(&records)?;
+        self.check_head(report.head.as_deref())?;
         Ok(true)
     }
 
-    /// Verifies integrity using parallel verification for better performance.
+    /// Read-only verification of a trail that may begin with records written
+    /// by 0.1.6. The legacy part is NOT tamper-proof (see [`chain`]); the
+    /// report says how many records that concerns.
+    ///
+    /// # Errors
+    ///
+    /// As [`chain::verify_chain_legacy_v016`], plus the storage checks of
+    /// [`AuditTrail::verify_integrity`].
+    pub fn verify_integrity_legacy_v016(&self) -> AuditResult<chain::LegacyChainReport> {
+        self.check_storage_faults()?;
+        let records = self.storage.get_all()?;
+        let report = chain::verify_chain_legacy_v016(&records)?;
+        self.check_head(report.head.as_deref())?;
+        Ok(report)
+    }
+
+    /// Re-seals this trail into `target` (which must be empty) in the current
+    /// format, after verifying it with
+    /// [`AuditTrail::verify_integrity_legacy_v016`]. This trail is not
+    /// changed. See [`chain::migrate_chain`]; for a JSONL file in place, see
+    /// [`storage::jsonl::migrate_jsonl_file`].
+    ///
+    /// # Errors
+    ///
+    /// The verification errors, [`AuditError::StorageError`] when `target`
+    /// is not empty, and the storage errors of `target`.
+    pub fn migrate_chain_into(
+        &self,
+        target: &mut AuditTrail,
+    ) -> AuditResult<chain::ChainMigrationReport> {
+        self.check_storage_faults()?;
+        if target.try_count()? != 0 {
+            return Err(AuditError::StorageError(
+                "migration target must be an empty trail".to_string(),
+            ));
+        }
+        let records = self.storage.get_all()?;
+        let migration = chain::migrate_chain(&records)?;
+        for record in migration.records {
+            let expected = record.record_hash.clone();
+            let stored = target.storage.append_linked(record)?;
+            if stored.record_hash != expected {
+                return Err(AuditError::StorageError(format!(
+                    "migration target re-linked record {} differently",
+                    stored.id
+                )));
+            }
+        }
+        Ok(migration.report)
+    }
+
+    fn check_storage_faults(&self) -> AuditResult<()> {
+        let faults = self.storage.storage_faults()?;
+        if faults.is_empty() {
+            return Ok(());
+        }
+        let listed: Vec<String> = faults.iter().map(ToString::to_string).collect();
+        Err(AuditError::TamperDetected(format!(
+            "storage holds {} unreadable entr{}: {}",
+            faults.len(),
+            if faults.len() == 1 { "y" } else { "ies" },
+            listed.join("; ")
+        )))
+    }
+
+    fn check_head(&self, last: Option<&str>) -> AuditResult<()> {
+        match (self.storage.get_last_hash()?, last) {
+            (Some(head), Some(last)) if head != last => Err(AuditError::TamperDetected(format!(
+                "chain head {head} is not the last record ({last})"
+            ))),
+            (Some(head), None) => Err(AuditError::TamperDetected(format!(
+                "chain head {head} recorded but the trail is empty"
+            ))),
+            _ => Ok(()),
+        }
+    }
+
+    /// [`AuditTrail::verify_integrity`] with the record hashes recomputed on
+    /// all processors.
+    ///
+    /// # Errors
+    ///
+    /// As [`AuditTrail::verify_integrity`], except that a record of 0.1.6 is
+    /// reported as [`AuditError::TamperDetected`] too.
     pub fn verify_integrity_parallel(&self) -> AuditResult<bool> {
+        self.check_storage_faults()?;
         let records = self.storage.get_all()?;
         let verifier = integrity::parallel::ParallelVerifier::new();
-        verifier.verify(&records)
+        verifier.verify(&records)?;
+        self.check_head(records.last().map(|r| r.record_hash.as_str()))?;
+        Ok(true)
     }
 
     /// Verifies integrity using sampling for quick checks on large datasets.
     ///
     /// `sample_rate` should be between 0.0 and 1.0, where 1.0 means verify all records.
+    /// The storage faults and the chain head are checked at every rate.
+    ///
+    /// # Errors
+    ///
+    /// As [`AuditTrail::verify_integrity_parallel`], for the records drawn.
     pub fn verify_integrity_sampled(&self, sample_rate: f64) -> AuditResult<bool> {
+        self.check_storage_faults()?;
         let records = self.storage.get_all()?;
         let verifier = integrity::parallel::SamplingVerifier::new(sample_rate);
-        verifier.verify_sample(&records)
+        verifier.verify_sample(&records)?;
+        self.check_head(records.last().map(|r| r.record_hash.as_str()))?;
+        Ok(true)
     }
 
     /// Returns the total number of records.
+    ///
+    /// A storage error is logged (`tracing::error!`) and reported as `0`
+    /// here; use [`AuditTrail::try_count`], which returns it.
+    #[deprecated(since = "0.1.7", note = "hides storage errors as 0; use `try_count`")]
     pub fn count(&self) -> usize {
-        self.storage.count().unwrap_or(0)
+        match self.storage.count() {
+            Ok(n) => n,
+            Err(e) => {
+                tracing::error!("audit trail count failed: {e}");
+                0
+            }
+        }
+    }
+
+    /// Returns the total number of records, or the storage error.
+    ///
+    /// # Errors
+    ///
+    /// The error of the storage back end.
+    pub fn try_count(&self) -> AuditResult<usize> {
+        self.storage.count()
     }
 
     /// Generates a compliance report.
     pub fn generate_report(&self) -> AuditResult<ComplianceReport> {
         let records = self.storage.get_all()?;
+        Ok(ComplianceReport::of_records(
+            &records,
+            self.verify_integrity().is_ok(),
+            Utc::now(),
+        ))
+    }
 
-        let total = records.len();
-        let automatic = records
-            .iter()
-            .filter(|r| matches!(r.result, DecisionResult::Deterministic { .. }))
-            .count();
-        let discretionary = records
-            .iter()
-            .filter(|r| matches!(r.result, DecisionResult::RequiresDiscretion { .. }))
-            .count();
-        let overridden = records
-            .iter()
-            .filter(|r| matches!(r.result, DecisionResult::Overridden { .. }))
-            .count();
-
-        Ok(ComplianceReport {
-            total_decisions: total,
-            automatic_decisions: automatic,
-            discretionary_decisions: discretionary,
-            human_overrides: overridden,
-            integrity_verified: self.verify_integrity().is_ok(),
-            generated_at: Utc::now(),
-        })
+    /// Every record in chain order.
+    pub(crate) fn all_records(&self) -> AuditResult<Vec<AuditRecord>> {
+        self.storage.get_all()
     }
 
     /// Exports all records to CSV format.
@@ -652,12 +821,31 @@ impl AuditTrail {
     ///
     /// Each call consumes one one-time leaf of the engine's signing key; rotate
     /// the key before exhaustion. See [`quantum::QuantumIntegrityEngine`].
+    ///
+    /// That signature scheme is this crate's own. For a standardised one, see
+    /// [`AuditTrail::quantum_seal_signed`].
     pub fn quantum_seal(
         &self,
         engine: &mut quantum::QuantumIntegrityEngine,
     ) -> AuditResult<quantum::HybridProof> {
         let records = self.storage.get_all()?;
         engine.seal(&records)
+    }
+
+    /// Signs the whole trail with `signer`, a post-quantum key of
+    /// `legalis_crypto::sign` (SLH-DSA, ML-DSA or a hybrid). See
+    /// [`quantum::SignedHybridProof`].
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`quantum::SignedHybridProof::sign`] and of the storage.
+    pub fn quantum_seal_signed(
+        &self,
+        algorithm: quantum::PqHashAlgorithm,
+        signer: &dyn legalis_crypto::sign::Signer,
+    ) -> AuditResult<quantum::SignedHybridProof> {
+        let records = self.storage.get_all()?;
+        quantum::SignedHybridProof::sign(&records, algorithm, signer)
     }
 
     /// Runs one autonomous-compliance cycle over the whole trail: self-monitor
@@ -837,6 +1025,18 @@ impl AuditTrail {
         let records = self.storage.get_all()?;
         let mut manager = archival::ArchiveManager::new(archive_dir, policy.clone())?;
         manager.archive_records(&records)
+    }
+
+    /// [`AuditTrail::export_regulatory`] with the organisation's statements,
+    /// which the GDPR and SOX formats need.
+    pub fn export_regulatory_with_profile(
+        &self,
+        config: &regulator::ExportConfig,
+        profile: &regulator::OrganisationProfile,
+    ) -> AuditResult<String> {
+        let records = self.storage.get_all()?;
+        let report = self.generate_report()?;
+        regulator::RegulatoryExporter::export_with_profile(&records, config, &report, profile)
     }
 
     /// Exports audit trail for regulatory compliance.
@@ -1054,6 +1254,33 @@ pub struct ComplianceReport {
     pub generated_at: DateTime<Utc>,
 }
 
+impl ComplianceReport {
+    /// Counts `records`; the caller states the integrity result.
+    pub(crate) fn of_records(
+        records: &[AuditRecord],
+        integrity_verified: bool,
+        generated_at: DateTime<Utc>,
+    ) -> Self {
+        let mut report = Self {
+            total_decisions: records.len(),
+            automatic_decisions: 0,
+            discretionary_decisions: 0,
+            human_overrides: 0,
+            integrity_verified,
+            generated_at,
+        };
+        for record in records {
+            match record.result {
+                DecisionResult::Deterministic { .. } => report.automatic_decisions += 1,
+                DecisionResult::RequiresDiscretion { .. } => report.discretionary_decisions += 1,
+                DecisionResult::Overridden { .. } => report.human_overrides += 1,
+                DecisionResult::Void { .. } => {}
+            }
+        }
+        report
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1099,7 +1326,7 @@ mod tests {
 
         let id = trail.record(record).unwrap();
         assert!(trail.get(id).is_ok());
-        assert_eq!(trail.count(), 1);
+        assert_eq!(trail.try_count().expect("count"), 1);
     }
 
     #[test]

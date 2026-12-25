@@ -1,15 +1,36 @@
-//! Report delivery mechanisms for audit reports.
+//! Report delivery: local files, e-mail (SMTP), S3, webhooks, Slack and
+//! Microsoft Teams.
 //!
-//! This module provides functionality for delivering generated reports
-//! through various channels: email, S3, webhooks, and local file system.
+//! [`ReportDeliverer`] does the work; its documentation states exactly what
+//! each destination sends and when a delivery counts as successful.
+//! [`DeliveryService::deliver`] is the 0.1.6 entry point and uses a
+//! deliverer with default settings (public TLS roots, environment proxies,
+//! no e-mail sender except an SMTP user name that is an address).
+//!
+//! Reports can be gzip-compressed and encrypted under a passphrase
+//! ([`envelope`]); the receiver decrypts with [`envelope::decrypt_report`].
 
-use crate::{AuditError, AuditResult};
+#[cfg(feature = "net")]
+pub(crate) mod channels;
+pub(crate) mod client;
+pub mod envelope;
+
+pub use client::{ReportDeliverer, SLACK_INLINE_LIMIT, TEAMS_INLINE_LIMIT};
+
+use crate::AuditResult;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::fmt;
 use std::path::{Path, PathBuf};
 
+/// Shown instead of passwords, keys and tokens in `Debug` output.
+const REDACTED: &str = "REDACTED";
+
 /// Delivery destination for reports.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+///
+/// `Debug` output hides passwords, secret keys and the secret paths of
+/// webhook URLs.
+#[derive(Clone, Serialize, Deserialize)]
 pub enum DeliveryDestination {
     /// Local file system
     LocalFile { path: PathBuf },
@@ -60,8 +81,8 @@ pub enum HttpMethod {
     Patch,
 }
 
-/// Authentication for webhook delivery.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Authentication for webhook delivery (`Debug` hides the secrets).
+#[derive(Clone, Serialize, Deserialize)]
 pub enum WebhookAuth {
     /// Bearer token
     Bearer { token: String },
@@ -71,16 +92,16 @@ pub enum WebhookAuth {
     ApiKey { header: String, key: String },
 }
 
-/// Report delivery configuration.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Report delivery configuration (`Debug` hides the encryption key).
+#[derive(Clone, Serialize, Deserialize)]
 pub struct DeliveryConfig {
     /// Destination for the report
     pub destination: DeliveryDestination,
     /// Whether to compress the report before delivery
     pub compress: bool,
-    /// Whether to encrypt the report before delivery
+    /// Whether to encrypt the report before delivery (see [`envelope`]).
     pub encrypt: bool,
-    /// Encryption key (if encrypt is true)
+    /// Passphrase of the encryption; required when `encrypt` is true.
     pub encryption_key: Option<String>,
     /// Retry attempts on failure
     pub retry_attempts: u32,
@@ -137,148 +158,55 @@ pub struct DeliveryResult {
     pub metadata: HashMap<String, String>,
 }
 
-/// Report delivery service.
+/// Report delivery service: the 0.1.6 entry point, backed by
+/// [`ReportDeliverer`].
 pub struct DeliveryService;
 
 impl DeliveryService {
-    /// Delivers a report file to the specified destination.
+    /// Delivers a report file to the specified destination with a default
+    /// [`ReportDeliverer`].
+    ///
+    /// A failed delivery is `Ok` with `success: false`, the error text in
+    /// `error`, and the metadata key `failure` set to `not_configured`,
+    /// `unsupported`, `outcome_unknown` (the receiver may have the report)
+    /// or `failed`. Use [`ReportDeliverer::deliver`] for a typed error.
+    ///
+    /// # Errors
+    ///
+    /// None in practice: every failure is reported in the result.
     pub fn deliver(report_path: &Path, config: &DeliveryConfig) -> AuditResult<DeliveryResult> {
-        let mut attempts = 0;
-        let max_attempts = config.retry_attempts.max(1);
-
-        loop {
-            attempts += 1;
-            match Self::try_deliver(report_path, config) {
-                Ok(result) => return Ok(result),
-                Err(e) if attempts >= max_attempts => {
-                    return Ok(DeliveryResult {
-                        success: false,
-                        destination: Self::destination_description(&config.destination),
-                        attempts,
-                        error: Some(e.to_string()),
-                        metadata: HashMap::new(),
-                    });
-                }
-                Err(_) => {
-                    // Wait before retry
-                    std::thread::sleep(std::time::Duration::from_secs(config.retry_delay_seconds));
-                }
-            }
-        }
+        Ok(Self::deliver_with(
+            &ReportDeliverer::new(),
+            report_path,
+            config,
+        ))
     }
 
-    fn try_deliver(report_path: &Path, config: &DeliveryConfig) -> AuditResult<DeliveryResult> {
-        // Read report content
-        let mut content = std::fs::read(report_path)?;
-
-        // Compress if requested
-        if config.compress {
-            content = Self::compress_data(&content)?;
-        }
-
-        // Encrypt if requested
-        if config.encrypt
-            && let Some(ref key) = config.encryption_key
-        {
-            content = Self::encrypt_data(&content, key)?;
-        }
-
-        match &config.destination {
-            DeliveryDestination::LocalFile { path } => {
-                Self::deliver_to_file(&content, path)?;
-                Ok(DeliveryResult {
-                    success: true,
-                    destination: format!("Local file: {}", path.display()),
-                    attempts: 1,
-                    error: None,
-                    metadata: HashMap::from([("path".to_string(), path.display().to_string())]),
-                })
-            }
-            DeliveryDestination::Email { to, subject, .. } => {
-                // Simulate email delivery (actual implementation would use SMTP library)
-                tracing::info!("Email delivery to {:?}: {}", to, subject);
-                Ok(DeliveryResult {
-                    success: true,
-                    destination: format!("Email to {:?}", to),
-                    attempts: 1,
-                    error: None,
-                    metadata: HashMap::from([
-                        ("recipients".to_string(), to.join(", ")),
-                        ("subject".to_string(), subject.clone()),
-                    ]),
-                })
-            }
-            DeliveryDestination::S3 {
-                bucket,
-                key_prefix,
-                region,
-                ..
-            } => {
-                // Simulate S3 upload (actual implementation would use AWS SDK)
-                let filename = report_path
-                    .file_name()
-                    .ok_or_else(|| {
-                        AuditError::ExportError("report path has no filename".to_string())
-                    })?
-                    .to_str()
-                    .ok_or_else(|| {
-                        AuditError::ExportError(
-                            "report path filename is not valid UTF-8".to_string(),
-                        )
-                    })?;
-                let s3_key = format!("{}/{}", key_prefix, filename);
-                tracing::info!("S3 upload to s3://{}/{}", bucket, s3_key);
-                Ok(DeliveryResult {
-                    success: true,
-                    destination: format!("S3: s3://{}/{}", bucket, s3_key),
-                    attempts: 1,
-                    error: None,
-                    metadata: HashMap::from([
-                        ("bucket".to_string(), bucket.clone()),
-                        ("key".to_string(), s3_key.clone()),
-                        ("region".to_string(), region.clone()),
-                    ]),
-                })
-            }
-            DeliveryDestination::Webhook { url, .. } => {
-                // Simulate webhook delivery (actual implementation would use HTTP client)
-                tracing::info!("Webhook delivery to {}", url);
-                Ok(DeliveryResult {
-                    success: true,
-                    destination: format!("Webhook: {}", url),
-                    attempts: 1,
-                    error: None,
-                    metadata: HashMap::from([("url".to_string(), url.clone())]),
-                })
-            }
-            DeliveryDestination::Slack {
-                webhook_url,
-                channel,
-                ..
-            } => {
-                // Simulate Slack delivery (actual implementation would use Slack webhook)
-                tracing::info!("Slack delivery to {}", webhook_url);
-                Ok(DeliveryResult {
-                    success: true,
-                    destination: format!("Slack: {:?}", channel),
-                    attempts: 1,
-                    error: None,
-                    metadata: HashMap::from([
-                        ("webhook_url".to_string(), webhook_url.clone()),
-                        ("channel".to_string(), channel.clone().unwrap_or_default()),
-                    ]),
-                })
-            }
-            DeliveryDestination::Teams { webhook_url } => {
-                // Simulate Teams delivery (actual implementation would use Teams webhook)
-                tracing::info!("Teams delivery to {}", webhook_url);
-                Ok(DeliveryResult {
-                    success: true,
-                    destination: "Microsoft Teams".to_string(),
-                    attempts: 1,
-                    error: None,
-                    metadata: HashMap::from([("webhook_url".to_string(), webhook_url.clone())]),
-                })
+    /// [`Self::deliver`] with a configured deliverer.
+    pub fn deliver_with(
+        deliverer: &ReportDeliverer,
+        report_path: &Path,
+        config: &DeliveryConfig,
+    ) -> DeliveryResult {
+        match deliverer.deliver_counted(report_path, config) {
+            (Ok(result), _) => result,
+            (Err(e), attempts) => {
+                let failure = if e.is_not_configured() {
+                    "not_configured"
+                } else if e.is_unsupported() {
+                    "unsupported"
+                } else if e.is_outcome_unknown() {
+                    "outcome_unknown"
+                } else {
+                    "failed"
+                };
+                DeliveryResult {
+                    success: false,
+                    destination: Self::destination_description(&config.destination),
+                    attempts,
+                    error: Some(e.to_string()),
+                    metadata: HashMap::from([("failure".to_string(), failure.to_string())]),
+                }
             }
         }
     }
@@ -298,11 +226,11 @@ impl DeliveryService {
             .map_err(|e| crate::AuditError::StorageError(format!("Gzip compression failed: {e}")))
     }
 
-    fn encrypt_data(data: &[u8], _key: &str) -> AuditResult<Vec<u8>> {
-        // Simplified encryption simulation
-        // Actual implementation would use proper encryption library
-        tracing::info!("Encrypting data ({} bytes)", data.len());
-        Ok(data.to_vec())
+    /// Encrypts with [`envelope::encrypt_report`] (RFC 9106 recommended
+    /// Argon2id cost).
+    #[cfg(test)]
+    fn encrypt_data(data: &[u8], key: &str) -> AuditResult<Vec<u8>> {
+        envelope::encrypt_report(data, key)
     }
 
     fn destination_description(dest: &DeliveryDestination) -> String {
@@ -310,12 +238,148 @@ impl DeliveryService {
             DeliveryDestination::LocalFile { path } => format!("Local: {}", path.display()),
             DeliveryDestination::Email { to, .. } => format!("Email: {:?}", to),
             DeliveryDestination::S3 { bucket, .. } => format!("S3: {}", bucket),
-            DeliveryDestination::Webhook { url, .. } => format!("Webhook: {}", url),
+            DeliveryDestination::Webhook { url, .. } => {
+                format!("Webhook: {}", redact_url_text(url))
+            }
             DeliveryDestination::Slack { channel, .. } => {
                 format!("Slack: {:?}", channel.as_deref().unwrap_or("default"))
             }
             DeliveryDestination::Teams { .. } => "Microsoft Teams".to_string(),
         }
+    }
+}
+
+/// A URL for messages: credentials and sensitive query parameters removed.
+fn redact_url_text(url: &str) -> String {
+    #[cfg(feature = "net")]
+    {
+        legalis_net::redact::redact_url(url)
+    }
+    #[cfg(not(feature = "net"))]
+    {
+        url.split_once('?')
+            .map_or(url, |(base, _)| base)
+            .to_string()
+    }
+}
+
+/// `scheme://host/...` of a webhook URL whose path is a secret.
+pub(crate) fn url_origin_text(url: &str) -> String {
+    match url.split_once("://") {
+        Some((scheme, rest)) => {
+            let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
+            let host = host.rsplit_once('@').map_or(host, |(_, h)| h);
+            format!("{scheme}://{host}/...")
+        }
+        None => REDACTED.to_string(),
+    }
+}
+
+impl fmt::Debug for DeliveryDestination {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::LocalFile { path } => f.debug_struct("LocalFile").field("path", path).finish(),
+            Self::Email {
+                to,
+                cc,
+                subject,
+                body,
+                smtp_server,
+                smtp_port,
+                username,
+                password,
+            } => f
+                .debug_struct("Email")
+                .field("to", to)
+                .field("cc", cc)
+                .field("subject", subject)
+                .field("body_len", &body.len())
+                .field("smtp_server", smtp_server)
+                .field("smtp_port", smtp_port)
+                .field("username", username)
+                .field("password", &password.as_ref().map(|_| REDACTED))
+                .finish(),
+            Self::S3 {
+                bucket,
+                key_prefix,
+                region,
+                endpoint,
+                access_key,
+                secret_key: _,
+            } => f
+                .debug_struct("S3")
+                .field("bucket", bucket)
+                .field("key_prefix", key_prefix)
+                .field("region", region)
+                .field("endpoint", endpoint)
+                .field("access_key", access_key)
+                .field("secret_key", &REDACTED)
+                .finish(),
+            Self::Webhook {
+                url,
+                method,
+                headers,
+                authentication,
+            } => {
+                let header_names: Vec<&String> = headers.keys().collect();
+                f.debug_struct("Webhook")
+                    .field("url", &redact_url_text(url))
+                    .field("method", method)
+                    .field("header_names", &header_names)
+                    .field("authentication", authentication)
+                    .finish()
+            }
+            Self::Slack {
+                webhook_url,
+                channel,
+                username,
+                icon_emoji,
+            } => f
+                .debug_struct("Slack")
+                .field("webhook_url", &url_origin_text(webhook_url))
+                .field("channel", channel)
+                .field("username", username)
+                .field("icon_emoji", icon_emoji)
+                .finish(),
+            Self::Teams { webhook_url } => f
+                .debug_struct("Teams")
+                .field("webhook_url", &url_origin_text(webhook_url))
+                .finish(),
+        }
+    }
+}
+
+impl fmt::Debug for WebhookAuth {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Bearer { .. } => f.debug_struct("Bearer").field("token", &REDACTED).finish(),
+            Self::Basic { username, .. } => f
+                .debug_struct("Basic")
+                .field("username", username)
+                .field("password", &REDACTED)
+                .finish(),
+            Self::ApiKey { header, .. } => f
+                .debug_struct("ApiKey")
+                .field("header", header)
+                .field("key", &REDACTED)
+                .finish(),
+        }
+    }
+}
+
+impl fmt::Debug for DeliveryConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DeliveryConfig")
+            .field("destination", &self.destination)
+            .field("compress", &self.compress)
+            .field("encrypt", &self.encrypt)
+            .field(
+                "encryption_key",
+                &self.encryption_key.as_ref().map(|_| REDACTED),
+            )
+            .field("retry_attempts", &self.retry_attempts)
+            .field("retry_delay_seconds", &self.retry_delay_seconds)
+            .finish()
     }
 }
 
@@ -431,98 +495,4 @@ impl Default for DeliveryBuilder {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use tempfile::tempdir;
-
-    #[test]
-    fn test_delivery_config() {
-        let config = DeliveryConfig::new(DeliveryDestination::LocalFile {
-            path: std::env::temp_dir().join("legalis-audit-delivery-report.pdf"),
-        })
-        .with_compression(true)
-        .with_retry(5, 10);
-
-        assert!(config.compress);
-        assert_eq!(config.retry_attempts, 5);
-        assert_eq!(config.retry_delay_seconds, 10);
-    }
-
-    #[test]
-    fn test_delivery_builder() {
-        let configs = DeliveryBuilder::new()
-            .add_local(std::env::temp_dir().join("legalis-audit-delivery-builder-report.pdf"))
-            .add_slack(
-                "https://hooks.slack.com/services/XXX".to_string(),
-                Some("#audit".to_string()),
-            )
-            .build();
-
-        assert_eq!(configs.len(), 2);
-    }
-
-    #[test]
-    fn test_local_file_delivery() {
-        let temp_dir = tempdir().unwrap();
-        let report_path = temp_dir.path().join("test_report.txt");
-        std::fs::write(&report_path, b"Test report content").unwrap();
-
-        let dest_path = temp_dir.path().join("delivered_report.txt");
-        let config = DeliveryConfig::new(DeliveryDestination::LocalFile {
-            path: dest_path.clone(),
-        });
-
-        let result = DeliveryService::deliver(&report_path, &config).unwrap();
-        assert!(result.success);
-        assert!(dest_path.exists());
-    }
-
-    #[test]
-    fn test_compression() {
-        let data = b"Test data for compression";
-        let compressed = DeliveryService::compress_data(data).unwrap();
-        assert!(!compressed.is_empty());
-    }
-
-    #[test]
-    fn test_email_delivery_simulation() {
-        let temp_dir = tempdir().unwrap();
-        let report_path = temp_dir.path().join("test_report.txt");
-        std::fs::write(&report_path, b"Test report").unwrap();
-
-        let config = DeliveryConfig::new(DeliveryDestination::Email {
-            to: vec!["test@example.com".to_string()],
-            cc: None,
-            subject: "Test Report".to_string(),
-            body: "Please find the report attached".to_string(),
-            smtp_server: "smtp.example.com".to_string(),
-            smtp_port: 587,
-            username: None,
-            password: None,
-        });
-
-        let result = DeliveryService::deliver(&report_path, &config).unwrap();
-        assert!(result.success);
-        assert_eq!(result.metadata.get("subject").unwrap(), "Test Report");
-    }
-
-    #[test]
-    fn test_s3_delivery_simulation() {
-        let temp_dir = tempdir().unwrap();
-        let report_path = temp_dir.path().join("test_report.txt");
-        std::fs::write(&report_path, b"Test report").unwrap();
-
-        let config = DeliveryConfig::new(DeliveryDestination::S3 {
-            bucket: "my-audit-reports".to_string(),
-            key_prefix: "reports/2024".to_string(),
-            region: "us-east-1".to_string(),
-            endpoint: None,
-            access_key: "test_key".to_string(),
-            secret_key: "test_secret".to_string(),
-        });
-
-        let result = DeliveryService::deliver(&report_path, &config).unwrap();
-        assert!(result.success);
-        assert_eq!(result.metadata.get("bucket").unwrap(), "my-audit-reports");
-    }
-}
+mod tests;

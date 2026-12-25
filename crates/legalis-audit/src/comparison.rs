@@ -6,8 +6,8 @@
 //! - Period-to-period analysis
 //! - Trend detection
 
-use crate::{AuditRecord, AuditResult};
-use chrono::{DateTime, Datelike, Timelike, Utc};
+use crate::{AuditError, AuditRecord, AuditResult};
+use chrono::{DateTime, Datelike, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -234,6 +234,15 @@ impl MetricChanges {
     }
 }
 
+/// The first instant of a month.
+fn month_start(year: i32, month: u32) -> AuditResult<DateTime<Utc>> {
+    chrono::NaiveDate::from_ymd_opt(year, month, 1)
+        .map(|day| day.and_time(chrono::NaiveTime::MIN).and_utc())
+        .ok_or_else(|| {
+            AuditError::QueryError(format!("month {month} of year {year} is out of range"))
+        })
+}
+
 /// Comparison report generator.
 pub struct ComparisonGenerator;
 
@@ -243,38 +252,17 @@ impl ComparisonGenerator {
         records: &[AuditRecord],
         reference_date: DateTime<Utc>,
     ) -> AuditResult<ComparisonReport> {
-        let current_month_start = reference_date
-            .with_day(1)
-            .expect("invariant: day=1 is always valid")
-            .with_hour(0)
-            .expect("invariant: hour=0 is always valid")
-            .with_minute(0)
-            .expect("invariant: minute=0 is always valid")
-            .with_second(0)
-            .expect("invariant: second=0 is always valid");
-
-        let current_month_end = if current_month_start.month() == 12 {
-            current_month_start
-                .with_year(current_month_start.year() + 1)
-                .expect("invariant: year+1 is valid for any representable year")
-                .with_month(1)
-                .expect("invariant: month=1 is always valid")
+        let (year, month) = (reference_date.year(), reference_date.month());
+        let current_month_start = month_start(year, month)?;
+        let current_month_end = if month == 12 {
+            month_start(year + 1, 1)?
         } else {
-            current_month_start
-                .with_month(current_month_start.month() + 1)
-                .expect("invariant: month+1 is valid (not December)")
+            month_start(year, month + 1)?
         };
-
-        let previous_month_start = if current_month_start.month() == 1 {
-            current_month_start
-                .with_year(current_month_start.year() - 1)
-                .expect("invariant: year-1 is valid for any representable year")
-                .with_month(12)
-                .expect("invariant: month=12 is always valid")
+        let previous_month_start = if month == 1 {
+            month_start(year - 1, 12)?
         } else {
-            current_month_start
-                .with_month(current_month_start.month() - 1)
-                .expect("invariant: month-1 is valid (not January)")
+            month_start(year, month - 1)?
         };
 
         let current_records: Vec<_> = records
@@ -316,25 +304,10 @@ impl ComparisonGenerator {
         records: &[AuditRecord],
         reference_date: DateTime<Utc>,
     ) -> AuditResult<ComparisonReport> {
-        let current_year_start = reference_date
-            .with_month(1)
-            .expect("invariant: month=1 is always valid")
-            .with_day(1)
-            .expect("invariant: day=1 is always valid")
-            .with_hour(0)
-            .expect("invariant: hour=0 is always valid")
-            .with_minute(0)
-            .expect("invariant: minute=0 is always valid")
-            .with_second(0)
-            .expect("invariant: second=0 is always valid");
-
-        let current_year_end = current_year_start
-            .with_year(current_year_start.year() + 1)
-            .expect("invariant: year+1 is valid for any representable year");
-
-        let previous_year_start = current_year_start
-            .with_year(current_year_start.year() - 1)
-            .expect("invariant: year-1 is valid for any representable year");
+        let year = reference_date.year();
+        let current_year_start = month_start(year, 1)?;
+        let current_year_end = month_start(year + 1, 1)?;
+        let previous_year_start = month_start(year - 1, 1)?;
 
         let current_records: Vec<_> = records
             .iter()
@@ -440,6 +413,20 @@ mod tests {
         }
 
         records
+    }
+
+    #[test]
+    fn periods_start_on_the_exact_instant_and_far_dates_are_errors() {
+        let mut record = crate::chain::tests::sample(0);
+        record.timestamp = chrono::Utc.with_ymd_and_hms(2024, 2, 1, 0, 0, 0).unwrap();
+        // A reference with a fraction of a second.
+        let reference = record.timestamp + chrono::Duration::milliseconds(500);
+        let report = ComparisonGenerator::month_over_month(&[record], reference).unwrap();
+        assert_eq!(report.current_metrics.total_decisions, 1);
+        for far in [DateTime::<Utc>::MAX_UTC, DateTime::<Utc>::MIN_UTC] {
+            assert!(ComparisonGenerator::month_over_month(&[], far).is_err());
+            assert!(ComparisonGenerator::year_over_year(&[], far).is_err());
+        }
     }
 
     #[test]

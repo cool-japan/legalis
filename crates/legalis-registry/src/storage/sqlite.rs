@@ -407,6 +407,91 @@ mod tests {
         Ok(())
     }
 
+    fn entry(id: &str) -> StatuteEntry {
+        let effect = legalis_core::Effect::new(legalis_core::EffectType::Grant, "e");
+        StatuteEntry::new(legalis_core::Statute::new(id, id, effect), "JP")
+    }
+
+    /// Runs an operation that fails after `writes` of its own writes.
+    async fn fail_after(backend: &SqliteBackend, id: &str, writes: bool) -> RegistryResult<()> {
+        let enc = encode(BACKEND, &entry(id))?;
+        let failed: RegistryResult<()> = backend
+            .run(move |conn| async move {
+                let mut tx = ops::begin(&conn, DIALECT, "test").await?;
+                let result = if writes {
+                    store_in(tx.as_mut(), &enc).await
+                } else {
+                    Ok(())
+                };
+                let result = result.and(Err(db_error(BACKEND, "test", "injected failure")));
+                ops::finish(tx, DIALECT, "test", result).await
+            })
+            .await;
+        assert!(failed.is_err_and(|e| e.to_string().contains("injected failure")));
+        Ok(())
+    }
+
+    /// The engine loses committed transactions on some rollbacks and
+    /// silently ignores writes after others (see `ops::finish`).
+    #[tokio::test]
+    async fn a_failed_operation_harms_neither_earlier_nor_later_writes() -> RegistryResult<()> {
+        for writes in [false, true] {
+            let dir = tempfile::tempdir().map_err(|e| db_error(BACKEND, "temp dir", e))?;
+            let path = dir.path().join("registry.db");
+            {
+                let backend = SqliteBackend::open(&path).await?;
+                backend.store(&entry("before")).await?;
+                fail_after(&backend, "failed", writes).await?;
+                assert!(backend.get("before").await?.is_some(), "writes: {writes}");
+                assert!(backend.get("failed").await?.is_none(), "writes: {writes}");
+                backend.store(&entry("after")).await?;
+                backend.delete("before").await?;
+                backend.store(&entry("before")).await?;
+                fail_after(&backend, "failed", writes).await?;
+            }
+            let reopened = SqliteBackend::open(&path).await?;
+            for id in ["before", "after"] {
+                assert!(reopened.get(id).await?.is_some(), "{id}, writes: {writes}");
+            }
+            assert!(reopened.get("failed").await?.is_none());
+            assert_eq!(reopened.count().await?, 2);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn refusing_a_newer_schema_leaves_the_database_as_it_was() -> RegistryResult<()> {
+        let dir = tempfile::tempdir().map_err(|e| db_error(BACKEND, "temp dir", e))?;
+        let path = dir.path().join("registry.db");
+        {
+            let backend = SqliteBackend::open(&path).await?;
+            backend.store(&entry("kept")).await?;
+            backend
+                .run(|conn| async move {
+                    conn.execute(
+                        "INSERT INTO registry_schema_version (version, applied_at) \
+                         VALUES (99, 'later')",
+                        &[],
+                    )
+                    .await
+                    .map_err(|e| db_error(BACKEND, "test", e))?;
+                    // On the connection that holds the uncheckpointed writes.
+                    assert!(schema::migrate(&conn, DIALECT).await.is_err());
+                    Ok(())
+                })
+                .await?;
+            assert!(backend.get("kept").await?.is_some());
+            backend.store(&entry("later")).await?;
+        }
+        assert!(SqliteBackend::open(&path).await.is_err());
+        let conn = SqliteConnection::open(&path.display().to_string())
+            .await
+            .map_err(|e| db_error(BACKEND, "test", e))?;
+        assert_eq!(ops::count(&conn, DIALECT).await?, 2);
+        assert_eq!(schema::read_version(&conn, DIALECT).await?, 99);
+        Ok(())
+    }
+
     #[test]
     fn without_a_tokio_runtime_operations_fail_with_an_error() {
         let result = futures::executor::block_on(SqliteBackend::open_in_memory());

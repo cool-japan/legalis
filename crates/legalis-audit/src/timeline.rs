@@ -7,6 +7,7 @@
 //! - Timeline visualization data
 //! - Event correlation
 
+use crate::text::html_escape;
 use crate::{Actor, AuditRecord, AuditResult};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -69,34 +70,16 @@ impl Timeline {
 
     /// Sorts events and updates timeline metadata.
     fn sort_and_update(&mut self) {
-        if self.events.is_empty() {
-            self.start_time = None;
-            self.end_time = None;
-            self.duration_seconds = None;
-            return;
-        }
-
         // Sort by timestamp
         self.events.sort_by_key(|a| a.timestamp);
 
         // Update metadata
-        // events is non-empty (checked at the top of this method)
-        self.start_time = Some(
-            self.events
-                .first()
-                .expect("invariant: events is non-empty")
-                .timestamp,
-        );
-        self.end_time = Some(
-            self.events
-                .last()
-                .expect("invariant: events is non-empty")
-                .timestamp,
-        );
-
-        if let (Some(start), Some(end)) = (self.start_time, self.end_time) {
-            self.duration_seconds = Some(end.signed_duration_since(start).num_seconds());
-        }
+        self.start_time = self.events.first().map(|e| e.timestamp);
+        self.end_time = self.events.last().map(|e| e.timestamp);
+        self.duration_seconds = match (self.start_time, self.end_time) {
+            (Some(start), Some(end)) => Some(end.signed_duration_since(start).num_seconds()),
+            _ => None,
+        };
     }
 
     /// Gets events within a time range.
@@ -137,10 +120,10 @@ impl Timeline {
             .map_err(|e| crate::AuditError::ExportError(e.to_string()))
     }
 
-    /// Exports timeline to HTML format.
+    /// Exports timeline to HTML format. Titles and event texts are escaped.
     pub fn to_html(&self) -> String {
         let mut html = String::from("<html><head><title>");
-        html.push_str(&self.title);
+        html.push_str(&html_escape(&self.title));
         html.push_str("</title><style>");
         html.push_str("body { font-family: Arial, sans-serif; margin: 20px; }");
         html.push_str(".timeline { border-left: 3px solid #3498db; padding-left: 20px; }");
@@ -149,7 +132,7 @@ impl Timeline {
         html.push_str(".actor { color: #2980b9; font-weight: bold; }");
         html.push_str("</style></head><body>");
         html.push_str("<h1>");
-        html.push_str(&self.title);
+        html.push_str(&html_escape(&self.title));
         html.push_str("</h1>");
 
         if let (Some(start), Some(end)) = (self.start_time, self.end_time) {
@@ -171,13 +154,13 @@ impl Timeline {
             html.push_str(&event.timestamp.format("%Y-%m-%d %H:%M:%S UTC").to_string());
             html.push_str("</div>");
             html.push_str("<div class='actor'>Actor: ");
-            html.push_str(&event.actor);
+            html.push_str(&html_escape(&event.actor));
             html.push_str("</div>");
             html.push_str("<div>Event: ");
-            html.push_str(&event.event_type);
+            html.push_str(&html_escape(&event.event_type));
             html.push_str("</div>");
             html.push_str("<div>Description: ");
-            html.push_str(&event.description);
+            html.push_str(&html_escape(&event.description));
             html.push_str("</div>");
             html.push_str("</div>");
         }

@@ -626,7 +626,10 @@ fn test_timed_reachability_simple() {
     automaton.add_location(l1);
     let transition = TimedTransition::new("l0", "l1", "action");
     automaton.add_transition(transition);
-    assert!(verify_timed_reachability(&automaton, 100));
+    assert!(matches!(
+        try_verify_timed_reachability(&automaton, 100),
+        Ok(true)
+    ));
 }
 #[test]
 fn test_timed_reachability_with_reset() {
@@ -639,7 +642,10 @@ fn test_timed_reachability_with_reset() {
     automaton.add_location(l1);
     let transition = TimedTransition::new("l0", "l1", "action").with_reset(clock);
     automaton.add_transition(transition);
-    assert!(verify_timed_reachability(&automaton, 100));
+    assert!(matches!(
+        try_verify_timed_reachability(&automaton, 100),
+        Ok(true)
+    ));
 }
 #[test]
 fn test_timed_reachability_unreachable() {
@@ -650,7 +656,10 @@ fn test_timed_reachability_unreachable() {
     let l1 = TimedLocation::new("l1").accepting();
     automaton.add_location(l0);
     automaton.add_location(l1);
-    assert!(!verify_timed_reachability(&automaton, 100));
+    assert!(matches!(
+        try_verify_timed_reachability(&automaton, 100),
+        Ok(false)
+    ));
 }
 #[test]
 fn test_synthesize_ltl_always() {

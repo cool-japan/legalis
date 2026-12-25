@@ -30,6 +30,7 @@
 //! assert!(!result.truncated);
 //! ```
 
+use crate::exceptions::{exception_changes, severity};
 use crate::mobile::{DeviceClass, DeviceProfile, NetworkQuality, statute_fingerprint};
 use crate::{Change, ChangeTarget, ChangeType, ImpactAssessment, Severity, StatuteDiff};
 use legalis_core::Statute;
@@ -262,6 +263,22 @@ impl EdgeDiffer {
             truncated = self.diff_preconditions(old, new, &mut changes, &mut impact, &mut budget);
         }
 
+        // Exceptions.
+        if !truncated {
+            for mut change in exception_changes(&old.exceptions, &new.exceptions) {
+                budget.consume(1);
+                if !Self::has_room(changes.len(), max_changes, &budget) {
+                    truncated = true;
+                    break;
+                }
+                change.old_value = change.old_value.map(|v| clip_value(v, max_len));
+                change.new_value = change.new_value.map(|v| clip_value(v, max_len));
+                impact.affects_eligibility = true;
+                impact.severity = impact.severity.max(severity(std::slice::from_ref(&change)));
+                changes.push(change);
+            }
+        }
+
         // Effect.
         if !truncated {
             budget.consume(1);
@@ -333,26 +350,30 @@ impl EdgeDiffer {
     /// Returns a cheap severity estimate without building a change list — the
     /// lowest-latency mode, useful for triage on very constrained devices.
     pub fn quick_severity(&self, old: &Statute, new: &Statute) -> Severity {
-        let mut severity = Severity::None;
+        let mut worst = Severity::None;
         if old.title != new.title {
-            severity = severity.max(Severity::Minor);
+            worst = worst.max(Severity::Minor);
         }
         if old.preconditions.len() != new.preconditions.len() {
-            severity = severity.max(Severity::Major);
+            worst = worst.max(Severity::Major);
         } else {
             for (a, b) in old.preconditions.iter().zip(new.preconditions.iter()) {
                 if a != b {
-                    severity = severity.max(Severity::Moderate);
+                    worst = worst.max(Severity::Moderate);
                 }
             }
         }
         if old.effect != new.effect {
-            severity = severity.max(Severity::Major);
+            worst = worst.max(Severity::Major);
         }
         if old.discretion_logic != new.discretion_logic {
-            severity = severity.max(Severity::Moderate);
+            worst = worst.max(Severity::Moderate);
         }
-        severity
+        let exceptions = exception_changes(&old.exceptions, &new.exceptions);
+        if !exceptions.is_empty() {
+            worst = worst.max(severity(&exceptions));
+        }
+        worst
     }
 
     /// Diffs preconditions under budget; returns `true` if truncated.

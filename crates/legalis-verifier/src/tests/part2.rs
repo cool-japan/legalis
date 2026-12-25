@@ -174,7 +174,7 @@ fn test_effect_conflict_detection() {
     let statute2 = Statute::new(
         "prohibit-benefit",
         "Prohibit Benefits",
-        Effect::new(EffectType::Prohibition, "Prohibit parking"),
+        Effect::new(EffectType::Revoke, "Grant parking permit"),
     )
     .with_precondition(Condition::Age {
         operator: ComparisonOp::GreaterOrEqual,
@@ -267,15 +267,6 @@ fn test_temporal_validity_overlap() {
     assert!(!temporal_validity_overlaps(&tv3, &tv4));
 }
 #[test]
-fn test_effects_contradict() {
-    let grant = Effect::new(EffectType::Grant, "Grant permission");
-    let revoke = Effect::new(EffectType::Revoke, "Revoke permission");
-    let prohibition = Effect::new(EffectType::Prohibition, "Prohibit action");
-    assert!(effects_contradict(&grant, &revoke));
-    assert!(effects_contradict(&grant, &prohibition));
-    assert!(!effects_contradict(&grant, &grant));
-}
-#[test]
 fn test_title_similarity() {
     let sim1 = title_similarity("Traffic Law Amendment", "Traffic Law");
     assert!(sim1 > 0.5);
@@ -283,23 +274,6 @@ fn test_title_similarity() {
     assert!(sim2 < 0.5);
     let sim3 = title_similarity("Same Title", "Same Title");
     assert_eq!(sim3, 1.0);
-}
-#[test]
-fn test_conditions_overlap() {
-    let cond1 = vec![Condition::Age {
-        operator: ComparisonOp::GreaterOrEqual,
-        value: 18,
-    }];
-    let cond2 = vec![Condition::Age {
-        operator: ComparisonOp::GreaterOrEqual,
-        value: 21,
-    }];
-    assert!(conditions_overlap(&cond1, &cond2));
-    let cond3 = vec![Condition::Income {
-        operator: ComparisonOp::LessThan,
-        value: 50000,
-    }];
-    assert!(!conditions_overlap(&cond1, &cond3));
 }
 #[test]
 fn test_conflict_with_suggestions() {

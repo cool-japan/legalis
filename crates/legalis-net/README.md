@@ -41,6 +41,11 @@ let config = legalis_net::TlsOptions::new()
     .client_config(&[])?;
 ```
 
+The server side (feature `tls-server`) is `tls::TlsServerOptions` (certificate
+and key, demanded client certificates, the same key-exchange policies) and
+`tls::TlsListener`, which runs the handshakes of a TCP listener concurrently
+under a time limit and hands out only connections that completed one.
+
 `legalis_net::http::rustls_client_config()` is the HTTP-flavoured
 configuration (ALPN `http/1.1`, plus `h2` with the `http2` feature).
 
@@ -253,9 +258,11 @@ fresh tokens, `genTime` within a tolerance of the clock (default 5 minutes).
 Signatures are verified by the `x509` module: RSA PKCS #1 v1.5 and RSASSA-PSS,
 ECDSA P-256 / P-384 / P-521, Ed25519, and ML-DSA-44 / 65 / 87 (RFC 9882). A
 stored token (`TimeStampToken::as_der`) can be re-verified against a digest at
-any later time with `TimeStampToken::verify`. Revocation (CRL, OCSP) is not
-checked by the TSA verifier; validate the signer with `x509::PathValidator`
-and a `RevocationPolicy` for that. A token signed with an algorithm the
+any later time with `TimeStampToken::verify`. Revocation of the TSA's
+certificates is checked at `genTime` with the CRLs and the `RevocationPolicy`
+given to the verifier's builder, and `VerifiedTimeStamp::revocation` names the
+status of every certificate (`NotChecked` without a policy). The verifier does
+not download CRLs (use `x509::CrlFetcher`) and there is no OCSP. A token signed with an algorithm the
 verifier does not know is reported as `TsaError::UnsupportedAlgorithm`.
 
 ## X.509, CRLs and CMS (`x509`)
@@ -388,7 +395,7 @@ signatures and tokens.
 
 `EthereumClient` wraps `jsonrpc` with typed calls (`eth_chainId`,
 `eth_blockNumber`, nonces, gas estimation, priority fee, fee history,
-`eth_call`, receipts and transactions; no redirects are followed unless
+`eth_call`, receipts with their logs, and transactions; no redirects are followed unless
 `EthereumClient::follow_redirects(true)`) and waits for receipts and
 confirmations on the injected clock. `rlp` is a strict RLP encoder and
 decoder (canonical forms only). `Eip1559Transaction` builds and signs type-2

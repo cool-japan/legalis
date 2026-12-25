@@ -38,6 +38,12 @@
 //! secrets are zeroised; X25519 and ML-KEM decapsulation (with implicit
 //! rejection) run in constant time.
 //!
+//! # Servers
+//!
+//! With feature `tls-server`, `TlsServerOptions` builds the server side
+//! (certificate, demanded client certificates, the same key-exchange
+//! policies) and `TlsListener` runs the handshakes of a TCP listener.
+//!
 //! ```
 //! use legalis_net::TlsOptions;
 //! use legalis_net::tls::{KeyExchangePolicy, X25519MLKEM768};
@@ -55,6 +61,8 @@
 
 mod identity;
 mod kx;
+#[cfg(feature = "tls-server")]
+mod server;
 
 use std::sync::Arc;
 
@@ -69,6 +77,12 @@ pub use kx::{
     MLKEM768_CIPHERTEXT_LEN, MLKEM768_ENCAPSULATION_KEY_LEN, MLKEM768_SHARED_KEY_LEN, X25519,
     X25519_LEN, X25519MLKEM768, X25519MLKEM768_CLIENT_SHARE_LEN, X25519MLKEM768_SECRET_LEN,
     X25519MLKEM768_SERVER_SHARE_LEN,
+};
+
+#[cfg(feature = "tls-server")]
+pub use server::{
+    DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_MAX_HANDSHAKES, TlsListener, TlsServerOptions,
+    TlsServerStream,
 };
 
 static TLS13_ONLY: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS13];

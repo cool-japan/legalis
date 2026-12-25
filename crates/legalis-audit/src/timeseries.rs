@@ -8,9 +8,9 @@
 //! - Growth rate calculations
 
 use crate::{AuditRecord, AuditResult};
-use chrono::{DateTime, Datelike, Timelike, Utc};
+use chrono::{DateTime, Datelike, Days, NaiveDate, Timelike, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 /// Time bucket granularity for time-series queries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -238,29 +238,24 @@ impl TimeSeriesQuery {
 
         let total_records = filtered.len();
 
-        // Group by time bucket
-        let mut buckets: HashMap<String, Vec<&AuditRecord>> = HashMap::new();
+        // Group by the start of the time bucket
+        let mut buckets: BTreeMap<DateTime<Utc>, usize> = BTreeMap::new();
         for record in &filtered {
-            let bucket_key = self.get_bucket_key(record.timestamp);
-            buckets.entry(bucket_key).or_default().push(record);
+            *buckets
+                .entry(self.bucket_start(record.timestamp))
+                .or_insert(0) += 1;
         }
 
-        // Convert to time series points
-        let mut points: Vec<TimeSeriesPoint> = buckets
+        // Convert to time series points, in chronological order
+        let points: Vec<TimeSeriesPoint> = buckets
             .into_iter()
-            .map(|(label, records)| {
-                let timestamp = self.parse_bucket_label(&label);
-                TimeSeriesPoint {
-                    timestamp,
-                    label: label.clone(),
-                    value: records.len() as f64,
-                    count: records.len(),
-                }
+            .map(|(timestamp, count)| TimeSeriesPoint {
+                timestamp,
+                label: self.get_bucket_key(timestamp),
+                value: count as f64,
+                count,
             })
             .collect();
-
-        // Sort by timestamp
-        points.sort_by_key(|a| a.timestamp);
 
         Ok(TimeSeries {
             bucket: self.bucket,
@@ -286,8 +281,9 @@ impl TimeSeriesQuery {
                 timestamp.day()
             ),
             TimeBucket::Weekly => {
-                // ISO week number
-                format!("{}-W{:02}", timestamp.year(), timestamp.iso_week().week())
+                // ISO week, with the year the week belongs to
+                let week = timestamp.iso_week();
+                format!("{}-W{:02}", week.year(), week.week())
             }
             TimeBucket::Monthly => {
                 format!("{}-{:02}", timestamp.year(), timestamp.month())
@@ -302,32 +298,26 @@ impl TimeSeriesQuery {
         }
     }
 
-    /// Parses a bucket label back to a timestamp.
-    fn parse_bucket_label(&self, label: &str) -> DateTime<Utc> {
-        // Simple parsing - use start of bucket
-        match self.bucket {
-            TimeBucket::Hourly => {
-                // Format: "2024-01-15T14:00"
-                chrono::DateTime::parse_from_str(&format!("{}:00Z", label), "%Y-%m-%dT%H:%M:%SZ")
-                    .map(|dt| dt.with_timezone(&Utc))
-                    .unwrap_or_else(|_| Utc::now())
-            }
-            TimeBucket::Daily => {
-                // Format: "2024-01-15"
-                chrono::NaiveDate::parse_from_str(label, "%Y-%m-%d")
-                    .ok()
-                    .and_then(|d| d.and_hms_opt(0, 0, 0))
-                    .map(|dt| DateTime::from_naive_utc_and_offset(dt, Utc))
-                    .unwrap_or_else(Utc::now)
-            }
-            TimeBucket::Weekly
-            | TimeBucket::Monthly
-            | TimeBucket::Quarterly
-            | TimeBucket::Yearly => {
-                // Simplified - just use current time
-                Utc::now()
-            }
-        }
+    /// The first instant of the bucket that holds `timestamp` (weeks begin on
+    /// Monday).
+    fn bucket_start(&self, timestamp: DateTime<Utc>) -> DateTime<Utc> {
+        let date = timestamp.date_naive();
+        let first_of = |month: u32| NaiveDate::from_ymd_opt(date.year(), month, 1);
+        let (day, hour) = match self.bucket {
+            TimeBucket::Hourly => (Some(date), timestamp.hour()),
+            TimeBucket::Daily => (Some(date), 0),
+            TimeBucket::Weekly => (
+                date.checked_sub_days(Days::new(u64::from(date.weekday().num_days_from_monday()))),
+                0,
+            ),
+            TimeBucket::Monthly => (first_of(date.month()), 0),
+            TimeBucket::Quarterly => (first_of((date.month() - 1) / 3 * 3 + 1), 0),
+            TimeBucket::Yearly => (first_of(1), 0),
+        };
+        // The day exists and the hour is below 24, except at the very edge of
+        // chrono's range, where the timestamp stands for itself.
+        day.and_then(|d| d.and_hms_opt(hour, 0, 0))
+            .map_or(timestamp, |start| start.and_utc())
     }
 }
 
@@ -503,5 +493,34 @@ mod tests {
             Trend::Stable | Trend::Increasing | Trend::Decreasing
         ));
         assert!(analysis.average > 0.0);
+    }
+
+    #[test]
+    fn buckets_start_where_their_period_starts() {
+        let at = |text: &str| {
+            DateTime::parse_from_rfc3339(text)
+                .expect("time")
+                .with_timezone(&Utc)
+        };
+        // A Sunday that belongs to ISO week 52 of 2022.
+        let records = create_test_records_over_time(1, at("2023-01-01T14:30:05Z"));
+        for (bucket, start, label) in [
+            (
+                TimeBucket::Hourly,
+                "2023-01-01T14:00:00Z",
+                "2023-01-01T14:00",
+            ),
+            (TimeBucket::Daily, "2023-01-01T00:00:00Z", "2023-01-01"),
+            (TimeBucket::Weekly, "2022-12-26T00:00:00Z", "2022-W52"),
+            (TimeBucket::Monthly, "2023-01-01T00:00:00Z", "2023-01"),
+            (TimeBucket::Quarterly, "2023-01-01T00:00:00Z", "2023-Q1"),
+            (TimeBucket::Yearly, "2023-01-01T00:00:00Z", "2023"),
+        ] {
+            let series = TimeSeriesQuery::new(bucket)
+                .execute(&records)
+                .expect("series");
+            assert_eq!(series.points[0].timestamp, at(start), "{bucket:?}");
+            assert_eq!(series.points[0].label, label);
+        }
     }
 }

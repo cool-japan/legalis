@@ -167,6 +167,52 @@ fn test_audit_log_records_and_verifies() {
 }
 
 #[test]
+fn test_audit_log_with_a_removed_record_is_refused() {
+    let env = TestEnv::new();
+    for _ in 0..4 {
+        let _ = legalis(&env).args(["assistant", "stats"]).assert();
+    }
+    let path = env.data_dir().join("audit.jsonl");
+    let log = std::fs::read_to_string(&path).expect("read log");
+    let kept: Vec<&str> = log
+        .lines()
+        .enumerate()
+        .filter_map(|(i, line)| (i != 1).then_some(line))
+        .collect();
+    std::fs::write(&path, format!("{}\n", kept.join("\n"))).expect("write log");
+
+    legalis(&env)
+        .args(["audit-log", "verify"])
+        .assert()
+        .failure()
+        .stdout(predicate::str::contains("intact").not());
+    // Neither option turns a broken chain into a good one.
+    legalis(&env)
+        .args(["audit-log", "verify", "--repair", "--migrate"])
+        .assert()
+        .failure();
+}
+
+#[test]
+fn test_audit_log_repair_sets_a_torn_line_aside() {
+    let env = TestEnv::new();
+    let _ = legalis(&env).args(["assistant", "stats"]).assert();
+    let path = env.data_dir().join("audit.jsonl");
+    let mut log = std::fs::read(&path).expect("read log");
+    log.extend_from_slice(b"{\"id\":");
+    std::fs::write(&path, &log).expect("write log");
+
+    legalis(&env)
+        .args(["audit-log", "verify", "--repair"])
+        .assert()
+        .success()
+        .stdout(
+            predicate::str::contains("records may be missing")
+                .and(predicate::str::contains("intact").not()),
+        );
+}
+
+#[test]
 fn test_assistant_learns_and_suggests() {
     let env = TestEnv::new();
     // Teach the assistant a verify -> publish pattern.

@@ -311,6 +311,66 @@ impl AdaptiveAuditPolicy {
         adjustment
     }
 
+    /// Tightens the threshold of `metric` by `delta`, never below its floor,
+    /// and records the change. `None` when no knob governs the metric, `delta`
+    /// is not a positive number, or the threshold is already at its floor.
+    pub fn tighten_threshold(
+        &mut self,
+        metric: MonitoredMetric,
+        delta: f64,
+    ) -> Option<PolicyAdjustment> {
+        if !(delta.is_finite() && delta > 0.0) {
+            return None;
+        }
+        let knob = self.knobs.iter_mut().find(|k| k.metric == metric)?;
+        let previous = knob.current;
+        let next = (previous - delta).max(knob.floor);
+        if next >= previous {
+            return None;
+        }
+        knob.current = next;
+        let mut changes = HashMap::new();
+        changes.insert(metric.label().to_string(), (previous, next));
+        let rate = self.sampling_rate;
+        Some(self.record_manual(rate, rate, changes))
+    }
+
+    /// Raises the sampling rate to `rate`, clamped to the configured maximum,
+    /// and records the change. `None` when the rate would not rise.
+    pub fn raise_sampling_rate(&mut self, rate: f64) -> Option<PolicyAdjustment> {
+        if !rate.is_finite() {
+            return None;
+        }
+        let next = rate.min(self.config.max_sampling_rate);
+        let previous = self.sampling_rate;
+        if next <= previous {
+            return None;
+        }
+        self.sampling_rate = next;
+        Some(self.record_manual(previous, next, HashMap::new()))
+    }
+
+    /// Records a change that a remediation asked for (no risk assessment
+    /// stands behind it, so the level is [`RiskLevel::Low`] with score 0).
+    fn record_manual(
+        &mut self,
+        previous_sampling_rate: f64,
+        new_sampling_rate: f64,
+        threshold_changes: HashMap<String, (f64, f64)>,
+    ) -> PolicyAdjustment {
+        let adjustment = PolicyAdjustment {
+            id: Uuid::new_v4(),
+            risk_level: RiskLevel::Low,
+            risk_score: 0.0,
+            previous_sampling_rate,
+            new_sampling_rate,
+            threshold_changes,
+            adjusted_at: Utc::now(),
+        };
+        self.history.push(adjustment.clone());
+        adjustment
+    }
+
     /// Resets the policy back to baseline (sampling rate and all knobs),
     /// recording the reset as an adjustment at `RiskLevel::Low`.
     pub fn reset_to_baseline(&mut self) -> PolicyAdjustment {

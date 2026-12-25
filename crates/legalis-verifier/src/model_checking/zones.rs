@@ -1,8 +1,8 @@
 //! Timed-automaton verification via Difference Bound Matrices (DBMs).
 //!
 //! This module provides a genuine *symbolic* analysis of timed automata using
-//! zone graphs, replacing the integer-step enumeration of
-//! [`crate::verify_timed_reachability`]. A zone (a convex set of clock
+//! zone graphs; [`crate::try_verify_timed_reachability`] (bounded
+//! reachability) is answered by [`accepting_reachable_within`] here. A zone (a convex set of clock
 //! valuations) is represented as a canonical [`DifferenceBoundMatrix`] with the
 //! standard operations:
 //!
@@ -654,4 +654,95 @@ pub fn check_deadline_satisfaction(
         witness,
         violation,
     })
+}
+
+/// The largest time bound and clock constant [`accepting_reachable_within`]
+/// accepts: a quarter of `i64::MAX`, so that sums of two bounds in a
+/// difference bound matrix cannot overflow.
+pub const MAX_TIME_CONSTANT: u64 = (i64::MAX / 4) as u64;
+
+/// Whether an accepting location can be reached within `time_bound` time
+/// units of dense (real-valued) time, delays included.
+///
+/// The automaton is extended by one fresh clock that is never reset and
+/// therefore measures the total elapsed time; the question is then whether
+/// the zone graph has an accepting symbolic state whose zone meets
+/// `elapsed <= time_bound` (Alur and Dill, "A theory of timed automata",
+/// TCS 126, 1994; zone graphs with k-normalisation as in Bengtsson and Yi,
+/// "Timed Automata: Semantics, Algorithms and Tools", 2004). The constant
+/// of the fresh clock is `time_bound` itself, so the extrapolation keeps
+/// the bound exact. Location invariants, guards and resets are honoured,
+/// including at the initial and at the accepting location.
+///
+/// # Errors
+///
+/// [`VerificationError::LogicalContradiction`] when `time_bound` or a
+/// constant of a guard or invariant exceeds [`MAX_TIME_CONSTANT`], or when
+/// a guard, invariant or reset names a clock the automaton does not
+/// declare.
+pub fn accepting_reachable_within(
+    automaton: &TimedAutomaton,
+    time_bound: u64,
+) -> Result<bool, VerificationError> {
+    let too_large = |what: String| VerificationError::LogicalContradiction {
+        message: format!("{what} exceeds the largest supported time constant {MAX_TIME_CONSTANT}"),
+    };
+    if time_bound > MAX_TIME_CONSTANT {
+        return Err(too_large(format!("the time bound {time_bound}")));
+    }
+    let mut constants = Vec::new();
+    for location in automaton.locations.values() {
+        if let Some(inv) = &location.invariant {
+            raw_constants(inv, &mut constants);
+        }
+    }
+    for transition in &automaton.transitions {
+        if let Some(guard) = &transition.guard {
+            raw_constants(guard, &mut constants);
+        }
+    }
+    if let Some(&(ref clock, value)) = constants.iter().find(|(_, v)| *v > MAX_TIME_CONSTANT) {
+        return Err(too_large(format!(
+            "the constant {value} of clock {clock:?}"
+        )));
+    }
+    // A name no declared clock, constraint or reset uses, so the fresh
+    // clock cannot be confused with a clock the automaton refers to.
+    let used = |candidate: &str| {
+        automaton.clocks.iter().any(|c| c.name == candidate)
+            || constants.iter().any(|(c, _)| c == candidate)
+            || automaton
+                .transitions
+                .iter()
+                .any(|t| t.resets.iter().any(|c| c.name == candidate))
+    };
+    let mut name = String::from("__legalis_elapsed");
+    while used(&name) {
+        name.push('_');
+    }
+    let mut extended = automaton.clone();
+    extended.clocks.push(Clock::new(name.clone()));
+    let deadline = Deadline::new(
+        ClockConstraint::LessOrEqual(Clock::new(name), time_bound),
+        DeadlineTarget::AcceptingLocations,
+    );
+    verify_deadline_reachable(&extended, &deadline)
+}
+
+/// The `(clock, constant)` pairs of a constraint, without the cast to `i64`.
+fn raw_constants(constraint: &ClockConstraint, out: &mut Vec<(String, u64)>) {
+    let mut stack = vec![constraint];
+    while let Some(c) = stack.pop() {
+        match c {
+            ClockConstraint::Less(clock, v)
+            | ClockConstraint::LessOrEqual(clock, v)
+            | ClockConstraint::Greater(clock, v)
+            | ClockConstraint::GreaterOrEqual(clock, v)
+            | ClockConstraint::Equal(clock, v) => out.push((clock.name.clone(), *v)),
+            ClockConstraint::And(a, b) => {
+                stack.push(a);
+                stack.push(b);
+            }
+        }
+    }
 }

@@ -1,19 +1,240 @@
 //! PostgreSQL-based storage backend for audit trails.
+//!
+//! Built on `oxisql-postgres` (Pure Rust, no libpq, no OpenSSL), with TLS
+//! configured through [`legalis_net::TlsOptions`] (the Pure Rust rustls
+//! provider, Mozilla roots plus any private CA, full certificate and host
+//! name verification).
+//!
+//! # Transport security
+//!
+//! Audit data does not travel in clear text unless the caller says so:
+//!
+//! * [`PostgresStorage::connect_with`] with [`PostgresConnectOptions::new`]
+//!   requires TLS (`sslmode=require`): a server that does not offer TLS, or
+//!   whose certificate does not verify, is refused.
+//! * [`PostgresConnectOptions::allow_cleartext_insecure`] uses TLS when the
+//!   server offers it and clear text otherwise (`sslmode=prefer`).
+//! * [`PostgresConnectOptions::cleartext_only_insecure`] never uses TLS
+//!   (`sslmode=disable`), for a local socket or a trusted network.
+//! * [`PostgresStorage::new`] (the 0.1.6 entry point) requires TLS too,
+//!   unless the connection string itself says `sslmode=disable` or
+//!   `sslmode=prefer`, which counts as the caller's explicit choice. (0.1.6
+//!   always connected in clear text.)
+//!
+//! # Threads and runtimes
+//!
+//! The connection lives on a dedicated worker thread with its own Tokio
+//! runtime, which also drives the connection's background task. The `async`
+//! methods await that thread without blocking; the synchronous
+//! [`super::AuditStorage`] methods block the calling thread until it
+//! answers. Neither enters the caller's runtime, so both work outside any
+//! runtime, inside a current-thread runtime and inside a multi-thread
+//! runtime (0.1.6 used `block_in_place`, which panics in the first two).
+//!
+//! # Schema, ordering and atomic appends
+//!
+//! The schema is versioned ([`super::AUDIT_SCHEMA_VERSION`]; tables written
+//! by 0.1.6 are upgraded on connect), records are ordered by a monotonic
+//! sequence column, the exact timestamp is stored next to the
+//! `TIMESTAMPTZ` column (which keeps microseconds), and an append links the
+//! record onto the last one and moves the chain head in one transaction
+//! under an advisory lock, so several processes can share one database.
 
+use crate::bridge::Worker;
+use crate::storage::sql::{self, Dialect};
+use crate::storage::{ChainScope, Link, StorageFault};
 use crate::{AuditError, AuditRecord, AuditResult};
 use chrono::{DateTime, Utc};
+use oxisql_postgres::{PgConnection, TlsMode};
 use std::sync::Arc;
-use tokio::sync::Mutex;
-use tokio_postgres::{Client, NoTls};
+use std::time::Duration;
 use uuid::Uuid;
+
+const DIALECT: Dialect = Dialect::Postgres;
+
+/// How a connection may be protected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Transport {
+    /// TLS or nothing (`sslmode=require`).
+    RequireTls,
+    /// TLS when the server offers it, clear text otherwise.
+    PreferTls,
+    /// Clear text only.
+    Cleartext,
+}
+
+impl Transport {
+    fn ssl_mode(self) -> &'static str {
+        match self {
+            Transport::RequireTls => "require",
+            Transport::PreferTls => "prefer",
+            Transport::Cleartext => "disable",
+        }
+    }
+}
+
+/// Connection settings of [`PostgresStorage::connect_with`].
+#[derive(Debug, Clone)]
+pub struct PostgresConnectOptions {
+    tls: legalis_net::TlsOptions,
+    transport: Transport,
+    connect_timeout: Duration,
+}
+
+impl Default for PostgresConnectOptions {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PostgresConnectOptions {
+    /// TLS required, verified against the Mozilla roots; connect timeout of
+    /// 10 seconds.
+    pub fn new() -> Self {
+        Self {
+            tls: legalis_net::TlsOptions::new(),
+            transport: Transport::RequireTls,
+            connect_timeout: Duration::from_secs(10),
+        }
+    }
+
+    /// The trust settings (private CA, client certificate, key exchange).
+    #[must_use]
+    pub fn tls(mut self, tls: legalis_net::TlsOptions) -> Self {
+        self.tls = tls;
+        self
+    }
+
+    /// INSECURE: use TLS when the server offers it, and clear text when it
+    /// does not. Anyone on the network path can then read and change the
+    /// audit records in transit.
+    #[must_use]
+    pub fn allow_cleartext_insecure(mut self) -> Self {
+        self.transport = Transport::PreferTls;
+        self
+    }
+
+    /// INSECURE: never use TLS (a local socket or a trusted network only).
+    #[must_use]
+    pub fn cleartext_only_insecure(mut self) -> Self {
+        self.transport = Transport::Cleartext;
+        self
+    }
+
+    /// How long to wait for the connection.
+    #[must_use]
+    pub fn connect_timeout(mut self, timeout: Duration) -> Self {
+        self.connect_timeout = timeout;
+        self
+    }
+
+    /// Whether these options may connect without TLS.
+    pub fn allows_cleartext(&self) -> bool {
+        self.transport != Transport::RequireTls
+    }
+}
+
+/// The `sslmode` a connection string states, if any (key-value or URL
+/// form).
+fn stated_ssl_mode(conn: &str) -> Option<String> {
+    let trimmed = conn.trim_start();
+    if trimmed.starts_with("postgres://") || trimmed.starts_with("postgresql://") {
+        let query = trimmed.split_once('?').map(|(_, q)| q)?;
+        return query
+            .split('&')
+            .filter_map(|pair| pair.split_once('='))
+            .filter(|(k, _)| *k == "sslmode")
+            .map(|(_, v)| v.to_string())
+            .next_back();
+    }
+    let mut found = None;
+    let mut chars = trimmed.chars().peekable();
+    loop {
+        while chars.peek().is_some_and(|c| c.is_whitespace()) {
+            chars.next();
+        }
+        let mut key = String::new();
+        while let Some(&c) = chars.peek() {
+            if c == '=' || c.is_whitespace() {
+                break;
+            }
+            key.push(c);
+            chars.next();
+        }
+        if key.is_empty() && chars.peek().is_none() {
+            return found;
+        }
+        while chars.peek().is_some_and(|c| c.is_whitespace()) {
+            chars.next();
+        }
+        if chars.next() != Some('=') {
+            return found;
+        }
+        while chars.peek().is_some_and(|c| c.is_whitespace()) {
+            chars.next();
+        }
+        let mut value = String::new();
+        if chars.peek() == Some(&'\'') {
+            chars.next();
+            while let Some(c) = chars.next() {
+                match c {
+                    '\\' => {
+                        if let Some(escaped) = chars.next() {
+                            value.push(escaped);
+                        }
+                    }
+                    '\'' => break,
+                    other => value.push(other),
+                }
+            }
+        } else {
+            while let Some(&c) = chars.peek() {
+                if c.is_whitespace() {
+                    break;
+                }
+                value.push(c);
+                chars.next();
+            }
+        }
+        if key == "sslmode" {
+            found = Some(value);
+        }
+    }
+}
+
+/// `conn` with `sslmode` and `connect_timeout` set (appended settings win
+/// over earlier ones in both connection-string forms).
+fn with_settings(conn: &str, ssl_mode: &str, timeout: Duration) -> String {
+    let secs = timeout.as_secs().max(1);
+    let trimmed = conn.trim();
+    if trimmed.starts_with("postgres://") || trimmed.starts_with("postgresql://") {
+        let separator = if trimmed.contains('?') { '&' } else { '?' };
+        format!("{trimmed}{separator}sslmode={ssl_mode}&connect_timeout={secs}")
+    } else {
+        format!("{trimmed} sslmode={ssl_mode} connect_timeout={secs}")
+    }
+}
 
 /// PostgreSQL-based audit storage.
 pub struct PostgresStorage {
-    client: Arc<Mutex<Client>>,
+    worker: Arc<Worker<PgConnection>>,
+}
+
+impl std::fmt::Debug for PostgresStorage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PostgresStorage")
+            .field("worker", &self.worker)
+            .finish()
+    }
 }
 
 impl PostgresStorage {
     /// Creates a new PostgreSQL storage backend.
+    ///
+    /// TLS is required unless `connection_string` states `sslmode=disable`
+    /// or `sslmode=prefer` (see the module documentation); use
+    /// [`PostgresStorage::connect_with`] for a private CA or a client
+    /// certificate.
     ///
     /// # Arguments
     /// * `connection_string` - PostgreSQL connection string (e.g., "host=localhost user=postgres")
@@ -22,280 +243,123 @@ impl PostgresStorage {
     /// ```no_run
     /// use legalis_audit::storage::postgres::PostgresStorage;
     ///
-    /// # async fn example() {
-    /// let storage = PostgresStorage::new("host=localhost user=postgres dbname=audit").await.unwrap();
+    /// # async fn example() -> Result<(), legalis_audit::AuditError> {
+    /// let storage = PostgresStorage::new("host=db.example user=audit dbname=audit").await?;
+    /// # Ok(())
     /// # }
     /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::StorageError`] when the server cannot be reached, TLS
+    /// is required but not offered or not verified, or the schema is newer
+    /// than this release supports.
     pub async fn new(connection_string: &str) -> AuditResult<Self> {
-        let (client, connection) = tokio_postgres::connect(connection_string, NoTls)
-            .await
-            .map_err(|e| {
-                AuditError::StorageError(format!("Failed to connect to PostgreSQL: {}", e))
-            })?;
-
-        // Spawn connection handler
-        tokio::spawn(async move {
-            if let Err(e) = connection.await {
-                eprintln!("PostgreSQL connection error: {}", e);
+        let options = match stated_ssl_mode(connection_string).as_deref() {
+            Some("disable") => PostgresConnectOptions::new().cleartext_only_insecure(),
+            Some("prefer") | Some("allow") => {
+                PostgresConnectOptions::new().allow_cleartext_insecure()
             }
-        });
-
-        let storage = Self {
-            client: Arc::new(Mutex::new(client)),
+            _ => PostgresConnectOptions::new(),
         };
-
-        storage.initialize_schema().await?;
-        Ok(storage)
+        Self::connect_with(connection_string, options).await
     }
 
-    /// Initializes the database schema.
-    async fn initialize_schema(&self) -> AuditResult<()> {
-        let client = self.client.lock().await;
+    /// Connects with explicit transport settings and brings the schema up to
+    /// date.
+    ///
+    /// # Errors
+    ///
+    /// As [`PostgresStorage::new`].
+    pub async fn connect_with(
+        connection_string: &str,
+        options: PostgresConnectOptions,
+    ) -> AuditResult<Self> {
+        let tls = match options.transport {
+            Transport::Cleartext => TlsMode::Disabled,
+            Transport::RequireTls | Transport::PreferTls => {
+                let config = options.tls.client_config(&[]).map_err(|e| {
+                    AuditError::StorageError(format!("postgres: TLS configuration: {e}"))
+                })?;
+                TlsMode::Rustls(Arc::new(config))
+            }
+        };
+        let conn = with_settings(
+            connection_string,
+            options.transport.ssl_mode(),
+            options.connect_timeout,
+        );
+        let worker = Worker::start_async("legalis-audit-postgres", move || async move {
+            let connection = PgConnection::connect(&conn, tls)
+                .await
+                .map_err(|e| sql::db_error(DIALECT, "connecting", e))?;
+            sql::migrate(&connection, DIALECT).await?;
+            Ok(connection)
+        })
+        .await?;
+        Ok(Self {
+            worker: Arc::new(worker),
+        })
+    }
 
-        client
-            .execute(
-                "CREATE TABLE IF NOT EXISTS audit_records (
-                    id UUID PRIMARY KEY,
-                    timestamp TIMESTAMPTZ NOT NULL,
-                    event_type JSONB NOT NULL,
-                    actor JSONB NOT NULL,
-                    statute_id TEXT NOT NULL,
-                    subject_id UUID NOT NULL,
-                    context JSONB NOT NULL,
-                    result JSONB NOT NULL,
-                    previous_hash TEXT,
-                    record_hash TEXT NOT NULL
-                )",
-                &[],
-            )
+    /// The schema version recorded in the database.
+    ///
+    /// # Errors
+    ///
+    /// The database error.
+    pub async fn schema_version(&self) -> AuditResult<u32> {
+        self.worker
+            .call_async(|c| Box::pin(sql::schema_version(c, DIALECT)))
             .await
-            .map_err(|e| AuditError::StorageError(format!("Failed to create table: {}", e)))?;
-
-        client
-            .execute(
-                "CREATE INDEX IF NOT EXISTS idx_statute_id ON audit_records(statute_id)",
-                &[],
-            )
-            .await
-            .map_err(|e| AuditError::StorageError(format!("Failed to create index: {}", e)))?;
-
-        client
-            .execute(
-                "CREATE INDEX IF NOT EXISTS idx_subject_id ON audit_records(subject_id)",
-                &[],
-            )
-            .await
-            .map_err(|e| AuditError::StorageError(format!("Failed to create index: {}", e)))?;
-
-        client
-            .execute(
-                "CREATE INDEX IF NOT EXISTS idx_timestamp ON audit_records(timestamp)",
-                &[],
-            )
-            .await
-            .map_err(|e| AuditError::StorageError(format!("Failed to create index: {}", e)))?;
-
-        client
-            .execute(
-                "CREATE TABLE IF NOT EXISTS metadata (
-                    key TEXT PRIMARY KEY,
-                    value TEXT NOT NULL
-                )",
-                &[],
-            )
-            .await
-            .map_err(|e| {
-                AuditError::StorageError(format!("Failed to create metadata table: {}", e))
-            })?;
-
-        Ok(())
     }
 
     /// Stores a record (async version).
     pub async fn store_async(&self, record: AuditRecord) -> AuditResult<()> {
-        let client = self.client.lock().await;
-
-        let event_type = serde_json::to_value(&record.event_type)?;
-        let actor = serde_json::to_value(&record.actor)?;
-        let context = serde_json::to_value(&record.context)?;
-        let result_value = serde_json::to_value(&record.result)?;
-
-        client
-            .execute(
-                "INSERT INTO audit_records (
-                    id, timestamp, event_type, actor, statute_id, subject_id,
-                    context, result, previous_hash, record_hash
-                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
-                &[
-                    &record.id,
-                    &record.timestamp,
-                    &event_type,
-                    &actor,
-                    &record.statute_id,
-                    &record.subject_id,
-                    &context,
-                    &result_value,
-                    &record.previous_hash,
-                    &record.record_hash,
-                ],
-            )
+        self.worker
+            .call_async(move |c| Box::pin(sql::append(c, DIALECT, record, Link::AsIs)))
             .await
-            .map_err(|e| AuditError::StorageError(format!("Failed to insert record: {}", e)))?;
-
-        Ok(())
+            .map(|_| ())
     }
 
-    /// Retrieves a record by ID (async version).
+    /// Links a record onto the chain head, stores it and moves the head in
+    /// one transaction (async version of
+    /// [`super::AuditStorage::append_linked`]).
+    pub async fn append_linked_async(&self, record: AuditRecord) -> AuditResult<AuditRecord> {
+        self.worker
+            .call_async(move |c| Box::pin(sql::append(c, DIALECT, record, Link::Last)))
+            .await
+    }
+
+    /// Retrieves a record by ID (async version); a missing record is
+    /// [`AuditError::RecordNotFound`].
     pub async fn get_async(&self, id: Uuid) -> AuditResult<AuditRecord> {
-        let client = self.client.lock().await;
-
-        let row = client
-            .query_one(
-                "SELECT id, timestamp, event_type, actor, statute_id, subject_id,
-                        context, result, previous_hash, record_hash
-                 FROM audit_records
-                 WHERE id = $1",
-                &[&id],
-            )
+        self.worker
+            .call_async(move |c| Box::pin(sql::get(c, DIALECT, id)))
             .await
-            .map_err(|e| AuditError::StorageError(format!("Record not found: {}", e)))?;
-
-        let event_type: serde_json::Value = row.get(2);
-        let actor: serde_json::Value = row.get(3);
-        let context: serde_json::Value = row.get(6);
-        let result_value: serde_json::Value = row.get(7);
-
-        Ok(AuditRecord {
-            id: row.get(0),
-            timestamp: row.get(1),
-            event_type: serde_json::from_value(event_type)?,
-            actor: serde_json::from_value(actor)?,
-            statute_id: row.get(4),
-            subject_id: row.get(5),
-            context: serde_json::from_value(context)?,
-            result: serde_json::from_value(result_value)?,
-            previous_hash: row.get(8),
-            record_hash: row.get(9),
-        })
     }
 
-    /// Retrieves all records (async version).
+    /// Retrieves all records in chain order (async version).
     pub async fn get_all_async(&self) -> AuditResult<Vec<AuditRecord>> {
-        let client = self.client.lock().await;
-
-        let rows = client
-            .query(
-                "SELECT id, timestamp, event_type, actor, statute_id, subject_id,
-                        context, result, previous_hash, record_hash
-                 FROM audit_records
-                 ORDER BY timestamp ASC",
-                &[],
-            )
+        self.worker
+            .call_async(|c| Box::pin(sql::all(c, DIALECT)))
             .await
-            .map_err(|e| AuditError::StorageError(format!("Failed to query records: {}", e)))?;
-
-        let mut records = Vec::new();
-        for row in rows {
-            let event_type: serde_json::Value = row.get(2);
-            let actor: serde_json::Value = row.get(3);
-            let context: serde_json::Value = row.get(6);
-            let result_value: serde_json::Value = row.get(7);
-
-            records.push(AuditRecord {
-                id: row.get(0),
-                timestamp: row.get(1),
-                event_type: serde_json::from_value(event_type)?,
-                actor: serde_json::from_value(actor)?,
-                statute_id: row.get(4),
-                subject_id: row.get(5),
-                context: serde_json::from_value(context)?,
-                result: serde_json::from_value(result_value)?,
-                previous_hash: row.get(8),
-                record_hash: row.get(9),
-            });
-        }
-
-        Ok(records)
     }
 
     /// Retrieves records by statute ID (async version).
     pub async fn get_by_statute_async(&self, statute_id: &str) -> AuditResult<Vec<AuditRecord>> {
-        let client = self.client.lock().await;
-
-        let rows = client
-            .query(
-                "SELECT id, timestamp, event_type, actor, statute_id, subject_id,
-                        context, result, previous_hash, record_hash
-                 FROM audit_records
-                 WHERE statute_id = $1
-                 ORDER BY timestamp ASC",
-                &[&statute_id],
-            )
+        let statute_id = statute_id.to_string();
+        self.worker
+            .call_async(move |c| {
+                Box::pin(async move { sql::by_statute(c, DIALECT, &statute_id).await })
+            })
             .await
-            .map_err(|e| AuditError::StorageError(format!("Failed to query records: {}", e)))?;
-
-        let mut records = Vec::new();
-        for row in rows {
-            let event_type: serde_json::Value = row.get(2);
-            let actor: serde_json::Value = row.get(3);
-            let context: serde_json::Value = row.get(6);
-            let result_value: serde_json::Value = row.get(7);
-
-            records.push(AuditRecord {
-                id: row.get(0),
-                timestamp: row.get(1),
-                event_type: serde_json::from_value(event_type)?,
-                actor: serde_json::from_value(actor)?,
-                statute_id: row.get(4),
-                subject_id: row.get(5),
-                context: serde_json::from_value(context)?,
-                result: serde_json::from_value(result_value)?,
-                previous_hash: row.get(8),
-                record_hash: row.get(9),
-            });
-        }
-
-        Ok(records)
     }
 
     /// Retrieves records by subject ID (async version).
     pub async fn get_by_subject_async(&self, subject_id: Uuid) -> AuditResult<Vec<AuditRecord>> {
-        let client = self.client.lock().await;
-
-        let rows = client
-            .query(
-                "SELECT id, timestamp, event_type, actor, statute_id, subject_id,
-                        context, result, previous_hash, record_hash
-                 FROM audit_records
-                 WHERE subject_id = $1
-                 ORDER BY timestamp ASC",
-                &[&subject_id],
-            )
+        self.worker
+            .call_async(move |c| Box::pin(sql::by_subject(c, DIALECT, subject_id)))
             .await
-            .map_err(|e| AuditError::StorageError(format!("Failed to query records: {}", e)))?;
-
-        let mut records = Vec::new();
-        for row in rows {
-            let event_type: serde_json::Value = row.get(2);
-            let actor: serde_json::Value = row.get(3);
-            let context: serde_json::Value = row.get(6);
-            let result_value: serde_json::Value = row.get(7);
-
-            records.push(AuditRecord {
-                id: row.get(0),
-                timestamp: row.get(1),
-                event_type: serde_json::from_value(event_type)?,
-                actor: serde_json::from_value(actor)?,
-                statute_id: row.get(4),
-                subject_id: row.get(5),
-                context: serde_json::from_value(context)?,
-                result: serde_json::from_value(result_value)?,
-                previous_hash: row.get(8),
-                record_hash: row.get(9),
-            });
-        }
-
-        Ok(records)
     }
 
     /// Retrieves records within a time range (async version).
@@ -304,125 +368,85 @@ impl PostgresStorage {
         start: DateTime<Utc>,
         end: DateTime<Utc>,
     ) -> AuditResult<Vec<AuditRecord>> {
-        let client = self.client.lock().await;
-
-        let rows = client
-            .query(
-                "SELECT id, timestamp, event_type, actor, statute_id, subject_id,
-                        context, result, previous_hash, record_hash
-                 FROM audit_records
-                 WHERE timestamp >= $1 AND timestamp <= $2
-                 ORDER BY timestamp ASC",
-                &[&start, &end],
-            )
+        self.worker
+            .call_async(move |c| Box::pin(sql::by_time_range(c, DIALECT, start, end)))
             .await
-            .map_err(|e| AuditError::StorageError(format!("Failed to query records: {}", e)))?;
-
-        let mut records = Vec::new();
-        for row in rows {
-            let event_type: serde_json::Value = row.get(2);
-            let actor: serde_json::Value = row.get(3);
-            let context: serde_json::Value = row.get(6);
-            let result_value: serde_json::Value = row.get(7);
-
-            records.push(AuditRecord {
-                id: row.get(0),
-                timestamp: row.get(1),
-                event_type: serde_json::from_value(event_type)?,
-                actor: serde_json::from_value(actor)?,
-                statute_id: row.get(4),
-                subject_id: row.get(5),
-                context: serde_json::from_value(context)?,
-                result: serde_json::from_value(result_value)?,
-                previous_hash: row.get(8),
-                record_hash: row.get(9),
-            });
-        }
-
-        Ok(records)
     }
 
     /// Returns the total number of records (async version).
     pub async fn count_async(&self) -> AuditResult<usize> {
-        let client = self.client.lock().await;
-
-        let row = client
-            .query_one("SELECT COUNT(*) FROM audit_records", &[])
+        self.worker
+            .call_async(|c| Box::pin(sql::count(c, DIALECT)))
             .await
-            .map_err(|e| AuditError::StorageError(format!("Failed to count records: {}", e)))?;
-
-        let count: i64 = row.get(0);
-        Ok(count as usize)
     }
 
     /// Gets the hash of the last record in the chain (async version).
     pub async fn get_last_hash_async(&self) -> AuditResult<Option<String>> {
-        let client = self.client.lock().await;
-
-        let row = client
-            .query_opt("SELECT value FROM metadata WHERE key = 'last_hash'", &[])
+        self.worker
+            .call_async(|c| Box::pin(sql::head(c, DIALECT)))
             .await
-            .map_err(|e| AuditError::StorageError(format!("Failed to get last hash: {}", e)))?;
-
-        Ok(row.map(|r| r.get(0)))
     }
 
     /// Updates the last hash (async version).
     pub async fn set_last_hash_async(&self, hash: Option<String>) -> AuditResult<()> {
-        let client = self.client.lock().await;
-
-        if let Some(h) = hash {
-            client
-                .execute(
-                    "INSERT INTO metadata (key, value) VALUES ('last_hash', $1)
-                     ON CONFLICT (key) DO UPDATE SET value = $1",
-                    &[&h],
-                )
-                .await
-                .map_err(|e| AuditError::StorageError(format!("Failed to set last hash: {}", e)))?;
-        } else {
-            client
-                .execute("DELETE FROM metadata WHERE key = 'last_hash'", &[])
-                .await
-                .map_err(|e| {
-                    AuditError::StorageError(format!("Failed to delete last hash: {}", e))
-                })?;
-        }
-
-        Ok(())
+        self.worker
+            .call_async(move |c| Box::pin(sql::set_head(c, DIALECT, hash)))
+            .await
     }
 }
 
-// Implement the synchronous AuditStorage trait by blocking on async operations
 impl super::AuditStorage for PostgresStorage {
     fn store(&mut self, record: AuditRecord) -> AuditResult<()> {
-        tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(self.store_async(record))
-        })
+        self.worker
+            .call(move |c| Box::pin(sql::append(c, DIALECT, record, Link::AsIs)))
+            .map(|_| ())
+    }
+
+    fn append_linked(&mut self, record: AuditRecord) -> AuditResult<AuditRecord> {
+        self.worker
+            .call(move |c| Box::pin(sql::append(c, DIALECT, record, Link::Last)))
+    }
+
+    fn append_linked_scoped(
+        &mut self,
+        record: AuditRecord,
+        scope: &ChainScope,
+    ) -> AuditResult<AuditRecord> {
+        let link = Link::Scope(scope.clone());
+        self.worker
+            .call(move |c| Box::pin(sql::append(c, DIALECT, record, link)))
+    }
+
+    fn scoped_head(&self, scope: &ChainScope) -> AuditResult<Option<String>> {
+        let scope = scope.clone();
+        self.worker
+            .call(move |c| Box::pin(async move { sql::scoped_head(c, DIALECT, &scope).await }))
+    }
+
+    /// A chain head that is not the hash of the last row: rows were removed
+    /// or the head was changed.
+    fn storage_faults(&self) -> AuditResult<Vec<StorageFault>> {
+        self.worker.call(|c| Box::pin(sql::faults(c, DIALECT)))
     }
 
     fn get(&self, id: Uuid) -> AuditResult<AuditRecord> {
-        tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(self.get_async(id))
-        })
+        self.worker
+            .call(move |c| Box::pin(sql::get(c, DIALECT, id)))
     }
 
     fn get_all(&self) -> AuditResult<Vec<AuditRecord>> {
-        tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(self.get_all_async())
-        })
+        self.worker.call(|c| Box::pin(sql::all(c, DIALECT)))
     }
 
     fn get_by_statute(&self, statute_id: &str) -> AuditResult<Vec<AuditRecord>> {
-        tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(self.get_by_statute_async(statute_id))
-        })
+        let statute_id = statute_id.to_string();
+        self.worker
+            .call(move |c| Box::pin(async move { sql::by_statute(c, DIALECT, &statute_id).await }))
     }
 
     fn get_by_subject(&self, subject_id: Uuid) -> AuditResult<Vec<AuditRecord>> {
-        tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(self.get_by_subject_async(subject_id))
-        })
+        self.worker
+            .call(move |c| Box::pin(sql::by_subject(c, DIALECT, subject_id)))
     }
 
     fn get_by_time_range(
@@ -430,26 +454,24 @@ impl super::AuditStorage for PostgresStorage {
         start: DateTime<Utc>,
         end: DateTime<Utc>,
     ) -> AuditResult<Vec<AuditRecord>> {
-        tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(self.get_by_time_range_async(start, end))
-        })
+        self.worker
+            .call(move |c| Box::pin(sql::by_time_range(c, DIALECT, start, end)))
     }
 
     fn count(&self) -> AuditResult<usize> {
-        tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(self.count_async())
-        })
+        self.worker.call(|c| Box::pin(sql::count(c, DIALECT)))
     }
 
     fn get_last_hash(&self) -> AuditResult<Option<String>> {
-        tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(self.get_last_hash_async())
-        })
+        self.worker.call(|c| Box::pin(sql::head(c, DIALECT)))
     }
 
     fn set_last_hash(&mut self, hash: Option<String>) -> AuditResult<()> {
-        tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(self.set_last_hash_async(hash))
-        })
+        self.worker
+            .call(move |c| Box::pin(sql::set_head(c, DIALECT, hash)))
     }
 }
+
+#[cfg(test)]
+#[path = "postgres_tests.rs"]
+mod tests;

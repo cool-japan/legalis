@@ -1,7 +1,17 @@
-//! Multi-node audit synchronization for distributed audit trails
+//! Multi-node replication of audit trails.
 //!
-//! This module provides functionality for synchronizing audit records across
-//! multiple nodes in a distributed system, ensuring consistency and availability.
+//! * [`DistributedAuditManager`] keeps a registry of the cluster's nodes and,
+//!   once connected to a [`legalis_core::transport::Transport`]
+//!   ([`DistributedAuditManager::connected`]), replicates audit trails between
+//!   them: each node serves its own trail, and pulls the trails of the members
+//!   it mirrors into replica stores, verifying every record hash and chain
+//!   link before it stores anything (see [`replication`]). Heartbeats carry
+//!   each node's record count and chain head.
+//! * [`raft`]: one replicated log with a leader, for clusters where several
+//!   nodes append to the same trail.
+//! * [`consensus`]: signed majority votes on record proposals.
+//! * [`sync`] and [`aggregation`]: bookkeeping types for synchronisation
+//!   state and cross-node queries (they perform no I/O themselves).
 
 use crate::{AuditRecord, storage::AuditStorage};
 use chrono::{DateTime, Utc};
@@ -13,6 +23,8 @@ use uuid::Uuid;
 
 pub mod aggregation;
 pub mod consensus;
+pub mod raft;
+pub mod replication;
 pub mod sync;
 
 /// Errors that can occur during distributed operations
@@ -35,6 +47,69 @@ pub enum DistributedError {
 
     #[error("Invalid node state: {0}")]
     InvalidState(String),
+}
+
+const NOT_IMPLEMENTED_PREFIX: &str = "not implemented: ";
+const NOT_LEADER_PREFIX: &str = "not leader: ";
+const OUTCOME_UNKNOWN_PREFIX: &str = "outcome unknown: ";
+const NOT_CONFIGURED_PREFIX: &str = "not configured: ";
+
+impl DistributedError {
+    /// An algorithm this release does not implement (it could exist in
+    /// Pure Rust; it has not been written), as
+    /// [`DistributedError::ConsensusError`] with the message
+    /// `"not implemented: <what>"`.
+    pub fn not_implemented(what: impl std::fmt::Display) -> Self {
+        DistributedError::ConsensusError(format!("{NOT_IMPLEMENTED_PREFIX}{what}"))
+    }
+
+    /// Whether this error reports an algorithm this release does not
+    /// implement (Paxos and PBFT consensus).
+    #[must_use]
+    pub fn is_not_implemented(&self) -> bool {
+        matches!(self, DistributedError::ConsensusError(m) if m.starts_with(NOT_IMPLEMENTED_PREFIX))
+    }
+
+    /// A request that only the Raft leader can serve, as
+    /// [`DistributedError::ConsensusError`] with the prefix
+    /// `"not leader: "`.
+    pub(crate) fn not_leader(what: impl std::fmt::Display) -> Self {
+        DistributedError::ConsensusError(format!("{NOT_LEADER_PREFIX}{what}"))
+    }
+
+    /// A message whose delivery is unknown (the peer may or may not have
+    /// received it), as [`DistributedError::NetworkError`] with the prefix
+    /// `"outcome unknown: "`. Never retried automatically.
+    pub fn outcome_unknown(what: impl std::fmt::Display) -> Self {
+        DistributedError::NetworkError(format!("{OUTCOME_UNKNOWN_PREFIX}{what}"))
+    }
+
+    /// Whether this error reports a message whose delivery is unknown.
+    #[must_use]
+    pub fn is_outcome_unknown(&self) -> bool {
+        matches!(self, DistributedError::NetworkError(m) if m.starts_with(OUTCOME_UNKNOWN_PREFIX))
+    }
+
+    /// Something needed is not set up (no transport, no replica store for a
+    /// node), as [`DistributedError::InvalidState`] with the prefix
+    /// `"not configured: "`.
+    pub fn not_configured(what: impl std::fmt::Display) -> Self {
+        DistributedError::InvalidState(format!("{NOT_CONFIGURED_PREFIX}{what}"))
+    }
+
+    /// Whether this error reports something that is not configured.
+    #[must_use]
+    pub fn is_not_configured(&self) -> bool {
+        matches!(self, DistributedError::InvalidState(m) if m.starts_with(NOT_CONFIGURED_PREFIX))
+    }
+
+    /// Whether a Raft request was refused because this node is not the
+    /// leader (retry on the leader, see
+    /// [`raft::RaftNode::leader`]).
+    #[must_use]
+    pub fn is_not_leader(&self) -> bool {
+        matches!(self, DistributedError::ConsensusError(m) if m.starts_with(NOT_LEADER_PREFIX))
+    }
 }
 
 /// Node identifier in the distributed system
@@ -188,24 +263,40 @@ impl DistributedRecord {
     }
 }
 
-/// Manager for distributed audit trail nodes
+/// Manager for distributed audit trail nodes.
+///
+/// Built with [`DistributedAuditManager::new`] it is a registry of nodes
+/// only; [`DistributedAuditManager::connected`] attaches a transport and
+/// the set of members it accepts, and replication runs as described in
+/// [`replication`]. `storage` is the trail this node serves to the others.
 pub struct DistributedAuditManager {
     node_id: NodeId,
     nodes: Arc<RwLock<HashMap<NodeId, NodeInfo>>>,
     vector_clock: Arc<RwLock<VectorClock>>,
-    #[allow(dead_code)]
     storage: Arc<dyn AuditStorage>,
+    link: Option<replication::Link>,
+    replicas: std::sync::Mutex<HashMap<NodeId, replication::Replica>>,
+    refusals: std::sync::Mutex<replication::Refusals>,
+    clock: Arc<dyn legalis_core::clock::Clock>,
+}
+
+impl std::fmt::Debug for DistributedAuditManager {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DistributedAuditManager")
+            .field("node_id", &self.node_id)
+            .field("connected", &self.link.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl DistributedAuditManager {
-    /// Create a new distributed audit manager
+    /// Create a new distributed audit manager. The local node is registered
+    /// with an empty address (nothing is bound until a transport is
+    /// attached; set the address others use with
+    /// [`DistributedAuditManager::with_address`]).
     pub fn new(node_id: NodeId, storage: Arc<dyn AuditStorage>) -> Self {
         let mut nodes = HashMap::new();
-        let node_info = NodeInfo::new(
-            node_id.clone(),
-            "localhost:8080".to_string(),
-            "default".to_string(),
-        );
+        let node_info = NodeInfo::new(node_id.clone(), String::new(), "default".to_string());
         nodes.insert(node_id.clone(), node_info);
 
         Self {
@@ -213,6 +304,10 @@ impl DistributedAuditManager {
             nodes: Arc::new(RwLock::new(nodes)),
             vector_clock: Arc::new(RwLock::new(VectorClock::new())),
             storage,
+            link: None,
+            replicas: std::sync::Mutex::new(HashMap::new()),
+            refusals: std::sync::Mutex::new(replication::Refusals::default()),
+            clock: Arc::new(legalis_core::clock::SystemClock),
         }
     }
 

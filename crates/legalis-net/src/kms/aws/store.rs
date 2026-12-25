@@ -624,18 +624,24 @@ impl KeyBackend for AwsKmsKeyStore {
         Ok(())
     }
 
+    fn can_rsa_oaep_unwrap(&self, id: &PublicKeyId) -> Result<bool, CryptoError> {
+        Ok(matches!(
+            self.index.get(id)?.kind,
+            Kind::Classical {
+                usage: AwsKeyUsage::EncryptDecrypt,
+                key_type: ClassicalKeyType::Rsa,
+            }
+        ))
+    }
+
     fn rsa_oaep_unwrap(
         &self,
         id: &PublicKeyId,
         ciphertext: &[u8],
     ) -> Result<SecretBytes, CryptoError> {
         let entry = self.index.get(id)?;
-        match &entry.kind {
-            Kind::Classical {
-                usage: AwsKeyUsage::EncryptDecrypt,
-                key_type: ClassicalKeyType::Rsa,
-            } => {}
-            _ => return Err(unusable(id, "not an RSA encryption key")),
+        if !self.can_rsa_oaep_unwrap(id)? {
+            return Err(unusable(id, "not an RSA encryption key"));
         }
         let client = self.client.clone();
         let arn = entry.native.clone();

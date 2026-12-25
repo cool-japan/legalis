@@ -6,15 +6,13 @@ use legalis_core::Statute;
 use std::collections::{HashMap, HashSet};
 
 use super::functions::html_escape;
-use super::functions_3::{check_ctl_star_path, check_ctl_star_path_universal};
 use super::types::{CrossReferenceErrorType, SequenceConstraint};
 use super::types_3::{
     CrossReferenceError, CtlFormula, DeadlineViolation, SequenceVerificationResult,
     SequenceViolation, SimilarityScore, TerminologyInconsistency,
 };
 use super::types_4::{
-    AmbiguousTerm, CtlStarFormula, CtlStarPathFormula, Deadline, LtlFormula, Severity,
-    TemporalState, TransitionSystem,
+    AmbiguousTerm, CtlStarFormula, Deadline, LtlFormula, Severity, TemporalState, TransitionSystem,
 };
 use super::types_5::{
     DeadlineVerificationResult, IdeDiagnostic, QuickFix, VerificationError, VerificationResult,
@@ -729,38 +727,49 @@ fn condition_overlap_similarity(
     }
     matching_pairs as f64 / total_comparisons as f64
 }
-/// Checks if two conditions are similar.
+/// Checks if two conditions are similar (without recursion: pairs of
+/// sub-conditions are compared from an explicit stack).
 fn conditions_are_similar(c1: &legalis_core::Condition, c2: &legalis_core::Condition) -> bool {
     use legalis_core::Condition;
-    match (c1, c2) {
-        (Condition::Age { .. }, Condition::Age { .. }) => true,
-        (Condition::Income { .. }, Condition::Income { .. }) => true,
-        (Condition::HasAttribute { key: k1 }, Condition::HasAttribute { key: k2 }) => k1 == k2,
-        (
-            Condition::AttributeEquals { key: k1, .. },
-            Condition::AttributeEquals { key: k2, .. },
-        ) => k1 == k2,
-        (Condition::DateRange { .. }, Condition::DateRange { .. }) => true,
-        (Condition::Geographic { .. }, Condition::Geographic { .. }) => true,
-        (Condition::EntityRelationship { .. }, Condition::EntityRelationship { .. }) => true,
-        (Condition::ResidencyDuration { .. }, Condition::ResidencyDuration { .. }) => true,
-        (Condition::Duration { .. }, Condition::Duration { .. }) => true,
-        (Condition::Percentage { .. }, Condition::Percentage { .. }) => true,
-        (Condition::SetMembership { .. }, Condition::SetMembership { .. }) => true,
-        (Condition::Pattern { .. }, Condition::Pattern { .. }) => true,
-        (Condition::Calculation { .. }, Condition::Calculation { .. }) => true,
-        (Condition::Custom { description: d1 }, Condition::Custom { description: d2 }) => {
-            string_similarity(d1, d2) > 0.7
+    let mut pairs = vec![(c1, c2)];
+    while let Some((c1, c2)) = pairs.pop() {
+        let similar = match (c1, c2) {
+            (Condition::Age { .. }, Condition::Age { .. }) => true,
+            (Condition::Income { .. }, Condition::Income { .. }) => true,
+            (Condition::HasAttribute { key: k1 }, Condition::HasAttribute { key: k2 }) => k1 == k2,
+            (
+                Condition::AttributeEquals { key: k1, .. },
+                Condition::AttributeEquals { key: k2, .. },
+            ) => k1 == k2,
+            (Condition::DateRange { .. }, Condition::DateRange { .. }) => true,
+            (Condition::Geographic { .. }, Condition::Geographic { .. }) => true,
+            (Condition::EntityRelationship { .. }, Condition::EntityRelationship { .. }) => true,
+            (Condition::ResidencyDuration { .. }, Condition::ResidencyDuration { .. }) => true,
+            (Condition::Duration { .. }, Condition::Duration { .. }) => true,
+            (Condition::Percentage { .. }, Condition::Percentage { .. }) => true,
+            (Condition::SetMembership { .. }, Condition::SetMembership { .. }) => true,
+            (Condition::Pattern { .. }, Condition::Pattern { .. }) => true,
+            (Condition::Calculation { .. }, Condition::Calculation { .. }) => true,
+            (Condition::Custom { description: d1 }, Condition::Custom { description: d2 }) => {
+                string_similarity(d1, d2) > 0.7
+            }
+            (Condition::And(l1, r1), Condition::And(l2, r2))
+            | (Condition::Or(l1, r1), Condition::Or(l2, r2)) => {
+                pairs.push((r1, r2));
+                pairs.push((l1, l2));
+                true
+            }
+            (Condition::Not(c1), Condition::Not(c2)) => {
+                pairs.push((c1, c2));
+                true
+            }
+            _ => false,
+        };
+        if !similar {
+            return false;
         }
-        (Condition::And(l1, r1), Condition::And(l2, r2)) => {
-            conditions_are_similar(l1, l2) && conditions_are_similar(r1, r2)
-        }
-        (Condition::Or(l1, r1), Condition::Or(l2, r2)) => {
-            conditions_are_similar(l1, l2) && conditions_are_similar(r1, r2)
-        }
-        (Condition::Not(c1), Condition::Not(c2)) => conditions_are_similar(c1, c2),
-        _ => false,
     }
+    true
 }
 /// Finds pairs of statutes with high semantic similarity (potential duplicates).
 ///
@@ -924,24 +933,18 @@ pub(super) fn extract_statute_references_from_conditions(
     }
     refs
 }
-/// Recursively extracts references from a single condition.
+/// Extracts the references of a single condition (through `And`, `Or` and
+/// `Not`, without recursion), in source order.
 fn extract_refs_from_single_condition(condition: &legalis_core::Condition, refs: &mut Vec<String>) {
     use legalis_core::Condition;
-    match condition {
-        Condition::Custom { description } => {
-            if let Some(statute_ref) = description.strip_prefix("statute:") {
-                refs.push(statute_ref.trim().to_string());
-            }
+    crate::checks::walk::find_through_connectives(condition, |node| {
+        if let Condition::Custom { description } = node
+            && let Some(statute_ref) = description.strip_prefix("statute:")
+        {
+            refs.push(statute_ref.trim().to_string());
         }
-        Condition::And(left, right) | Condition::Or(left, right) => {
-            extract_refs_from_single_condition(left, refs);
-            extract_refs_from_single_condition(right, refs);
-        }
-        Condition::Not(inner) => {
-            extract_refs_from_single_condition(inner, refs);
-        }
-        _ => {}
-    }
+        false
+    });
 }
 /// Generates a cross-reference validation report.
 pub fn cross_reference_report(statutes: &[Statute]) -> String {
@@ -1232,326 +1235,42 @@ pub fn generate_quick_fixes(error: &VerificationError) -> Vec<QuickFix> {
         }
     }
 }
-/// Checks if an LTL formula holds in a transition system.
+/// Checks that an LTL formula holds on every infinite path of a transition
+/// system from every initial state.
 ///
-/// This is a simplified model checker that verifies LTL properties
-/// over finite traces. For production use, consider using a dedicated
-/// model checker like SPIN or NuSMV.
+/// Decided exactly by the Büchi-automaton product of
+/// [`crate::model_checking::check_ltl`]. A state without successor repeats
+/// forever (see [`crate::model_checking::exact`]). Returns `false` when the
+/// question cannot be answered (no or unknown initial state, a formula over
+/// the size limits): "false" then means "not established"; use
+/// [`try_verify_ltl`] to tell the reasons apart.
 pub fn verify_ltl(system: &TransitionSystem, formula: &LtlFormula) -> bool {
-    for initial_id in &system.initial_states {
-        if let Some(initial_state) = system.states.get(initial_id) {
-            let mut visited = HashSet::new();
-            if !check_ltl_from_state(system, initial_state, formula, &mut visited) {
-                return false;
-            }
-        }
-    }
-    true
+    try_verify_ltl(system, formula).unwrap_or(false)
 }
-/// Helper function to check LTL from a specific state.
-#[allow(dead_code)]
-fn check_ltl_from_state(
+/// Like [`verify_ltl`], with the reason when the question cannot be
+/// answered, and a counterexample lasso when the formula fails (through
+/// [`crate::model_checking::exact::try_check_ltl`]).
+pub fn try_verify_ltl(
     system: &TransitionSystem,
-    state: &TemporalState,
     formula: &LtlFormula,
-    visited: &mut HashSet<String>,
-) -> bool {
-    if visited.contains(&state.id) {
-        return true;
-    }
-    visited.insert(state.id.clone());
-    match formula {
-        LtlFormula::Atom(prop) => state.satisfies(prop),
-        LtlFormula::Not(f) => !check_ltl_from_state(system, state, f, visited),
-        LtlFormula::And(left, right) => {
-            check_ltl_from_state(system, state, left, visited)
-                && check_ltl_from_state(system, state, right, visited)
-        }
-        LtlFormula::Or(left, right) => {
-            check_ltl_from_state(system, state, left, visited)
-                || check_ltl_from_state(system, state, right, visited)
-        }
-        LtlFormula::Implies(left, right) => {
-            !check_ltl_from_state(system, state, left, visited)
-                || check_ltl_from_state(system, state, right, visited)
-        }
-        LtlFormula::Next(f) => {
-            let successors = system.successors(&state.id);
-            if successors.is_empty() {
-                return true;
-            }
-            successors
-                .iter()
-                .all(|s| check_ltl_from_state(system, s, f, visited))
-        }
-        LtlFormula::Eventually(f) => {
-            check_eventually(system, state, f, visited, &mut HashSet::new())
-        }
-        LtlFormula::Always(f) => check_always(system, state, f, visited),
-        LtlFormula::Until(left, right) => {
-            check_until(system, state, left, right, visited, &mut HashSet::new())
-        }
-        LtlFormula::Release(left, right) => {
-            let not_p = LtlFormula::not(*left.clone());
-            let not_q = LtlFormula::not(*right.clone());
-            !check_until(system, state, &not_p, &not_q, visited, &mut HashSet::new())
-        }
-    }
+) -> Result<bool, crate::error::VerifierError> {
+    Ok(crate::model_checking::exact::try_check_ltl(system, formula)?.holds)
 }
-#[allow(dead_code)]
-fn check_eventually(
-    system: &TransitionSystem,
-    state: &TemporalState,
-    formula: &LtlFormula,
-    visited: &mut HashSet<String>,
-    path_visited: &mut HashSet<String>,
-) -> bool {
-    if path_visited.contains(&state.id) {
-        return false;
-    }
-    path_visited.insert(state.id.clone());
-    if check_ltl_from_state(system, state, formula, visited) {
-        return true;
-    }
-    let successors = system.successors(&state.id);
-    successors
-        .iter()
-        .any(|s| check_eventually(system, s, formula, visited, path_visited))
-}
-#[allow(dead_code)]
-fn check_always(
-    system: &TransitionSystem,
-    state: &TemporalState,
-    formula: &LtlFormula,
-    visited: &mut HashSet<String>,
-) -> bool {
-    if !check_ltl_from_state(system, state, formula, visited) {
-        return false;
-    }
-    let successors = system.successors(&state.id);
-    if successors.is_empty() {
-        return true;
-    }
-    successors
-        .iter()
-        .all(|s| check_always(system, s, formula, visited))
-}
-#[allow(dead_code)]
-fn check_until(
-    system: &TransitionSystem,
-    state: &TemporalState,
-    left: &LtlFormula,
-    right: &LtlFormula,
-    visited: &mut HashSet<String>,
-    path_visited: &mut HashSet<String>,
-) -> bool {
-    if path_visited.contains(&state.id) {
-        return false;
-    }
-    path_visited.insert(state.id.clone());
-    if check_ltl_from_state(system, state, right, visited) {
-        return true;
-    }
-    if !check_ltl_from_state(system, state, left, visited) {
-        return false;
-    }
-    let successors = system.successors(&state.id);
-    successors
-        .iter()
-        .any(|s| check_until(system, s, left, right, visited, path_visited))
-}
-/// Checks if a CTL formula holds in a transition system.
+/// Checks that a CTL formula holds in every initial state of a transition
+/// system, by the symbolic fixpoint engine
+/// [`crate::model_checking::check_ctl_symbolic`]. A state without successor
+/// repeats forever. Returns `false` when the question cannot be answered;
+/// use [`try_verify_ctl`] for the reason.
 pub fn verify_ctl(system: &TransitionSystem, formula: &CtlFormula) -> bool {
-    for initial_id in &system.initial_states {
-        if let Some(initial_state) = system.states.get(initial_id)
-            && !check_ctl_from_state(system, initial_state, formula)
-        {
-            return false;
-        }
-    }
-    true
+    try_verify_ctl(system, formula).unwrap_or(false)
 }
-#[allow(dead_code)]
-fn check_ctl_from_state(
+/// Like [`verify_ctl`], with the reason when the question cannot be
+/// answered.
+pub fn try_verify_ctl(
     system: &TransitionSystem,
-    state: &TemporalState,
     formula: &CtlFormula,
-) -> bool {
-    match formula {
-        CtlFormula::Atom(prop) => state.satisfies(prop),
-        CtlFormula::Not(f) => !check_ctl_from_state(system, state, f),
-        CtlFormula::And(left, right) => {
-            check_ctl_from_state(system, state, left) && check_ctl_from_state(system, state, right)
-        }
-        CtlFormula::Or(left, right) => {
-            check_ctl_from_state(system, state, left) || check_ctl_from_state(system, state, right)
-        }
-        CtlFormula::Implies(left, right) => {
-            !check_ctl_from_state(system, state, left) || check_ctl_from_state(system, state, right)
-        }
-        CtlFormula::ExistsNext(f) => {
-            let successors = system.successors(&state.id);
-            successors
-                .iter()
-                .any(|s| check_ctl_from_state(system, s, f))
-        }
-        CtlFormula::AllNext(f) => {
-            let successors = system.successors(&state.id);
-            if successors.is_empty() {
-                return true;
-            }
-            successors
-                .iter()
-                .all(|s| check_ctl_from_state(system, s, f))
-        }
-        CtlFormula::ExistsEventually(f) => {
-            check_ctl_exists_eventually(system, state, f, &mut HashSet::new())
-        }
-        CtlFormula::AllEventually(f) => {
-            check_ctl_all_eventually(system, state, f, &mut HashSet::new())
-        }
-        CtlFormula::ExistsAlways(f) => {
-            check_ctl_exists_always(system, state, f, &mut HashSet::new())
-        }
-        CtlFormula::AllAlways(f) => check_ctl_all_always(system, state, f, &mut HashSet::new()),
-        CtlFormula::ExistsUntil(left, right) => {
-            check_ctl_exists_until(system, state, left, right, &mut HashSet::new())
-        }
-        CtlFormula::AllUntil(left, right) => {
-            check_ctl_all_until(system, state, left, right, &mut HashSet::new())
-        }
-    }
-}
-#[allow(dead_code)]
-fn check_ctl_exists_eventually(
-    system: &TransitionSystem,
-    state: &TemporalState,
-    formula: &CtlFormula,
-    visited: &mut HashSet<String>,
-) -> bool {
-    if visited.contains(&state.id) {
-        return false;
-    }
-    visited.insert(state.id.clone());
-    if check_ctl_from_state(system, state, formula) {
-        return true;
-    }
-    let successors = system.successors(&state.id);
-    successors
-        .iter()
-        .any(|s| check_ctl_exists_eventually(system, s, formula, visited))
-}
-#[allow(dead_code)]
-fn check_ctl_all_eventually(
-    system: &TransitionSystem,
-    state: &TemporalState,
-    formula: &CtlFormula,
-    visited: &mut HashSet<String>,
-) -> bool {
-    if visited.contains(&state.id) {
-        return false;
-    }
-    visited.insert(state.id.clone());
-    if check_ctl_from_state(system, state, formula) {
-        return true;
-    }
-    let successors = system.successors(&state.id);
-    if successors.is_empty() {
-        return false;
-    }
-    successors
-        .iter()
-        .all(|s| check_ctl_all_eventually(system, s, formula, visited))
-}
-#[allow(dead_code)]
-fn check_ctl_exists_always(
-    system: &TransitionSystem,
-    state: &TemporalState,
-    formula: &CtlFormula,
-    visited: &mut HashSet<String>,
-) -> bool {
-    if !check_ctl_from_state(system, state, formula) {
-        return false;
-    }
-    if visited.contains(&state.id) {
-        return true;
-    }
-    visited.insert(state.id.clone());
-    let successors = system.successors(&state.id);
-    successors
-        .iter()
-        .any(|s| check_ctl_exists_always(system, s, formula, visited))
-}
-#[allow(dead_code)]
-fn check_ctl_all_always(
-    system: &TransitionSystem,
-    state: &TemporalState,
-    formula: &CtlFormula,
-    visited: &mut HashSet<String>,
-) -> bool {
-    if !check_ctl_from_state(system, state, formula) {
-        return false;
-    }
-    if visited.contains(&state.id) {
-        return true;
-    }
-    visited.insert(state.id.clone());
-    let successors = system.successors(&state.id);
-    if successors.is_empty() {
-        return true;
-    }
-    successors
-        .iter()
-        .all(|s| check_ctl_all_always(system, s, formula, visited))
-}
-#[allow(dead_code)]
-fn check_ctl_exists_until(
-    system: &TransitionSystem,
-    state: &TemporalState,
-    left: &CtlFormula,
-    right: &CtlFormula,
-    visited: &mut HashSet<String>,
-) -> bool {
-    if visited.contains(&state.id) {
-        return false;
-    }
-    visited.insert(state.id.clone());
-    if check_ctl_from_state(system, state, right) {
-        return true;
-    }
-    if !check_ctl_from_state(system, state, left) {
-        return false;
-    }
-    let successors = system.successors(&state.id);
-    successors
-        .iter()
-        .any(|s| check_ctl_exists_until(system, s, left, right, visited))
-}
-#[allow(dead_code)]
-fn check_ctl_all_until(
-    system: &TransitionSystem,
-    state: &TemporalState,
-    left: &CtlFormula,
-    right: &CtlFormula,
-    visited: &mut HashSet<String>,
-) -> bool {
-    if visited.contains(&state.id) {
-        return false;
-    }
-    visited.insert(state.id.clone());
-    if check_ctl_from_state(system, state, right) {
-        return true;
-    }
-    if !check_ctl_from_state(system, state, left) {
-        return false;
-    }
-    let successors = system.successors(&state.id);
-    if successors.is_empty() {
-        return false;
-    }
-    successors
-        .iter()
-        .all(|s| check_ctl_all_until(system, s, left, right, visited))
+) -> Result<bool, crate::error::VerifierError> {
+    Ok(crate::model_checking::exact::try_check_ctl(system, formula)?.holds)
 }
 /// Verifies deadlines in a transition system.
 pub fn verify_deadlines(
@@ -1691,61 +1410,23 @@ fn check_sequence(
         .iter()
         .any(|s| check_sequence(system, s, events, current_index, strict, visited))
 }
-/// Verifies a CTL* formula on a transition system.
+/// Verifies a CTL* formula on a transition system: the formula holds in
+/// every initial state.
 ///
-/// CTL* combines the expressiveness of both CTL and LTL, allowing
-/// arbitrary nesting of path quantifiers and temporal operators.
+/// CTL* combines the expressiveness of CTL and LTL, with arbitrary nesting
+/// of path quantifiers and temporal operators. Formulas in the CTL fragment
+/// are decided by the symbolic CTL engine, the others by the labelling
+/// reduction to LTL described in [`crate::model_checking::exact`]. Returns
+/// `false` when the question cannot be answered; use [`try_verify_ctl_star`]
+/// for the reason.
 pub fn verify_ctl_star(system: &TransitionSystem, formula: &CtlStarFormula) -> bool {
-    for initial_id in &system.initial_states {
-        if let Some(initial_state) = system.states.get(initial_id)
-            && !check_ctl_star_state(system, initial_state, formula, &mut HashSet::new())
-        {
-            return false;
-        }
-    }
-    true
+    try_verify_ctl_star(system, formula).unwrap_or(false)
 }
-#[allow(dead_code)]
-pub(super) fn check_ctl_star_state(
+/// Like [`verify_ctl_star`], with the reason when the question cannot be
+/// answered.
+pub fn try_verify_ctl_star(
     system: &TransitionSystem,
-    state: &TemporalState,
     formula: &CtlStarFormula,
-    visited: &mut HashSet<String>,
-) -> bool {
-    match formula {
-        CtlStarFormula::Atom(prop) => state.satisfies(prop),
-        CtlStarFormula::Not(f) => !check_ctl_star_state(system, state, f, visited),
-        CtlStarFormula::And(left, right) => {
-            check_ctl_star_state(system, state, left, visited)
-                && check_ctl_star_state(system, state, right, visited)
-        }
-        CtlStarFormula::Or(left, right) => {
-            check_ctl_star_state(system, state, left, visited)
-                || check_ctl_star_state(system, state, right, visited)
-        }
-        CtlStarFormula::Implies(left, right) => {
-            !check_ctl_star_state(system, state, left, visited)
-                || check_ctl_star_state(system, state, right, visited)
-        }
-        CtlStarFormula::Exists(path) => check_ctl_star_exists_path(system, state, path, visited),
-        CtlStarFormula::All(path) => check_ctl_star_all_paths(system, state, path, visited),
-    }
-}
-#[allow(dead_code)]
-fn check_ctl_star_exists_path(
-    system: &TransitionSystem,
-    state: &TemporalState,
-    path: &CtlStarPathFormula,
-    visited: &mut HashSet<String>,
-) -> bool {
-    check_ctl_star_path(system, state, path, visited, &mut HashSet::new())
-}
-#[allow(dead_code)]
-fn check_ctl_star_all_paths(
-    system: &TransitionSystem,
-    state: &TemporalState,
-    path: &CtlStarPathFormula,
-    visited: &mut HashSet<String>,
-) -> bool {
-    check_ctl_star_path_universal(system, state, path, visited, &mut HashSet::new())
+) -> Result<bool, crate::error::VerifierError> {
+    Ok(crate::model_checking::exact::try_check_ctl_star(system, formula)?.holds)
 }

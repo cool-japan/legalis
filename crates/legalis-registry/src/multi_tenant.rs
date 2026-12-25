@@ -4,7 +4,9 @@
 //! - Tenant isolation with separate schemas
 //! - Cross-tenant statute sharing
 //! - Tenant-specific customization
-//! - Usage metering and quota management
+//! - Usage metering and quota management (see
+//!   [`MultiTenantRegistry::with_tenant_registry`] for what is metered and
+//!   enforced)
 //! - White-label registry support
 
 use chrono::{DateTime, Utc};
@@ -15,7 +17,12 @@ use std::sync::{Arc, RwLock};
 use thiserror::Error;
 use uuid::Uuid;
 
+use crate::sync_util::{read, write};
 use crate::{StatuteEntry, StatuteRegistry};
+
+mod metering;
+#[cfg(test)]
+mod tests_metering;
 
 // ============================================================================
 // Error Types
@@ -231,7 +238,8 @@ pub enum BrandingTheme {
 // Usage Metering & Quotas
 // ============================================================================
 
-/// Tenant resource quotas
+/// Tenant resource quotas, enforced by
+/// [`MultiTenantRegistry::with_tenant_registry`].
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TenantQuotas {
     pub max_statutes: Option<usize>,
@@ -241,7 +249,17 @@ pub struct TenantQuotas {
     pub max_concurrent_operations: Option<usize>,
 }
 
-/// Tenant usage metrics
+/// Tenant usage metrics, kept by [`MultiTenantRegistry`].
+///
+/// `statute_count`, `version_count` and `storage_bytes` are measured on the
+/// tenant's registry after every [`MultiTenantRegistry::with_tenant_registry`]
+/// call (`storage_bytes` is the JSON-serialized size of the statutes,
+/// versions, events and archive, the measure of
+/// `StatuteRegistry::health_check`). `api_calls` counts calls in the current
+/// UTC day (`period_start` is its midnight); `reads`, `writes` and
+/// `searches` count the registry operations those calls made (from
+/// `StatuteRegistry::metrics`). `exports` is not metered by the registry and
+/// stays as set by the caller.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TenantUsageMetrics {
     pub tenant_id: TenantId,
@@ -372,6 +390,10 @@ pub struct MultiTenantRegistry {
     registries: Arc<RwLock<HashMap<TenantId, StatuteRegistry>>>,
     shared_statutes: Arc<RwLock<Vec<SharedStatute>>>,
     usage_metrics: Arc<RwLock<HashMap<TenantId, TenantUsageMetrics>>>,
+    /// The UTC day each tenant's `api_calls` counter belongs to.
+    api_days: RwLock<HashMap<TenantId, chrono::NaiveDate>>,
+    /// Source of "now" for the daily counters (system clock by default).
+    clock: std::sync::Mutex<Arc<dyn legalis_core::clock::Clock>>,
 }
 
 impl MultiTenantRegistry {
@@ -381,7 +403,15 @@ impl MultiTenantRegistry {
             registries: Arc::new(RwLock::new(HashMap::new())),
             shared_statutes: Arc::new(RwLock::new(Vec::new())),
             usage_metrics: Arc::new(RwLock::new(HashMap::new())),
+            api_days: RwLock::new(HashMap::new()),
+            clock: std::sync::Mutex::new(Arc::new(legalis_core::clock::SystemClock)),
         }
+    }
+
+    /// Takes the time of the daily API-call counters from `clock`.
+    pub fn with_clock(self, clock: Arc<dyn legalis_core::clock::Clock>) -> Self {
+        *crate::sync_util::lock(&self.clock) = clock;
+        self
     }
 
     // ------------------------------------------------------------------------
@@ -390,7 +420,7 @@ impl MultiTenantRegistry {
 
     /// Create a new tenant
     pub fn create_tenant(&self, metadata: TenantMetadata) -> TenantResult<()> {
-        let mut tenants = self.tenants.write().expect("tenants rwlock poisoned");
+        let mut tenants = write(&self.tenants);
 
         if tenants.contains_key(&metadata.id) {
             return Err(TenantError::AlreadyExists(metadata.id.clone()));
@@ -400,22 +430,19 @@ impl MultiTenantRegistry {
         tenants.insert(tenant_id.clone(), metadata);
 
         // Create isolated registry for tenant
-        let mut registries = self.registries.write().expect("registries rwlock poisoned");
+        let mut registries = write(&self.registries);
         registries.insert(tenant_id.clone(), StatuteRegistry::new());
 
         // Initialize usage metrics
-        let mut metrics = self
-            .usage_metrics
-            .write()
-            .expect("usage_metrics rwlock poisoned");
-        metrics.insert(tenant_id.clone(), TenantUsageMetrics::new(tenant_id));
+        let mut metrics = write(&self.usage_metrics);
+        metrics.insert(tenant_id.clone(), self.new_usage(tenant_id));
 
         Ok(())
     }
 
     /// Get tenant metadata
     pub fn get_tenant(&self, tenant_id: &TenantId) -> TenantResult<TenantMetadata> {
-        let tenants = self.tenants.read().expect("tenants rwlock poisoned");
+        let tenants = read(&self.tenants);
         tenants
             .get(tenant_id)
             .cloned()
@@ -424,7 +451,7 @@ impl MultiTenantRegistry {
 
     /// Update tenant metadata
     pub fn update_tenant(&self, metadata: TenantMetadata) -> TenantResult<()> {
-        let mut tenants = self.tenants.write().expect("tenants rwlock poisoned");
+        let mut tenants = write(&self.tenants);
 
         if !tenants.contains_key(&metadata.id) {
             return Err(TenantError::NotFound(metadata.id.clone()));
@@ -436,7 +463,7 @@ impl MultiTenantRegistry {
 
     /// Delete tenant and all associated data
     pub fn delete_tenant(&self, tenant_id: &TenantId) -> TenantResult<()> {
-        let mut tenants = self.tenants.write().expect("tenants rwlock poisoned");
+        let mut tenants = write(&self.tenants);
 
         if !tenants.contains_key(tenant_id) {
             return Err(TenantError::NotFound(tenant_id.clone()));
@@ -445,21 +472,16 @@ impl MultiTenantRegistry {
         tenants.remove(tenant_id);
 
         // Remove tenant's registry
-        let mut registries = self.registries.write().expect("registries rwlock poisoned");
+        let mut registries = write(&self.registries);
         registries.remove(tenant_id);
+        write(&self.api_days).remove(tenant_id);
 
         // Remove usage metrics
-        let mut metrics = self
-            .usage_metrics
-            .write()
-            .expect("usage_metrics rwlock poisoned");
+        let mut metrics = write(&self.usage_metrics);
         metrics.remove(tenant_id);
 
         // Remove all sharing involving this tenant
-        let mut shares = self
-            .shared_statutes
-            .write()
-            .expect("shared_statutes rwlock poisoned");
+        let mut shares = write(&self.shared_statutes);
         shares.retain(|s| &s.owner_tenant != tenant_id && &s.shared_with != tenant_id);
 
         Ok(())
@@ -467,13 +489,13 @@ impl MultiTenantRegistry {
 
     /// List all tenants
     pub fn list_tenants(&self) -> Vec<TenantMetadata> {
-        let tenants = self.tenants.read().expect("tenants rwlock poisoned");
+        let tenants = read(&self.tenants);
         tenants.values().cloned().collect()
     }
 
     /// Get tenant count
     pub fn tenant_count(&self) -> usize {
-        let tenants = self.tenants.read().expect("tenants rwlock poisoned");
+        let tenants = read(&self.tenants);
         tenants.len()
     }
 
@@ -481,33 +503,94 @@ impl MultiTenantRegistry {
     // Tenant Isolation
     // ------------------------------------------------------------------------
 
-    /// Get tenant's isolated registry (clones the registry for read access)
-    /// Note: For write operations, use `with_tenant_registry` instead
+    /// A snapshot of the tenant's registry: an independent copy
+    /// ([`StatuteRegistry::detached_copy`]) of its statutes, versions,
+    /// events and archive.
+    ///
+    /// Writes to the copy do not reach the tenant's registry (use
+    /// [`MultiTenantRegistry::with_tenant_registry`] for that). The call
+    /// counts as an API call of the tenant and is refused like one (see
+    /// there). 0.1.6 returned a new, empty registry.
+    ///
+    /// # Errors
+    ///
+    /// [`TenantError::NotFound`], [`TenantError::AccessDenied`] for a tenant
+    /// that is not active, [`TenantError::QuotaExceeded`] when the daily API
+    /// calls are used up.
     pub fn get_tenant_registry(&self, tenant_id: &TenantId) -> TenantResult<StatuteRegistry> {
         self.check_tenant_exists(tenant_id)?;
-
-        // Since StatuteRegistry doesn't implement Clone, we create a new instance
-        // For actual use, applications should use with_tenant_registry for both read and write
-        Ok(StatuteRegistry::new())
+        self.check_tenant_active(tenant_id)?;
+        let quotas = self.get_tenant(tenant_id)?.quotas;
+        self.admit_call(tenant_id, &quotas)?;
+        let registries = read(&self.registries);
+        let registry = registries
+            .get(tenant_id)
+            .ok_or_else(|| TenantError::NotFound(tenant_id.clone()))?;
+        let copy = registry.detached_copy();
+        drop(registries);
+        Ok(copy)
     }
 
-    /// Execute operation in tenant's isolated context
+    /// Runs `f` on the tenant's registry, metering and enforcing the
+    /// tenant's quotas.
+    ///
+    /// Before `f` runs: the tenant must exist and be active; the daily API
+    /// calls (`max_api_calls_per_day`, counted per UTC day of the injected
+    /// clock, see [`MultiTenantRegistry::with_clock`]) must not be used up;
+    /// `max_concurrent_operations` of `Some(0)` refuses every call (calls run
+    /// one at a time under the registries' write lock, so any other value is
+    /// met).
+    ///
+    /// After `f` returned: the tenant's statute count, version count and
+    /// storage size are measured (see [`TenantUsageMetrics`]). When one is
+    /// above `max_statutes`, `max_storage_bytes` or (for one statute)
+    /// `max_versions_per_statute`, everything `f` changed is undone (the
+    /// registry is put back to its state before the call; webhooks that `f`
+    /// triggered have fired) and the call returns
+    /// [`TenantError::QuotaExceeded`]. The refused call still counts as an
+    /// API call.
+    ///
+    /// Taking the state to undo costs time and memory in proportion to the
+    /// tenant's registry; it is only taken when one of those three quotas is
+    /// set.
+    ///
+    /// # Errors
+    ///
+    /// [`TenantError::NotFound`], [`TenantError::AccessDenied`],
+    /// [`TenantError::QuotaExceeded`] (with the quota's name), and
+    /// [`TenantError::InvalidConfig`] when the storage size cannot be
+    /// measured while a storage quota is set (the call is undone).
     pub fn with_tenant_registry<F, R>(&self, tenant_id: &TenantId, f: F) -> TenantResult<R>
     where
         F: FnOnce(&mut StatuteRegistry) -> R,
     {
         self.check_tenant_exists(tenant_id)?;
         self.check_tenant_active(tenant_id)?;
+        let quotas = self.get_tenant(tenant_id)?.quotas;
+        self.admit_call(tenant_id, &quotas)?;
 
-        let mut registries = self.registries.write().expect("registries rwlock poisoned");
+        let mut registries = write(&self.registries);
         let registry = registries
             .get_mut(tenant_id)
             .ok_or_else(|| TenantError::NotFound(tenant_id.clone()))?;
-
-        // Update metrics
-        self.record_api_call(tenant_id);
-
-        Ok(f(registry))
+        let outcome = metering::run_metered(registry, &quotas, f);
+        drop(registries);
+        match outcome {
+            Ok((result, measured)) => {
+                self.record_measured(tenant_id, &measured);
+                Ok(result)
+            }
+            Err((measured, quota_type)) => {
+                self.record_measured(tenant_id, &measured);
+                Err(match quota_type {
+                    metering::Refusal::Quota(quota_type) => TenantError::QuotaExceeded {
+                        tenant_id: tenant_id.clone(),
+                        quota_type,
+                    },
+                    metering::Refusal::Unmeasurable(why) => TenantError::InvalidConfig(why),
+                })
+            }
+        }
     }
 
     // ------------------------------------------------------------------------
@@ -537,7 +620,7 @@ impl MultiTenantRegistry {
 
         // Verify statute exists in owner's registry
         let statute_exists = {
-            let mut registries = self.registries.write().expect("registries rwlock poisoned");
+            let mut registries = write(&self.registries);
             let owner_registry = registries
                 .get_mut(owner_tenant)
                 .ok_or_else(|| TenantError::NotFound(owner_tenant.clone()))?;
@@ -559,15 +642,8 @@ impl MultiTenantRegistry {
             permission,
         );
 
-        let mut shares = self
-            .shared_statutes
-            .write()
-            .expect("shared_statutes rwlock poisoned");
+        let mut shares = write(&self.shared_statutes);
         shares.push(share);
-
-        // Update metrics
-        self.increment_shared_statutes(owner_tenant);
-        self.increment_received_shares(shared_with);
 
         Ok(())
     }
@@ -579,10 +655,7 @@ impl MultiTenantRegistry {
         owner_tenant: &TenantId,
         shared_with: &TenantId,
     ) -> TenantResult<()> {
-        let mut shares = self
-            .shared_statutes
-            .write()
-            .expect("shared_statutes rwlock poisoned");
+        let mut shares = write(&self.shared_statutes);
         let initial_len = shares.len();
 
         shares.retain(|s| {
@@ -603,10 +676,7 @@ impl MultiTenantRegistry {
 
     /// Get all statutes shared with a tenant
     pub fn get_shared_with_tenant(&self, tenant_id: &TenantId) -> Vec<SharedStatute> {
-        let shares = self
-            .shared_statutes
-            .read()
-            .expect("shared_statutes rwlock poisoned");
+        let shares = read(&self.shared_statutes);
         shares
             .iter()
             .filter(|s| &s.shared_with == tenant_id && !s.is_expired())
@@ -616,10 +686,7 @@ impl MultiTenantRegistry {
 
     /// Get all statutes shared by a tenant
     pub fn get_shared_by_tenant(&self, tenant_id: &TenantId) -> Vec<SharedStatute> {
-        let shares = self
-            .shared_statutes
-            .read()
-            .expect("shared_statutes rwlock poisoned");
+        let shares = read(&self.shared_statutes);
         shares
             .iter()
             .filter(|s| &s.owner_tenant == tenant_id && !s.is_expired())
@@ -634,10 +701,7 @@ impl MultiTenantRegistry {
         requesting_tenant: &TenantId,
     ) -> TenantResult<StatuteEntry> {
         // Find sharing record
-        let shares = self
-            .shared_statutes
-            .read()
-            .expect("shared_statutes rwlock poisoned");
+        let shares = read(&self.shared_statutes);
         let share = shares
             .iter()
             .find(|s| s.statute_id == statute_id && &s.shared_with == requesting_tenant)
@@ -654,7 +718,7 @@ impl MultiTenantRegistry {
         }
 
         // Retrieve from owner's registry
-        let mut registries = self.registries.write().expect("registries rwlock poisoned");
+        let mut registries = write(&self.registries);
         let owner_registry = registries
             .get_mut(&share.owner_tenant)
             .ok_or_else(|| TenantError::NotFound(share.owner_tenant.clone()))?;
@@ -671,65 +735,45 @@ impl MultiTenantRegistry {
     // Usage Metering
     // ------------------------------------------------------------------------
 
-    /// Get tenant usage metrics
+    /// Get tenant usage metrics (see [`TenantUsageMetrics`]).
+    ///
+    /// `shared_statutes` and `received_shares` count the shares in force now
+    /// (0.1.6 only ever counted up, past revocation and expiry).
     pub fn get_usage_metrics(&self, tenant_id: &TenantId) -> TenantResult<TenantUsageMetrics> {
-        let metrics = self
-            .usage_metrics
-            .read()
-            .expect("usage_metrics rwlock poisoned");
-        metrics
+        let mut usage = read(&self.usage_metrics)
             .get(tenant_id)
             .cloned()
-            .ok_or_else(|| TenantError::NotFound(tenant_id.clone()))
+            .ok_or_else(|| TenantError::NotFound(tenant_id.clone()))?;
+        usage.shared_statutes = self.get_shared_by_tenant(tenant_id).len();
+        usage.received_shares = self.get_shared_with_tenant(tenant_id).len();
+        Ok(usage)
     }
 
     /// Reset tenant usage metrics
     pub fn reset_usage_metrics(&self, tenant_id: &TenantId) -> TenantResult<()> {
-        let mut metrics = self
-            .usage_metrics
-            .write()
-            .expect("usage_metrics rwlock poisoned");
+        let mut metrics = write(&self.usage_metrics);
         let tenant_metrics = metrics
             .get_mut(tenant_id)
             .ok_or_else(|| TenantError::NotFound(tenant_id.clone()))?;
 
-        tenant_metrics.reset();
+        self.reset_usage(tenant_metrics);
         Ok(())
     }
 
-    /// Check if tenant has exceeded quotas
+    /// Checks the tenant's usage against its quotas.
+    ///
+    /// [`TenantError::QuotaExceeded`] names the first quota that is
+    /// reached: more statutes than `max_statutes`, more bytes than
+    /// `max_storage_bytes`, or `max_api_calls_per_day` calls already made in
+    /// the current UTC day (no further call would be admitted). The usage
+    /// is the one measured after the last
+    /// [`MultiTenantRegistry::with_tenant_registry`] call; a counter of a past
+    /// day counts as zero. 0.1.6 compared counters that were never updated.
     pub fn check_quotas(&self, tenant_id: &TenantId) -> TenantResult<()> {
         let metadata = self.get_tenant(tenant_id)?;
+        self.roll_over_day(tenant_id);
         let usage = self.get_usage_metrics(tenant_id)?;
-
-        if let Some(max) = metadata.quotas.max_statutes
-            && usage.statute_count >= max
-        {
-            return Err(TenantError::QuotaExceeded {
-                tenant_id: tenant_id.clone(),
-                quota_type: "max_statutes".to_string(),
-            });
-        }
-
-        if let Some(max) = metadata.quotas.max_storage_bytes
-            && usage.storage_bytes >= max
-        {
-            return Err(TenantError::QuotaExceeded {
-                tenant_id: tenant_id.clone(),
-                quota_type: "max_storage_bytes".to_string(),
-            });
-        }
-
-        if let Some(max) = metadata.quotas.max_api_calls_per_day
-            && usage.api_calls >= max
-        {
-            return Err(TenantError::QuotaExceeded {
-                tenant_id: tenant_id.clone(),
-                quota_type: "max_api_calls_per_day".to_string(),
-            });
-        }
-
-        Ok(())
+        metering::check_usage(tenant_id, &metadata.quotas, &usage)
     }
 
     // ------------------------------------------------------------------------
@@ -737,7 +781,7 @@ impl MultiTenantRegistry {
     // ------------------------------------------------------------------------
 
     fn check_tenant_exists(&self, tenant_id: &TenantId) -> TenantResult<()> {
-        let tenants = self.tenants.read().expect("tenants rwlock poisoned");
+        let tenants = read(&self.tenants);
         if tenants.contains_key(tenant_id) {
             Ok(())
         } else {
@@ -746,7 +790,7 @@ impl MultiTenantRegistry {
     }
 
     fn check_tenant_active(&self, tenant_id: &TenantId) -> TenantResult<()> {
-        let tenants = self.tenants.read().expect("tenants rwlock poisoned");
+        let tenants = read(&self.tenants);
         let metadata = tenants
             .get(tenant_id)
             .ok_or_else(|| TenantError::NotFound(tenant_id.clone()))?;
@@ -761,36 +805,6 @@ impl MultiTenantRegistry {
                 tenant_id: tenant_id.clone(),
                 reason: "Tenant is archived".to_string(),
             }),
-        }
-    }
-
-    fn record_api_call(&self, tenant_id: &TenantId) {
-        let mut metrics = self
-            .usage_metrics
-            .write()
-            .expect("usage_metrics rwlock poisoned");
-        if let Some(m) = metrics.get_mut(tenant_id) {
-            m.api_calls += 1;
-        }
-    }
-
-    fn increment_shared_statutes(&self, tenant_id: &TenantId) {
-        let mut metrics = self
-            .usage_metrics
-            .write()
-            .expect("usage_metrics rwlock poisoned");
-        if let Some(m) = metrics.get_mut(tenant_id) {
-            m.shared_statutes += 1;
-        }
-    }
-
-    fn increment_received_shares(&self, tenant_id: &TenantId) {
-        let mut metrics = self
-            .usage_metrics
-            .write()
-            .expect("usage_metrics rwlock poisoned");
-        if let Some(m) = metrics.get_mut(tenant_id) {
-            m.received_shares += 1;
         }
     }
 }

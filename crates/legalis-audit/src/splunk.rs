@@ -1,13 +1,29 @@
 //! Splunk integration for audit trail export.
 //!
-//! This module provides integration with Splunk using the HTTP Event Collector (HEC).
+//! [`SplunkExporter`] formats records as events of the HTTP Event Collector
+//! (HEC) and, with the feature `net`, sends them
+//! ([`SplunkExporter::send`]) over HTTPS with the HEC token, in batches.
+//!
+//! Without indexer acknowledgement, "delivered" means that HEC answered
+//! `code: 0`: it accepted the events, not that they are indexed. With
+//! [`SplunkExporter::with_indexer_acknowledgement`] (the token must have it
+//! enabled, Splunk Enterprise only) a send succeeds only after every batch
+//! was reported as acknowledged by the indexers.
+
+#[cfg(feature = "net")]
+mod client;
+
+#[cfg(feature = "net")]
+pub use client::SplunkDelivery;
 
 use crate::{AuditError, AuditRecord, AuditResult};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 /// Configuration for Splunk HTTP Event Collector.
-#[derive(Debug, Clone)]
+///
+/// `Debug` output hides the secrets.
+#[derive(Clone)]
 pub struct SplunkConfig {
     /// Splunk HEC endpoint URL (e.g., "<https://splunk.example.com:8088/services/collector/event>")
     pub hec_url: String,
@@ -39,6 +55,23 @@ impl Default for SplunkConfig {
             host: hostname,
         }
     }
+}
+
+impl std::fmt::Debug for SplunkConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SplunkConfig")
+            .field("hec_url", &self.hec_url)
+            .field("hec_token", &redacted(&self.hec_token))
+            .field("source_type", &self.source_type)
+            .field("source", &self.source)
+            .field("index", &self.index)
+            .field("host", &self.host)
+            .finish()
+    }
+}
+
+fn redacted(secret: &str) -> &'static str {
+    if secret.is_empty() { "" } else { "REDACTED" }
 }
 
 impl SplunkConfig {
@@ -79,8 +112,8 @@ impl SplunkConfig {
 /// Splunk HEC event format.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SplunkEvent {
-    /// Event timestamp (epoch time in seconds)
-    time: i64,
+    /// Event timestamp (epoch time in seconds, with milliseconds)
+    time: f64,
     /// Host field
     host: String,
     /// Source field
@@ -97,12 +130,30 @@ struct SplunkEvent {
 /// Splunk exporter for audit records.
 pub struct SplunkExporter {
     config: SplunkConfig,
+    #[cfg(feature = "net")]
+    acknowledgement: Option<client::Acknowledgement>,
+    #[cfg(feature = "net")]
+    http: crate::net_export::HttpSettings,
+}
+
+impl std::fmt::Debug for SplunkExporter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SplunkExporter")
+            .field("config", &self.config)
+            .finish_non_exhaustive()
+    }
 }
 
 impl SplunkExporter {
     /// Creates a new Splunk exporter.
     pub fn new(config: SplunkConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            #[cfg(feature = "net")]
+            acknowledgement: None,
+            #[cfg(feature = "net")]
+            http: crate::net_export::HttpSettings::default(),
+        }
     }
 
     /// Converts an audit record to Splunk HEC event format.
@@ -122,7 +173,7 @@ impl SplunkExporter {
         }
 
         SplunkEvent {
-            time: record.timestamp.timestamp(),
+            time: record.timestamp.timestamp_millis() as f64 / 1000.0,
             host: self.config.host.clone(),
             source: self.config.source.clone(),
             sourcetype: self.config.source_type.clone(),
@@ -269,7 +320,10 @@ mod tests {
 
         let event = exporter.to_splunk_event(&record);
 
-        assert_eq!(event.time, record.timestamp.timestamp());
+        assert_eq!(
+            (event.time * 1000.0).round() as i64,
+            record.timestamp.timestamp_millis()
+        );
         assert_eq!(event.sourcetype, "legalis:audit");
         assert_eq!(event.index, Some("test_index".to_string()));
         assert!(event.event.is_object());

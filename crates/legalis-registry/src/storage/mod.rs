@@ -5,7 +5,9 @@
 //! - [`SqliteBackend`] (feature `sqlite`) stores statutes in a SQLite database
 //!   file through `oxisql-sqlite-compat`, a C-free SQLite-compatible engine.
 //! - [`PostgresBackend`] (feature `postgres`) stores statutes in PostgreSQL
-//!   through a pooled `oxisql-pool` / `tokio-postgres` connection.
+//!   through pooled `oxisql-postgres` / `tokio-postgres` connections,
+//!   TLS-encrypted unless clear text is explicitly allowed
+//!   ([`PostgresOptions`]).
 //!
 //! Both backends create and migrate their schema on open. The schema version
 //! is recorded in the `registry_schema_version` table; opening a database
@@ -23,10 +25,14 @@ mod ops;
 mod schema;
 
 #[cfg(feature = "postgres")]
+mod pg_tls;
+#[cfg(feature = "postgres")]
 mod postgres;
 #[cfg(feature = "sqlite")]
 mod sqlite;
 
+#[cfg(feature = "postgres")]
+pub use pg_tls::{DEFAULT_MAX_CONNECTIONS, PostgresOptions, PostgresTls};
 #[cfg(feature = "postgres")]
 pub use postgres::PostgresBackend;
 #[cfg(feature = "sqlite")]

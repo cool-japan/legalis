@@ -50,6 +50,17 @@ pub enum NetError {
         reason: String,
     },
 
+    /// The certificate and key of a server
+    /// (`legalis_net::tls::TlsServerOptions`) could not be used: no key, an
+    /// unsupported or malformed key, or a key that does not belong to the
+    /// certificate. The key itself is never shown.
+    #[error("invalid server identity: {reason}")]
+    #[non_exhaustive]
+    InvalidServerIdentity {
+        /// What is wrong.
+        reason: String,
+    },
+
     /// The configured user agent is not a valid HTTP header value.
     #[error("invalid user agent {0:?}: not a valid HTTP header value")]
     InvalidUserAgent(String),
@@ -352,6 +363,134 @@ impl NetError {
         }
     }
 
+    /// Whether the request may have been processed although it failed: the
+    /// connection broke after the request started, a deadline passed, the
+    /// server failed while handling it (any 5xx status but 501, 503 and
+    /// 505), its answer could not be read (too large, malformed), or a
+    /// broker or key-management client reported an unknown outcome of its
+    /// own.
+    ///
+    /// For a request that is not safe to repeat, `true` means: find out
+    /// what happened before sending it again. A refused connection, a
+    /// failed TLS handshake, any other status (503 and 429 included: the
+    /// server says it did not take the request), a refusal in the server's
+    /// own words and errors raised before sending are definite.
+    ///
+    /// Of a [`NetError::RetryExhausted`] the last attempt decides. The
+    /// clients repeat a request only when it is idempotent or when the
+    /// earlier attempt is known not to have been processed.
+    ///
+    /// ```
+    /// use legalis_net::NetError;
+    ///
+    /// assert!(!NetError::not_configured("webhook endpoint").is_outcome_unknown());
+    /// ```
+    pub fn is_outcome_unknown(&self) -> bool {
+        // No wildcard: a new failure mode has to be sorted here.
+        match self {
+            Self::Status { status, .. } => status_leaves_outcome_unknown(*status),
+            Self::Transport { kind, .. } => {
+                matches!(kind, TransportKind::Io | TransportKind::Other)
+            }
+            // The peer answered, so it had the request; what it did with it
+            // is in the answer that could not be read.
+            Self::Timeout { .. }
+            | Self::TooLarge { .. }
+            | Self::Protocol { .. }
+            | Self::Decode { .. } => true,
+            Self::RetryExhausted { last, .. } => last.is_outcome_unknown(),
+            Self::Ethereum(e) => matches!(
+                **e,
+                crate::ethereum::EthereumError::InvalidValue { .. }
+                    | crate::ethereum::EthereumError::HashMismatch { .. }
+            ),
+            Self::Oidc(e) => {
+                matches!(**e, crate::oidc::OidcError::InvalidTokenResponse { .. })
+            }
+            Self::Kube(e) => match &**e {
+                crate::k8s::KubeError::Api(status) => status_leaves_outcome_unknown(status.code()),
+                crate::k8s::KubeError::InvalidResponse { .. } => true,
+                _ => false,
+            },
+            Self::Neo4j(e) => matches!(**e, crate::neo4j::Neo4jError::InvalidResponse { .. }),
+            Self::Blob(e) => matches!(**e, crate::blob::BlobError::InvalidResponse { .. }),
+            #[cfg(feature = "redis")]
+            Self::Redis(e) => matches!(
+                **e,
+                crate::redis::RedisError::OutcomeUnknown { .. }
+                    | crate::redis::RedisError::UnexpectedReply { .. }
+            ),
+            #[cfg(feature = "nats")]
+            Self::Nats(e) => matches!(
+                **e,
+                crate::nats::NatsError::PublishOutcomeUnknown { .. }
+                    | crate::nats::NatsError::UnexpectedReply { .. }
+                    | crate::nats::NatsError::Disconnected { .. }
+            ),
+            #[cfg(feature = "mqtt")]
+            Self::Mqtt(e) => matches!(
+                **e,
+                crate::mqtt::MqttError::SessionLost
+                    | crate::mqtt::MqttError::SendFailed { .. }
+                    | crate::mqtt::MqttError::Disconnected { .. }
+                    | crate::mqtt::MqttError::ServerDisconnected { .. }
+            ),
+            #[cfg(feature = "kafka")]
+            Self::Kafka(e) => matches!(**e, crate::kafka::KafkaError::OutcomeUnknown { .. }),
+            #[cfg(feature = "kinesis")]
+            Self::Kinesis(e) => {
+                matches!(**e, crate::kinesis::KinesisError::OutcomeUnknown { .. })
+            }
+            #[cfg(any(feature = "kms-aws", feature = "kms-azure"))]
+            Self::Kms(e) => matches!(**e, crate::kms::KmsError::OutcomeUnknown { .. }),
+            #[cfg(feature = "consul")]
+            Self::Consul(e) => match &**e {
+                crate::consul::ConsulError::Status { status, .. } => {
+                    status_leaves_outcome_unknown(*status)
+                }
+                crate::consul::ConsulError::MalformedResponse { .. } => true,
+                _ => false,
+            },
+            #[cfg(feature = "ipfs")]
+            Self::Ipfs(e) => match &**e {
+                crate::ipfs::IpfsError::Api { status, .. } => {
+                    status_leaves_outcome_unknown(*status)
+                }
+                crate::ipfs::IpfsError::Malformed { .. } => true,
+                _ => false,
+            },
+            // Raised before anything was sent, or the server's own refusal.
+            Self::Tls(_)
+            | Self::Pem(_)
+            | Self::NoCertificatesInPem
+            | Self::InvalidRootCertificate(_)
+            | Self::NoTrustAnchors
+            | Self::InvalidClientIdentity { .. }
+            | Self::InvalidServerIdentity { .. }
+            | Self::InvalidUserAgent(_)
+            | Self::Http(_)
+            | Self::NotConfigured { .. }
+            | Self::InvalidUrl { .. }
+            | Self::InvalidHeader { .. }
+            | Self::InvalidRequest { .. }
+            | Self::Rpc { .. }
+            | Self::Crypto { .. }
+            | Self::Smtp(_)
+            | Self::Memcached(_)
+            | Self::Syslog(_)
+            | Self::Ldap(_)
+            // Local I/O; that of a connection is `Transport`.
+            | Self::Io { .. }
+            // Reading and verifying change nothing at the peer.
+            | Self::Tsa(_)
+            | Self::X509(_) => false,
+            #[cfg(feature = "saml")]
+            Self::Saml(_) => false,
+            #[cfg(feature = "opentimestamps")]
+            Self::OpenTimestamps(_) => false,
+        }
+    }
+
     /// Whether this error reports a missing configuration.
     pub fn is_not_configured(&self) -> bool {
         matches!(self, Self::NotConfigured { .. })
@@ -557,6 +696,11 @@ impl NetError {
     }
 }
 
+/// Whether a server answering `status` may have carried out the request.
+fn status_leaves_outcome_unknown(status: u16) -> bool {
+    status >= 500 && !matches!(status, 501 | 503 | 505)
+}
+
 /// The phase in which a request failed below HTTP.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -625,5 +769,115 @@ impl std::fmt::Display for TimeoutScope {
             Self::Wait => "wait",
             Self::Operation => "operation",
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn status(status: u16) -> NetError {
+        NetError::Status {
+            status,
+            url: "https://example.test/".into(),
+            body_excerpt: String::new(),
+        }
+    }
+
+    fn transport(kind: TransportKind) -> NetError {
+        NetError::Transport {
+            url: "https://example.test/".into(),
+            kind,
+            source: "test".into(),
+        }
+    }
+
+    fn exhausted(last: NetError) -> NetError {
+        NetError::RetryExhausted {
+            attempts: 3,
+            last: Box::new(last),
+        }
+    }
+
+    #[test]
+    fn outcome_is_unknown_only_after_the_request_may_have_been_taken() {
+        let timeout = || NetError::Timeout {
+            target: "t".into(),
+            scope: TimeoutScope::Attempt,
+            after: Duration::from_secs(1),
+        };
+        for unknown in [
+            status(500),
+            status(502),
+            status(504),
+            status(520),
+            status(524),
+            NetError::TooLarge {
+                url: "https://example.test/".into(),
+                limit: 1,
+            },
+            NetError::protocol("the reply has neither result nor error"),
+            NetError::Decode {
+                what: "JSON response body".into(),
+                source: "test".into(),
+            },
+            NetError::from(crate::k8s::KubeError::Api(crate::k8s::KubeStatus::new(
+                500,
+                "InternalError",
+                "",
+            ))),
+            NetError::from(crate::blob::BlobError::InvalidResponse {
+                reason: "test".into(),
+            }),
+            transport(TransportKind::Io),
+            transport(TransportKind::Other),
+            timeout(),
+            exhausted(timeout()),
+            exhausted(status(502)),
+        ] {
+            assert!(unknown.is_outcome_unknown(), "{unknown}");
+        }
+        for definite in [
+            status(400),
+            status(429),
+            status(501),
+            status(503),
+            NetError::io("reading a key file", std::io::ErrorKind::NotFound.into()),
+            NetError::from(crate::k8s::KubeError::Api(crate::k8s::KubeStatus::new(
+                409, "Conflict", "",
+            ))),
+            transport(TransportKind::Connect),
+            transport(TransportKind::Tls),
+            transport(TransportKind::KeyExchange),
+            transport(TransportKind::Redirect),
+            exhausted(transport(TransportKind::Connect)),
+            NetError::not_configured("x"),
+            NetError::invalid_request("x"),
+        ] {
+            assert!(!definite.is_outcome_unknown(), "{definite}");
+        }
+    }
+
+    #[cfg(feature = "mqtt")]
+    #[test]
+    fn a_lost_mqtt_session_is_an_unknown_outcome() {
+        for error in [
+            crate::mqtt::MqttError::SessionLost,
+            crate::mqtt::MqttError::SendFailed { attempts: 3 },
+        ] {
+            assert!(NetError::from(error).is_outcome_unknown());
+        }
+        assert!(!NetError::from(crate::mqtt::MqttError::AuthRequiresTls).is_outcome_unknown());
+    }
+
+    #[cfg(feature = "kinesis")]
+    #[test]
+    fn a_broker_clients_own_unknown_outcome_counts() {
+        let err = NetError::Kinesis(Box::new(crate::kinesis::KinesisError::OutcomeUnknown {
+            stream: "s".into(),
+            reason: "r".into(),
+        }));
+        assert!(err.is_outcome_unknown());
+        assert!(exhausted(err).is_outcome_unknown());
     }
 }

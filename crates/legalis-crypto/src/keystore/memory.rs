@@ -184,7 +184,24 @@ impl KeyBackend for MemoryKeyStore {
     }
 
     fn rsa_oaep_unwrap(&self, id: &PublicKeyId, ciphertext: &[u8]) -> Result<SecretBytes> {
-        self.with_any(id, |s| s.rsa_oaep_unwrap(id, ciphertext))
+        self.rsa_oaep_unwrap_with_label(id, ciphertext, b"")
+    }
+
+    fn can_rsa_oaep_unwrap(&self, id: &PublicKeyId) -> Result<bool> {
+        self.with_any(id, |s| Ok(s.is_rsa()))
+    }
+
+    fn supports_rsa_oaep_labels(&self) -> bool {
+        true
+    }
+
+    fn rsa_oaep_unwrap_with_label(
+        &self,
+        id: &PublicKeyId,
+        ciphertext: &[u8],
+        label: &[u8],
+    ) -> Result<SecretBytes> {
+        self.with_any(id, |s| s.rsa_oaep_unwrap(id, ciphertext, label))
     }
 
     fn seal(&self, id: &PublicKeyId, plaintext: &[u8], associated_data: &[u8]) -> Result<Vec<u8>> {

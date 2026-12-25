@@ -272,7 +272,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     match audit_trail.verify_integrity() {
         Ok(true) => {
             println!("   [OK] Audit trail integrity verified");
-            println!("   Total records: {}", audit_trail.count());
+            println!("   Total records: {}", audit_trail.try_count()?);
         }
         Ok(false) => {
             println!("   [FAIL] Audit trail integrity check returned false");
@@ -301,16 +301,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 /// Checks if an entity is eligible for a statute by evaluating conditions.
 fn check_eligibility(entity: &BasicEntity, statute: &Statute) -> bool {
-    if statute.preconditions.is_empty() {
-        return true;
-    }
-
     for condition in &statute.preconditions {
         if !evaluate_condition(entity, condition) {
             return false;
         }
     }
-    true
+    // An exception takes the case out of the statute.
+    !statute
+        .exceptions
+        .iter()
+        .any(|e| evaluate_condition(entity, &e.condition))
 }
 
 /// Evaluates a single condition against an entity.

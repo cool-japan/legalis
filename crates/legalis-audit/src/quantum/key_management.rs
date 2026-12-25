@@ -11,6 +11,25 @@
 //! tree is rebuilt deterministically on demand and cached in memory (it is not
 //! serialised), so a store round-trips through `serde` carrying only seeds,
 //! public roots and usage counters.
+//!
+//! # A serialised store
+//!
+//! - It holds the seeds **in clear**: whoever reads it can sign with every
+//!   key. Encrypt it at rest.
+//! - The usage counters protect one store object only. An older copy (a
+//!   restored backup) or a second copy (another process that loaded the same
+//!   file) does not know the leaves consumed since, signs with them again and
+//!   so gives away key material that lets others forge signatures.
+//! - Save the store **before** a signature leaves the process, or a crash has
+//!   the same effect: [`QuantumKeyStore::sign_next_with`] does so, and
+//!   refuses to sign when saving fails. [`QuantumKeyStore::sign_next`] is for
+//!   stores that are never saved.
+//!
+//! Nothing here can tell that a file was rolled back. Keep the store out of
+//! backups, let one process at a time use it, or use a stateless signature:
+//! `legalis_crypto::sign` has SLH-DSA (FIPS 205), which has no leaves to
+//! track ([`super::standard`],
+//! [`crate::autonomous::AttestationEngine::attest_records_signed`]).
 
 use super::pq_hash::{PqHashAlgorithm, to_hex};
 use super::signatures::{MerklePublicKey, MerkleSignature, MerkleSignatureScheme};
@@ -34,7 +53,7 @@ pub enum KeyStatus {
 }
 
 /// A managed hash-based key: metadata plus the compact secret seed.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct ManagedKey {
     /// Stable identifier.
     pub id: Uuid,
@@ -60,10 +79,29 @@ pub struct ManagedKey {
     pub label: Option<String>,
 }
 
+impl std::fmt::Debug for ManagedKey {
+    /// Leaves the secret seed out.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ManagedKey")
+            .field("id", &self.id)
+            .field("algorithm", &self.algorithm)
+            .field("height", &self.height)
+            .field("public_root", &self.fingerprint())
+            .field("used_leaves", &self.used_leaves)
+            .field("status", &self.status)
+            .field("created_at", &self.created_at)
+            .field("rotated_at", &self.rotated_at)
+            .field("successor", &self.successor)
+            .field("label", &self.label)
+            .finish_non_exhaustive()
+    }
+}
+
 impl ManagedKey {
-    /// Total number of one-time signatures this key can ever produce.
+    /// Total number of one-time signatures this key can ever produce (0 for
+    /// a height that no key can have).
     pub fn capacity(&self) -> u64 {
-        1u64 << self.height
+        1u64.checked_shl(self.height).unwrap_or(0)
     }
 
     /// Remaining one-time signatures.
@@ -91,7 +129,11 @@ impl ManagedKey {
     }
 }
 
-/// A store of managed hash-based keys with one-time-leaf reuse protection.
+/// A store of managed hash-based keys that never signs twice with one leaf.
+///
+/// That holds for this object, not for copies of it: a store deserialised
+/// from an older or a second copy reuses leaves, and the serialised form
+/// contains the secret seeds in clear (see the [module documentation](self)).
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct QuantumKeyStore {
     keys: HashMap<Uuid, ManagedKey>,
@@ -109,7 +151,7 @@ impl QuantumKeyStore {
     /// Generates a new active key with the given algorithm and height, seeded
     /// from system randomness, and returns its identifier.
     pub fn generate(&mut self, algorithm: PqHashAlgorithm, height: u32) -> AuditResult<Uuid> {
-        let seed = random_seed(algorithm.digest_len());
+        let seed = legalis_crypto::rand::random_bytes(algorithm.digest_len())?;
         self.generate_from_seed(algorithm, height, &seed, None)
     }
 
@@ -185,12 +227,54 @@ impl QuantumKeyStore {
             .ok_or_else(|| AuditError::InvalidRecord(format!("unknown key {id}")))
     }
 
-    /// Signs `message` with the next unused one-time leaf of key `id`,
-    /// advancing the usage counter so no leaf is ever reused.
+    /// Signs `message` with the next unused one-time leaf of key `id` and
+    /// advances the usage counter, in memory only.
+    ///
+    /// For a store that is never saved. If it is, a crash between the
+    /// signature and the save makes the restored store use the leaf again:
+    /// use [`Self::sign_next_with`].
     ///
     /// Errors if the key is not active or has exhausted all of its one-time
     /// leaves.
     pub fn sign_next(&mut self, id: Uuid, message: &[u8]) -> AuditResult<MerkleSignature> {
+        self.sign_next_with(id, message, |_| Ok(()))
+    }
+
+    /// Consumes the next unused one-time leaf of key `id`, has `persist` save
+    /// the store (whose counter already counts the leaf) and only then signs
+    /// `message`.
+    ///
+    /// `persist` must return only once the store is on stable storage. When
+    /// it fails nothing is signed, and the leaf stays consumed: what reached
+    /// the storage is not certain then.
+    ///
+    /// ```
+    /// use legalis_audit::AuditError;
+    /// use legalis_audit::quantum::{PqHashAlgorithm, QuantumKeyStore};
+    ///
+    /// let mut store = QuantumKeyStore::new();
+    /// let id = store.generate(PqHashAlgorithm::Sha256, 2)?;
+    /// let mut saved = String::new();
+    /// let signature = store.sign_next_with(id, b"message", |store| {
+    ///     // Write to a file and sync it here.
+    ///     saved = serde_json::to_string(store)?;
+    ///     Ok(())
+    /// })?;
+    /// let restored: QuantumKeyStore = serde_json::from_str(&saved)?;
+    /// assert_eq!(signature.leaf_index, 0);
+    /// assert_eq!(restored.get(id)?.used_leaves, 1);
+    /// # Ok::<(), AuditError>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::sign_next`]; the error of `persist`.
+    pub fn sign_next_with(
+        &mut self,
+        id: Uuid,
+        message: &[u8],
+        persist: impl FnOnce(&Self) -> AuditResult<()>,
+    ) -> AuditResult<MerkleSignature> {
         let (status, used, capacity) = {
             let key = self.get(id)?;
             (key.status, key.used_leaves, key.capacity())
@@ -211,18 +295,16 @@ impl QuantumKeyStore {
         }
 
         let leaf_index = used;
-        let signature = {
-            let scheme = self.scheme_for(id)?;
-            scheme.sign(message, leaf_index)?
-        };
-
+        // A key whose tree cannot be built consumes nothing.
+        self.scheme_for(id)?;
         if let Some(key) = self.keys.get_mut(&id) {
             key.used_leaves += 1;
             if key.used_leaves >= capacity {
                 key.status = KeyStatus::Exhausted;
             }
         }
-        Ok(signature)
+        persist(self)?;
+        self.scheme_for(id)?.sign(message, leaf_index)
     }
 
     /// Rotates key `id`: marks it `Rotated` and generates a fresh active key
@@ -232,7 +314,7 @@ impl QuantumKeyStore {
             let key = self.get(id)?;
             (key.algorithm, key.height, key.label.clone())
         };
-        let seed = random_seed(algorithm.digest_len());
+        let seed = legalis_crypto::rand::random_bytes(algorithm.digest_len())?;
         let new_id = self.generate_from_seed(algorithm, height, &seed, label)?;
         if let Some(key) = self.keys.get_mut(&id) {
             if key.status == KeyStatus::Active {
@@ -253,17 +335,6 @@ impl QuantumKeyStore {
         key.status = KeyStatus::Revoked;
         Ok(())
     }
-}
-
-/// Draws `len` bytes of seed material from the system CSPRNG.
-fn random_seed(len: usize) -> Vec<u8> {
-    let mut out = Vec::with_capacity(len);
-    while out.len() < len {
-        let block = rand::random::<[u8; 32]>();
-        let take = (len - out.len()).min(block.len());
-        out.extend_from_slice(&block[..take]);
-    }
-    out
 }
 
 #[cfg(test)]
@@ -387,6 +458,40 @@ mod tests {
         let sig = restored.sign_next(id, b"after").expect("sign");
         assert_eq!(sig.leaf_index, 1);
         assert!(public.verify(b"after", &sig));
+    }
+
+    /// Every signature that left the process is counted by the last saved
+    /// copy, so a restart from it goes on with a fresh leaf.
+    #[test]
+    fn a_leaf_is_saved_as_consumed_before_it_signs() {
+        let mut store = QuantumKeyStore::new();
+        let id = store.generate(PqHashAlgorithm::Sha256, 2).expect("key");
+        let mut saved = serde_json::to_string(&store).expect("save");
+        let mut leaves = Vec::new();
+        for message in [b"A", b"B"] {
+            let signature = store
+                .sign_next_with(id, message, |s| {
+                    saved = serde_json::to_string(s)?;
+                    Ok(())
+                })
+                .expect("sign");
+            leaves.push(signature.leaf_index);
+            // The process stops here; the next one loads the saved copy.
+            store = serde_json::from_str(&saved).expect("load");
+        }
+        assert_eq!(leaves, [0, 1]);
+    }
+
+    #[test]
+    fn a_leaf_that_cannot_be_saved_signs_nothing_and_is_given_up() {
+        let mut store = QuantumKeyStore::new();
+        let id = store.generate(PqHashAlgorithm::Sha256, 1).expect("key");
+        let refused = store.sign_next_with(id, b"A", |_| {
+            Err(AuditError::StorageError("disk full".to_string()))
+        });
+        assert!(matches!(refused, Err(AuditError::StorageError(_))));
+        assert_eq!(store.sign_next(id, b"B").expect("sign").leaf_index, 1);
+        assert_eq!(store.get(id).expect("key").status, KeyStatus::Exhausted);
     }
 
     #[test]

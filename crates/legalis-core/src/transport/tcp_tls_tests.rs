@@ -99,6 +99,36 @@ fn tls_without_client_authentication_is_claimed() -> TestResult {
 }
 
 #[test]
+fn server_options_give_the_same_transport() -> TestResult {
+    let pki = TestPki::generate()?;
+    let server = legalis_net::tls::TlsServerOptions::from_pem(
+        pki.server_cert_pem().as_bytes(),
+        pki.server_key_pem().as_bytes(),
+    )?;
+    let bob = TcpTransport::bind_tls(
+        peer("bob")?,
+        loopback(),
+        quick(),
+        TlsSettings::from_options(&pki.tls_options(), &server)?,
+        PeerAuthentication::Unauthenticated,
+    )?;
+    let alice = tls_node(
+        "alice",
+        &pki,
+        pki.tls_options(),
+        PeerAuthentication::Unauthenticated,
+    )?;
+    alice.add_peer(
+        peer("bob")?,
+        PeerAddress::tls(bob.local_addr(), "localhost"),
+    )?;
+    alice.send(&peer("bob")?, b"hello")?;
+    let received = bob.recv_timeout(WAIT)?;
+    assert_eq!(received.payload, b"hello");
+    Ok(())
+}
+
+#[test]
 fn an_untrusted_server_is_unreachable() -> TestResult {
     let pki = TestPki::generate()?;
     let other = TestPki::generate()?;

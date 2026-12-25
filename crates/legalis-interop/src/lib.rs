@@ -608,6 +608,10 @@ impl LegalConverter {
     }
 
     /// Exports to a specific format.
+    ///
+    /// No export format writes [`Statute::exceptions`]; the report names
+    /// every statute whose exceptions are missing from the output, and is
+    /// then not [`ConversionReport::is_lossless`].
     pub fn export(
         &mut self,
         statutes: &[Statute],
@@ -619,7 +623,17 @@ impl LegalConverter {
             .find(|e| e.format() == format)
             .ok_or_else(|| InteropError::UnsupportedFormat(format!("{:?}", format)))?;
 
-        exporter.export(statutes)
+        let (output, mut report) = exporter.export(statutes)?;
+        // None of the export formats writes the exceptions of a statute.
+        // Without them the exported rule reaches further than the law.
+        for statute in statutes.iter().filter(|s| !s.exceptions.is_empty()) {
+            report.add_unsupported(format!(
+                "{} exception(s) of statute '{}' are not in the output",
+                statute.exceptions.len(),
+                statute.id
+            ));
+        }
+        Ok((output, report))
     }
 
     /// Converts between formats.

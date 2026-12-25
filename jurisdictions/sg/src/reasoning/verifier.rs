@@ -413,8 +413,17 @@ mod tests {
             Effect::new(EffectType::Grant, "Test effect"),
         );
 
+        // No constitutional check is registered for these principles, so the
+        // result says what was not checked instead of passing.
         let result = verifier.verify_single(&statute);
-        assert!(result.passed);
+        assert!(!result.passed);
+        assert!(!result.errors.is_empty());
+        assert!(
+            result
+                .errors
+                .iter()
+                .all(legalis_verifier::checks::is_unchecked)
+        );
     }
 
     #[test]

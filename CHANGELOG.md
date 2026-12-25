@@ -8,11 +8,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [0.1.7] - Unreleased
 
 ### Added
+- legalis-audit: `quantum::SignedHybridProof`, `AuditTrail::quantum_seal_signed`, `autonomous::SignedAttestation`, `verify_signed_attestation_chain` and `AttestationEngine::attest_records_signed` sign with a post-quantum legalis-crypto key (SLH-DSA, ML-DSA or hybrid), refuse a classical one, and verify against a trust store.
+- legalis-audit: `QuantumKeyStore::sign_next_with` saves the advanced key state before it signs, so that a crash cannot lead to a one-time leaf being used twice.
+- legalis-audit: `HybridProof::verify_consistency` checks a proof against the key it carries, which finds accidents, not forgeries.
+- legalis-registry: `ImpactPredictionSandbox::with_clock` and `AbTest::with_clock` choose the instant at which statutes are assessed.
 
 ### Changed
 - Renamed the workspace `quick-xml` dependency (`Cargo.toml`) to the `oxixml-quickxml-compat` package (drop-in quick-xml 0.41 compatible shim), keeping the local dependency name `quick-xml` so all five consuming crates (legalis-core, legalis-interop, legalis-diff, legalis-registry, legalis-jp) required no source changes.
 
+### Deprecated
+- legalis-audit: `HybridProof::verify` trusted the key inside the proof; it now always returns `false`. Use `verify_with_pinned_key`, or `verify_consistency` for the old check.
+
+### Removed
+- legalis-registry: `SqliteBackend::pool` and `PostgresBackend::pool`, which returned sqlx connection pools; the backends no longer use sqlx.
+
 ### Fixed
+- legalis-registry: the sandbox's impact prediction and A/B test honour exceptions and dates of effect; what cannot be decided is reported as indeterminate instead of affected.
+- legalis-audit: `EncryptedStorage::import_encrypted` accepts the records of one chain in any order, which backups of 0.1.6 have, and refuses a batch that is not one chain.
+- legalis-audit: a Raft node takes up a new term or vote only after it was saved.
+- legalis-chain: contract generation refuses conditions nested deeper than `MAX_CONDITION_DEPTH`, in exceptions as in preconditions.
 
 ## [0.1.6] - 2026-06-16
 

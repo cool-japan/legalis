@@ -1,4 +1,8 @@
 use super::*;
+use crate::error::{ServiceError, ServiceResult};
+use crate::sync_util::lock;
+use crate::vector_search::{Embedding, EmbeddingGenerator, HnswIndex, StatuteEmbedding};
+use std::collections::{BTreeMap, VecDeque};
 
 /// Facet type for search aggregations.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -301,10 +305,12 @@ impl SavedSearch {
 pub struct SearchAnalytics {
     /// Query frequency tracking
     query_counts: HashMap<String, usize>,
-    /// Recent searches
-    recent_searches: Vec<(String, DateTime<Utc>)>,
-    /// Search result counts
-    result_counts: Vec<usize>,
+    /// The latest searches (query, time, number of results), oldest first
+    recent_searches: VecDeque<(String, DateTime<Utc>, usize)>,
+    /// Number of searches recorded
+    total: usize,
+    /// Results over all searches recorded
+    total_results: u128,
     /// Max recent searches to track
     max_recent: usize,
 }
@@ -314,8 +320,9 @@ impl SearchAnalytics {
     pub fn new() -> Self {
         Self {
             query_counts: HashMap::new(),
-            recent_searches: Vec::new(),
-            result_counts: Vec::new(),
+            recent_searches: VecDeque::new(),
+            total: 0,
+            total_results: 0,
             max_recent: 1000,
         }
     }
@@ -326,14 +333,15 @@ impl SearchAnalytics {
         *self.query_counts.entry(query.to_string()).or_insert(0) += 1;
 
         // Track recent searches
-        self.recent_searches.push((query.to_string(), Utc::now()));
-        if self.recent_searches.len() > self.max_recent {
-            self.recent_searches
-                .drain(0..self.recent_searches.len() - self.max_recent);
+        self.recent_searches
+            .push_back((query.to_string(), Utc::now(), result_count));
+        while self.recent_searches.len() > self.max_recent {
+            self.recent_searches.pop_front();
         }
 
         // Track result counts
-        self.result_counts.push(result_count);
+        self.total = self.total.saturating_add(1);
+        self.total_results = self.total_results.saturating_add(result_count as u128);
     }
 
     /// Gets most popular queries.
@@ -347,35 +355,33 @@ impl SearchAnalytics {
         queries.into_iter().take(n).collect()
     }
 
-    /// Gets average result count.
+    /// Gets average result count over all searches recorded.
     pub fn average_result_count(&self) -> f64 {
-        if self.result_counts.is_empty() {
+        if self.total == 0 {
             return 0.0;
         }
-        let sum: usize = self.result_counts.iter().sum();
-        sum as f64 / self.result_counts.len() as f64
+        self.total_results as f64 / self.total as f64
     }
 
-    /// Gets zero-result queries.
+    /// Gets the queries without results among the latest 1000 searches.
     pub fn zero_result_queries(&self) -> Vec<String> {
         self.recent_searches
             .iter()
-            .enumerate()
-            .filter(|(i, _)| self.result_counts.get(*i).map(|&c| c == 0).unwrap_or(false))
-            .map(|(_, (q, _))| q.clone())
+            .filter(|(_, _, results)| *results == 0)
+            .map(|(query, _, _)| query.clone())
             .collect()
     }
 
-    /// Gets total searches.
+    /// Gets total searches recorded.
     pub fn total_searches(&self) -> usize {
-        self.recent_searches.len()
+        self.total
     }
 
-    /// Gets searches in time range.
+    /// Gets how many of the latest 1000 searches were in a time range.
     pub fn searches_in_range(&self, start: DateTime<Utc>, end: DateTime<Utc>) -> usize {
         self.recent_searches
             .iter()
-            .filter(|(_, ts)| ts >= &start && ts <= &end)
+            .filter(|(_, ts, _)| ts >= &start && ts <= &end)
             .count()
     }
 }
@@ -386,22 +392,45 @@ impl Default for SearchAnalytics {
     }
 }
 
-/// Semantic search using embeddings (placeholder for future ML integration).
+/// Semantic search over statute embeddings.
+///
+/// An [`EmbeddingGenerator`] (an embedding API, a local server or a model of
+/// the caller) turns statutes and queries into vectors, which an
+/// [`HnswIndex`] compares by cosine similarity. Without a generator,
+/// [`SemanticSearch::try_search`] reports that none is configured.
 #[derive(Debug)]
 pub struct SemanticSearch {
     /// Enabled flag
     enabled: bool,
     /// Embedding dimension
     dimension: usize,
+    state: Mutex<SemanticState>,
+}
+
+#[derive(Debug, Default)]
+struct SemanticState {
+    generator: Option<EmbeddingGenerator>,
+    embeddings: BTreeMap<String, StatuteEmbedding>,
+    index: HnswIndex,
 }
 
 impl SemanticSearch {
-    /// Creates a new semantic search engine.
+    /// Creates a new semantic search engine for vectors of `dimension`
+    /// values; it needs a generator before it can search.
     pub fn new(dimension: usize) -> Self {
         Self {
             enabled: false,
             dimension,
+            state: Mutex::new(SemanticState::default()),
         }
+    }
+
+    /// Uses `generator` to embed statutes and queries, and enables search.
+    #[must_use]
+    pub fn with_generator(mut self, generator: EmbeddingGenerator) -> Self {
+        lock(&self.state).generator = Some(generator);
+        self.enabled = true;
+        self
     }
 
     /// Enables semantic search.
@@ -419,13 +448,98 @@ impl SemanticSearch {
         self.dimension
     }
 
-    /// Placeholder for semantic search (would integrate with ML models).
-    pub fn search(&self, _query: &str, _top_k: usize) -> Vec<(String, f64)> {
-        // In a real implementation, this would:
-        // 1. Generate embedding for query
-        // 2. Search vector database for similar embeddings
-        // 3. Return statute IDs with similarity scores
-        Vec::new()
+    fn not_configured(&self) -> ServiceError {
+        ServiceError::not_configured(if self.enabled {
+            "an embedding generator for semantic search"
+        } else {
+            "semantic search (not enabled)"
+        })
+    }
+
+    fn check(&self, embedding: &Embedding) -> ServiceResult<()> {
+        if embedding.dimensions == self.dimension {
+            Ok(())
+        } else {
+            Err(ServiceError::invalid(format!(
+                "the model gives {} dimensions, this search holds {}",
+                embedding.dimensions, self.dimension
+            )))
+        }
+    }
+
+    /// Embeds and indexes `entries`, replacing the statutes indexed before
+    /// under the same id. Returns how many were indexed.
+    ///
+    /// # Errors
+    ///
+    /// Not configured without a generator; the errors of
+    /// [`EmbeddingGenerator::embed_entries`]; vectors of another dimension.
+    /// Nothing is indexed on error.
+    pub fn index_entries(&self, entries: &[StatuteEntry]) -> ServiceResult<usize> {
+        let mut state = lock(&self.state);
+        let generator = state.generator.as_ref().filter(|_| self.enabled);
+        let generator = generator.ok_or_else(|| self.not_configured())?;
+        let embeddings = generator.embed_entries(entries)?;
+        let mut checked = HnswIndex::new();
+        for embedding in &embeddings {
+            self.check(&embedding.embedding)?;
+            checked.try_add(embedding.clone())?;
+        }
+        let count = embeddings.len();
+        let mut replaced = false;
+        for embedding in embeddings {
+            let old = state
+                .embeddings
+                .insert(embedding.statute_id.clone(), embedding.clone());
+            replaced |= old.is_some();
+            if !replaced {
+                state.index.try_add(embedding)?;
+            }
+        }
+        if replaced {
+            // The graph has no removal: build it again from the current set.
+            let mut index = HnswIndex::new();
+            for embedding in state.embeddings.values() {
+                index.try_add(embedding.clone())?;
+            }
+            state.index = index;
+        }
+        Ok(count)
+    }
+
+    /// The `top_k` indexed statutes most similar to `query`, with their cosine
+    /// similarity, most similar first (approximate, see [`HnswIndex`]).
+    ///
+    /// # Errors
+    ///
+    /// Not configured when disabled or without a generator; the errors of
+    /// [`EmbeddingGenerator::embed_texts`]; a query vector of another
+    /// dimension.
+    pub fn try_search(&self, query: &str, top_k: usize) -> ServiceResult<Vec<(String, f64)>> {
+        let state = lock(&self.state);
+        let generator = state.generator.as_ref().filter(|_| self.enabled);
+        let generator = generator.ok_or_else(|| self.not_configured())?;
+        if state.index.is_empty() {
+            return Ok(Vec::new());
+        }
+        let vector = generator
+            .embed_texts(&[query.to_string()])?
+            .pop()
+            .ok_or_else(|| ServiceError::Internal("no embedding for the query".into()))?;
+        self.check(&vector)?;
+        Ok(state
+            .index
+            .try_search(&vector, top_k)?
+            .into_iter()
+            .map(|hit| (hit.statute_id, f64::from(hit.similarity)))
+            .collect())
+    }
+
+    /// As [`SemanticSearch::try_search`], with every error turned into an
+    /// empty result.
+    #[deprecated(since = "0.1.7", note = "use SemanticSearch::try_search")]
+    pub fn search(&self, query: &str, top_k: usize) -> Vec<(String, f64)> {
+        self.try_search(query, top_k).unwrap_or_default()
     }
 }
 
@@ -434,3 +548,6 @@ impl Default for SemanticSearch {
         Self::new(384) // Default BERT dimension
     }
 }
+
+#[cfg(test)]
+mod tests;

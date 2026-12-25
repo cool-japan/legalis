@@ -20,10 +20,14 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use uuid::Uuid;
 
+/// The longest hourly trend rendered (ten years of hours).
+const MAX_TREND_HOURS: i64 = 87_660;
+
 /// Configuration for tenant dashboard rendering.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TenantDashboardConfig {
-    /// Number of trailing hours to include in the hourly trend.
+    /// Number of trailing hours to include in the hourly trend (at least 1,
+    /// at most 87 660, ten years).
     pub trend_hours: i64,
     /// Override-rate threshold above which a `HighOverrideRate` alert fires.
     pub override_rate_alert: f64,
@@ -109,8 +113,11 @@ impl TenantDashboard {
 
     /// Builds an hourly trend over the trailing window ending at `now`.
     fn hourly_trends(&self, records: &[AuditRecord], now: DateTime<Utc>) -> Vec<HourlyMetric> {
-        let window = self.config.trend_hours.max(1);
-        let start = floor_to_hour(now - Duration::hours(window - 1));
+        let window = self.config.trend_hours.clamp(1, MAX_TREND_HOURS);
+        let start = floor_to_hour(crate::timespan::before(
+            now,
+            crate::timespan::hours(window - 1),
+        ));
         let mut buckets: Vec<HourlyMetric> = (0..window)
             .map(|offset| HourlyMetric {
                 hour: start + Duration::hours(offset),

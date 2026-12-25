@@ -24,7 +24,7 @@
 use super::agility::{AlgorithmRegistry, CryptoEnvelope, CryptoSuite, SignatureScheme};
 use super::checksum::{Checksum, ChecksumAlgorithm, compute_set, verify_set};
 use super::hash_sig::{MerklePublicKey, MerkleSignature, MerkleSigner, merkle_verify};
-use super::now_rfc3339;
+use super::{now_rfc3339, sha256, tagged_hash};
 use crate::formats_nextgen::{StructuredStatute, build_structured};
 use crate::{
     ConversionReport, FormatExporter, FormatImporter, InteropError, InteropResult, LegalFormat,
@@ -33,6 +33,7 @@ use chrono::{Duration, Utc};
 use legalis_core::Statute;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// Schema identifier for the preservation archive format.
 pub const SCHEMA: &str = "legalis.preservation-archive/v1";
@@ -603,11 +604,32 @@ impl FormatImporter for PreservationArchiveImporter {
 }
 
 /// Exporter for the preservation archive format.
-#[derive(Debug, Clone)]
+///
+/// The leaf given to [`PreservationArchiveExporter::with_signer`] is a
+/// one-time key. The exporter signs one payload with it (exporting the same
+/// payload again gives the same signature) and refuses any other payload; use
+/// the next leaf for that. Clones share this record, but it is in memory only:
+/// across processes the caller has to keep track of the used leaves.
+///
+/// Its `Debug` output does not contain the signer seed.
+#[derive(Clone)]
 pub struct PreservationArchiveExporter {
     strategy: ArchivalStrategy,
     signer_seed: Option<[u8; 32]>,
     leaf_index: u32,
+    /// One-time key (a hash of seed and leaf index) to the digest of the only
+    /// payload it may sign.
+    signed: Arc<Mutex<BTreeMap<[u8; 32], [u8; 32]>>>,
+}
+
+impl std::fmt::Debug for PreservationArchiveExporter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreservationArchiveExporter")
+            .field("strategy", &self.strategy)
+            .field("signs", &self.signer_seed.is_some())
+            .field("leaf_index", &self.leaf_index)
+            .finish_non_exhaustive()
+    }
 }
 
 impl PreservationArchiveExporter {
@@ -617,7 +639,25 @@ impl PreservationArchiveExporter {
             strategy: ArchivalStrategy::standard(),
             signer_seed: None,
             leaf_index: 0,
+            signed: Arc::default(),
         }
+    }
+
+    /// Reserves the one-time key `leaf_index` of `seed` for `payload`.
+    fn reserve_leaf(&self, seed: &[u8; 32], payload: &[u8]) -> InteropResult<()> {
+        // The tree height is no part of the key: a leaf secret depends only
+        // on the seed and the index.
+        let key = tagged_hash(b"exporter-leaf", &[seed, &self.leaf_index.to_be_bytes()]);
+        let digest = sha256(payload);
+        let mut signed = self.signed.lock().unwrap_or_else(PoisonError::into_inner);
+        if *signed.entry(key).or_insert(digest) == digest {
+            return Ok(());
+        }
+        Err(InteropError::UnsupportedFeature(format!(
+            "leaf {} already signed a different archive; one-time keys must not be reused, \
+             choose the next leaf with with_signer",
+            self.leaf_index
+        )))
     }
 
     /// Sets the archival strategy.
@@ -659,6 +699,7 @@ impl FormatExporter for PreservationArchiveExporter {
                 .unwrap_or(SignatureScheme::HashMerkleLamportSha256);
             if scheme.is_implemented() {
                 let mut signer = MerkleSigner::from_seed(seed, self.strategy.merkle_height)?;
+                self.reserve_leaf(&seed, &archive.canonical_payload_bytes()?)?;
                 archive.sign(&mut signer, self.leaf_index, scheme)?;
             } else {
                 report.add_warning(format!(
@@ -903,6 +944,35 @@ mod tests {
         let importer = PreservationArchiveImporter::new();
         let (_, report) = importer.import(&json).expect("import");
         assert!(report.warnings.is_empty());
+    }
+
+    #[test]
+    fn a_leaf_signs_one_payload_only() {
+        let seed = seed_from_bytes(b"one-time");
+        let exporter = PreservationArchiveExporter::new()
+            .with_strategy(ArchivalStrategy::maximum_security())
+            .with_signer(seed, 0);
+        let signature = |exporter: &PreservationArchiveExporter, statutes: &[Statute]| {
+            exporter.export(statutes).map(|(json, _)| {
+                PreservationArchive::from_json(&json)
+                    .expect("parse")
+                    .signature
+                    .expect("signed")
+                    .signature
+            })
+        };
+        let all = statutes();
+        let first = signature(&exporter, &all).expect("first");
+        assert_eq!(signature(&exporter, &all).expect("same payload"), first);
+        assert!(signature(&exporter, &all[..1]).is_err());
+        assert!(signature(&exporter.clone().with_signer(seed, 0), &all[..1]).is_err());
+        assert!(signature(&exporter.with_signer(seed, 1), &all[..1]).is_ok());
+    }
+
+    #[test]
+    fn exporter_debug_does_not_contain_the_seed() {
+        let exporter = PreservationArchiveExporter::new().with_signer([0xab; 32], 0);
+        assert!(!format!("{exporter:?}").contains("171, 171"));
     }
 
     #[test]

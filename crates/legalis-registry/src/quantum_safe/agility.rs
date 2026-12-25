@@ -4,13 +4,13 @@
 //! "Cryptographic agility" is the ability to change the primitives protecting an
 //! artifact without redesigning the artifact. For long-lived statutes this lets
 //! the registry answer: "is this algorithm still safe?", "what should I migrate
-//! to?" and "which post-quantum algorithms are planned but not yet bundled?".
+//! to?" and "which algorithms are known but not available here?".
 //!
-//! Standardized lattice schemes (ML-DSA / ML-KEM, FIPS 203/204) and stateless
-//! hash-based SLH-DSA (FIPS 205) are registered with [`AlgorithmStatus::Planned`]
-//! and intentionally **not** implemented, to avoid pulling in heavy,
-//! non-pure-Rust dependencies; the implemented post-quantum signature is the
-//! hash-based scheme in [`super::hash_sig`].
+//! ML-DSA-65 (FIPS 204), SLH-DSA-SHA2-128s (FIPS 205) and ML-KEM-768
+//! (FIPS 203) are implemented in [`super::pq_schemes`] through legalis-crypto
+//! (Pure Rust); the crate's own stateful hash-based scheme is in
+//! [`super::hash_sig`]. Nothing in the default catalogue is
+//! [`AlgorithmStatus::Planned`].
 
 use super::hashing::QuantumHashAlgorithm;
 use serde::{Deserialize, Serialize};
@@ -81,9 +81,11 @@ pub enum SignatureScheme {
     /// Hash-based Merkle signature with Lamport one-time leaves over SHA-256.
     /// Implemented in [`super::hash_sig`].
     HashMerkleLamportSha256,
-    /// ML-DSA-65 (CRYSTALS-Dilithium), FIPS 204. Planned; deferred.
+    /// ML-DSA-65 (CRYSTALS-Dilithium), FIPS 204. Implemented in
+    /// [`super::pq_schemes`].
     MlDsa65,
-    /// SLH-DSA-SHA2-128s (SPHINCS+), FIPS 205. Planned; deferred.
+    /// SLH-DSA-SHA2-128s (SPHINCS+), FIPS 205. Implemented in
+    /// [`super::pq_schemes`].
     SlhDsaSha2128s,
 }
 
@@ -98,12 +100,15 @@ impl SignatureScheme {
         }
     }
 
-    /// Whether this crate actually implements signing/verification for the
-    /// scheme. Only the hash-based scheme is implemented; lattice / stateless
-    /// schemes are deferred.
+    /// Whether this crate implements signing and verification for the
+    /// scheme. True for every scheme since 0.1.7.
     #[must_use]
     pub fn is_implemented(&self) -> bool {
-        matches!(self, SignatureScheme::HashMerkleLamportSha256)
+        match self {
+            SignatureScheme::HashMerkleLamportSha256
+            | SignatureScheme::MlDsa65
+            | SignatureScheme::SlhDsaSha2128s => true,
+        }
     }
 
     /// All listed schemes are post-quantum.
@@ -165,7 +170,7 @@ impl PqAlgorithmRegistry {
                 256,
                 128,
                 AlgorithmStatus::Acceptable,
-                "Truncated SHA-512; fast on 64-bit hosts.",
+                "Truncated SHA-512 (FIPS 180-4); ~128-bit post-quantum pre-image security.",
             ),
             (
                 QuantumHashAlgorithm::IteratedSha512 { rounds: 1 },
@@ -219,8 +224,10 @@ impl PqAlgorithmRegistry {
             classical_security_bits: 256,
             quantum_security_bits: 128,
             quantum_resistant: true,
-            status: AlgorithmStatus::Recommended,
-            note: "Stateful hash-based signature; one signature per Merkle leaf.".to_string(),
+            status: AlgorithmStatus::Acceptable,
+            note: "This crate's own stateful scheme, not standardized; one signature per \
+                   Merkle leaf, and the leaf state must be kept durably."
+                .to_string(),
         });
         registry.register(AlgorithmDescriptor {
             id: SignatureScheme::MlDsa65.canonical_id().to_string(),
@@ -229,8 +236,8 @@ impl PqAlgorithmRegistry {
             classical_security_bits: 192,
             quantum_security_bits: 192,
             quantum_resistant: true,
-            status: AlgorithmStatus::Planned,
-            note: "FIPS 204 lattice signature; deferred (no pure-Rust impl bundled).".to_string(),
+            status: AlgorithmStatus::Recommended,
+            note: "FIPS 204 lattice signature, NIST category 3; stateless.".to_string(),
         });
         registry.register(AlgorithmDescriptor {
             id: SignatureScheme::SlhDsaSha2128s.canonical_id().to_string(),
@@ -239,8 +246,10 @@ impl PqAlgorithmRegistry {
             classical_security_bits: 128,
             quantum_security_bits: 128,
             quantum_resistant: true,
-            status: AlgorithmStatus::Planned,
-            note: "FIPS 205 stateless hash-based signature; deferred.".to_string(),
+            status: AlgorithmStatus::Recommended,
+            note: "FIPS 205 stateless hash-based signature, NIST category 1; rests on \
+                   SHA-256 only, slow to sign."
+                .to_string(),
         });
         registry.register(AlgorithmDescriptor {
             id: "ed25519".to_string(),
@@ -259,8 +268,8 @@ impl PqAlgorithmRegistry {
             classical_security_bits: 192,
             quantum_security_bits: 192,
             quantum_resistant: true,
-            status: AlgorithmStatus::Planned,
-            note: "FIPS 203 key-encapsulation mechanism; deferred (modelled in qkd).".to_string(),
+            status: AlgorithmStatus::Recommended,
+            note: "FIPS 203 key-encapsulation mechanism, NIST category 3.".to_string(),
         });
         registry
     }
@@ -478,27 +487,29 @@ mod tests {
         let signature = registry
             .recommended(AlgorithmKind::Signature)
             .expect("signature");
-        assert_eq!(signature.id, "hash-merkle-lamport-sha256");
+        assert_eq!(signature.id, "ml-dsa-65");
+        let kem = registry.recommended(AlgorithmKind::Kem).expect("kem");
+        assert_eq!(kem.id, "ml-kem-768");
 
         assert_eq!(
             registry.migration_target("ed25519").as_deref(),
-            Some("hash-merkle-lamport-sha256")
+            Some("ml-dsa-65")
         );
         assert!(registry.migration_target("sha-512").is_none());
         assert!(registry.migration_target("unknown-hash").is_some());
     }
 
     #[test]
-    fn test_planned_schemes_listed_but_not_implemented() {
+    fn test_catalogue_status_matches_what_is_implemented() {
         let registry = PqAlgorithmRegistry::with_defaults();
-        let planned: Vec<&str> = registry.planned().iter().map(|d| d.id.as_str()).collect();
-        assert!(planned.contains(&"ml-dsa-65"));
-        assert!(planned.contains(&"ml-kem-768"));
-        assert!(planned.contains(&"slh-dsa-sha2-128s"));
+        assert!(registry.planned().is_empty());
 
-        assert!(SignatureScheme::HashMerkleLamportSha256.is_implemented());
-        assert!(!SignatureScheme::MlDsa65.is_implemented());
-        assert!(SignatureScheme::MlDsa65.is_quantum_resistant());
+        for descriptor in registry.list(AlgorithmKind::Signature) {
+            if let Some(scheme) = SignatureScheme::from_id(&descriptor.id) {
+                assert!(scheme.is_implemented());
+                assert!(scheme.is_quantum_resistant());
+            }
+        }
         assert_eq!(
             SignatureScheme::from_id("ml-dsa-65"),
             Some(SignatureScheme::MlDsa65)
@@ -519,10 +530,7 @@ mod tests {
 
         let upgraded = classical.upgraded(&registry);
         assert!(upgraded.is_quantum_resistant(&registry));
-        assert_eq!(
-            upgraded.signature.as_deref(),
-            Some("hash-merkle-lamport-sha256")
-        );
+        assert_eq!(upgraded.signature.as_deref(), Some("ml-dsa-65"));
         // An already-strong suite is left intact.
         let strong = pq.upgraded(&registry);
         assert_eq!(strong.digest, pq.digest);

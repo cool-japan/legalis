@@ -462,11 +462,12 @@ pub fn legalis_grammar() -> GrammarSpec {
     );
 
     spec.add_rule(
-        GrammarRule::new("EXCEPTION", "\"EXCEPTION\" [\"WHEN\" CONDITION] STRING")
-            .with_description("Defines an exception to the statute with optional conditions.")
-            .with_example(
-                r#"EXCEPTION WHEN AGE < 18 AND HAS guardian_consent "Minors with consent""#,
-            ),
+        GrammarRule::new(
+            "EXCEPTION",
+            "\"EXCEPTION\" (\"WHEN\" CONDITION [STRING] | STRING)",
+        )
+        .with_description("Defines an exception to the statute with optional conditions.")
+        .with_example(r#"EXCEPTION WHEN AGE < 18 AND HAS guardian_consent "Minors with consent""#),
     );
 
     spec.add_rule(

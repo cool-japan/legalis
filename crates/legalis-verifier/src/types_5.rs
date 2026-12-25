@@ -191,18 +191,23 @@ pub struct MultiPartyVerificationResult {
     pub parties: Vec<String>,
     /// Combined verification result (without revealing individual inputs)
     pub combined_result: VerificationResult,
-    /// Proof that computation was performed correctly
+    /// Evidence about the computation. [`MultiPartyVerificationResult::new`]
+    /// leaves it empty: it is given no computation and has nothing to
+    /// prove (0.1.6 filled in a random `mpc-proof-<uuid>`). Multi-party
+    /// evaluation with a public transcript and signatures is
+    /// [`crate::multiparty`].
     pub computation_proof: String,
     /// Timestamp of the computation
     pub timestamp: chrono::DateTime<chrono::Utc>,
 }
 impl MultiPartyVerificationResult {
-    /// Creates a new multi-party verification result
+    /// Creates a new multi-party verification result with an empty
+    /// `computation_proof` (nothing was computed by this constructor).
     pub fn new(parties: Vec<String>, combined_result: VerificationResult) -> Self {
         Self {
             parties,
             combined_result,
-            computation_proof: format!("mpc-proof-{}", uuid::Uuid::new_v4()),
+            computation_proof: String::new(),
             timestamp: chrono::Utc::now(),
         }
     }
@@ -221,7 +226,11 @@ impl MultiPartyVerificationResult {
             self.combined_result.passed,
             self.combined_result.errors.len(),
             self.combined_result.warnings.len(),
-            self.computation_proof,
+            if self.computation_proof.is_empty() {
+                "none"
+            } else {
+                self.computation_proof.as_str()
+            },
             self.timestamp.format("%Y-%m-%d %H:%M:%S UTC")
         )
     }
@@ -235,8 +244,9 @@ pub struct CachedProof {
     pub result: VerificationResult,
     /// Proof timestamp
     pub timestamp: chrono::DateTime<chrono::Utc>,
-    /// SHA-256 (lower-case hex) of the statute's content; proofs cached by
-    /// releases before 0.1.7 hold an MD5 hash and are treated as stale.
+    /// The statute's canonical content digest (legalis-core
+    /// `digest::statute_digest`, 64 lower-case hex characters); proofs cached
+    /// by releases before 0.1.7 hold an MD5 hash and are treated as stale.
     pub content_hash: String,
 }
 impl CachedProof {
@@ -252,7 +262,7 @@ impl CachedProof {
     /// Checks if the proof is still valid for the given statute
     pub fn is_valid(&self, statute: &Statute) -> bool {
         let current_hash = crate::content_hash::statute_content_hash(statute);
-        self.content_hash == current_hash
+        current_hash != crate::content_hash::NO_DIGEST && self.content_hash == current_hash
     }
 }
 /// Represents a state in a Markov chain
@@ -372,53 +382,49 @@ impl ReportTemplate {
         self
     }
 }
-/// Encrypted statute representation for homomorphic computation
+/// An encrypted statute. [`EncryptedStatute::seal`] seals a statute in an
+/// authenticated envelope under a caller key and [`EncryptedStatute::open`]
+/// opens it (see [`crate::homomorphic`]); computation on encrypted
+/// thresholds is [`crate::homomorphic::EncryptedConditions`].
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct EncryptedStatute {
-    /// Encrypted statute identifier
+    /// The sealed statute id (an AEAD envelope)
     pub encrypted_id: Vec<u8>,
-    /// Encrypted statute data
+    /// The sealed statute (an AEAD envelope of its canonical JSON)
     pub encrypted_data: Vec<u8>,
     /// Encryption scheme used
     pub scheme: String,
-    /// Public parameters
+    /// Public parameters (format version, AEAD algorithm, key id)
     pub public_params: HashMap<String, String>,
 }
 impl EncryptedStatute {
-    /// Creates a new encrypted statute (simplified encryption)
-    pub fn new(statute: &Statute) -> Self {
-        use rand::RngExt;
-        let mut rng = rand::rng();
-        let id_bytes = statute.id.as_bytes();
-        let encrypted_id: Vec<u8> = id_bytes.iter().map(|&b| b ^ rng.random::<u8>()).collect();
-        let data_bytes = format!("{:?}", statute).as_bytes().to_vec();
-        let encrypted_data: Vec<u8> = data_bytes.iter().map(|&b| b ^ rng.random::<u8>()).collect();
+    /// The 0.1.6 constructor. It is given no key, so it encrypts nothing:
+    /// the result holds no ciphertext and the scheme
+    /// [`crate::homomorphic::UNENCRYPTED_SCHEME`] (0.1.6 XORed the bytes with
+    /// random bytes it then discarded, so nobody could ever decrypt them).
+    #[deprecated(
+        since = "0.1.7",
+        note = "encrypts nothing; use EncryptedStatute::seal with a SymmetricKey"
+    )]
+    pub fn new(_statute: &Statute) -> Self {
         Self {
-            encrypted_id,
-            encrypted_data,
-            scheme: "Simplified-XOR".to_string(),
+            encrypted_id: Vec::new(),
+            encrypted_data: Vec::new(),
+            scheme: crate::homomorphic::UNENCRYPTED_SCHEME.to_string(),
             public_params: HashMap::new(),
         }
     }
-    /// Performs homomorphic verification (computation on encrypted data)
+    /// The 0.1.6 "homomorphic verification". No computation is possible on
+    /// a sealed statute and none is made: the result is empty (0.1.6
+    /// returned 32 zero bytes whatever the input).
+    #[deprecated(
+        since = "0.1.7",
+        note = "computes nothing; use homomorphic::EncryptedConditions::evaluate and homomorphic::decrypt_verdict"
+    )]
     pub fn homomorphic_verify(&self) -> EncryptedVerificationResult {
         EncryptedVerificationResult {
-            encrypted_result: vec![0u8; 32],
+            encrypted_result: Vec::new(),
             scheme: self.scheme.clone(),
-        }
-    }
-}
-/// Configuration of a timed automaton (location + clock valuations).
-#[derive(Debug, Clone)]
-pub(crate) struct TimedConfiguration {
-    pub(crate) location: String,
-    pub(crate) valuations: HashMap<String, u64>,
-}
-impl TimedConfiguration {
-    pub(crate) fn new(location: String) -> Self {
-        Self {
-            location,
-            valuations: HashMap::new(),
         }
     }
 }
@@ -651,7 +657,7 @@ pub enum StatuteChange {
     },
     /// Effect changed
     EffectChanged { old: String, new: String },
-    /// Preconditions changed
+    /// Preconditions or exceptions changed; the counts cover both
     PreconditionsChanged { old_count: usize, new_count: usize },
     /// Enactment date changed
     EnactmentDateChanged {

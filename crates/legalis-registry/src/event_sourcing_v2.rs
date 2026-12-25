@@ -1,5 +1,21 @@
+//! Event sourcing: time-travel replay, projections, notifications on
+//! events, cold-storage archiving and schema evolution.
+
 use super::*;
+use crate::ServiceResult;
 use std::collections::BTreeMap;
+
+mod archive;
+mod notify;
+mod replay;
+
+pub use archive::{ARCHIVE_FILE_EXTENSION, ARCHIVE_FORMAT_VERSION, MAX_ARCHIVE_FILE_BYTES};
+pub use notify::{
+    ChannelDelivery, DeliveryStatus, InAppNotification, MAX_INBOX_PER_RECIPIENT,
+    NotificationDispatcher, NotificationReport, SmsGateway, notification_event_id,
+};
+pub(crate) use notify::{ExternalTarget, OutgoingMessage};
+pub use replay::StatuteSnapshots;
 
 // ========================================================================
 // 1. Event Replay with Time-Travel Queries
@@ -53,126 +69,126 @@ pub struct ReplayResult {
 }
 
 /// Event replay engine for time-travel queries.
+///
+/// See [`StatuteSnapshots`] for the rules. An engine made with
+/// [`EventReplayEngine::new`] has no statute content and refuses every
+/// replay that reaches a registration or an update; give it content with
+/// [`EventReplayEngine::with_snapshots`], [`EventReplayEngine::from_registry`]
+/// or [`EventReplayEngine::set_snapshots`].
 #[derive(Debug)]
 pub struct EventReplayEngine {
     event_store: Arc<Mutex<EventStore>>,
+    snapshots: replay::SnapshotSlot,
 }
 
 impl EventReplayEngine {
-    /// Creates a new event replay engine.
+    /// Creates a new event replay engine without statute content.
     pub fn new(event_store: Arc<Mutex<EventStore>>) -> Self {
-        Self { event_store }
+        Self {
+            event_store,
+            snapshots: Mutex::new(None),
+        }
+    }
+
+    /// An engine replaying `event_store` with the content in `snapshots`.
+    pub fn with_snapshots(
+        event_store: Arc<Mutex<EventStore>>,
+        snapshots: StatuteSnapshots,
+    ) -> Self {
+        Self {
+            event_store,
+            snapshots: Mutex::new(Some(Arc::new(snapshots))),
+        }
+    }
+
+    /// An engine over a copy of the registry's events and every version
+    /// the registry still holds ([`StatuteSnapshots::from_registry`]).
+    pub fn from_registry(registry: &StatuteRegistry) -> Self {
+        Self::with_snapshots(
+            Arc::new(Mutex::new(registry.event_store.clone())),
+            StatuteSnapshots::from_registry(registry),
+        )
+    }
+
+    /// Replaces the statute content used by later replays.
+    pub fn set_snapshots(&self, snapshots: StatuteSnapshots) {
+        *crate::sync_util::lock(&self.snapshots) = Some(Arc::new(snapshots));
     }
 
     /// Replays events up to a specific point in time.
+    ///
+    /// The error text is the one of [`EventReplayEngine::replay_checked`].
     pub fn replay(&self, query: TimeTravelQuery) -> Result<ReplayResult, String> {
+        self.replay_checked(query).map_err(|e| e.to_string())
+    }
+
+    /// Replays events up to `query.target_time` (see [`StatuteSnapshots`]
+    /// for the rules).
+    ///
+    /// # Errors
+    ///
+    /// [`crate::ServiceError::Refused`] naming the event and statute when
+    /// the replay reaches a version without content or an event about a
+    /// statute that is not registered at that point.
+    pub fn replay_checked(&self, query: TimeTravelQuery) -> crate::ServiceResult<ReplayResult> {
         let start = std::time::Instant::now();
-        let store = self.event_store.lock().expect("event_store mutex poisoned");
-
-        let mut statutes = HashMap::new();
-        let mut events_replayed = 0;
-
-        for event in store.all_events() {
-            let event_time = self.get_event_timestamp(event);
-            if event_time > query.target_time {
-                break;
-            }
-
-            // Apply statute filter
-            if let Some(ref statute_id) = query.statute_filter
-                && !self.event_matches_statute(event, statute_id)
-            {
-                continue;
-            }
-
-            // Apply event
-            self.apply_event(&mut statutes, event);
-            events_replayed += 1;
-        }
-
-        Ok(ReplayResult {
+        let events = replay::events_of(&self.event_store);
+        let snapshots = replay::snapshots_of(&self.snapshots).unwrap_or_default();
+        let (statutes, applied) = replay::replay_events(&events, &snapshots, &query)?;
+        Ok(replay::result(
             statutes,
-            events_replayed,
-            target_time: query.target_time,
-            replay_duration: start.elapsed(),
-        })
+            applied,
+            query.target_time,
+            start.elapsed(),
+        ))
     }
+}
 
-    fn get_event_timestamp(&self, event: &RegistryEvent) -> DateTime<Utc> {
-        match event {
-            RegistryEvent::StatuteRegistered { timestamp, .. }
-            | RegistryEvent::StatuteUpdated { timestamp, .. }
-            | RegistryEvent::StatusChanged { timestamp, .. }
-            | RegistryEvent::TagAdded { timestamp, .. }
-            | RegistryEvent::TagRemoved { timestamp, .. }
-            | RegistryEvent::ReferenceAdded { timestamp, .. }
-            | RegistryEvent::ReferenceRemoved { timestamp, .. }
-            | RegistryEvent::MetadataUpdated { timestamp, .. }
-            | RegistryEvent::StatuteDeleted { timestamp, .. }
-            | RegistryEvent::StatuteArchived { timestamp, .. } => *timestamp,
-        }
+/// The time an event happened.
+pub(crate) fn event_timestamp(event: &RegistryEvent) -> DateTime<Utc> {
+    match event {
+        RegistryEvent::StatuteRegistered { timestamp, .. }
+        | RegistryEvent::StatuteUpdated { timestamp, .. }
+        | RegistryEvent::StatusChanged { timestamp, .. }
+        | RegistryEvent::TagAdded { timestamp, .. }
+        | RegistryEvent::TagRemoved { timestamp, .. }
+        | RegistryEvent::ReferenceAdded { timestamp, .. }
+        | RegistryEvent::ReferenceRemoved { timestamp, .. }
+        | RegistryEvent::MetadataUpdated { timestamp, .. }
+        | RegistryEvent::StatuteDeleted { timestamp, .. }
+        | RegistryEvent::StatuteArchived { timestamp, .. } => *timestamp,
     }
+}
 
-    fn event_matches_statute(&self, event: &RegistryEvent, statute_id: &str) -> bool {
-        match event {
-            RegistryEvent::StatuteRegistered { statute_id: id, .. }
-            | RegistryEvent::StatuteUpdated { statute_id: id, .. }
-            | RegistryEvent::StatusChanged { statute_id: id, .. }
-            | RegistryEvent::TagAdded { statute_id: id, .. }
-            | RegistryEvent::TagRemoved { statute_id: id, .. }
-            | RegistryEvent::ReferenceAdded { statute_id: id, .. }
-            | RegistryEvent::ReferenceRemoved { statute_id: id, .. }
-            | RegistryEvent::MetadataUpdated { statute_id: id, .. }
-            | RegistryEvent::StatuteDeleted { statute_id: id, .. }
-            | RegistryEvent::StatuteArchived { statute_id: id, .. } => id == statute_id,
-        }
+/// The statute an event is about.
+pub(crate) fn event_statute_id(event: &RegistryEvent) -> &str {
+    match event {
+        RegistryEvent::StatuteRegistered { statute_id, .. }
+        | RegistryEvent::StatuteUpdated { statute_id, .. }
+        | RegistryEvent::StatusChanged { statute_id, .. }
+        | RegistryEvent::TagAdded { statute_id, .. }
+        | RegistryEvent::TagRemoved { statute_id, .. }
+        | RegistryEvent::ReferenceAdded { statute_id, .. }
+        | RegistryEvent::ReferenceRemoved { statute_id, .. }
+        | RegistryEvent::MetadataUpdated { statute_id, .. }
+        | RegistryEvent::StatuteDeleted { statute_id, .. }
+        | RegistryEvent::StatuteArchived { statute_id, .. } => statute_id,
     }
+}
 
-    fn apply_event(&self, statutes: &mut HashMap<String, StatuteEntry>, event: &RegistryEvent) {
-        match event {
-            RegistryEvent::StatuteRegistered {
-                statute_id,
-                jurisdiction,
-                ..
-            } => {
-                let statute = legalis_core::Statute {
-                    id: statute_id.clone(),
-                    title: format!("Statute {}", statute_id),
-                    preconditions: Vec::new(),
-                    effect: legalis_core::Effect {
-                        effect_type: legalis_core::EffectType::Obligation,
-                        description: "Default effect".to_string(),
-                        parameters: HashMap::new(),
-                    },
-                    discretion_logic: None,
-                    temporal_validity: legalis_core::TemporalValidity {
-                        effective_date: None,
-                        expiry_date: None,
-                        enacted_at: None,
-                        amended_at: None,
-                    },
-                    version: 1,
-                    jurisdiction: Some(jurisdiction.clone()),
-                    derives_from: Vec::new(),
-                    applies_to: Vec::new(),
-                    exceptions: Vec::new(),
-                };
-                statutes.insert(statute_id.clone(), StatuteEntry::new(statute, jurisdiction));
-            }
-            RegistryEvent::StatusChanged {
-                statute_id,
-                new_status,
-                ..
-            } => {
-                if let Some(entry) = statutes.get_mut(statute_id) {
-                    entry.status = *new_status;
-                }
-            }
-            RegistryEvent::StatuteDeleted { statute_id, .. } => {
-                statutes.remove(statute_id);
-            }
-            _ => {}
-        }
+/// The name of an event's variant (`"StatuteRegistered"`, ...).
+pub(crate) fn event_type_name(event: &RegistryEvent) -> &'static str {
+    match event {
+        RegistryEvent::StatuteRegistered { .. } => "StatuteRegistered",
+        RegistryEvent::StatuteUpdated { .. } => "StatuteUpdated",
+        RegistryEvent::StatusChanged { .. } => "StatusChanged",
+        RegistryEvent::TagAdded { .. } => "TagAdded",
+        RegistryEvent::TagRemoved { .. } => "TagRemoved",
+        RegistryEvent::ReferenceAdded { .. } => "ReferenceAdded",
+        RegistryEvent::ReferenceRemoved { .. } => "ReferenceRemoved",
+        RegistryEvent::MetadataUpdated { .. } => "MetadataUpdated",
+        RegistryEvent::StatuteDeleted { .. } => "StatuteDeleted",
+        RegistryEvent::StatuteArchived { .. } => "StatuteArchived",
     }
 }
 
@@ -222,7 +238,7 @@ impl ProjectionEngine {
 
     /// Computes a projection from the event stream.
     pub fn project(&self, projection_type: ProjectionType) -> ProjectionResult {
-        let store = self.event_store.lock().expect("event_store mutex poisoned");
+        let store = crate::sync_util::lock(&self.event_store);
         let events = store.all_events();
 
         let mut data = BTreeMap::new();
@@ -372,9 +388,16 @@ impl NotificationRule {
 }
 
 /// Event notification manager.
+///
+/// Matching rules deliver through a [`NotificationDispatcher`] (see
+/// [`notify`](self::NotificationDispatcher) for the channels). A new manager
+/// has a dispatcher with in-app delivery only: email, webhook and SMS
+/// channels report [`DeliveryStatus::NotConfigured`] until
+/// [`NotificationManager::with_dispatcher`] provides their transports.
 #[derive(Debug)]
 pub struct NotificationManager {
     rules: Arc<Mutex<Vec<NotificationRule>>>,
+    dispatcher: Mutex<Arc<NotificationDispatcher>>,
 }
 
 impl NotificationManager {
@@ -382,18 +405,34 @@ impl NotificationManager {
     pub fn new() -> Self {
         Self {
             rules: Arc::new(Mutex::new(Vec::new())),
+            dispatcher: Mutex::new(Arc::new(NotificationDispatcher::new())),
         }
+    }
+
+    /// Delivers through `dispatcher`.
+    pub fn with_dispatcher(self, dispatcher: NotificationDispatcher) -> Self {
+        self.set_dispatcher(dispatcher);
+        self
+    }
+
+    /// Replaces the dispatcher used by later deliveries.
+    pub fn set_dispatcher(&self, dispatcher: NotificationDispatcher) {
+        *crate::sync_util::lock(&self.dispatcher) = Arc::new(dispatcher);
+    }
+
+    /// The dispatcher in use (for its in-app inbox).
+    pub fn dispatcher(&self) -> Arc<NotificationDispatcher> {
+        Arc::clone(&crate::sync_util::lock(&self.dispatcher))
     }
 
     /// Adds a notification rule.
     pub fn add_rule(&self, rule: NotificationRule) {
-        let mut rules = self.rules.lock().expect("rules mutex poisoned");
-        rules.push(rule);
+        crate::sync_util::lock(&self.rules).push(rule);
     }
 
     /// Removes a notification rule.
     pub fn remove_rule(&self, rule_id: Uuid) -> bool {
-        let mut rules = self.rules.lock().expect("rules mutex poisoned");
+        let mut rules = crate::sync_util::lock(&self.rules);
         if let Some(pos) = rules.iter().position(|r| r.id == rule_id) {
             rules.remove(pos);
             true
@@ -402,53 +441,96 @@ impl NotificationManager {
         }
     }
 
-    /// Processes an event and sends notifications.
+    /// Processes an event and returns the number of notifications the
+    /// receivers acknowledged (see
+    /// [`NotificationManager::process_event_with_report`]).
+    ///
+    /// 0.1.6 counted every matching channel as sent without sending
+    /// anything.
     pub fn process_event(&self, event: &RegistryEvent) -> usize {
-        let rules = self.rules.lock().expect("rules mutex poisoned");
-        let mut notifications_sent = 0;
+        self.process_event_with_report(event).delivered()
+    }
 
+    /// Delivers `event` on every channel of every enabled rule whose
+    /// pattern matches (`*`, or a substring of the event type name) and
+    /// reports each delivery. Runs the network I/O on a dedicated thread,
+    /// so it may be called from inside an async runtime.
+    pub fn process_event_with_report(&self, event: &RegistryEvent) -> NotificationReport {
+        let plan = self.plan(event);
+        if plan.is_empty() {
+            return NotificationReport::default();
+        }
+        let dispatcher = self.dispatcher();
+        let event_owned = event.clone();
+        let outcome = crate::runtime::block_on_dedicated(async move {
+            deliver_all(&dispatcher, &plan, &event_owned).await
+        });
+        match outcome {
+            Ok(report) => report,
+            Err(err) => NotificationReport {
+                deliveries: self
+                    .plan(event)
+                    .into_iter()
+                    .map(|(rule_id, _, channel)| ChannelDelivery {
+                        rule_id,
+                        channel,
+                        event_id: String::new(),
+                        status: DeliveryStatus::Failed {
+                            error: err.to_string(),
+                        },
+                    })
+                    .collect(),
+            },
+        }
+    }
+
+    /// As [`NotificationManager::process_event_with_report`], in the
+    /// caller's runtime.
+    pub async fn process_event_async(&self, event: &RegistryEvent) -> NotificationReport {
+        let plan = self.plan(event);
+        let dispatcher = self.dispatcher();
+        deliver_all(&dispatcher, &plan, event).await
+    }
+
+    /// The (rule id, rule name, channel) triples to deliver, taken with the
+    /// rules lock released before any I/O.
+    fn plan(&self, event: &RegistryEvent) -> Vec<(Uuid, String, NotificationChannel)> {
+        let rules = crate::sync_util::lock(&self.rules);
+        let mut plan = Vec::new();
         for rule in rules.iter() {
-            if !rule.enabled {
-                continue;
-            }
-
-            if self.event_matches_pattern(event, &rule.event_pattern) {
+            if rule.enabled && Self::event_matches_pattern(event, &rule.event_pattern) {
                 for channel in &rule.channels {
-                    self.send_notification(channel, event);
-                    notifications_sent += 1;
+                    plan.push((rule.id, rule.name.clone(), channel.clone()));
                 }
             }
         }
-
-        notifications_sent
+        plan
     }
 
-    fn event_matches_pattern(&self, event: &RegistryEvent, pattern: &str) -> bool {
-        let event_type = match event {
-            RegistryEvent::StatuteRegistered { .. } => "StatuteRegistered",
-            RegistryEvent::StatuteUpdated { .. } => "StatuteUpdated",
-            RegistryEvent::StatusChanged { .. } => "StatusChanged",
-            RegistryEvent::TagAdded { .. } => "TagAdded",
-            RegistryEvent::TagRemoved { .. } => "TagRemoved",
-            RegistryEvent::ReferenceAdded { .. } => "ReferenceAdded",
-            RegistryEvent::ReferenceRemoved { .. } => "ReferenceRemoved",
-            RegistryEvent::MetadataUpdated { .. } => "MetadataUpdated",
-            RegistryEvent::StatuteDeleted { .. } => "StatuteDeleted",
-            RegistryEvent::StatuteArchived { .. } => "StatuteArchived",
-        };
-
-        pattern == "*" || event_type.contains(pattern)
-    }
-
-    fn send_notification(&self, _channel: &NotificationChannel, _event: &RegistryEvent) {
-        // Actual notification sending would be implemented here
-        // For now, this is a placeholder
+    fn event_matches_pattern(event: &RegistryEvent, pattern: &str) -> bool {
+        pattern == "*" || event_type_name(event).contains(pattern)
     }
 
     /// Lists all notification rules.
     pub fn list_rules(&self) -> Vec<NotificationRule> {
-        self.rules.lock().expect("rules mutex poisoned").clone()
+        crate::sync_util::lock(&self.rules).clone()
     }
+}
+
+async fn deliver_all(
+    dispatcher: &NotificationDispatcher,
+    plan: &[(Uuid, String, NotificationChannel)],
+    event: &RegistryEvent,
+) -> NotificationReport {
+    let mut deliveries = Vec::with_capacity(plan.len());
+    for (rule_id, rule_name, channel) in plan {
+        deliveries.push(
+            dispatcher
+                .deliver(*rule_id, rule_name, channel, event)
+                .await,
+        );
+    }
+    NotificationReport { deliveries }
 }
 
 impl Default for NotificationManager {
@@ -462,6 +544,9 @@ impl Default for NotificationManager {
 // ========================================================================
 
 /// Cold storage configuration.
+///
+/// `compression` writes the batch payload gzip-compressed;
+/// `archive_path` is the directory of the archive files.
 #[derive(Debug, Clone)]
 pub struct ColdStorageConfig {
     /// Archive events older than this duration
@@ -499,10 +584,15 @@ pub struct ArchivedEventBatch {
 }
 
 /// Event archiver for cold storage management.
+///
+/// Batches are files under [`ColdStorageConfig::archive_path`] (format in
+/// [`archive`](self::ARCHIVE_FORMAT_VERSION)): a new archiver over the same
+/// directory lists and restores what an earlier one wrote.
 #[derive(Debug)]
 pub struct EventArchiver {
     config: ColdStorageConfig,
     archived_batches: Arc<Mutex<Vec<ArchivedEventBatch>>>,
+    clock: Arc<dyn legalis_core::clock::Clock>,
 }
 
 impl EventArchiver {
@@ -511,92 +601,133 @@ impl EventArchiver {
         Self {
             config,
             archived_batches: Arc::new(Mutex::new(Vec::new())),
+            clock: Arc::new(legalis_core::clock::SystemClock),
         }
     }
 
+    /// Takes the archiving cut-off and timestamps from `clock`.
+    pub fn with_clock(mut self, clock: Arc<dyn legalis_core::clock::Clock>) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    fn dir(&self) -> ServiceResult<std::path::PathBuf> {
+        if self.config.archive_path.trim().is_empty() {
+            return Err(crate::ServiceError::not_configured(
+                "cold-storage archive path",
+            ));
+        }
+        Ok(std::path::PathBuf::from(&self.config.archive_path))
+    }
+
     /// Archives old events from the event store.
+    ///
+    /// The error text is the one of [`EventArchiver::try_archive_old_events`].
     pub fn archive_old_events(&self, event_store: &mut EventStore) -> Result<usize, String> {
-        let cutoff_time = Utc::now() - self.config.archive_after;
-        let all_events = event_store.all_events();
+        self.try_archive_old_events(event_store)
+            .map_err(|e| e.to_string())
+    }
 
-        let (to_archive, to_keep): (Vec<_>, Vec<_>) =
-            all_events.into_iter().cloned().partition(|event| {
-                let timestamp = self.get_event_timestamp(event);
-                timestamp < cutoff_time
-            });
-
+    /// Moves the events older than `archive_after` (by the archiver's
+    /// clock) into a new archive file and returns their number. The store
+    /// keeps them until the file is durably in place.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::ServiceError::NotConfigured`] for an empty archive path;
+    /// [`crate::ServiceError::Persistence`] when the file cannot be written
+    /// (the store is unchanged).
+    pub fn try_archive_old_events(&self, event_store: &mut EventStore) -> ServiceResult<usize> {
+        let dir = self.dir()?;
+        let now = self.clock.now();
+        let cutoff_time = crate::time_util::sub(now, self.config.archive_after);
+        let (to_archive, to_keep): (Vec<_>, Vec<_>) = event_store
+            .all_events()
+            .into_iter()
+            .cloned()
+            .partition(|event| event_timestamp(event) < cutoff_time);
         if to_archive.is_empty() {
             return Ok(0);
         }
-
         let batch = ArchivedEventBatch {
             id: Uuid::new_v4(),
-            events: to_archive.clone(),
-            archived_at: Utc::now(),
+            events: to_archive,
+            archived_at: now,
             compressed: self.config.compression,
         };
-
+        archive::write(&dir, &batch)?;
         let archived_count = batch.events.len();
-
-        // Store the archived batch
-        let mut batches = self
-            .archived_batches
-            .lock()
-            .expect("archived_batches mutex poisoned");
-        batches.push(batch);
-
-        // Clear and repopulate event store with non-archived events
+        crate::sync_util::lock(&self.archived_batches).push(batch);
         event_store.clear();
         for event in to_keep {
             event_store.record(event);
         }
-
         Ok(archived_count)
     }
 
-    /// Retrieves archived events.
+    /// The archived batches on disk, oldest first; files that fail
+    /// verification are left out ([`EventArchiver::try_get_archived_events`]
+    /// reports them).
     pub fn get_archived_events(&self) -> Vec<ArchivedEventBatch> {
-        self.archived_batches
-            .lock()
-            .expect("archived_batches mutex poisoned")
-            .clone()
+        let Ok(dir) = self.dir() else {
+            return Vec::new();
+        };
+        let mut batches: Vec<ArchivedEventBatch> = archive::list(&dir)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|id| archive::read(&dir, id).ok())
+            .collect();
+        batches.sort_by(|a, b| a.archived_at.cmp(&b.archived_at).then(a.id.cmp(&b.id)));
+        batches
+    }
+
+    /// The archived batches on disk, oldest first.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::ServiceError::Integrity`] for the first file that fails
+    /// verification; [`crate::ServiceError::Persistence`] for I/O failures.
+    pub fn try_get_archived_events(&self) -> ServiceResult<Vec<ArchivedEventBatch>> {
+        let dir = self.dir()?;
+        let mut batches = Vec::new();
+        for id in archive::list(&dir)? {
+            batches.push(archive::read(&dir, id)?);
+        }
+        batches.sort_by(|a, b| a.archived_at.cmp(&b.archived_at).then(a.id.cmp(&b.id)));
+        Ok(batches)
     }
 
     /// Restores events from an archived batch.
+    ///
+    /// The error text is the one of [`EventArchiver::try_restore_batch`].
     pub fn restore_batch(
         &self,
         batch_id: Uuid,
         event_store: &mut EventStore,
     ) -> Result<usize, String> {
-        let batches = self
-            .archived_batches
-            .lock()
-            .expect("archived_batches mutex poisoned");
-
-        if let Some(batch) = batches.iter().find(|b| b.id == batch_id) {
-            let count = batch.events.len();
-            for event in &batch.events {
-                event_store.record(event.clone());
-            }
-            Ok(count)
-        } else {
-            Err("Batch not found".to_string())
-        }
+        self.try_restore_batch(batch_id, event_store)
+            .map_err(|e| e.to_string())
     }
 
-    fn get_event_timestamp(&self, event: &RegistryEvent) -> DateTime<Utc> {
-        match event {
-            RegistryEvent::StatuteRegistered { timestamp, .. }
-            | RegistryEvent::StatuteUpdated { timestamp, .. }
-            | RegistryEvent::StatusChanged { timestamp, .. }
-            | RegistryEvent::TagAdded { timestamp, .. }
-            | RegistryEvent::TagRemoved { timestamp, .. }
-            | RegistryEvent::ReferenceAdded { timestamp, .. }
-            | RegistryEvent::ReferenceRemoved { timestamp, .. }
-            | RegistryEvent::MetadataUpdated { timestamp, .. }
-            | RegistryEvent::StatuteDeleted { timestamp, .. }
-            | RegistryEvent::StatuteArchived { timestamp, .. } => *timestamp,
+    /// Reads and verifies the archive file of `batch_id` and records its
+    /// events in `event_store` (the file stays).
+    ///
+    /// # Errors
+    ///
+    /// [`crate::ServiceError::InvalidInput`] for an unknown batch;
+    /// [`crate::ServiceError::Integrity`] for a file that fails
+    /// verification (nothing is recorded).
+    pub fn try_restore_batch(
+        &self,
+        batch_id: Uuid,
+        event_store: &mut EventStore,
+    ) -> ServiceResult<usize> {
+        let batch = archive::read(&self.dir()?, batch_id)?;
+        let count = batch.events.len();
+        for event in batch.events {
+            event_store.record(event);
         }
+        Ok(count)
     }
 }
 
@@ -725,3 +856,6 @@ impl Default for SchemaEvolutionManager {
         Self::new()
     }
 }
+
+#[cfg(test)]
+mod tests;

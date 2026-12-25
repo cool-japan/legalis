@@ -216,7 +216,7 @@ fn wycheproof_rsa_pkcs1_and_pss() {
 fn wycheproof_rsa_oaep_sha256() {
     let data = include_str!("../../tests/data/wycheproof_rsa_oaep.txt");
     let mut key = None;
-    let (mut valid, mut invalid) = (0, 0);
+    let (mut valid, mut invalid, mut labelled) = (0, 0, 0);
     for line in data.lines().filter(|l| !l.starts_with('#')) {
         let f: Vec<&str> = line.split(' ').collect();
         if f[0] == "G" {
@@ -224,8 +224,22 @@ fn wycheproof_rsa_oaep_sha256() {
             continue;
         }
         let k = key.as_ref().unwrap();
-        let result =
-            k.rsa_oaep_decrypt_with(&mut DeterministicRng::from_seed([7; 32]), &field(f[4]));
+        let result = match f.get(5) {
+            // The label is part of the padding check: without it, or with
+            // another one, the same ciphertext is refused.
+            Some(label) => {
+                labelled += 1;
+                let (ct, label) = (field(f[4]), field(label));
+                for wrong in [&b""[..], &label[1..]] {
+                    let err = k.rsa_oaep_decrypt_with_label(&ct, wrong).unwrap_err();
+                    assert!(err.is_verification_failure(), "tc {}", f[1]);
+                }
+                k.rsa_oaep_decrypt_with_label(&ct, &label)
+            }
+            None => {
+                k.rsa_oaep_decrypt_with(&mut DeterministicRng::from_seed([7; 32]), &field(f[4]))
+            }
+        };
         match f[2] {
             "valid" => {
                 assert_eq!(
@@ -246,7 +260,8 @@ fn wycheproof_rsa_oaep_sha256() {
             _ => {}
         }
     }
-    assert!(valid >= 8 && invalid >= 15, "{valid} {invalid}");
+    assert!(valid >= 16 && invalid >= 15, "{valid} {invalid}");
+    assert_eq!(labelled, 8);
 }
 
 // ------------------------------------------------- openssl 4.1 fixtures
@@ -609,6 +624,28 @@ fn generation_is_injected_and_reproducible() {
     assert_eq!(rsa.public_key().rsa_components().unwrap().1, vec![1, 0, 1]);
     let ct = rsa.public_key().rsa_oaep_encrypt(b"k").unwrap();
     assert_eq!(rsa.rsa_oaep_decrypt(&ct).unwrap().expose(), b"k");
+    // An empty label is no label; a label must be repeated exactly.
+    assert_eq!(
+        rsa.rsa_oaep_decrypt_with_label(&ct, b"").unwrap().expose(),
+        b"k"
+    );
+    let labelled = rsa
+        .public_key()
+        .rsa_oaep_encrypt_with_label(b"k", b"case 7")
+        .unwrap();
+    assert_eq!(
+        rsa.rsa_oaep_decrypt_with_label(&labelled, b"case 7")
+            .unwrap()
+            .expose(),
+        b"k"
+    );
+    for wrong in [&b""[..], b"case 8", b"case 7 "] {
+        assert!(
+            rsa.rsa_oaep_decrypt_with_label(&labelled, wrong)
+                .unwrap_err()
+                .is_verification_failure()
+        );
+    }
     let too_long = vec![0u8; 256 - 65];
     assert!(
         rsa.public_key()

@@ -3,7 +3,7 @@
 //! This module is the orchestration layer that turns the single-trail audit
 //! primitives into something that stays fast and memory-bounded as the corpus
 //! grows. It is deliberately *additive* and reuses the existing
-//! [`AuditRecord`](crate::AuditRecord), [`AuditStorage`](crate::storage::AuditStorage),
+//! [`AuditRecord`], [`AuditStorage`],
 //! and [`crate::storage::tiered`] types rather than re-modelling them.
 //!
 //! ## Building blocks
@@ -27,7 +27,7 @@
 //! whole segments before probing. A [`ReadCache`] short-circuits repeated
 //! queries, and every ingest performs precise cache invalidation. The engine
 //! resolves matches to ids and fetches the records from whatever
-//! [`AuditStorage`](crate::storage::AuditStorage) backend the caller passes in,
+//! [`AuditStorage`] backend the caller passes in,
 //! so it composes with tiered/compressed storage without owning it.
 
 pub mod cache;
@@ -215,7 +215,7 @@ impl ScaleEngine {
         Ok(result)
     }
 
-    /// Accelerates a [`QueryBuilder`] across all segments. This path does not use
+    /// Accelerates a [`crate::query::QueryBuilder`] across all segments. This path does not use
     /// the result cache (the builder carries predicates beyond the index
     /// signature), but still benefits from index probing and segment pruning.
     pub fn query_builder(

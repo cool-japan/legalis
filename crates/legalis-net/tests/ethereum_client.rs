@@ -112,6 +112,34 @@ async fn transactions_are_validated_sent_and_awaited() -> Result<(), Box<dyn std
 }
 
 #[tokio::test]
+async fn receipts_carry_the_logs_of_the_transaction() -> Result<(), Box<dyn std::error::Error>> {
+    let node = MockEthereumNode::start(CHAIN)?;
+    let eth = client(&node, Arc::new(ManualClock::new()));
+    let key = key();
+    let signed = eth
+        .prepare_transaction(key.ethereum_address(), None, 0, vec![1])
+        .await?
+        .sign(&key)?;
+    let hash = eth.send_raw_transaction(&signed).await?;
+    let log = legalis_net::ethereum::ReceiptLog::new(
+        key.ethereum_address(),
+        vec![[7; 32]],
+        vec![1, 2, 3],
+    );
+    node.set_receipt_logs(hash, vec![log.clone(), log]);
+    node.mine_block();
+    let receipt = eth.transaction_receipt(hash).await?.ok_or("mined")?;
+    assert_eq!(receipt.logs().len(), 2);
+    let second = &receipt.logs()[1];
+    assert_eq!(second.address(), key.ethereum_address());
+    assert_eq!(second.topics(), &[[7; 32]]);
+    assert_eq!(second.data(), &[1, 2, 3]);
+    assert_eq!(second.log_index(), Some(1));
+    assert!(!second.is_removed());
+    Ok(())
+}
+
+#[tokio::test]
 async fn waiting_times_out_on_the_injected_clock() -> Result<(), Box<dyn std::error::Error>> {
     let node = MockEthereumNode::start(CHAIN)?;
     let clock = Arc::new(ManualClock::new());

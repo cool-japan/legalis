@@ -7,11 +7,52 @@
 //! - Automated backup verification and integrity checking
 //! - Anomaly-based intrusion detection with threat scoring
 
-use chrono::{DateTime, Duration, Timelike, Utc};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
+
+use crate::error::{ServiceError, ServiceResult};
+use crate::sync_util::lock;
+use legalis_core::clock::{Clock, SystemClock};
+
+mod backup;
+mod capacity;
+mod intrusion;
+mod recovery;
+mod scaling;
+mod stats;
+
+#[cfg(feature = "compression")]
+pub(crate) use backup::gunzip;
+pub use backup::{
+    BACKUP_MANIFEST_VERSION, BackupManifest, MAX_BACKUP_BYTES, MAX_RESTORED_BACKUP_BYTES,
+    backup_checksum,
+};
+pub use capacity::{
+    CAPACITY_REGRESSION_WINDOW, CapacityForecast, DEFAULT_LOAD_TOLERANCE,
+    DEFAULT_TARGET_UTILIZATION, MIN_CAPACITY_SAMPLES,
+};
+pub use intrusion::{
+    BASELINE_HALF_CONFIDENCE, FAILED_LOGIN_BURST, FAILED_LOGIN_WINDOW_MINUTES, MAX_GAPS_PER_USER,
+    MAX_TRACKED_USERS, MIN_BASELINE_EVENTS, RARE_HOUR_PROBABILITY,
+};
+pub use recovery::{
+    CommandRecoveryExecutor, DEFAULT_RECOVERY_TIMEOUT, MAX_RECOVERY_OUTPUT, RecoveryCommand,
+    RecoveryExecutor, RecoveryOutcome,
+};
+pub use scaling::{KubernetesScaling, ScalingBackend};
+#[cfg(test)]
+mod tests_backup;
+#[cfg(test)]
+mod tests_capacity;
+#[cfg(test)]
+mod tests_intrusion;
+#[cfg(test)]
+mod tests_recovery;
+#[cfg(test)]
+mod tests_scaling;
 
 // ============================================================================
 // 1. Self-Healing Registry Nodes
@@ -85,20 +126,30 @@ impl HealableNode {
         }
     }
 
-    /// Attempt to heal the node.
-    pub fn attempt_recovery(&mut self) -> RecoveryAction {
+    /// The action the next recovery attempt would take, without changing
+    /// the node.
+    #[must_use]
+    pub fn next_recovery_action(&self) -> RecoveryAction {
         if self.recovery_attempts >= self.max_recovery_attempts {
             return RecoveryAction::RequiresManualIntervention;
         }
-
-        self.recovery_attempts += 1;
-        self.health = NodeHealth::Recovering;
-
         match self.failure_count {
             1..=2 => RecoveryAction::SoftRestart,
             3..=5 => RecoveryAction::HardRestart,
             _ => RecoveryAction::Failover,
         }
+    }
+
+    /// Records a recovery attempt: counts it, marks the node `Recovering`
+    /// and returns the action to take. This only updates the node's state;
+    /// [`SelfHealingManager::try_heal_nodes`] carries the action out.
+    pub fn attempt_recovery(&mut self) -> RecoveryAction {
+        let action = self.next_recovery_action();
+        if action != RecoveryAction::RequiresManualIntervention {
+            self.recovery_attempts += 1;
+            self.health = NodeHealth::Recovering;
+        }
+        action
     }
 
     /// Check if node needs healing.
@@ -128,11 +179,21 @@ pub enum RecoveryAction {
     RequiresManualIntervention,
 }
 
-/// Self-healing manager for registry nodes.
+/// Self-healing manager for registry nodes: tracks their health and
+/// carries out recovery actions through a [`RecoveryExecutor`]
+/// ([`SelfHealingManager::with_executor`]).
 #[derive(Debug, Clone)]
 pub struct SelfHealingManager {
     nodes: Arc<Mutex<HashMap<Uuid, HealableNode>>>,
     healing_log: Arc<Mutex<Vec<HealingEvent>>>,
+    recovery: Arc<Mutex<RecoveryState>>,
+}
+
+#[derive(Debug)]
+struct RecoveryState {
+    executor: Option<Arc<dyn RecoveryExecutor>>,
+    clock: Arc<dyn Clock>,
+    outcomes: Vec<RecoveryOutcome>,
 }
 
 impl SelfHealingManager {
@@ -141,78 +202,181 @@ impl SelfHealingManager {
         Self {
             nodes: Arc::new(Mutex::new(HashMap::new())),
             healing_log: Arc::new(Mutex::new(Vec::new())),
+            recovery: Arc::new(Mutex::new(RecoveryState {
+                executor: None,
+                clock: Arc::new(SystemClock),
+                outcomes: Vec::new(),
+            })),
         }
+    }
+
+    /// Carries out recovery actions with `executor`.
+    #[must_use]
+    pub fn with_executor(self, executor: Arc<dyn RecoveryExecutor>) -> Self {
+        lock(&self.recovery).executor = Some(executor);
+        self
+    }
+
+    /// Takes event times from `clock`.
+    #[must_use]
+    pub fn with_clock(self, clock: Arc<dyn Clock>) -> Self {
+        lock(&self.recovery).clock = clock;
+        self
+    }
+
+    fn now(&self) -> DateTime<Utc> {
+        lock(&self.recovery).clock.now()
     }
 
     /// Register a node for monitoring.
     pub fn register_node(&self, node: HealableNode) {
-        self.nodes
-            .lock()
-            .expect("nodes mutex poisoned")
-            .insert(node.node_id, node);
+        lock(&self.nodes).insert(node.node_id, node);
     }
 
     /// Report node health status.
     pub fn report_health(&self, node_id: Uuid, is_healthy: bool, error: Option<String>) {
-        if let Some(node) = self
-            .nodes
-            .lock()
-            .expect("nodes mutex poisoned")
-            .get_mut(&node_id)
-        {
-            let old_health = node.health.clone();
-            node.report_health(is_healthy, error);
-            let new_health = node.health.clone();
-
-            if old_health != new_health {
-                self.log_event(HealingEvent {
-                    timestamp: Utc::now(),
-                    node_id,
-                    old_health,
-                    new_health,
-                    action_taken: None,
-                });
-            }
+        let now = self.now();
+        let changed = {
+            let mut nodes = lock(&self.nodes);
+            nodes.get_mut(&node_id).and_then(|node| {
+                let old_health = node.health.clone();
+                node.report_health(is_healthy, error);
+                node.last_check = now;
+                let new_health = node.health.clone();
+                (old_health != new_health).then_some((old_health, new_health))
+            })
+        };
+        if let Some((old_health, new_health)) = changed {
+            self.log_event(HealingEvent {
+                timestamp: now,
+                node_id,
+                old_health,
+                new_health,
+                action_taken: None,
+            });
         }
     }
 
-    /// Attempt to heal all unhealthy nodes.
+    /// The actions a healing pass would take now, by node id, without
+    /// changing anything.
+    #[must_use]
+    pub fn plan_recovery(&self) -> Vec<(Uuid, RecoveryAction)> {
+        let mut plan: Vec<(Uuid, RecoveryAction)> = lock(&self.nodes)
+            .values()
+            .filter(|n| n.needs_healing())
+            .map(|n| (n.node_id, n.next_recovery_action()))
+            .collect();
+        plan.sort_by_key(|(id, _)| *id);
+        plan
+    }
+
+    /// Heals the unhealthy nodes through the executor; returns the actions
+    /// that the executor reported as carried out. Without an executor
+    /// nothing is done and the result is empty.
+    #[deprecated(
+        since = "0.1.7",
+        note = "it cannot report a missing executor or failed actions; use try_heal_nodes"
+    )]
     pub fn heal_nodes(&self) -> Vec<(Uuid, RecoveryAction)> {
-        let mut actions = Vec::new();
-        let mut nodes = self.nodes.lock().expect("nodes mutex poisoned");
+        self.try_heal_nodes()
+            .map(|outcomes| {
+                outcomes
+                    .into_iter()
+                    .filter(|o| o.succeeded)
+                    .map(|o| (o.node_id, o.action))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
 
-        for (node_id, node) in nodes.iter_mut() {
-            if node.needs_healing() {
-                let action = node.attempt_recovery();
-                actions.push((*node_id, action.clone()));
-
+    /// Heals every unhealthy node (in node-id order): records the attempt
+    /// ([`HealableNode::attempt_recovery`]), carries the action out with
+    /// the executor, and logs a [`HealingEvent`] and a [`RecoveryOutcome`].
+    /// A node whose action succeeded stays `Recovering` until a healthy
+    /// report; a node whose action failed is marked `Failed` with the
+    /// error. A node that requires manual intervention is reported with a
+    /// failed outcome, and the executor is not called for it.
+    ///
+    /// # Errors
+    ///
+    /// [`ServiceError::NotConfigured`] without an executor; no node is
+    /// changed then.
+    pub fn try_heal_nodes(&self) -> ServiceResult<Vec<RecoveryOutcome>> {
+        let executor = lock(&self.recovery).executor.clone().ok_or_else(|| {
+            ServiceError::not_configured("recovery executor (SelfHealingManager::with_executor)")
+        })?;
+        let planned: Vec<(HealableNode, NodeHealth, RecoveryAction)> = {
+            let mut nodes = lock(&self.nodes);
+            let mut ids: Vec<Uuid> = nodes
+                .values()
+                .filter(|n| n.needs_healing())
+                .map(|n| n.node_id)
+                .collect();
+            ids.sort();
+            ids.into_iter()
+                .filter_map(|id| {
+                    nodes.get_mut(&id).map(|node| {
+                        let before = node.health.clone();
+                        let action = node.attempt_recovery();
+                        (node.clone(), before, action)
+                    })
+                })
+                .collect()
+        };
+        let mut outcomes = Vec::with_capacity(planned.len());
+        for (node, before, action) in planned {
+            let started_at = self.now();
+            let result = if action == RecoveryAction::RequiresManualIntervention {
+                Err(ServiceError::Refused(
+                    "manual intervention required; nothing was executed".into(),
+                ))
+            } else {
+                executor.execute(&node, &action)
+            };
+            let outcome = RecoveryOutcome::new(node.node_id, action.clone(), started_at, result);
+            let after = {
+                let mut nodes = lock(&self.nodes);
+                match nodes.get_mut(&node.node_id) {
+                    Some(current) if !outcome.succeeded => {
+                        if action != RecoveryAction::RequiresManualIntervention {
+                            current.health = NodeHealth::Failed;
+                        }
+                        current.last_error = Some(outcome.detail.clone());
+                        current.health.clone()
+                    }
+                    Some(current) => current.health.clone(),
+                    None => before.clone(),
+                }
+            };
+            if action != RecoveryAction::RequiresManualIntervention {
                 self.log_event(HealingEvent {
-                    timestamp: Utc::now(),
-                    node_id: *node_id,
-                    old_health: node.health.clone(),
-                    new_health: NodeHealth::Recovering,
+                    timestamp: started_at,
+                    node_id: node.node_id,
+                    old_health: before,
+                    new_health: after,
                     action_taken: Some(action),
                 });
             }
+            lock(&self.recovery).outcomes.push(outcome.clone());
+            outcomes.push(outcome);
         }
+        Ok(outcomes)
+    }
 
-        actions
+    /// Every recovery outcome so far.
+    #[must_use]
+    pub fn recovery_outcomes(&self) -> Vec<RecoveryOutcome> {
+        lock(&self.recovery).outcomes.clone()
     }
 
     /// Get node health status.
     pub fn get_node_health(&self, node_id: Uuid) -> Option<NodeHealth> {
-        self.nodes
-            .lock()
-            .expect("nodes mutex poisoned")
-            .get(&node_id)
-            .map(|n| n.health.clone())
+        lock(&self.nodes).get(&node_id).map(|n| n.health.clone())
     }
 
     /// Get all unhealthy nodes.
     pub fn unhealthy_nodes(&self) -> Vec<HealableNode> {
-        self.nodes
-            .lock()
-            .expect("nodes mutex poisoned")
+        lock(&self.nodes)
             .values()
             .filter(|n| n.needs_healing())
             .cloned()
@@ -221,25 +385,16 @@ impl SelfHealingManager {
 
     /// Get healing event log.
     pub fn get_healing_log(&self) -> Vec<HealingEvent> {
-        self.healing_log
-            .lock()
-            .expect("healing_log mutex poisoned")
-            .clone()
+        lock(&self.healing_log).clone()
     }
 
     fn log_event(&self, event: HealingEvent) {
-        self.healing_log
-            .lock()
-            .expect("healing_log mutex poisoned")
-            .push(event);
+        lock(&self.healing_log).push(event);
     }
 
     /// Clear healing log.
     pub fn clear_log(&self) {
-        self.healing_log
-            .lock()
-            .expect("healing_log mutex poisoned")
-            .clear();
+        lock(&self.healing_log).clear();
     }
 }
 
@@ -393,12 +548,24 @@ pub enum ScalingDecision {
 }
 
 /// Auto-scaling manager.
+///
+/// Decisions come from [`AutoScaler::evaluate`]; they take effect through a
+/// [`ScalingBackend`] ([`AutoScaler::with_backend`], e.g.
+/// [`KubernetesScaling`]), and the node count is the one the backend
+/// reports.
 #[derive(Debug, Clone)]
 pub struct AutoScaler {
     policy: Arc<Mutex<ScalingPolicy>>,
     current_nodes: Arc<Mutex<usize>>,
     last_scaling_action: Arc<Mutex<Option<DateTime<Utc>>>>,
     scaling_history: Arc<Mutex<Vec<ScalingEvent>>>,
+    platform: Arc<Mutex<ScalerPlatform>>,
+}
+
+#[derive(Debug)]
+struct ScalerPlatform {
+    backend: Option<Arc<dyn ScalingBackend>>,
+    clock: Arc<dyn Clock>,
 }
 
 impl AutoScaler {
@@ -410,24 +577,59 @@ impl AutoScaler {
             current_nodes: Arc::new(Mutex::new(min_nodes)),
             last_scaling_action: Arc::new(Mutex::new(None)),
             scaling_history: Arc::new(Mutex::new(Vec::new())),
+            platform: Arc::new(Mutex::new(ScalerPlatform {
+                backend: None,
+                clock: Arc::new(SystemClock),
+            })),
         }
+    }
+
+    /// Scales through `backend`.
+    #[must_use]
+    pub fn with_backend(self, backend: Arc<dyn ScalingBackend>) -> Self {
+        lock(&self.platform).backend = Some(backend);
+        self
+    }
+
+    /// Takes time (cooldown, history) from `clock`.
+    #[must_use]
+    pub fn with_clock(self, clock: Arc<dyn Clock>) -> Self {
+        lock(&self.platform).clock = clock;
+        self
+    }
+
+    fn now(&self) -> DateTime<Utc> {
+        lock(&self.platform).clock.now()
+    }
+
+    fn backend(&self) -> ServiceResult<Arc<dyn ScalingBackend>> {
+        lock(&self.platform).backend.clone().ok_or_else(|| {
+            ServiceError::not_configured("scaling backend (AutoScaler::with_backend)")
+        })
+    }
+
+    /// Reads the node count from the backend and records it.
+    ///
+    /// # Errors
+    ///
+    /// [`ServiceError::NotConfigured`] without a backend; the backend's
+    /// error otherwise.
+    pub fn sync_from_backend(&self) -> ServiceResult<usize> {
+        let nodes = self.backend()?.current_nodes()?;
+        *lock(&self.current_nodes) = nodes;
+        Ok(nodes)
     }
 
     /// Evaluate metrics and make scaling decision.
     pub fn evaluate(&self, metrics: &LoadMetrics) -> ScalingDecision {
-        let policy = self.policy.lock().expect("policy mutex poisoned");
-        let current = *self
-            .current_nodes
-            .lock()
-            .expect("current_nodes mutex poisoned");
-        let last_action = *self
-            .last_scaling_action
-            .lock()
-            .expect("last_scaling_action mutex poisoned");
+        let now = self.now();
+        let policy = lock(&self.policy);
+        let current = *lock(&self.current_nodes);
+        let last_action = *lock(&self.last_scaling_action);
 
         // Check cooldown
         if let Some(last) = last_action {
-            let elapsed = (Utc::now() - last).num_seconds();
+            let elapsed = (now - last).num_seconds();
             if elapsed < policy.cooldown_seconds {
                 return ScalingDecision::InCooldown;
             }
@@ -453,61 +655,73 @@ impl AutoScaler {
         }
     }
 
-    /// Apply a scaling decision.
+    /// Applies a scaling decision through the backend; returns the node
+    /// count afterwards, or the unchanged count when nothing could be
+    /// scaled (no backend, or the backend failed).
+    #[deprecated(
+        since = "0.1.7",
+        note = "it cannot report a failed or unconfigured backend; use try_apply_scaling"
+    )]
     pub fn apply_scaling(&self, decision: ScalingDecision) -> usize {
-        let mut current = self
-            .current_nodes
-            .lock()
-            .expect("current_nodes mutex poisoned");
-        let policy = self.policy.lock().expect("policy mutex poisoned");
-        let old_count = *current;
+        self.try_apply_scaling(decision)
+            .unwrap_or_else(|_| self.current_node_count())
+    }
 
-        let new_count = match decision {
-            ScalingDecision::ScaleUp(n) => (*current + n).min(policy.max_nodes),
-            ScalingDecision::ScaleDown(n) => (*current - n).max(policy.min_nodes),
-            _ => *current,
+    /// Applies a scaling decision: the target is the current count plus or
+    /// minus the decision, kept within the policy's limits; the backend is
+    /// asked for it, and the count the backend reports is recorded (with a
+    /// history entry and the start of the cooldown) and returned.
+    /// Decisions that change nothing do not contact the backend.
+    ///
+    /// # Errors
+    ///
+    /// [`ServiceError::NotConfigured`] without a backend; the backend's
+    /// error otherwise. The recorded count is unchanged then.
+    pub fn try_apply_scaling(&self, decision: ScalingDecision) -> ServiceResult<usize> {
+        let old_count = *lock(&self.current_nodes);
+        let target = {
+            let policy = lock(&self.policy);
+            match decision {
+                ScalingDecision::ScaleUp(n) => old_count
+                    .saturating_add(n)
+                    .min(policy.max_nodes)
+                    .max(policy.min_nodes),
+                ScalingDecision::ScaleDown(n) => old_count
+                    .saturating_sub(n)
+                    .max(policy.min_nodes)
+                    .min(policy.max_nodes),
+                _ => old_count,
+            }
         };
-
-        if new_count != old_count {
-            *current = new_count;
-            *self
-                .last_scaling_action
-                .lock()
-                .expect("last_scaling_action mutex poisoned") = Some(Utc::now());
-
-            self.scaling_history
-                .lock()
-                .expect("scaling_history mutex poisoned")
-                .push(ScalingEvent {
-                    timestamp: Utc::now(),
-                    old_node_count: old_count,
-                    new_node_count: new_count,
-                    decision: decision.clone(),
-                });
+        if target == old_count {
+            return Ok(old_count);
         }
-
-        new_count
+        let new_count = self.backend()?.scale_to(target)?;
+        let now = self.now();
+        *lock(&self.current_nodes) = new_count;
+        *lock(&self.last_scaling_action) = Some(now);
+        lock(&self.scaling_history).push(ScalingEvent {
+            timestamp: now,
+            old_node_count: old_count,
+            new_node_count: new_count,
+            decision,
+        });
+        Ok(new_count)
     }
 
     /// Get current node count.
     pub fn current_node_count(&self) -> usize {
-        *self
-            .current_nodes
-            .lock()
-            .expect("current_nodes mutex poisoned")
+        *lock(&self.current_nodes)
     }
 
     /// Get scaling history.
     pub fn scaling_history(&self) -> Vec<ScalingEvent> {
-        self.scaling_history
-            .lock()
-            .expect("scaling_history mutex poisoned")
-            .clone()
+        lock(&self.scaling_history).clone()
     }
 
     /// Update scaling policy.
     pub fn update_policy(&self, policy: ScalingPolicy) {
-        *self.policy.lock().expect("policy mutex poisoned") = policy;
+        *lock(&self.policy) = policy;
     }
 }
 
@@ -557,11 +771,20 @@ pub enum Trend {
     Stable,
 }
 
-/// Predictive capacity planner.
+/// Predictive capacity planner: least-squares regression of the recorded
+/// load on time, with Student-t prediction intervals (see
+/// [`CapacityPlanner::forecast`]).
 #[derive(Debug, Clone)]
 pub struct CapacityPlanner {
     history: Arc<Mutex<VecDeque<CapacityDataPoint>>>,
     max_history: usize,
+    settings: Arc<Mutex<PlannerSettings>>,
+}
+
+#[derive(Debug)]
+struct PlannerSettings {
+    clock: Arc<dyn Clock>,
+    forecast: capacity::ForecastSettings,
 }
 
 impl CapacityPlanner {
@@ -570,12 +793,46 @@ impl CapacityPlanner {
         Self {
             history: Arc::new(Mutex::new(VecDeque::new())),
             max_history: 1000,
+            settings: Arc::new(Mutex::new(PlannerSettings {
+                clock: Arc::new(SystemClock),
+                forecast: capacity::ForecastSettings::default(),
+            })),
         }
+    }
+
+    /// Takes "now" (the origin of `hours_ahead`) from `clock`.
+    #[must_use]
+    pub fn with_clock(self, clock: Arc<dyn Clock>) -> Self {
+        lock(&self.settings).clock = clock;
+        self
+    }
+
+    /// Sets the half-width, in load units, of the band whose probability
+    /// [`CapacityPrediction::confidence`] reports (default
+    /// [`DEFAULT_LOAD_TOLERANCE`]). Non-positive or non-finite values are
+    /// ignored.
+    #[must_use]
+    pub fn with_load_tolerance(self, tolerance: f64) -> Self {
+        if tolerance.is_finite() && tolerance > 0.0 {
+            lock(&self.settings).forecast.tolerance = tolerance;
+        }
+        self
+    }
+
+    /// Sets the utilisation per node the forecast node count aims at
+    /// (default [`DEFAULT_TARGET_UTILIZATION`]). Values outside (0, 1] are
+    /// ignored.
+    #[must_use]
+    pub fn with_target_utilization(self, utilization: f64) -> Self {
+        if utilization > 0.0 && utilization <= 1.0 {
+            lock(&self.settings).forecast.target_utilization = utilization;
+        }
+        self
     }
 
     /// Record a capacity data point.
     pub fn record(&self, data_point: CapacityDataPoint) {
-        let mut history = self.history.lock().expect("history mutex poisoned");
+        let mut history = lock(&self.history);
         history.push_back(data_point);
 
         if history.len() > self.max_history {
@@ -583,70 +840,39 @@ impl CapacityPlanner {
         }
     }
 
-    /// Predict capacity needs for a future time.
+    /// Predict capacity needs `hours_ahead` hours from now: the
+    /// [`CapacityForecast::prediction`] of [`CapacityPlanner::forecast`].
     pub fn predict(&self, hours_ahead: i64) -> Option<CapacityPrediction> {
-        let history = self.history.lock().expect("history mutex poisoned");
+        self.forecast(hours_ahead).map(|f| f.prediction)
+    }
 
-        if history.len() < 10 {
-            return None; // Not enough data
-        }
-
-        // Simple linear regression on load data
-        let recent: Vec<_> = history.iter().rev().take(100).collect();
-        let n = recent.len() as f64;
-
-        let avg_load: f64 = recent.iter().map(|d| d.average_load).sum::<f64>() / n;
-        let avg_nodes: f64 = recent.iter().map(|d| d.node_count as f64).sum::<f64>() / n;
-
-        // Calculate trend (first half is most recent, second half is older)
-        let first_half_avg = recent
-            .iter()
-            .take(recent.len() / 2)
-            .map(|d| d.average_load)
-            .sum::<f64>()
-            / (n / 2.0);
-        let second_half_avg = recent
-            .iter()
-            .skip(recent.len() / 2)
-            .map(|d| d.average_load)
-            .sum::<f64>()
-            / (n / 2.0);
-
-        let trend = if first_half_avg > second_half_avg * 1.1 {
-            Trend::Increasing
-        } else if first_half_avg < second_half_avg * 0.9 {
-            Trend::Decreasing
-        } else {
-            Trend::Stable
+    /// Forecasts the load `hours_ahead` hours from now by ordinary least
+    /// squares over the most recent [`CAPACITY_REGRESSION_WINDOW`]
+    /// observations (by timestamp, whatever the order they were recorded
+    /// in), with the 95 % prediction interval, the t test of the trend and
+    /// the node count for the target utilisation.
+    ///
+    /// `None` with fewer than [`MIN_CAPACITY_SAMPLES`] observations with a
+    /// finite load, when they all share one timestamp, or when the forecast
+    /// time cannot be represented.
+    pub fn forecast(&self, hours_ahead: i64) -> Option<CapacityForecast> {
+        let (now, settings) = {
+            let settings = lock(&self.settings);
+            (settings.clock.now(), settings.forecast)
         };
-
-        // Predict based on trend (first half is recent, second half is old)
-        let growth_rate = (first_half_avg - second_half_avg) / second_half_avg;
-        let predicted_load = avg_load * (1.0 + growth_rate * (hours_ahead as f64 / 24.0));
-        let predicted_nodes = (avg_nodes * (predicted_load / avg_load)).ceil() as usize;
-
-        Some(CapacityPrediction {
-            for_timestamp: Utc::now() + Duration::hours(hours_ahead),
-            predicted_nodes: predicted_nodes.max(1),
-            predicted_load: predicted_load.clamp(0.0, 1.0),
-            confidence: (n / self.max_history as f64).min(1.0),
-            trend,
-        })
+        let mut history: Vec<CapacityDataPoint> = lock(&self.history).iter().cloned().collect();
+        history.sort_by_key(|p| p.timestamp);
+        capacity::forecast(&history, now, hours_ahead, settings)
     }
 
     /// Get historical data points.
     pub fn get_history(&self) -> Vec<CapacityDataPoint> {
-        self.history
-            .lock()
-            .expect("history mutex poisoned")
-            .iter()
-            .cloned()
-            .collect()
+        lock(&self.history).iter().cloned().collect()
     }
 
     /// Calculate capacity utilization over time.
     pub fn utilization_stats(&self) -> CapacityStats {
-        let history = self.history.lock().expect("history mutex poisoned");
+        let history = lock(&self.history);
 
         if history.is_empty() {
             return CapacityStats::default();
@@ -748,6 +974,7 @@ impl BackupMetadata {
 #[derive(Debug, Clone)]
 pub struct BackupVerifier {
     verifications: Arc<Mutex<HashMap<Uuid, BackupVerification>>>,
+    clock: Arc<Mutex<Arc<dyn Clock>>>,
 }
 
 impl BackupVerifier {
@@ -755,10 +982,20 @@ impl BackupVerifier {
     pub fn new() -> Self {
         Self {
             verifications: Arc::new(Mutex::new(HashMap::new())),
+            clock: Arc::new(Mutex::new(Arc::new(SystemClock))),
         }
     }
 
-    /// Verify a backup.
+    /// Records a verification from a checksum and a record count the
+    /// caller computed itself.
+    ///
+    /// Nothing is restored here, so `restoration_test` is `false` and the
+    /// verification is never valid: use [`BackupVerifier::verify_backup_bytes`],
+    /// which checks the bytes and restores them.
+    #[deprecated(
+        since = "0.1.7",
+        note = "it cannot test restoration; use verify_backup_bytes with the backup's bytes"
+    )]
     pub fn verify_backup(
         &self,
         metadata: &BackupMetadata,
@@ -767,7 +1004,6 @@ impl BackupVerifier {
     ) -> BackupVerification {
         let mut errors = Vec::new();
 
-        // Check integrity (checksum)
         let integrity_check = metadata.checksum == actual_checksum;
         if !integrity_check {
             errors.push(format!(
@@ -776,7 +1012,6 @@ impl BackupVerifier {
             ));
         }
 
-        // Check completeness (record count)
         let completeness_check = metadata.record_count == actual_records;
         if !completeness_check {
             errors.push(format!(
@@ -784,50 +1019,72 @@ impl BackupVerifier {
                 metadata.record_count, actual_records
             ));
         }
+        errors.push("Restoration not tested: verify_backup_bytes restores the backup".to_string());
 
-        // Simulate restoration test (in real implementation, would restore to temp location)
-        let restoration_test = integrity_check && completeness_check;
-
-        let verification = BackupVerification {
+        self.store(BackupVerification {
             backup_id: metadata.backup_id,
             verified_at: Utc::now(),
             integrity_check,
             completeness_check,
-            restoration_test,
+            restoration_test: false,
             errors,
-        };
+        })
+    }
 
-        self.verifications
-            .lock()
-            .expect("verifications mutex poisoned")
-            .insert(metadata.backup_id, verification.clone());
+    /// Verifies the bytes of a registry backup against `metadata`: the
+    /// size and SHA-256 checksum, a restoration into a fresh registry with
+    /// every statute compared by content digest (and against `manifest`
+    /// when given), and the record counts. See [`backup_checksum`] and
+    /// [`BackupManifest`] for what to record when the backup is made.
+    pub fn verify_backup_bytes(
+        &self,
+        metadata: &BackupMetadata,
+        bytes: &[u8],
+        manifest: Option<&BackupManifest>,
+    ) -> BackupVerification {
+        let findings = backup::verify(
+            metadata.size_bytes,
+            &metadata.checksum,
+            metadata.record_count,
+            bytes,
+            manifest,
+        );
+        let verified_at = lock(&self.clock).now();
+        self.store(BackupVerification {
+            backup_id: metadata.backup_id,
+            verified_at,
+            integrity_check: findings.integrity,
+            completeness_check: findings.complete,
+            restoration_test: findings.restored,
+            errors: findings.errors,
+        })
+    }
+
+    /// Takes verification times from `clock`.
+    #[must_use]
+    pub fn with_clock(self, clock: Arc<dyn Clock>) -> Self {
+        *lock(&self.clock) = clock;
+        self
+    }
+
+    fn store(&self, verification: BackupVerification) -> BackupVerification {
+        lock(&self.verifications).insert(verification.backup_id, verification.clone());
         verification
     }
 
     /// Get verification result for a backup.
     pub fn get_verification(&self, backup_id: Uuid) -> Option<BackupVerification> {
-        self.verifications
-            .lock()
-            .expect("verifications mutex poisoned")
-            .get(&backup_id)
-            .cloned()
+        lock(&self.verifications).get(&backup_id).cloned()
     }
 
     /// Get all verifications.
     pub fn get_all_verifications(&self) -> Vec<BackupVerification> {
-        self.verifications
-            .lock()
-            .expect("verifications mutex poisoned")
-            .values()
-            .cloned()
-            .collect()
+        lock(&self.verifications).values().cloned().collect()
     }
 
     /// Get failed verifications.
     pub fn failed_verifications(&self) -> Vec<BackupVerification> {
-        self.verifications
-            .lock()
-            .expect("verifications mutex poisoned")
+        lock(&self.verifications)
             .values()
             .filter(|v| !v.is_valid())
             .cloned()
@@ -836,10 +1093,7 @@ impl BackupVerifier {
 
     /// Calculate overall backup health.
     pub fn backup_health_score(&self) -> f64 {
-        let verifications = self
-            .verifications
-            .lock()
-            .expect("verifications mutex poisoned");
+        let verifications = lock(&self.verifications);
         if verifications.is_empty() {
             return 0.0;
         }
@@ -920,11 +1174,21 @@ impl AnomalyDetection {
 }
 
 /// Anomaly-based intrusion detector.
+///
+/// Each user is judged against a baseline learnt from that user's own
+/// earlier events (hours of the day, pace of access); failed-login bursts
+/// per address and rate-limit reports are counted directly. The rules, the
+/// thresholds and the meaning of [`AnomalyDetection::confidence`] are
+/// listed in [`MIN_BASELINE_EVENTS`] and the constants beside it: a
+/// judgement from a baseline of n events has confidence n / (n + 20), a
+/// counted fact confidence 1, and an event nothing was judged about the
+/// weight of the baseline it was compared with (0 for an unknown user).
 #[derive(Debug, Clone)]
 pub struct IntrusionDetector {
     events: Arc<Mutex<VecDeque<SecurityEvent>>>,
     anomalies: Arc<Mutex<Vec<AnomalyDetection>>>,
     max_events: usize,
+    baselines: Arc<Mutex<intrusion::Baselines>>,
 }
 
 impl IntrusionDetector {
@@ -934,117 +1198,44 @@ impl IntrusionDetector {
             events: Arc::new(Mutex::new(VecDeque::new())),
             anomalies: Arc::new(Mutex::new(Vec::new())),
             max_events: 10000,
+            baselines: Arc::new(Mutex::new(intrusion::Baselines::default())),
         }
     }
 
-    /// Record a security event and detect anomalies.
+    /// Record a security event and detect anomalies. Always returns a
+    /// detection (`Some`); an event that is not anomalous is learnt into
+    /// its user's baseline.
     pub fn record_event(&self, event: SecurityEvent) -> Option<AnomalyDetection> {
-        let mut events = self.events.lock().expect("events mutex poisoned");
+        let mut events = lock(&self.events);
+        let detection = lock(&self.baselines).assess(&event, &events);
 
-        // Check for anomalies before adding
-        let detection = self.detect_anomaly(&event, &events);
-
-        events.push_back(event.clone());
+        events.push_back(event);
         if events.len() > self.max_events {
             events.pop_front();
         }
 
-        if let Some(anomaly) = &detection
-            && anomaly.is_anomaly
-        {
-            self.anomalies
-                .lock()
-                .expect("anomalies mutex poisoned")
-                .push(anomaly.clone());
+        if detection.is_anomaly {
+            lock(&self.anomalies).push(detection.clone());
         }
 
-        detection
+        Some(detection)
     }
 
-    fn detect_anomaly(
-        &self,
-        event: &SecurityEvent,
-        history: &VecDeque<SecurityEvent>,
-    ) -> Option<AnomalyDetection> {
-        let mut threat_score = event.event_type.base_threat_score();
-        let mut reasons = Vec::new();
-        let mut is_anomaly = false;
-
-        // Check for repeated failed logins from same IP
-        if event.event_type == SecurityEventType::FailedLogin {
-            let recent_failures = history
-                .iter()
-                .rev()
-                .take(100)
-                .filter(|e| {
-                    e.event_type == SecurityEventType::FailedLogin
-                        && e.source_ip == event.source_ip
-                        && (event.timestamp - e.timestamp).num_minutes() < 10
-                })
-                .count();
-
-            if recent_failures > 5 {
-                threat_score += 0.3;
-                is_anomaly = true;
-                reasons.push(format!("{} failed logins in 10 minutes", recent_failures));
-            }
-        }
-
-        // Check for unusual access patterns
-        if let Some(user_id) = &event.user_id {
-            let user_events: Vec<_> = history
-                .iter()
-                .filter(|e| e.user_id.as_ref() == Some(user_id))
-                .collect();
-
-            // Check for access outside normal hours (simplified)
-            let hour = event.timestamp.hour();
-            if !(6..=22).contains(&hour) {
-                threat_score += 0.2;
-                reasons.push("Access outside normal hours".to_string());
-            }
-
-            // Check for rapid sequential access
-            if let Some(last_event) = user_events.last() {
-                let time_diff = (event.timestamp - last_event.timestamp).num_seconds();
-                if time_diff < 1 {
-                    threat_score += 0.3;
-                    is_anomaly = true;
-                    reasons.push("Suspiciously rapid access pattern".to_string());
-                }
-            }
-        }
-
-        // Check for rate limit violations
-        if event.event_type == SecurityEventType::RateLimitExceeded {
-            is_anomaly = true;
-            reasons.push("Rate limit exceeded".to_string());
-        }
-
-        let confidence = if reasons.is_empty() { 0.5 } else { 0.8 };
-
-        Some(AnomalyDetection {
-            event: event.clone(),
-            is_anomaly: is_anomaly || threat_score > 0.7,
-            threat_score: threat_score.min(1.0),
-            confidence,
-            reason: reasons.join("; "),
-        })
+    /// Events learnt into the baseline of `user` (anomalies are not
+    /// learnt).
+    #[must_use]
+    pub fn baseline_size(&self, user: &str) -> usize {
+        lock(&self.baselines).events_of(user)
     }
 
     /// Get all detected anomalies.
     pub fn get_anomalies(&self) -> Vec<AnomalyDetection> {
-        self.anomalies
-            .lock()
-            .expect("anomalies mutex poisoned")
-            .clone()
+        lock(&self.anomalies).clone()
     }
 
     /// Get high-threat anomalies.
     pub fn high_threat_anomalies(&self) -> Vec<AnomalyDetection> {
-        self.anomalies
-            .lock()
-            .expect("anomalies mutex poisoned")
+        lock(&self.anomalies)
             .iter()
             .filter(|a| a.is_high_threat())
             .cloned()
@@ -1053,9 +1244,7 @@ impl IntrusionDetector {
 
     /// Get anomalies requiring immediate action.
     pub fn actionable_anomalies(&self) -> Vec<AnomalyDetection> {
-        self.anomalies
-            .lock()
-            .expect("anomalies mutex poisoned")
+        lock(&self.anomalies)
             .iter()
             .filter(|a| a.requires_action())
             .cloned()
@@ -1064,7 +1253,7 @@ impl IntrusionDetector {
 
     /// Calculate overall security score (0.0 - 1.0, higher is safer).
     pub fn security_score(&self) -> f64 {
-        let anomalies = self.anomalies.lock().expect("anomalies mutex poisoned");
+        let anomalies = lock(&self.anomalies);
         if anomalies.is_empty() {
             return 1.0;
         }
@@ -1077,11 +1266,8 @@ impl IntrusionDetector {
 
     /// Clear old anomalies.
     pub fn clear_old_anomalies(&self, days: i64) {
-        let cutoff = Utc::now() - Duration::days(days);
-        self.anomalies
-            .lock()
-            .expect("anomalies mutex poisoned")
-            .retain(|a| a.event.timestamp > cutoff);
+        let cutoff = crate::time_util::sub(Utc::now(), crate::time_util::days(days));
+        lock(&self.anomalies).retain(|a| a.event.timestamp > cutoff);
     }
 }
 
@@ -1093,6 +1279,8 @@ impl Default for IntrusionDetector {
 
 #[cfg(test)]
 mod tests {
+    use chrono::Duration;
+
     use super::*;
 
     #[test]
@@ -1145,8 +1333,17 @@ mod tests {
 
         assert_eq!(manager.unhealthy_nodes().len(), 1);
 
-        let actions = manager.heal_nodes();
-        assert!(!actions.is_empty());
+        // Planned, but nothing runs without an executor.
+        assert_eq!(
+            manager.plan_recovery(),
+            vec![(node_id, RecoveryAction::HardRestart)]
+        );
+        assert!(
+            manager
+                .try_heal_nodes()
+                .is_err_and(|e| e.is_not_configured())
+        );
+        assert_eq!(manager.get_node_health(node_id), Some(NodeHealth::Failed));
     }
 
     #[test]
@@ -1169,8 +1366,10 @@ mod tests {
 
         assert!(matches!(decision, ScalingDecision::ScaleUp(_)));
 
-        let new_count = scaler.apply_scaling(decision);
-        assert!(new_count > 2);
+        // Without a backend nothing is scaled.
+        let refused = scaler.try_apply_scaling(decision);
+        assert!(refused.is_err_and(|e| e.is_not_configured()));
+        assert_eq!(scaler.current_node_count(), 2);
     }
 
     #[test]
@@ -1207,13 +1406,16 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)]
     fn test_backup_verification() {
         let verifier = BackupVerifier::new();
         let metadata = BackupMetadata::new(1024, "abc123".to_string(), 100);
 
+        // Matching numbers, but nothing was restored.
         let verification = verifier.verify_backup(&metadata, "abc123".to_string(), 100);
-        assert!(verification.is_valid());
-        assert_eq!(verification.score(), 1.0);
+        assert!(!verification.restoration_test);
+        assert!(!verification.is_valid());
+        assert!((verification.score() - 0.7).abs() < 1e-12);
 
         let failed = verifier.verify_backup(&metadata, "wrong".to_string(), 100);
         assert!(!failed.is_valid());
@@ -1250,12 +1452,13 @@ mod tests {
     #[test]
     fn test_scaling_cooldown() {
         let policy = ScalingPolicy::default_policy();
-        let scaler = AutoScaler::new(policy);
+        let at = DateTime::<Utc>::from_timestamp(1_800_000_000, 0).unwrap_or_default();
+        let scaler =
+            AutoScaler::new(policy).with_clock(Arc::new(legalis_core::clock::FixedClock::new(at)));
 
         let high_load = LoadMetrics::new(0.9, 0.85, 5000.0, 100.0, 0.02);
 
-        let decision1 = scaler.evaluate(&high_load);
-        scaler.apply_scaling(decision1);
+        *scaler.last_scaling_action.lock().unwrap() = Some(at - Duration::seconds(10));
 
         // Immediate second evaluation should be in cooldown
         let decision2 = scaler.evaluate(&high_load);
@@ -1298,6 +1501,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)]
     fn test_backup_health_score() {
         let verifier = BackupVerifier::new();
 

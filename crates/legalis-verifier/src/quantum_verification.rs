@@ -1,16 +1,24 @@
 //! Quantum Verification Module
 //!
-//! This module provides quantum computing-based verification capabilities for legal statutes,
-//! including quantum circuit verification, quantum-resistant cryptography, quantum annealing
-//! for SAT solving, and hybrid classical-quantum verification.
+//! Quantum algorithms for statute verification, **executed on a classical
+//! computer**: circuits run on legalis-core's exact state-vector simulator
+//! (at most 20 qubits) and annealing is seeded simulated annealing. Every
+//! result is compared with the exact classical decision, and nothing here
+//! claims a quantum speed-up.
 //!
 //! # Features
 //!
-//! - **Quantum Circuit Verification**: Verify legal computations using quantum circuits
-//! - **Quantum-Resistant Cryptography**: Post-quantum cryptographic proofs (lattice-based, hash-based)
-//! - **Quantum Annealing**: SAT solving using simulated quantum annealing
-//! - **Hybrid Verification**: Combine classical and quantum approaches
-//! - **Quantum Supremacy Benchmarks**: Performance comparisons
+//! - **Grover search** ([`grover`]): a reversible oracle of the statute's
+//!   applicability condition, BBHT search with an unknown number of
+//!   solutions, and a classical check of every assignment found.
+//! - **Post-quantum signatures** ([`pq_proof`]): ML-DSA (Dilithium) and
+//!   SLH-DSA (SPHINCS+) signatures over the statute's canonical digest
+//!   through legalis-crypto, verified against a trusted key.
+//! - **Annealing** ([`qubo`]): the statute's condition as a penalty QUBO,
+//!   solved by legalis-core's simulated annealing; the success probability
+//!   is the measured share of runs that reach the best energy.
+//! - **Hybrid verification and benchmarks** ([`run`]): the classical and
+//!   the simulated path timed with an injected [`timing::Stopwatch`].
 //!
 //! # Example
 //!
@@ -21,13 +29,28 @@
 //! let config = QuantumConfig::default();
 //! let verifier = QuantumVerifier::new(config);
 //!
-//! let statutes = vec![]; // Your statutes here
+//! let statutes: Vec<Statute> = vec![]; // Your statutes here
 //! let result = verifier.verify_statutes(&statutes);
 //! println!("Quantum verification complete: {} qubits used", result.total_qubits_used);
 //! ```
+//!
+//! With the default configuration proofs are enabled, so a run without a
+//! signing key ([`run::QuantumRunOptions::signer`] and
+//! [`QuantumVerifier::verify_statutes_with`]) does not pass.
 
+pub mod grover;
+pub mod pq_proof;
+pub mod qubo;
+pub mod run;
+#[cfg(test)]
+mod tests_real;
+pub mod timing;
+
+use crate::error::VerifierError;
 use legalis_core::Statute;
-use rand::RngExt;
+use legalis_core::numeric::approx_eq;
+use legalis_core::quantum::{AnnealConfig, DEFAULT_ANNEAL_SEED, QuboProblem as CoreQubo, anneal};
+use legalis_core::sim_rng::SimRng;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -213,11 +236,11 @@ pub enum PostQuantumAlgorithm {
 pub struct QuantumResistantProof {
     /// Algorithm used
     pub algorithm: PostQuantumAlgorithm,
-    /// Proof data (simplified representation)
+    /// The signature bytes (legalis-crypto encoding); empty when unsigned
     pub proof_data: Vec<u8>,
-    /// Public key or commitment
+    /// The signer's public key bytes (legalis-crypto encoding); empty when unsigned
     pub public_key: Vec<u8>,
-    /// Security level in bits
+    /// Post-quantum security level in bits (NIST category of the key)
     pub security_level: usize,
     /// Proof metadata
     pub metadata: ProofMetadata,
@@ -235,46 +258,36 @@ pub struct ProofMetadata {
 }
 
 impl QuantumResistantProof {
-    /// Create a new quantum-resistant proof
+    /// An **unsigned** proof record: no signature and no key, which never
+    /// verifies. 0.1.6 filled both with zero bytes. Signing needs a key and
+    /// the statute itself: use [`QuantumResistantProof::try_sign`].
+    #[deprecated(
+        since = "0.1.7",
+        note = "makes no signature; use QuantumResistantProof::try_sign and verify_with_key"
+    )]
     pub fn new(algorithm: PostQuantumAlgorithm, statute_id: String, security_level: usize) -> Self {
-        // In a real implementation, this would generate actual cryptographic proofs
-        // For now, we create a simplified representation
-        let proof_size = match algorithm {
-            PostQuantumAlgorithm::Kyber => 1088, // CRYSTALS-Kyber-768 ciphertext size
-            PostQuantumAlgorithm::Dilithium => 2420, // CRYSTALS-Dilithium2 signature size
-            PostQuantumAlgorithm::SPHINCS => 7856, // SPHINCS+-128f signature size
-            PostQuantumAlgorithm::McEliece => 128, // Classic McEliece key size
-            PostQuantumAlgorithm::Rainbow => 66, // Rainbow signature size
-            PostQuantumAlgorithm::SIKE => 346,   // SIKE ciphertext size
-        };
-
-        let key_size = match algorithm {
-            PostQuantumAlgorithm::Kyber => 1184,
-            PostQuantumAlgorithm::Dilithium => 1312,
-            PostQuantumAlgorithm::SPHINCS => 32,
-            PostQuantumAlgorithm::McEliece => 261120,
-            PostQuantumAlgorithm::Rainbow => 161600,
-            PostQuantumAlgorithm::SIKE => 378,
-        };
-
         Self {
             algorithm,
-            proof_data: vec![0u8; proof_size],
-            public_key: vec![0u8; key_size],
+            proof_data: Vec::new(),
+            public_key: Vec::new(),
             security_level,
             metadata: ProofMetadata {
                 statute_id,
-                timestamp: 0, // Would be actual timestamp in production
-                properties: vec!["quantum-resistant".to_string()],
+                timestamp: 0,
+                properties: vec!["unsigned".to_string()],
             },
         }
     }
 
-    /// Verify the proof (simplified)
+    /// Always `false`: a proof can only be checked against the statute and
+    /// a trusted key ([`QuantumResistantProof::verify_with_key`]). 0.1.6
+    /// accepted any non-empty bytes.
+    #[deprecated(
+        since = "0.1.7",
+        note = "cannot check anything without the statute and a trusted key; use verify_with_key"
+    )]
     pub fn verify(&self) -> bool {
-        // In a real implementation, this would perform actual cryptographic verification
-        // For now, we just check that the proof data is non-empty
-        !self.proof_data.is_empty() && !self.public_key.is_empty()
+        false
     }
 
     /// Estimate classical attack complexity
@@ -350,7 +363,7 @@ pub struct AnnealingResult {
     pub energy: f64,
     /// Number of annealing steps
     pub num_steps: usize,
-    /// Success probability
+    /// Share of the annealing runs that reached the best energy found
     pub success_probability: f64,
     /// Metadata
     pub metadata: AnnealingMetadata,
@@ -366,11 +379,13 @@ pub struct AnnealingMetadata {
     pub final_temperature: f64,
 }
 
-/// Quantum annealer for SAT solving
+/// Quantum annealer for SAT solving: seeded simulated annealing
+/// (legalis-core's [`anneal`]) repeated `num_repetitions` times.
 #[derive(Debug, Clone)]
 pub struct QuantumAnnealer {
     /// Configuration
     config: AnnealingConfig,
+    seed: u64,
 }
 
 /// Configuration for quantum annealing
@@ -398,82 +413,136 @@ impl Default for AnnealingConfig {
 }
 
 impl QuantumAnnealer {
-    /// Create a new quantum annealer
+    /// Create a new quantum annealer (seeded with legalis-core's
+    /// [`DEFAULT_ANNEAL_SEED`]).
     pub fn new(config: AnnealingConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            seed: DEFAULT_ANNEAL_SEED,
+        }
     }
 
-    /// Solve a QUBO problem using simulated quantum annealing
+    /// The same annealer with another seed.
+    #[must_use]
+    pub fn with_seed(mut self, seed: u64) -> Self {
+        self.seed = seed;
+        self
+    }
+
+    /// Solve a QUBO problem by simulated annealing.
+    ///
+    /// The result of [`QuantumAnnealer::try_solve`]; on an error (invalid
+    /// problem or configuration) the solution is empty, the energy infinite
+    /// and the success probability 0.
+    #[deprecated(
+        since = "0.1.7",
+        note = "hides invalid problems and configurations; use QuantumAnnealer::try_solve"
+    )]
     pub fn solve(&self, problem: &QUBOProblem) -> AnnealingResult {
-        let mut best_solution = vec![false; problem.num_variables];
-        let mut best_energy = f64::INFINITY;
-
-        // Perform multiple annealing runs
-        for _ in 0..self.config.num_repetitions {
-            let (solution, energy) = self.anneal_once(problem);
-            if energy < best_energy {
-                best_energy = energy;
-                best_solution = solution;
-            }
-        }
-
-        // Calculate success probability (simplified)
-        let success_prob = (-best_energy / self.config.final_temperature).exp();
-
-        AnnealingResult {
-            solution: best_solution,
-            energy: best_energy,
-            num_steps: self.config.num_steps,
-            success_probability: success_prob.min(1.0),
+        self.try_solve(problem).unwrap_or(AnnealingResult {
+            solution: Vec::new(),
+            energy: f64::INFINITY,
+            num_steps: 0,
+            success_probability: 0.0,
             metadata: AnnealingMetadata {
-                schedule: "linear".to_string(),
+                schedule: "not run".to_string(),
                 initial_temperature: self.config.initial_temperature,
                 final_temperature: self.config.final_temperature,
             },
-        }
+        })
     }
 
-    /// Perform a single annealing run
-    fn anneal_once(&self, problem: &QUBOProblem) -> (Vec<bool>, f64) {
-        let mut rng = rand::rng();
+    /// [`QuantumAnnealer::try_solve_with`] with a generator seeded from the
+    /// annealer's seed.
+    ///
+    /// # Errors
+    ///
+    /// As for [`QuantumAnnealer::try_solve_with`].
+    pub fn try_solve(&self, problem: &QUBOProblem) -> Result<AnnealingResult, VerifierError> {
+        self.try_solve_with(problem, &mut SimRng::seed_from_u64(self.seed))
+    }
 
-        // Initialize random solution
-        let mut solution: Vec<bool> = (0..problem.num_variables).map(|_| rng.random()).collect();
-
-        let mut current_energy = problem.evaluate(&solution);
-
-        // Annealing loop
-        for step in 0..self.config.num_steps {
-            let temperature = self.temperature_at_step(step);
-
-            // Try flipping a random bit
-            let flip_idx: usize = rng.random_range(0..problem.num_variables);
-            solution[flip_idx] = !solution[flip_idx];
-            let new_energy = problem.evaluate(&solution);
-
-            // Accept or reject based on Metropolis criterion
-            let delta_energy = new_energy - current_energy;
-            let acceptance_prob: f64 = rng.random();
-            if delta_energy < 0.0 || acceptance_prob < (-delta_energy / temperature).exp() {
-                current_energy = new_energy;
-            } else {
-                // Reject: flip back
-                solution[flip_idx] = !solution[flip_idx];
+    /// Solves `problem` with `num_repetitions` independent annealing runs
+    /// (one restart each, on generators forked from `rng`), each of
+    /// `⌈num_steps / n⌉` sweeps of `n` proposed flips with a geometric
+    /// schedule from `initial_temperature` to `final_temperature`, followed
+    /// by a zero-temperature descent (legalis-core's [`anneal`]).
+    ///
+    /// * `solution` / `energy`: the best run (the first among equals);
+    /// * `num_steps`: the flips proposed per run (`sweeps · n`);
+    /// * `success_probability`: the share of runs that reached the best
+    ///   energy found (an empirical hit rate; it is a probability of
+    ///   reaching the ground state only when the best is the ground state).
+    ///
+    /// # Errors
+    ///
+    /// [`VerifierError::InvalidInput`] for zero repetitions or steps,
+    /// invalid temperatures (`0 < final <= initial`, finite), coefficients
+    /// naming a variable outside the problem or not finite.
+    pub fn try_solve_with(
+        &self,
+        problem: &QUBOProblem,
+        rng: &mut SimRng,
+    ) -> Result<AnnealingResult, VerifierError> {
+        let n = problem.num_variables;
+        let repetitions = self.config.num_repetitions;
+        if repetitions == 0 || self.config.num_steps == 0 {
+            return Err(VerifierError::invalid_input(
+                "num_repetitions and num_steps must be at least 1",
+            ));
+        }
+        let metadata = AnnealingMetadata {
+            schedule: "geometric".to_string(),
+            initial_temperature: self.config.initial_temperature,
+            final_temperature: self.config.final_temperature,
+        };
+        let mut core = CoreQubo::new(n);
+        for ((i, j), v) in &problem.coefficients {
+            core.add_coefficient(*i, *j, *v);
+        }
+        let sweeps = if n == 0 {
+            1
+        } else {
+            self.config.num_steps.div_ceil(n)
+        };
+        let anneal_config = AnnealConfig {
+            sweeps,
+            restarts: 1,
+            initial_temperature: Some(self.config.initial_temperature),
+            final_temperature: Some(self.config.final_temperature),
+        };
+        let mut runs = Vec::with_capacity(repetitions);
+        for _ in 0..repetitions {
+            let mut fork = rng.fork();
+            let run = anneal(&core, &anneal_config, &mut fork)
+                .map_err(|e| VerifierError::invalid_input(e.to_string()))?;
+            runs.push(run);
+        }
+        let mut best = 0;
+        for (i, run) in runs.iter().enumerate() {
+            if run.energy < runs[best].energy {
+                best = i;
             }
         }
-
-        (solution, current_energy)
-    }
-
-    /// Calculate temperature at a given step (linear schedule)
-    fn temperature_at_step(&self, step: usize) -> f64 {
-        let fraction = step as f64 / self.config.num_steps as f64;
-        self.config.initial_temperature * (1.0 - fraction)
-            + self.config.final_temperature * fraction
+        let best_energy = runs[best].energy;
+        let hits = runs
+            .iter()
+            .filter(|r| approx_eq(r.energy, best_energy))
+            .count();
+        Ok(AnnealingResult {
+            solution: runs[best].solution.clone(),
+            energy: best_energy,
+            num_steps: sweeps * n,
+            success_probability: hits as f64 / repetitions as f64,
+            metadata,
+        })
     }
 }
 
-/// Hybrid verification strategy
+/// Hybrid verification strategy, as requested by the caller. It is
+/// recorded in [`HybridVerificationResult::strategy`]; the hybrid run always
+/// executes and compares both the classical and the simulated path, whatever
+/// the strategy (see [`run`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HybridStrategy {
     /// Use quantum for hard subproblems, classical for easy ones
@@ -499,23 +568,24 @@ pub struct HybridVerificationResult {
     pub performance: PerformanceComparison,
 }
 
-/// Classical verification result (simplified)
+/// Classical path of a hybrid comparison: the exact decision whether the
+/// statute can apply
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClassicalResult {
-    /// Whether verification passed
+    /// Whether the decision found a case in which the statute applies
     pub passed: bool,
-    /// Time taken in milliseconds
+    /// Measured time in whole milliseconds
     pub time_ms: u64,
-    /// Number of operations
+    /// Size of the decided condition (number of condition nodes)
     pub num_operations: usize,
 }
 
-/// Quantum verification result (simplified)
+/// Simulated quantum path of a hybrid comparison: the Grover search
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QuantumResult {
-    /// Whether verification passed
+    /// Whether the search found a (classically checked) applicable case
     pub passed: bool,
-    /// Time taken in milliseconds
+    /// Measured time of the simulation in whole milliseconds
     pub time_ms: u64,
     /// Number of qubits used
     pub num_qubits: usize,
@@ -526,11 +596,12 @@ pub struct QuantumResult {
 /// Performance comparison between classical and quantum
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PerformanceComparison {
-    /// Speedup factor (classical_time / quantum_time)
+    /// Measured classical time divided by measured simulation time (1 for
+    /// two zero durations, infinite for a zero simulation time only)
     pub speedup_factor: f64,
-    /// Resource efficiency (qubits vs classical bits)
+    /// Qubits of the search circuit per condition node (0 for no nodes)
     pub resource_efficiency: f64,
-    /// Accuracy comparison
+    /// Whether both paths reached the same verdict
     pub accuracy_match: bool,
     /// Recommendation
     pub recommendation: String,
@@ -541,47 +612,39 @@ pub struct PerformanceComparison {
 pub struct QuantumSupremacyBenchmark {
     /// Problem size
     pub problem_size: usize,
-    /// Classical solve time (estimated)
+    /// Mean measured time of the classical decisions, in whole milliseconds
     pub classical_time_estimate_ms: u64,
-    /// Quantum solve time (actual)
+    /// Mean measured time of the simulated Grover searches (on this
+    /// classical computer), in whole milliseconds
     pub quantum_time_ms: u64,
-    /// Advantage achieved
+    /// Advantage achieved: always `None` for simulated runs
     pub advantage_type: QuantumAdvantageType,
-    /// Confidence level
+    /// Share of repetitions in which the same path was faster as on average
     pub confidence: f64,
 }
 
 impl QuantumSupremacyBenchmark {
-    /// Create a new benchmark
+    /// A benchmark of `problem_size` with **nothing measured**: zero times,
+    /// no advantage, confidence 0. 0.1.6 filled in the formulas `2^(n/2)`
+    /// and `n^3` and a fixed confidence of 0.95. Measure with
+    /// [`QuantumSupremacyBenchmark::measure`].
+    #[deprecated(
+        since = "0.1.7",
+        note = "measures nothing; use QuantumSupremacyBenchmark::measure"
+    )]
     pub fn new(problem_size: usize) -> Self {
-        // Estimate classical time (exponential in problem size)
-        let classical_time_estimate_ms = 2_u64.pow((problem_size / 2) as u32);
-
-        // Simulate quantum time (polynomial in problem size)
-        let quantum_time_ms = (problem_size as u64).pow(3);
-
-        // Determine advantage type
-        let speedup = classical_time_estimate_ms as f64 / quantum_time_ms as f64;
-        let advantage_type = if speedup > 1e6 {
-            QuantumAdvantageType::Exponential
-        } else if speedup > 100.0 {
-            QuantumAdvantageType::Polynomial
-        } else if speedup > 1.0 {
-            QuantumAdvantageType::ConstantFactor
-        } else {
-            QuantumAdvantageType::None
-        };
-
         Self {
             problem_size,
-            classical_time_estimate_ms,
-            quantum_time_ms,
-            advantage_type,
-            confidence: 0.95, // High confidence for simulation
+            classical_time_estimate_ms: 0,
+            quantum_time_ms: 0,
+            advantage_type: QuantumAdvantageType::None,
+            confidence: 0.0,
         }
     }
 
-    /// Calculate speedup factor
+    /// Calculate speedup factor (`classical / quantum` of the millisecond
+    /// fields; NaN or infinite when they are zero - the precise ratio is
+    /// [`run::MeasuredBenchmark::speedup`]).
     pub fn speedup_factor(&self) -> f64 {
         self.classical_time_estimate_ms as f64 / self.quantum_time_ms as f64
     }
@@ -613,7 +676,7 @@ impl Default for QuantumConfig {
             enable_quantum_resistant_proofs: true,
             enable_quantum_annealing: false,
             enable_hybrid_verification: false,
-            pq_algorithm: PostQuantumAlgorithm::Kyber,
+            pq_algorithm: PostQuantumAlgorithm::Dilithium,
             annealing_config: AnnealingConfig::default(),
             hybrid_strategy: HybridStrategy::Adaptive,
         }
@@ -653,179 +716,44 @@ impl QuantumVerifier {
         Self { config }
     }
 
-    /// Verify statutes using quantum methods
+    /// Verify statutes using quantum methods: [`QuantumVerifier::verify_statutes_with`]
+    /// with the system clock, a monotonic stopwatch, the default seed and
+    /// **no signing key** (so enabled proofs are reported as not checked
+    /// and the result does not pass).
     pub fn verify_statutes(&self, statutes: &[Statute]) -> QuantumVerificationResult {
-        let mut circuits = Vec::new();
-        let mut proofs = Vec::new();
-        let mut annealing_results = Vec::new();
-        let mut hybrid_results = Vec::new();
-        let mut benchmarks = Vec::new();
-        let mut recommendations = Vec::new();
-        let mut total_qubits = 0;
-
-        for statute in statutes {
-            // Circuit verification
-            if self.config.enable_circuit_verification {
-                let circuit = self.generate_circuit_for_statute(statute);
-                total_qubits += circuit.num_qubits;
-                circuits.push(circuit);
-            }
-
-            // Quantum-resistant proofs
-            if self.config.enable_quantum_resistant_proofs {
-                let proof = QuantumResistantProof::new(
-                    self.config.pq_algorithm,
-                    statute.id.clone(),
-                    128, // Security level
-                );
-                proofs.push(proof);
-            }
-
-            // Quantum annealing (for complex conditions)
-            if self.config.enable_quantum_annealing && !statute.preconditions.is_empty() {
-                let problem = self.statute_to_qubo(statute);
-                let annealer = QuantumAnnealer::new(self.config.annealing_config.clone());
-                let result = annealer.solve(&problem);
-                annealing_results.push(result);
-            }
-
-            // Hybrid verification
-            if self.config.enable_hybrid_verification {
-                let hybrid_result = self.hybrid_verify(statute);
-                hybrid_results.push(hybrid_result);
-            }
-        }
-
-        // Generate benchmarks
-        if !statutes.is_empty() {
-            benchmarks.push(QuantumSupremacyBenchmark::new(statutes.len()));
-        }
-
-        // Generate recommendations
-        if total_qubits > 100 {
-            recommendations
-                .push("Consider using quantum error correction for large circuits".to_string());
-        }
-        if !proofs.is_empty() {
-            recommendations
-                .push("All statutes protected with post-quantum cryptography".to_string());
-        }
-
-        QuantumVerificationResult {
-            passed: true, // Simplified
-            total_qubits_used: total_qubits,
-            circuits,
-            proofs,
-            annealing_results,
-            hybrid_results,
-            benchmarks,
-            recommendations,
-        }
+        run::legacy_run(&self.config, statutes).result
     }
 
-    /// Generate a quantum circuit for a statute
-    fn generate_circuit_for_statute(&self, statute: &Statute) -> QuantumCircuit {
-        // Number of qubits based on conditions
-        let num_qubits = (statute.preconditions.len() + 1).max(2);
-        let mut circuit = QuantumCircuit::new(num_qubits, num_qubits, statute.id.clone());
-
-        // Create superposition for all conditions
-        for i in 0..num_qubits {
-            circuit.add_gate(QuantumGate::Hadamard { target: i });
-        }
-
-        // Add entanglement between conditions
-        for i in 0..num_qubits - 1 {
-            circuit.add_gate(QuantumGate::CNOT {
-                control: i,
-                target: i + 1,
-            });
-        }
-
-        // Phase encoding for statute properties
-        circuit.add_gate(QuantumGate::Phase {
-            target: 0,
-            angle: std::f64::consts::PI / 4.0,
-        });
-
-        // Measure all qubits
-        for i in 0..num_qubits {
-            circuit.add_gate(QuantumGate::Measure {
-                target: i,
-                classical_bit: i,
-            });
-        }
-
-        circuit.metadata.purpose = format!("Verification of statute {}", statute.id);
-        circuit.metadata.advantage_type = if num_qubits > 20 {
-            QuantumAdvantageType::Exponential
-        } else {
-            QuantumAdvantageType::Polynomial
-        };
-
-        circuit
+    /// Runs every enabled path for every statute and compares it with the
+    /// exact classical decision (see [`run`]). `passed` is true only when
+    /// every enabled check ran and agreed for every statute.
+    pub fn verify_statutes_with(
+        &self,
+        statutes: &[Statute],
+        options: &run::QuantumRunOptions<'_>,
+    ) -> run::QuantumVerificationReport {
+        run::run(&self.config, statutes, options)
     }
 
-    /// Convert statute to QUBO problem
-    fn statute_to_qubo(&self, statute: &Statute) -> QUBOProblem {
-        let num_vars = statute.preconditions.len().max(2);
-        let mut problem = QUBOProblem::new(num_vars, format!("statute_{}", statute.id));
-        problem.metadata.statute_id = Some(statute.id.clone());
-
-        // Add coefficients based on conditions
-        for i in 0..num_vars {
-            // Diagonal terms
-            problem.add_coefficient(i, i, -1.0);
-
-            // Off-diagonal terms (interactions)
-            for j in i + 1..num_vars {
-                problem.add_coefficient(i, j, 0.5);
-            }
-        }
-
-        problem
-    }
-
-    /// Perform hybrid verification
-    fn hybrid_verify(&self, statute: &Statute) -> HybridVerificationResult {
-        // Simulate classical verification
-        let classical_result = ClassicalResult {
-            passed: true,
-            time_ms: 10,
-            num_operations: statute.preconditions.len() * 100,
-        };
-
-        // Simulate quantum verification
-        let circuit = self.generate_circuit_for_statute(statute);
-        let quantum_result = QuantumResult {
-            passed: true,
-            time_ms: 5,
-            num_qubits: circuit.num_qubits,
-            circuit_depth: circuit.depth(),
-        };
-
-        // Performance comparison
-        let speedup_factor = classical_result.time_ms as f64 / quantum_result.time_ms as f64;
-        let resource_efficiency =
-            quantum_result.num_qubits as f64 / classical_result.num_operations as f64;
-
-        let recommendation = if speedup_factor > 2.0 {
-            "Quantum verification recommended".to_string()
-        } else {
-            "Classical verification sufficient".to_string()
-        };
-
-        HybridVerificationResult {
-            classical_result,
-            quantum_result,
-            strategy: self.config.hybrid_strategy,
-            performance: PerformanceComparison {
-                speedup_factor,
-                resource_efficiency,
-                accuracy_match: true,
-                recommendation,
-            },
-        }
+    /// Times the classical decision and the simulated Grover search for
+    /// `statute` and compares them (see [`run`]). The configured
+    /// `hybrid_strategy` is recorded in the result; both paths always run.
+    pub fn hybrid_verify_with(
+        &self,
+        statute: &Statute,
+        options: &run::QuantumRunOptions<'_>,
+        rng: &mut SimRng,
+    ) -> (HybridVerificationResult, run::HybridMeasurement) {
+        let measurement = run::measure_hybrid(
+            statute,
+            &options.search_config(),
+            options.stopwatch_ref(),
+            rng,
+        );
+        (
+            run::hybrid_result(statute, &self.config, &measurement),
+            measurement,
+        )
     }
 
     /// Generate a comprehensive quantum verification report
@@ -879,13 +807,14 @@ impl QuantumVerifier {
         }
 
         if !result.benchmarks.is_empty() {
-            report.push_str("## Quantum Supremacy Benchmarks\n\n");
+            report.push_str("## Benchmarks (state-vector simulation)\n\n");
             for benchmark in &result.benchmarks {
                 report.push_str(&format!(
-                    "- Problem size: {}, Speedup: {:.2}x, Advantage: {:?}\n",
+                    "- Statutes: {}, classical mean: {} ms, simulated mean: {} ms, consistency of the ordering: {:.2}\n",
                     benchmark.problem_size,
-                    benchmark.speedup_factor(),
-                    benchmark.advantage_type
+                    benchmark.classical_time_estimate_ms,
+                    benchmark.quantum_time_ms,
+                    benchmark.confidence
                 ));
             }
             report.push('\n');
@@ -961,29 +890,23 @@ mod tests {
         assert_eq!(counts.get("CNOT"), Some(&1));
     }
 
+    // 0.1.6 asserted that `new` filled in key and proof bytes and that
+    // `verify` accepted them; both were placeholders.
     #[test]
-    fn test_quantum_resistant_proof_creation() {
+    #[allow(deprecated)]
+    fn test_quantum_resistant_proof_creation_is_unsigned() {
         let proof =
             QuantumResistantProof::new(PostQuantumAlgorithm::Kyber, "statute_1".to_string(), 128);
 
         assert_eq!(proof.algorithm, PostQuantumAlgorithm::Kyber);
         assert_eq!(proof.security_level, 128);
-        assert!(!proof.proof_data.is_empty());
-        assert!(!proof.public_key.is_empty());
+        assert!(proof.proof_data.is_empty());
+        assert!(proof.public_key.is_empty());
+        assert!(!proof.verify());
     }
 
     #[test]
-    fn test_quantum_resistant_proof_verification() {
-        let proof = QuantumResistantProof::new(
-            PostQuantumAlgorithm::Dilithium,
-            "statute_2".to_string(),
-            256,
-        );
-
-        assert!(proof.verify());
-    }
-
-    #[test]
+    #[allow(deprecated)]
     fn test_quantum_attack_complexity() {
         let proof =
             QuantumResistantProof::new(PostQuantumAlgorithm::Kyber, "statute_3".to_string(), 128);
@@ -1035,20 +958,24 @@ mod tests {
         };
 
         let annealer = QuantumAnnealer::new(config);
-        let result = annealer.solve(&problem);
+        let result = annealer.try_solve(&problem).unwrap();
 
-        assert_eq!(result.solution.len(), 3);
+        assert_eq!(result.solution, vec![true, true, true]);
+        assert_eq!(result.energy, -3.0);
         assert!(result.num_steps > 0);
-        assert!(result.success_probability >= 0.0 && result.success_probability <= 1.0);
+        assert_eq!(result.success_probability, 1.0);
     }
 
+    // 0.1.6 filled the benchmark with formulas; nothing is measured now.
     #[test]
-    fn test_quantum_supremacy_benchmark() {
+    #[allow(deprecated)]
+    fn test_quantum_supremacy_benchmark_measures_nothing() {
         let benchmark = QuantumSupremacyBenchmark::new(20);
 
         assert_eq!(benchmark.problem_size, 20);
-        assert!(benchmark.speedup_factor() > 0.0);
-        assert!(benchmark.confidence > 0.0 && benchmark.confidence <= 1.0);
+        assert_eq!(benchmark.quantum_time_ms, 0);
+        assert_eq!(benchmark.confidence, 0.0);
+        assert_eq!(benchmark.advantage_type, QuantumAdvantageType::None);
     }
 
     #[test]
@@ -1065,8 +992,9 @@ mod tests {
             }],
         );
 
+        // Proofs are enabled by default and no signing key was given.
         let result = verifier.verify_statutes(&[statute]);
-        assert!(result.passed);
+        assert!(!result.passed);
         assert!(result.total_qubits_used > 0);
     }
 
@@ -1114,15 +1042,33 @@ mod tests {
         let verifier = QuantumVerifier::new(config);
 
         let statute = create_test_statute("proof_test", "Proof Test", vec![]);
+        let key = legalis_crypto::sign::SigningKey::generate_with(
+            legalis_crypto::sign::SignatureAlgorithm::Ed25519MlDsa65,
+            &mut legalis_crypto::rand::DeterministicRng::from_seed([8; 32]),
+        )
+        .unwrap();
+        let clock = legalis_core::clock::FixedClock::from_unix_seconds(1_780_272_000).unwrap();
+        let stopwatch = timing::MonotonicStopwatch::new();
+        let options = run::QuantumRunOptions::new(&clock, &stopwatch).signer(&key);
 
-        let result = verifier.verify_statutes(&[statute]);
-        assert!(!result.proofs.is_empty());
+        let result = verifier
+            .verify_statutes_with(std::slice::from_ref(&statute), &options)
+            .result;
+        assert!(result.passed);
         assert_eq!(result.proofs[0].algorithm, PostQuantumAlgorithm::Dilithium);
+        assert!(
+            result.proofs[0]
+                .verify_with_key(&statute, key.public_key())
+                .is_ok()
+        );
     }
 
     #[test]
     fn test_quantum_verifier_report() {
-        let config = QuantumConfig::default();
+        let config = QuantumConfig {
+            enable_quantum_resistant_proofs: false,
+            ..QuantumConfig::default()
+        };
         let verifier = QuantumVerifier::new(config);
 
         let statute = create_test_statute("report_test", "Report Test", vec![]);
@@ -1138,6 +1084,7 @@ mod tests {
     fn test_hybrid_verification() {
         let config = QuantumConfig {
             enable_hybrid_verification: true,
+            enable_quantum_resistant_proofs: false,
             hybrid_strategy: HybridStrategy::Adaptive,
             ..Default::default()
         };
@@ -1155,7 +1102,8 @@ mod tests {
 
         let result = verifier.verify_statutes(&[statute]);
         assert!(!result.hybrid_results.is_empty());
-        assert!(result.hybrid_results[0].performance.speedup_factor > 0.0);
+        assert!(result.hybrid_results[0].performance.accuracy_match);
+        assert!(result.passed);
     }
 
     #[test]
@@ -1178,8 +1126,12 @@ mod tests {
         );
     }
 
+    // 0.1.6 "verified" all six algorithms, including the broken Rainbow
+    // and SIKE and the key-encapsulation schemes; see
+    // tests_real::non_signature_schemes_are_refused for the real behaviour.
     #[test]
-    fn test_post_quantum_algorithms() {
+    #[allow(deprecated)]
+    fn test_post_quantum_algorithms_never_verify_unsigned() {
         let algorithms = vec![
             PostQuantumAlgorithm::Kyber,
             PostQuantumAlgorithm::Dilithium,
@@ -1192,7 +1144,7 @@ mod tests {
         for algo in algorithms {
             let proof = QuantumResistantProof::new(algo, "test".to_string(), 128);
             assert_eq!(proof.algorithm, algo);
-            assert!(proof.verify());
+            assert!(!proof.verify());
         }
     }
 }

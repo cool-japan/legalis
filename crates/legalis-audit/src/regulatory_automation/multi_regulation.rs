@@ -3,6 +3,7 @@
 //! Tracks compliance status across multiple regulatory frameworks
 //! (GDPR, SOX, HIPAA, CCPA, etc.) and provides unified compliance views.
 
+use crate::retention::{DataMinimization, MinimizationStrategy, NO_PSEUDONYM_KEY, Pseudonymizer};
 use crate::{AuditRecord, AuditResult};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -12,6 +13,8 @@ use std::collections::HashMap;
 pub struct MultiRegulationTracker {
     regulations: HashMap<String, RegulationCompliance>,
     audit_mappings: HashMap<RegulationType, Vec<ComplianceRequirement>>,
+    minimization: Option<DataMinimization>,
+    pseudonymizer: Option<Pseudonymizer>,
 }
 
 impl MultiRegulationTracker {
@@ -20,7 +23,23 @@ impl MultiRegulationTracker {
         Self {
             regulations: HashMap::new(),
             audit_mappings: Self::default_mappings(),
+            minimization: None,
+            pseudonymizer: None,
         }
+    }
+
+    /// Says which fields have to be minimised, and how. Without it a data
+    /// minimisation requirement is not met.
+    pub fn with_data_minimization(mut self, minimization: DataMinimization) -> Self {
+        self.minimization = Some(minimization);
+        self
+    }
+
+    /// The pseudonymiser whose pseudonyms count as minimised values
+    /// ([`MinimizationStrategy::Pseudonymize`]).
+    pub fn with_pseudonymizer(mut self, pseudonymizer: Pseudonymizer) -> Self {
+        self.pseudonymizer = Some(pseudonymizer);
+        self
     }
 
     /// Register a regulation for tracking
@@ -128,27 +147,29 @@ impl MultiRegulationTracker {
         }
     }
 
-    /// Check if a requirement is met
+    /// Check if a requirement is met. Nothing is met by an empty record set.
     fn check_requirement(
         &self,
         requirement: &ComplianceRequirement,
         records: &[AuditRecord],
     ) -> bool {
+        if records.is_empty() {
+            return false;
+        }
         match requirement.requirement_type {
-            RequirementType::AuditTrailExists => !records.is_empty(),
-            RequirementType::IntegrityVerification => {
-                // Simplified check - in production, actually verify integrity
-                records.iter().all(|r| r.verify())
-            }
+            RequirementType::AuditTrailExists => true,
+            // Record hashes and links, from the first record of the chain.
+            RequirementType::IntegrityVerification => crate::chain::verify_chain(records).is_ok(),
             RequirementType::MinimumRetention => {
                 // Check if oldest record meets retention requirement
                 records
-                    .first()
-                    .map(|r| {
-                        let age = Utc::now().signed_duration_since(r.timestamp);
+                    .iter()
+                    .map(|r| r.timestamp)
+                    .min()
+                    .is_some_and(|oldest| {
+                        let age = Utc::now().signed_duration_since(oldest);
                         age.num_days() >= requirement.threshold as i64
                     })
-                    .unwrap_or(false)
             }
             RequirementType::AccessControl => {
                 // Check if access control is enforced (all records have actors)
@@ -156,11 +177,47 @@ impl MultiRegulationTracker {
                     .iter()
                     .all(|r| !matches!(r.actor, crate::Actor::System { .. }))
             }
-            RequirementType::DataMinimization => {
-                // Check if data minimization is applied
-                true // Placeholder
-            }
+            RequirementType::DataMinimization => self.is_minimized(records),
         }
+    }
+
+    /// Whether every configured field of every record is absent or minimised.
+    fn is_minimized(&self, records: &[AuditRecord]) -> bool {
+        let Some(minimization) = &self.minimization else {
+            return false;
+        };
+        if minimization.attribute_fields.is_empty() && minimization.metadata_fields.is_empty() {
+            return false;
+        }
+        let minimized = |value: Option<&String>| {
+            let Some(value) = value else {
+                return true;
+            };
+            match minimization.strategy {
+                MinimizationStrategy::Remove => false,
+                MinimizationStrategy::Redact => {
+                    value == "***REDACTED***" || value == NO_PSEUDONYM_KEY
+                }
+                MinimizationStrategy::Pseudonymize => {
+                    value == NO_PSEUDONYM_KEY
+                        || self
+                            .pseudonymizer
+                            .as_ref()
+                            .is_some_and(|p| p.is_pseudonym(value))
+                }
+            }
+        };
+        records.iter().all(|r| {
+            let context = &r.context;
+            minimization
+                .attribute_fields
+                .iter()
+                .all(|f| minimized(context.attributes.get(f)))
+                && minimization
+                    .metadata_fields
+                    .iter()
+                    .all(|f| minimized(context.metadata.get(f)))
+        })
     }
 
     /// Get default compliance requirement mappings
@@ -497,5 +554,45 @@ mod tests {
             .unwrap();
 
         assert_eq!(status, ComplianceStatus::NonCompliant);
+    }
+
+    #[test]
+    fn minimisation_is_checked_field_by_field() {
+        let mut records = create_test_records(2);
+        records[0]
+            .context
+            .attributes
+            .insert("name".to_string(), "Ada".to_string());
+        let policy = |strategy| {
+            DataMinimization::new(strategy).with_attribute_fields(vec!["name".to_string()])
+        };
+        let met = |tracker: &MultiRegulationTracker, records: &[AuditRecord]| {
+            tracker.is_minimized(records)
+        };
+        assert!(!met(&MultiRegulationTracker::new(), &records));
+        let redact = MultiRegulationTracker::new()
+            .with_data_minimization(policy(MinimizationStrategy::Redact));
+        assert!(!met(&redact, &records), "the name is still there");
+        policy(MinimizationStrategy::Redact).apply(&mut records[0]);
+        assert!(met(&redact, &records));
+        let remove = MultiRegulationTracker::new()
+            .with_data_minimization(policy(MinimizationStrategy::Remove));
+        assert!(!met(&remove, &records), "redacted is not removed");
+    }
+
+    #[test]
+    fn integrity_needs_the_links_not_just_the_hashes() {
+        // Each record verifies alone, but they are not a chain.
+        let records = create_test_records(2);
+        let requirement = ComplianceRequirement {
+            id: "i".to_string(),
+            name: "integrity".to_string(),
+            requirement_type: RequirementType::IntegrityVerification,
+            threshold: 0,
+        };
+        let tracker = MultiRegulationTracker::new();
+        assert!(!tracker.check_requirement(&requirement, &records));
+        assert!(tracker.check_requirement(&requirement, &records[..1]));
+        assert!(!tracker.check_requirement(&requirement, &[]));
     }
 }

@@ -1,24 +1,118 @@
+//! Enterprise security: directory authentication (LDAP / Active Directory),
+//! single sign-on (OpenID Connect, SAML 2.0), key management behind an
+//! HSM-style client, a tamper-evident audit log and field-level encryption.
+//!
+//! Every operation here does the real work or returns an error:
+//!
+//! - [`LdapClient`] speaks LDAPv3 (RFC 4511) through `legalis_net::ldap`:
+//!   StartTLS or LDAPS with certificate verification, simple binds, searches
+//!   with RFC 4515-escaped user input. A wrong password is an error from the
+//!   directory, never a local decision.
+//! - [`SsoManager`] runs the OpenID Connect authorization-code flow with PKCE
+//!   (`legalis_net::oidc`) and, with the cargo feature `saml`, SAML 2.0 Web
+//!   Browser SSO (`legalis_net::saml`). A login is two steps,
+//!   [`SsoManager::begin_login`] and [`SsoManager::complete_login`], and the
+//!   value that binds them ([`LoginRequest::session_binding`]) must be kept in
+//!   the user's own session. Plain OAuth 2.0 authorizes, it does not
+//!   authenticate a user, so it is refused as unsupported.
+//! - [`HsmClient`] performs its operations with a
+//!   `legalis_crypto::keystore::KeyBackend`: an in-memory or passphrase-wrapped
+//!   software store, AWS KMS (feature `kms-aws`) or Azure Key Vault (feature
+//!   `kms-azure`). PKCS#11 modules and AWS CloudHSM need native drivers and
+//!   are refused as unsupported in this Pure Rust crate; a driver can be
+//!   plugged in through [`HsmClient::with_backend`].
+//! - [`TamperProofLogEntry::sign`] makes an HMAC-SHA256 tag (legalis-crypto)
+//!   that never contains the key, and [`TamperProofLog::verify_chain`]
+//!   rejects stripped signatures and a chain that does not start at genesis;
+//!   signed checkpoints ([`TamperProofLog::checkpoint`]) show that entries
+//!   were removed from its end.
+//! - [`FieldEncryptionManager`] seals values with AEAD envelopes bound to the
+//!   field name and key id, with keys from a legalis-crypto key ring or from
+//!   an [`HsmClient`] data key.
+//!
+//! Errors of the new entry points are [`crate::ServiceError`]; the 0.1.6
+//! entry points keep their `Result<_, String>` signatures and return the
+//! error's text (an absent capability keeps the `not configured: ` /
+//! `unsupported: ` prefix).
+
 use super::*;
 
+use crate::sync_util::lock;
+
+mod field_crypto;
+mod hsm_impl;
+mod ldap_impl;
+mod log_checkpoint;
+mod log_mac;
+mod sso_impl;
+
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+mod tests_crypto;
+#[cfg(test)]
+mod tests_hsm;
+#[cfg(test)]
+mod tests_ldap;
+#[cfg(test)]
+mod tests_sso;
+
+pub use hsm_impl::HsmConnectOptions;
+pub use log_checkpoint::{AUDIT_LOG_CHECKPOINT_VERSION, AuditLogCheckpoint};
+pub use log_mac::ENTRY_MAC_PREFIX;
+pub use sso_impl::{LoginRequest, MAX_PENDING_LOGINS, SsoProviderOptions};
+
 /// LDAP/Active Directory configuration.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+///
+/// `Debug` hides the bind password.
+#[derive(Clone, Serialize, Deserialize)]
 pub struct LdapConfig {
-    /// LDAP server URL (e.g., "ldap://ldap.example.com:389")
+    /// LDAP server URL: `ldap://host[:port]` (StartTLS) or
+    /// `ldaps://host[:port]` (TLS from the first byte).
     pub server_url: String,
-    /// Base DN for searches (e.g., "dc=example,dc=com")
+    /// Base DN for user and group searches (e.g., "dc=example,dc=com")
     pub base_dn: String,
-    /// Bind DN for authentication (e.g., "cn=admin,dc=example,dc=com")
+    /// DN of the service account that searches the directory. Without it
+    /// the searches are anonymous (the directory decides whether that is
+    /// allowed).
     pub bind_dn: Option<String>,
-    /// Bind password
+    /// Password of the service account.
     pub bind_password: Option<String>,
-    /// User search filter (e.g., "(uid={username})")
+    /// User search filter with `{username}` (or `{user}`) where the
+    /// RFC 4515-escaped user name goes, e.g. `(uid={username})`.
     pub user_search_filter: String,
-    /// Group search filter (e.g., "(member={user_dn})")
+    /// Group search filter with `{user_dn}` (or `{dn}`) where the escaped
+    /// user DN goes, e.g. `(member={user_dn})`. Without it the groups are
+    /// read from the user's `memberOf` attribute.
     pub group_search_filter: Option<String>,
-    /// Connection timeout in seconds
+    /// Limit in seconds for connecting, the TLS handshake and each
+    /// operation.
     pub timeout_seconds: u64,
-    /// Enable TLS/SSL
+    /// Protect the connection with TLS (StartTLS for `ldap://`, implicit
+    /// for `ldaps://`). Without TLS a password is sent only when the client
+    /// was built with [`LdapClient::allow_cleartext_bind`].
     pub use_tls: bool,
+}
+
+impl std::fmt::Debug for LdapConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LdapConfig")
+            .field("server_url", &self.server_url)
+            .field("base_dn", &self.base_dn)
+            .field("bind_dn", &self.bind_dn)
+            .field(
+                "bind_password",
+                &self
+                    .bind_password
+                    .as_ref()
+                    .map(|_| legalis_net::redact::REDACTED),
+            )
+            .field("user_search_filter", &self.user_search_filter)
+            .field("group_search_filter", &self.group_search_filter)
+            .field("timeout_seconds", &self.timeout_seconds)
+            .field("use_tls", &self.use_tls)
+            .finish()
+    }
 }
 
 impl LdapConfig {
@@ -105,85 +199,114 @@ impl LdapUser {
     }
 }
 
-/// LDAP directory service client.
+/// LDAP directory service client (RFC 4511, through `legalis_net::ldap`).
+///
+/// Each call opens a connection, protects it as configured, runs its
+/// operations and unbinds. The synchronous methods run the network I/O on a
+/// dedicated thread ([`crate::runtime::block_on_dedicated`]); the `_async`
+/// methods are for async callers.
 pub struct LdapClient {
     config: LdapConfig,
-    #[allow(dead_code)]
-    connection_pool: Arc<Mutex<VecDeque<String>>>,
+    settings: Mutex<ldap_impl::LdapSettings>,
 }
 
 impl LdapClient {
-    /// Create a new LDAP client.
+    /// Create a new LDAP client. The server certificate is verified against
+    /// the Mozilla roots unless [`LdapClient::with_tls_options`] says
+    /// otherwise.
     pub fn new(config: LdapConfig) -> Self {
         Self {
             config,
-            connection_pool: Arc::new(Mutex::new(VecDeque::new())),
+            settings: Mutex::new(ldap_impl::LdapSettings::default()),
         }
     }
 
-    /// Authenticate a user (placeholder implementation).
+    /// Authenticate a user: search for exactly one entry matching the user
+    /// filter (as the service account, if configured), bind as that entry
+    /// with `password`, and read its groups.
+    ///
+    /// Returns the text of the [`crate::ServiceError`] of
+    /// [`LdapClient::try_authenticate`] on failure.
     pub fn authenticate(&self, username: &str, password: &str) -> Result<LdapUser, String> {
-        // Placeholder: In real implementation, this would connect to LDAP
-        if password.is_empty() {
-            return Err("Invalid credentials".to_string());
-        }
-
-        let dn = format!("uid={},{}", username, self.config.base_dn);
-        Ok(LdapUser::new(dn, username.to_string()))
+        self.try_authenticate(username, password)
+            .map_err(|err| err.to_string())
     }
 
-    /// Search for a user (placeholder implementation).
+    /// Search for a user. `Ok(None)` when the directory has no entry for
+    /// `username`.
+    ///
+    /// Returns the text of the [`crate::ServiceError`] of
+    /// [`LdapClient::try_search_user`] on failure.
     pub fn search_user(&self, username: &str) -> Result<Option<LdapUser>, String> {
-        // Placeholder: In real implementation, this would search LDAP
-        if username.is_empty() {
-            return Err("Username cannot be empty".to_string());
-        }
-
-        let dn = format!("uid={},{}", username, self.config.base_dn);
-        Ok(Some(LdapUser::new(dn, username.to_string())))
+        self.try_search_user(username)
+            .map_err(|err| err.to_string())
     }
 
-    /// Get user groups (placeholder implementation).
+    /// The groups of the entry `user_dn`: the entries matching the group
+    /// search filter (their `cn`, or their DN without one), or, without a
+    /// group filter, the values of the entry's `memberOf` attribute.
+    ///
+    /// Returns the text of the [`crate::ServiceError`] of
+    /// [`LdapClient::try_get_user_groups`] on failure.
     pub fn get_user_groups(&self, user_dn: &str) -> Result<Vec<String>, String> {
-        // Placeholder: In real implementation, this would query LDAP
-        if user_dn.is_empty() {
-            return Err("User DN cannot be empty".to_string());
-        }
-
-        Ok(vec!["users".to_string()])
+        self.try_get_user_groups(user_dn)
+            .map_err(|err| err.to_string())
     }
 }
 
 /// Single Sign-On (SSO) provider type.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub enum SsoProvider {
-    /// SAML 2.0
+    /// SAML 2.0 (cargo feature `saml`)
     SAML,
     /// OpenID Connect
     OIDC,
-    /// OAuth 2.0
+    /// OAuth 2.0 (authorization only: refused for sign-on, see
+    /// [`SsoManager::begin_login`])
     OAuth2,
 }
 
 /// SSO configuration.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+///
+/// `Debug` hides the client secret.
+#[derive(Clone, Serialize, Deserialize)]
 pub struct SsoConfig {
     /// SSO provider type
     pub provider: SsoProvider,
-    /// Identity provider URL
+    /// Identity provider URL. For OpenID Connect this is the issuer,
+    /// compared byte for byte with the discovery document.
     pub idp_url: String,
-    /// Service provider (this app) URL
+    /// Service provider (this app) URL; the SAML entity id.
     pub sp_url: String,
     /// Client ID
     pub client_id: String,
-    /// Client secret
+    /// Client secret (empty: a public client protected by PKCE only)
     pub client_secret: String,
-    /// SSO metadata URL (for SAML)
+    /// SSO metadata URL (for SAML). Informational: the identity provider's
+    /// signing certificates are pinned by registering its metadata
+    /// explicitly (`SsoManager::register_saml_identity_provider`, feature
+    /// `saml`), never taken from whatever this URL serves.
     pub metadata_url: Option<String>,
-    /// Redirect URL after authentication
+    /// Redirect URL after authentication (the SAML assertion consumer
+    /// service)
     pub redirect_url: String,
     /// Requested scopes (for OIDC/OAuth2)
     pub scopes: Vec<String>,
+}
+
+impl std::fmt::Debug for SsoConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SsoConfig")
+            .field("provider", &self.provider)
+            .field("idp_url", &self.idp_url)
+            .field("sp_url", &self.sp_url)
+            .field("client_id", &self.client_id)
+            .field("client_secret", &legalis_net::redact::REDACTED)
+            .field("metadata_url", &self.metadata_url)
+            .field("redirect_url", &self.redirect_url)
+            .field("scopes", &self.scopes)
+            .finish()
+    }
 }
 
 impl SsoConfig {
@@ -237,9 +360,12 @@ impl SsoConfig {
 /// SSO user information.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SsoUser {
-    /// Unique user ID from provider
+    /// Unique user ID from provider (OpenID Connect `sub`, SAML `NameID`):
+    /// the identity.
     pub user_id: String,
-    /// Email address
+    /// Email address as asserted by the provider (empty when it sent none).
+    /// Not an identity: check the `email_verified` claim before relying on
+    /// it.
     pub email: String,
     /// Display name
     pub name: Option<String>,
@@ -272,6 +398,7 @@ impl SsoUser {
 pub struct SsoManager {
     configs: Arc<Mutex<HashMap<SsoProvider, SsoConfig>>>,
     sessions: Arc<Mutex<HashMap<String, SsoUser>>>,
+    runtime: Arc<Mutex<sso_impl::SsoRuntime>>,
 }
 
 impl SsoManager {
@@ -280,51 +407,52 @@ impl SsoManager {
         Self {
             configs: Arc::new(Mutex::new(HashMap::new())),
             sessions: Arc::new(Mutex::new(HashMap::new())),
+            runtime: Arc::new(Mutex::new(sso_impl::SsoRuntime::default())),
         }
     }
 
-    /// Register an SSO configuration.
+    /// Register an SSO configuration (replacing an earlier one for the same
+    /// provider, and dropping its discovered state).
     pub fn register_provider(&self, config: SsoConfig) {
-        let mut configs = self.configs.lock().expect("configs mutex poisoned");
-        configs.insert(config.provider, config);
+        self.register_provider_with(config, SsoProviderOptions::default());
     }
 
-    /// Initiate SSO login (placeholder implementation).
+    /// Initiate SSO login.
+    ///
+    /// The URL alone cannot complete a login: the value that binds the
+    /// answer to the user's session would be lost. This entry point
+    /// therefore starts nothing: it reports why no login is possible (an
+    /// unregistered or unsupported provider) or tells the caller to use
+    /// [`SsoManager::begin_login`].
+    #[deprecated(
+        since = "0.1.7",
+        note = "use begin_login, keep LoginRequest::session_binding in the user's session, then complete_login"
+    )]
     pub fn initiate_login(&self, provider: SsoProvider) -> Result<String, String> {
-        let configs = self.configs.lock().expect("configs mutex poisoned");
-        let config = configs
-            .get(&provider)
-            .ok_or_else(|| "Provider not configured".to_string())?;
-
-        // Placeholder: Generate auth URL
-        Ok(format!("{}?client_id={}", config.idp_url, config.client_id))
-    }
-
-    /// Handle SSO callback (placeholder implementation).
-    pub fn handle_callback(&self, provider: SsoProvider, code: String) -> Result<SsoUser, String> {
-        if code.is_empty() {
-            return Err("Invalid code".to_string());
+        match self.preflight(provider) {
+            Ok(()) => Err(sso_impl::INITIATE_LOGIN_REFUSED.to_string()),
+            Err(err) => Err(err.to_string()),
         }
-
-        // Placeholder: Exchange code for user info
-        let user = SsoUser::new(
-            "user123".to_string(),
-            "user@example.com".to_string(),
-            provider,
-        );
-
-        // Store session
-        let session_id = Uuid::new_v4().to_string();
-        let mut sessions = self.sessions.lock().expect("sessions mutex poisoned");
-        sessions.insert(session_id, user.clone());
-
-        Ok(user)
     }
 
-    /// Get active sessions count.
+    /// Handle SSO callback.
+    ///
+    /// A bare authorization code cannot be checked: there is no `state`, no
+    /// issuer and no PKCE verifier to compare it with, so accepting it would
+    /// let anybody's code log in to this session. Always an error; use
+    /// [`SsoManager::complete_login`].
+    #[deprecated(
+        since = "0.1.7",
+        note = "use complete_login(provider, callback_url, session_binding)"
+    )]
+    pub fn handle_callback(&self, provider: SsoProvider, code: String) -> Result<SsoUser, String> {
+        let _ = (provider, code);
+        Err(sso_impl::HANDLE_CALLBACK_REFUSED.to_string())
+    }
+
+    /// Get active sessions count (completed logins).
     pub fn active_sessions(&self) -> usize {
-        let sessions = self.sessions.lock().expect("sessions mutex poisoned");
-        sessions.len()
+        lock(&self.sessions).len()
     }
 }
 
@@ -337,18 +465,20 @@ impl Default for SsoManager {
 /// Hardware Security Module (HSM) key type.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub enum HsmKeyType {
-    /// RSA key
+    /// RSA key (2048, 3072 or 4096 bits): RSA-PSS-SHA256 signatures and
+    /// RSA-OAEP-SHA256 encryption. Classical, for interoperability.
     RSA,
-    /// Elliptic Curve key
+    /// Elliptic Curve key (NIST P-256, P-384 or P-521): ECDSA signatures.
+    /// Classical, for interoperability.
     EC,
-    /// AES symmetric key
+    /// AES symmetric key (256 bits): AES-256-GCM sealing.
     AES,
 }
 
 /// HSM key metadata.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HsmKey {
-    /// Unique key ID
+    /// Unique key ID (the legalis-crypto key id: 64 lowercase hex digits)
     pub key_id: String,
     /// Key type
     pub key_type: HsmKeyType,
@@ -358,7 +488,7 @@ pub struct HsmKey {
     pub created_at: DateTime<Utc>,
     /// Key size in bits
     pub key_size: u32,
-    /// Whether key can be exported
+    /// Whether key can be exported (keys of [`HsmClient`] never can)
     pub exportable: bool,
 }
 
@@ -377,9 +507,22 @@ impl HsmKey {
 }
 
 /// HSM configuration.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+///
+/// `provider` selects the key back end of [`HsmClient`] (case does not
+/// matter):
+///
+/// | provider | back end | `endpoint` | `credentials` |
+/// |---|---|---|---|
+/// | `memory` | in-memory store (keys are lost with the client) | unused | none |
+/// | `software` | passphrase-wrapped key files (Argon2id + XChaCha20-Poly1305) | key directory | `passphrase` |
+/// | `aws-kms` / `AWS KMS` (feature `kms-aws`) | AWS KMS | optional endpoint URL | `region`, `access_key_id`, `secret_access_key`, optional `session_token` |
+/// | `azure-key-vault` / `Azure Key Vault` (feature `kms-azure`) | Azure Key Vault | vault URL | `tenant_id`, `client_id`, `client_secret`, optional `authority_host` |
+/// | `PKCS#11`, `AWS CloudHSM` | unsupported (native drivers); use [`HsmClient::with_backend`] | | |
+///
+/// `Debug` hides the credential values.
+#[derive(Clone, Serialize, Deserialize)]
 pub struct HsmConfig {
-    /// HSM provider (e.g., "AWS CloudHSM", "Azure Key Vault", "PKCS#11")
+    /// HSM provider (see the table above)
     pub provider: String,
     /// Connection endpoint
     pub endpoint: String,
@@ -387,6 +530,19 @@ pub struct HsmConfig {
     pub credentials: HashMap<String, String>,
     /// Default key type
     pub default_key_type: HsmKeyType,
+}
+
+impl std::fmt::Debug for HsmConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut names: Vec<&String> = self.credentials.keys().collect();
+        names.sort();
+        f.debug_struct("HsmConfig")
+            .field("provider", &self.provider)
+            .field("endpoint", &self.endpoint)
+            .field("credentials", &names)
+            .field("default_key_type", &self.default_key_type)
+            .finish()
+    }
 }
 
 impl HsmConfig {
@@ -407,90 +563,80 @@ impl HsmConfig {
     }
 }
 
-/// HSM client for cryptographic operations.
+/// HSM client for cryptographic operations, on a
+/// `legalis_crypto::keystore::KeyBackend` chosen by [`HsmConfig::provider`].
+///
+/// Private keys never leave the back end. A provider that is unknown,
+/// unsupported or missing its credentials makes every operation fail with
+/// that reason; there is no fall-back to a local key.
 pub struct HsmClient {
-    #[allow(dead_code)]
     config: HsmConfig,
     keys: Arc<Mutex<HashMap<String, HsmKey>>>,
+    backend: Mutex<hsm_impl::BackendSlot>,
 }
 
 impl HsmClient {
-    /// Create a new HSM client.
+    /// Create a new HSM client for `config`. Opening the back end happens
+    /// here; when it fails, every operation returns that error (use
+    /// [`HsmClient::connect`] to see it at once).
     pub fn new(config: HsmConfig) -> Self {
-        Self {
-            config,
-            keys: Arc::new(Mutex::new(HashMap::new())),
-        }
+        let slot = hsm_impl::BackendSlot::open(&config, &HsmConnectOptions::default());
+        Self::from_slot(config, slot)
     }
 
-    /// Generate a new key in the HSM (placeholder implementation).
+    /// Generate a new key in the HSM: RSA 2048 / 3072 / 4096, EC 256
+    /// (P-256) / 384 (P-384) / 521 (P-521) or AES 256.
+    ///
+    /// Returns the text of the [`crate::ServiceError`] of
+    /// [`HsmClient::try_generate_key`] on failure.
     pub fn generate_key(
         &self,
         label: String,
         key_type: HsmKeyType,
         key_size: u32,
     ) -> Result<HsmKey, String> {
-        let key_id = Uuid::new_v4().to_string();
-        let key = HsmKey::new(key_id.clone(), key_type, label, key_size);
-
-        let mut keys = self.keys.lock().expect("keys mutex poisoned");
-        keys.insert(key_id, key.clone());
-
-        Ok(key)
+        self.try_generate_key(label, key_type, key_size)
+            .map_err(|err| err.to_string())
     }
 
-    /// Sign data using an HSM key (placeholder implementation).
+    /// Sign data with an RSA (RSA-PSS-SHA256) or EC (ECDSA, fixed `r || s`)
+    /// key. AES keys cannot sign.
     pub fn sign(&self, key_id: &str, data: &[u8]) -> Result<Vec<u8>, String> {
-        let keys = self.keys.lock().expect("keys mutex poisoned");
-        keys.get(key_id)
-            .ok_or_else(|| "Key not found".to_string())?;
-
-        // Placeholder: In real implementation, this would use HSM to sign
-        Ok(data.to_vec())
+        self.try_sign(key_id, data).map_err(|err| err.to_string())
     }
 
-    /// Verify signature using an HSM key (placeholder implementation).
+    /// Verify a signature made by [`HsmClient::sign`]: `Ok(false)` when it
+    /// does not verify, `Err` for an unknown key or a key that cannot
+    /// verify.
     pub fn verify(&self, key_id: &str, data: &[u8], signature: &[u8]) -> Result<bool, String> {
-        let keys = self.keys.lock().expect("keys mutex poisoned");
-        keys.get(key_id)
-            .ok_or_else(|| "Key not found".to_string())?;
-
-        // Placeholder: In real implementation, this would use HSM to verify
-        Ok(data == signature)
+        self.try_verify(key_id, data, signature)
+            .map_err(|err| err.to_string())
     }
 
-    /// Encrypt data using an HSM key (placeholder implementation).
+    /// Encrypt data: AES-256-GCM envelope for AES keys, RSA-OAEP-SHA256 for
+    /// RSA keys (short messages only); EC keys cannot encrypt.
     pub fn encrypt(&self, key_id: &str, data: &[u8]) -> Result<Vec<u8>, String> {
-        let keys = self.keys.lock().expect("keys mutex poisoned");
-        keys.get(key_id)
-            .ok_or_else(|| "Key not found".to_string())?;
-
-        // Placeholder: In real implementation, this would use HSM to encrypt
-        Ok(data.to_vec())
+        self.try_encrypt(key_id, data)
+            .map_err(|err| err.to_string())
     }
 
-    /// Decrypt data using an HSM key (placeholder implementation).
+    /// Decrypt what [`HsmClient::encrypt`] produced; altered data is an
+    /// error.
     pub fn decrypt(&self, key_id: &str, encrypted_data: &[u8]) -> Result<Vec<u8>, String> {
-        let keys = self.keys.lock().expect("keys mutex poisoned");
-        keys.get(key_id)
-            .ok_or_else(|| "Key not found".to_string())?;
-
-        // Placeholder: In real implementation, this would use HSM to decrypt
-        Ok(encrypted_data.to_vec())
+        self.try_decrypt(key_id, encrypted_data)
+            .map_err(|err| err.to_string())
     }
 
-    /// List all keys.
+    /// List the keys generated through this client.
     pub fn list_keys(&self) -> Vec<HsmKey> {
-        let keys = self.keys.lock().expect("keys mutex poisoned");
-        keys.values().cloned().collect()
+        lock(&self.keys).values().cloned().collect()
     }
 
-    /// Delete a key.
+    /// Delete a key: it is retired in the back end (permanently: it no
+    /// longer signs or encrypts, but still verifies and decrypts what it
+    /// protected) and removed from this client's list.
     pub fn delete_key(&self, key_id: &str) -> Result<(), String> {
-        let mut keys = self.keys.lock().expect("keys mutex poisoned");
-        keys.remove(key_id)
-            .ok_or_else(|| "Key not found".to_string())?;
-        Ok(())
+        self.try_delete_key(key_id).map_err(|err| err.to_string())
     }
 }
 
@@ -507,7 +653,8 @@ pub struct TamperProofLogEntry {
     pub previous_hash: String,
     /// Hash of this entry
     pub entry_hash: String,
-    /// Digital signature (optional)
+    /// Authentication tag: `hmac-sha256:v1:<hex>` (see
+    /// [`TamperProofLogEntry::sign`])
     pub signature: Option<String>,
 }
 
@@ -533,10 +680,7 @@ impl TamperProofLogEntry {
 
     /// Calculate SHA-256 hash of the given data string.
     fn calculate_hash(data: &str) -> String {
-        use sha2::{Digest, Sha256};
-        let mut hasher = Sha256::new();
-        hasher.update(data.as_bytes());
-        hex::encode(hasher.finalize())
+        legalis_crypto::hash::sha256(data.as_bytes()).to_hex()
     }
 
     /// Verify the entry hash.
@@ -549,22 +693,36 @@ impl TamperProofLogEntry {
         calculated_hash == self.entry_hash
     }
 
-    /// Sign the entry (placeholder implementation).
+    /// Authenticate the entry with an HMAC-SHA256 tag keyed by `key` over
+    /// every field (see [`ENTRY_MAC_PREFIX`] for the format). The key never
+    /// appears in the tag. An empty key leaves the entry unsigned
+    /// (`signature = None`); [`TamperProofLogEntry::try_sign`] reports it.
     pub fn sign(&mut self, key: &str) {
-        // Placeholder: In real implementation, use proper digital signature
-        self.signature = Some(format!("sig_{}_{}", key, self.entry_hash));
+        if self.try_sign(key).is_err() {
+            self.signature = None;
+        }
     }
 
-    /// Verify the signature (placeholder implementation).
+    /// Verify the tag with `key` (constant-time comparison). `false` for a
+    /// missing tag, a 0.1.6 `sig_…` value, another key or any changed
+    /// field.
+    ///
+    /// A 0.1.6 `sig_<key>_<hash>` value contains the signing key in clear:
+    /// every key that signed such entries is disclosed and must be replaced.
     pub fn verify_signature(&self, key: &str) -> bool {
-        match &self.signature {
-            Some(sig) => sig == &format!("sig_{}_{}", key, self.entry_hash),
-            None => false,
-        }
+        log_mac::verify(self, key)
     }
 }
 
 /// Tamper-proof audit log.
+///
+/// With a signing key, every entry carries a keyed tag over all its fields,
+/// so an entry cannot be altered, re-chained or forged without the key.
+/// Without one, the hash chain detects edits and reordering, but anybody
+/// can rebuild it. That entries were removed from the *end* the log alone
+/// cannot show; a signed [`AuditLogCheckpoint`] can: make one regularly with
+/// [`TamperProofLog::checkpoint`], keep it elsewhere, and check with
+/// [`TamperProofLog::verify_with_checkpoint`].
 pub struct TamperProofLog {
     entries: Arc<Mutex<Vec<TamperProofLogEntry>>>,
     signing_key: Option<String>,
@@ -579,7 +737,7 @@ impl TamperProofLog {
         }
     }
 
-    /// Enable signing with a key.
+    /// Enable signing with a key (a secret: never stored in the entries).
     pub fn with_signing_key(mut self, key: String) -> Self {
         self.signing_key = Some(key);
         self
@@ -587,12 +745,12 @@ impl TamperProofLog {
 
     /// Append a log entry.
     pub fn append(&self, data: String) -> Uuid {
-        let mut entries = self.entries.lock().expect("entries mutex poisoned");
+        let mut entries = lock(&self.entries);
 
         let previous_hash = entries
             .last()
             .map(|e| e.entry_hash.clone())
-            .unwrap_or_else(|| "genesis".to_string());
+            .unwrap_or_else(|| log_mac::GENESIS.to_string());
 
         let mut entry = TamperProofLogEntry::new(data, previous_hash);
 
@@ -607,59 +765,31 @@ impl TamperProofLog {
         entry_id
     }
 
-    /// Verify the entire log chain.
+    /// Verify the entire log chain: every entry hash, every link, the first
+    /// entry linking to genesis, and - when a signing key is configured -
+    /// a valid tag on every entry (a missing tag is an error). Returns the
+    /// ids of the entries that fail.
     pub fn verify_chain(&self) -> Result<(), Vec<Uuid>> {
-        let entries = self.entries.lock().expect("entries mutex poisoned");
-        let mut invalid_entries = Vec::new();
-
-        for (i, entry) in entries.iter().enumerate() {
-            // Verify hash
-            if !entry.verify_hash() {
-                invalid_entries.push(entry.entry_id);
-                continue;
-            }
-
-            // Verify chain
-            if i > 0 {
-                let previous_entry = &entries[i - 1];
-                if entry.previous_hash != previous_entry.entry_hash {
-                    invalid_entries.push(entry.entry_id);
-                    continue;
-                }
-            }
-
-            // Verify signature if present
-            if let Some(key) = &self.signing_key
-                && entry.signature.is_some()
-                && !entry.verify_signature(key)
-            {
-                invalid_entries.push(entry.entry_id);
-            }
-        }
-
-        if invalid_entries.is_empty() {
-            Ok(())
-        } else {
-            Err(invalid_entries)
-        }
+        let entries = lock(&self.entries);
+        log_mac::verify_entries(&entries, self.signing_key.as_deref())
     }
 
     /// Get entry by ID.
     pub fn get_entry(&self, entry_id: Uuid) -> Option<TamperProofLogEntry> {
-        let entries = self.entries.lock().expect("entries mutex poisoned");
-        entries.iter().find(|e| e.entry_id == entry_id).cloned()
+        lock(&self.entries)
+            .iter()
+            .find(|e| e.entry_id == entry_id)
+            .cloned()
     }
 
     /// Get all entries.
     pub fn get_all_entries(&self) -> Vec<TamperProofLogEntry> {
-        let entries = self.entries.lock().expect("entries mutex poisoned");
-        entries.clone()
+        lock(&self.entries).clone()
     }
 
     /// Get entry count.
     pub fn entry_count(&self) -> usize {
-        let entries = self.entries.lock().expect("entries mutex poisoned");
-        entries.len()
+        lock(&self.entries).len()
     }
 }
 
@@ -672,13 +802,17 @@ impl Default for TamperProofLog {
 /// Field-level encryption configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FieldEncryptionConfig {
-    /// Encryption algorithm (e.g., "AES-256-GCM")
+    /// Encryption algorithm: `AES-256-GCM` or `XChaCha20-Poly1305`
     pub algorithm: String,
-    /// Key ID for encryption
+    /// Key ID for encryption: the [`HsmClient`] key used with
+    /// [`FieldEncryptionManager::with_hsm`]. With a key ring
+    /// ([`FieldEncryptionManager::with_key_ring`]) the ring's primary key
+    /// is used instead.
     pub key_id: String,
     /// Fields to encrypt (field paths)
     pub encrypted_fields: Vec<String>,
-    /// Key rotation schedule (in days)
+    /// Key rotation schedule (in days); see
+    /// [`FieldEncryptionManager::is_due_for_rotation_at`].
     pub key_rotation_days: u32,
 }
 
@@ -715,9 +849,12 @@ pub struct EncryptedField {
     pub algorithm: String,
     /// Key ID used for encryption
     pub key_id: String,
-    /// Encrypted data (base64 encoded)
+    /// The sealed value, base64: a legalis-crypto AEAD envelope (`LGAE`,
+    /// which carries its own nonce) or, for a cloud key service, the
+    /// service's ciphertext
     pub ciphertext: String,
-    /// Initialization vector (base64 encoded)
+    /// The nonce of the envelope, base64 (a copy for inspection; empty when
+    /// the back end's ciphertext has no visible nonce)
     pub iv: String,
     /// Encryption timestamp
     pub encrypted_at: DateTime<Utc>,
@@ -737,474 +874,67 @@ impl EncryptedField {
 }
 
 /// Field-level encryption manager.
+///
+/// Needs a key: [`FieldEncryptionManager::with_key_ring`] or
+/// [`FieldEncryptionManager::with_hsm`]; without one, encryption is a
+/// `not configured` error.
 pub struct FieldEncryptionManager {
     config: FieldEncryptionConfig,
     hsm_client: Option<Arc<HsmClient>>,
+    key_ring: Option<Arc<Mutex<legalis_crypto::aead::KeyRing>>>,
+    clock: Arc<dyn legalis_core::clock::Clock>,
 }
 
 impl FieldEncryptionManager {
-    /// Create a new field encryption manager.
+    /// Create a new field encryption manager (without a key).
     pub fn new(config: FieldEncryptionConfig) -> Self {
         Self {
             config,
             hsm_client: None,
+            key_ring: None,
+            clock: Arc::new(legalis_core::clock::SystemClock),
         }
     }
 
-    /// Set HSM client for key management.
+    /// Use the AES key `config.key_id` of `hsm_client` (replacing a key
+    /// ring set earlier).
     pub fn with_hsm(mut self, hsm_client: Arc<HsmClient>) -> Self {
         self.hsm_client = Some(hsm_client);
+        self.key_ring = None;
         self
     }
 
-    /// Encrypt a field value (placeholder implementation).
+    /// Encrypt a field value.
+    ///
+    /// Returns the text of the [`crate::ServiceError`] of
+    /// [`FieldEncryptionManager::try_encrypt_field`] on failure.
     pub fn encrypt_field(&self, field_name: &str, value: &str) -> Result<EncryptedField, String> {
-        if !self
-            .config
-            .encrypted_fields
-            .contains(&field_name.to_string())
-        {
-            return Err("Field not configured for encryption".to_string());
-        }
-
-        // Placeholder: In real implementation, use proper encryption
-        let ciphertext = format!("encrypted_{}", value);
-        let iv = "random_iv".to_string();
-
-        Ok(EncryptedField::new(
-            self.config.algorithm.clone(),
-            self.config.key_id.clone(),
-            ciphertext,
-            iv,
-        ))
+        self.try_encrypt_field(field_name, value)
+            .map_err(|err| err.to_string())
     }
 
-    /// Decrypt a field value (placeholder implementation).
+    /// Decrypt a field value.
+    ///
+    /// The ciphertext is bound to its field name, which an
+    /// [`EncryptedField`] does not carry, so this cannot check that the
+    /// value belongs where it is read. Always an error; use
+    /// [`FieldEncryptionManager::decrypt_field_for`].
+    #[deprecated(since = "0.1.7", note = "use decrypt_field_for(field_name, encrypted)")]
     pub fn decrypt_field(&self, encrypted: &EncryptedField) -> Result<String, String> {
-        if encrypted.key_id != self.config.key_id {
-            return Err("Key mismatch".to_string());
-        }
-
-        // Placeholder: In real implementation, use proper decryption
-        let decrypted = encrypted
-            .ciphertext
-            .strip_prefix("encrypted_")
-            .unwrap_or(&encrypted.ciphertext)
-            .to_string();
-
-        Ok(decrypted)
+        let _ = encrypted;
+        Err(field_crypto::DECRYPT_FIELD_REFUSED.to_string())
     }
 
     /// Check if a field should be encrypted.
     pub fn should_encrypt(&self, field_name: &str) -> bool {
         self.config
             .encrypted_fields
-            .contains(&field_name.to_string())
+            .iter()
+            .any(|field| field == field_name)
     }
 
     /// Get encrypted fields configuration.
     pub fn get_encrypted_fields(&self) -> &[String] {
         &self.config.encrypted_fields
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_ldap_config_creation() {
-        let config = LdapConfig::new(
-            "ldap://ldap.example.com".to_string(),
-            "dc=example,dc=com".to_string(),
-        );
-
-        assert_eq!(config.server_url, "ldap://ldap.example.com");
-        assert_eq!(config.base_dn, "dc=example,dc=com");
-        assert!(config.use_tls);
-    }
-
-    #[test]
-    fn test_ldap_config_with_credentials() {
-        let config = LdapConfig::new(
-            "ldap://ldap.example.com".to_string(),
-            "dc=example,dc=com".to_string(),
-        )
-        .with_bind_credentials(
-            "cn=admin,dc=example,dc=com".to_string(),
-            "secret".to_string(),
-        );
-
-        assert!(config.bind_dn.is_some());
-        assert!(config.bind_password.is_some());
-    }
-
-    #[test]
-    fn test_ldap_user_creation() {
-        let user = LdapUser::new("uid=jdoe,dc=example,dc=com".to_string(), "jdoe".to_string());
-
-        assert_eq!(user.username, "jdoe");
-        assert_eq!(user.dn, "uid=jdoe,dc=example,dc=com");
-    }
-
-    #[test]
-    fn test_ldap_user_group_membership() {
-        let mut user = LdapUser::new("uid=jdoe,dc=example,dc=com".to_string(), "jdoe".to_string());
-        user.add_group("admins".to_string());
-        user.add_group("users".to_string());
-
-        assert!(user.is_member_of("admins"));
-        assert!(user.is_member_of("users"));
-        assert!(!user.is_member_of("guests"));
-    }
-
-    #[test]
-    fn test_ldap_client_authenticate() {
-        let config = LdapConfig::new(
-            "ldap://ldap.example.com".to_string(),
-            "dc=example,dc=com".to_string(),
-        );
-        let client = LdapClient::new(config);
-
-        let result = client.authenticate("jdoe", "password");
-        assert!(result.is_ok());
-
-        let result = client.authenticate("jdoe", "");
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_sso_config_saml() {
-        let config = SsoConfig::saml(
-            "https://idp.example.com".to_string(),
-            "https://sp.example.com".to_string(),
-            "https://idp.example.com/metadata".to_string(),
-        );
-
-        assert_eq!(config.provider, SsoProvider::SAML);
-        assert!(config.metadata_url.is_some());
-    }
-
-    #[test]
-    fn test_sso_config_oidc() {
-        let config = SsoConfig::oidc(
-            "https://idp.example.com".to_string(),
-            "client123".to_string(),
-            "secret".to_string(),
-            "https://sp.example.com/callback".to_string(),
-        );
-
-        assert_eq!(config.provider, SsoProvider::OIDC);
-        assert!(config.scopes.contains(&"openid".to_string()));
-    }
-
-    #[test]
-    fn test_sso_user_creation() {
-        let user = SsoUser::new(
-            "user123".to_string(),
-            "user@example.com".to_string(),
-            SsoProvider::OIDC,
-        )
-        .with_claim("name".to_string(), "John Doe".to_string());
-
-        assert_eq!(user.user_id, "user123");
-        assert_eq!(user.email, "user@example.com");
-        assert!(user.claims.contains_key("name"));
-    }
-
-    #[test]
-    fn test_sso_manager_register_provider() {
-        let manager = SsoManager::new();
-        let config = SsoConfig::oidc(
-            "https://idp.example.com".to_string(),
-            "client123".to_string(),
-            "secret".to_string(),
-            "https://sp.example.com/callback".to_string(),
-        );
-
-        manager.register_provider(config);
-
-        let result = manager.initiate_login(SsoProvider::OIDC);
-        assert!(result.is_ok());
-    }
-
-    #[test]
-    fn test_sso_manager_handle_callback() {
-        let manager = SsoManager::new();
-        let config = SsoConfig::oidc(
-            "https://idp.example.com".to_string(),
-            "client123".to_string(),
-            "secret".to_string(),
-            "https://sp.example.com/callback".to_string(),
-        );
-
-        manager.register_provider(config);
-
-        let result = manager.handle_callback(SsoProvider::OIDC, "auth_code".to_string());
-        assert!(result.is_ok());
-
-        assert_eq!(manager.active_sessions(), 1);
-    }
-
-    #[test]
-    fn test_hsm_key_creation() {
-        let key = HsmKey::new(
-            "key123".to_string(),
-            HsmKeyType::AES,
-            "encryption-key".to_string(),
-            256,
-        );
-
-        assert_eq!(key.key_id, "key123");
-        assert_eq!(key.key_type, HsmKeyType::AES);
-        assert_eq!(key.key_size, 256);
-    }
-
-    #[test]
-    fn test_hsm_config_creation() {
-        let config = HsmConfig::new("AWS CloudHSM".to_string(), "hsm.example.com".to_string())
-            .with_credential("api_key".to_string(), "secret".to_string());
-
-        assert_eq!(config.provider, "AWS CloudHSM");
-        assert!(config.credentials.contains_key("api_key"));
-    }
-
-    #[test]
-    fn test_hsm_client_generate_key() {
-        let config = HsmConfig::new("Mock HSM".to_string(), "localhost".to_string());
-        let client = HsmClient::new(config);
-
-        let key = client.generate_key("test-key".to_string(), HsmKeyType::AES, 256);
-        assert!(key.is_ok());
-
-        let key = key.unwrap();
-        assert_eq!(key.label, "test-key");
-        assert_eq!(key.key_size, 256);
-    }
-
-    #[test]
-    fn test_hsm_client_sign_verify() {
-        let config = HsmConfig::new("Mock HSM".to_string(), "localhost".to_string());
-        let client = HsmClient::new(config);
-
-        let key = client
-            .generate_key("signing-key".to_string(), HsmKeyType::RSA, 2048)
-            .unwrap();
-
-        let data = b"test data";
-        let signature = client.sign(&key.key_id, data).unwrap();
-        let verified = client.verify(&key.key_id, data, &signature).unwrap();
-
-        assert!(verified);
-    }
-
-    #[test]
-    fn test_hsm_client_encrypt_decrypt() {
-        let config = HsmConfig::new("Mock HSM".to_string(), "localhost".to_string());
-        let client = HsmClient::new(config);
-
-        let key = client
-            .generate_key("encryption-key".to_string(), HsmKeyType::AES, 256)
-            .unwrap();
-
-        let data = b"sensitive data";
-        let encrypted = client.encrypt(&key.key_id, data).unwrap();
-        let decrypted = client.decrypt(&key.key_id, &encrypted).unwrap();
-
-        assert_eq!(data.to_vec(), decrypted);
-    }
-
-    #[test]
-    fn test_hsm_client_list_keys() {
-        let config = HsmConfig::new("Mock HSM".to_string(), "localhost".to_string());
-        let client = HsmClient::new(config);
-
-        client
-            .generate_key("key1".to_string(), HsmKeyType::AES, 256)
-            .unwrap();
-        client
-            .generate_key("key2".to_string(), HsmKeyType::RSA, 2048)
-            .unwrap();
-
-        let keys = client.list_keys();
-        assert_eq!(keys.len(), 2);
-    }
-
-    #[test]
-    fn test_hsm_client_delete_key() {
-        let config = HsmConfig::new("Mock HSM".to_string(), "localhost".to_string());
-        let client = HsmClient::new(config);
-
-        let key = client
-            .generate_key("temp-key".to_string(), HsmKeyType::AES, 256)
-            .unwrap();
-
-        let result = client.delete_key(&key.key_id);
-        assert!(result.is_ok());
-
-        let keys = client.list_keys();
-        assert_eq!(keys.len(), 0);
-    }
-
-    #[test]
-    fn test_tamper_proof_log_entry_creation() {
-        let entry = TamperProofLogEntry::new("test log".to_string(), "genesis".to_string());
-
-        assert_eq!(entry.data, "test log");
-        assert_eq!(entry.previous_hash, "genesis");
-        assert!(entry.verify_hash());
-    }
-
-    #[test]
-    fn test_tamper_proof_log_entry_signing() {
-        let mut entry = TamperProofLogEntry::new("test log".to_string(), "genesis".to_string());
-        entry.sign("signing_key");
-
-        assert!(entry.signature.is_some());
-        assert!(entry.verify_signature("signing_key"));
-        assert!(!entry.verify_signature("wrong_key"));
-    }
-
-    #[test]
-    fn test_tamper_proof_log_append() {
-        let log = TamperProofLog::new();
-
-        let id1 = log.append("first entry".to_string());
-        let id2 = log.append("second entry".to_string());
-
-        assert_eq!(log.entry_count(), 2);
-
-        let entry1 = log.get_entry(id1).unwrap();
-        let entry2 = log.get_entry(id2).unwrap();
-
-        assert_eq!(entry1.data, "first entry");
-        assert_eq!(entry2.data, "second entry");
-        assert_eq!(entry2.previous_hash, entry1.entry_hash);
-    }
-
-    #[test]
-    fn test_tamper_proof_log_verify_chain() {
-        let log = TamperProofLog::new();
-
-        log.append("entry 1".to_string());
-        log.append("entry 2".to_string());
-        log.append("entry 3".to_string());
-
-        let result = log.verify_chain();
-        assert!(result.is_ok());
-    }
-
-    #[test]
-    fn test_tamper_proof_log_with_signing() {
-        let log = TamperProofLog::new().with_signing_key("test_key".to_string());
-
-        log.append("signed entry 1".to_string());
-        log.append("signed entry 2".to_string());
-
-        let result = log.verify_chain();
-        assert!(result.is_ok());
-    }
-
-    #[test]
-    fn test_field_encryption_config_creation() {
-        let config = FieldEncryptionConfig::new("AES-256-GCM".to_string(), "key123".to_string())
-            .add_field("email".to_string())
-            .add_field("ssn".to_string())
-            .with_rotation_period(30);
-
-        assert_eq!(config.algorithm, "AES-256-GCM");
-        assert_eq!(config.encrypted_fields.len(), 2);
-        assert_eq!(config.key_rotation_days, 30);
-    }
-
-    #[test]
-    fn test_encrypted_field_creation() {
-        let field = EncryptedField::new(
-            "AES-256-GCM".to_string(),
-            "key123".to_string(),
-            "ciphertext".to_string(),
-            "iv123".to_string(),
-        );
-
-        assert_eq!(field.algorithm, "AES-256-GCM");
-        assert_eq!(field.ciphertext, "ciphertext");
-    }
-
-    #[test]
-    fn test_field_encryption_manager_encrypt_decrypt() {
-        let config = FieldEncryptionConfig::new("AES-256-GCM".to_string(), "key123".to_string())
-            .add_field("email".to_string());
-
-        let manager = FieldEncryptionManager::new(config);
-
-        let encrypted = manager.encrypt_field("email", "user@example.com").unwrap();
-        let decrypted = manager.decrypt_field(&encrypted).unwrap();
-
-        assert_eq!(decrypted, "user@example.com");
-    }
-
-    #[test]
-    fn test_field_encryption_manager_should_encrypt() {
-        let config = FieldEncryptionConfig::new("AES-256-GCM".to_string(), "key123".to_string())
-            .add_field("email".to_string())
-            .add_field("ssn".to_string());
-
-        let manager = FieldEncryptionManager::new(config);
-
-        assert!(manager.should_encrypt("email"));
-        assert!(manager.should_encrypt("ssn"));
-        assert!(!manager.should_encrypt("name"));
-    }
-
-    #[test]
-    fn test_field_encryption_manager_not_configured() {
-        let config = FieldEncryptionConfig::new("AES-256-GCM".to_string(), "key123".to_string())
-            .add_field("email".to_string());
-
-        let manager = FieldEncryptionManager::new(config);
-
-        let result = manager.encrypt_field("ssn", "123-45-6789");
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_tamper_proof_log_sha256_hash_chain() {
-        let log = TamperProofLog::new();
-
-        // Append two entries and verify that the chain is valid.
-        let id1 = log.append("first event".to_string());
-        let id2 = log.append("second event".to_string());
-
-        // Both IDs should be distinct.
-        assert_ne!(id1, id2);
-
-        // The chain integrity check must pass.
-        log.verify_chain()
-            .expect("Hash chain should be intact after sha256-backed calculate_hash");
-    }
-
-    #[test]
-    fn test_tamper_proof_log_entry_hash_is_real_sha256() {
-        let entry = TamperProofLogEntry::new("test data".to_string(), "genesis".to_string());
-
-        // A real SHA-256 hex digest is exactly 64 characters long.
-        assert_eq!(
-            entry.entry_hash.len(),
-            64,
-            "SHA-256 hex digest must be 64 characters, got: '{}'",
-            entry.entry_hash
-        );
-        // Every character must be a lowercase hex digit.
-        assert!(
-            entry.entry_hash.chars().all(|c| c.is_ascii_hexdigit()),
-            "SHA-256 hex digest must contain only hex digits, got: '{}'",
-            entry.entry_hash
-        );
-
-        // The hash must verify correctly.
-        assert!(
-            entry.verify_hash(),
-            "verify_hash() must return true for a freshly created entry"
-        );
     }
 }

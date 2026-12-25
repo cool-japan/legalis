@@ -15,7 +15,12 @@
 //! - [`TimeStampRequest`] / [`TimeStampResponse`] are the wire messages.
 //!
 //! Every failure is a typed [`TsaError`] inside [`crate::NetError::Tsa`].
-//! Revocation of the TSA certificate (CRL / OCSP) is not checked.
+//! Revocation of the TSA's certificates is checked against the CRLs given to
+//! the verifier, under the policy chosen with
+//! [`TimeStampVerifierBuilder::revocation`]; without that choice nothing is
+//! checked and [`VerifiedTimeStamp::revocation`] says so. CRLs are not
+//! downloaded here ([`crate::x509::CrlFetcher`] does that) and OCSP is not
+//! supported.
 //!
 //! Post-quantum note: the TSA chooses the signature scheme; this module
 //! only verifies. Tokens signed with ML-DSA-44 / 65 / 87 following RFC 9882

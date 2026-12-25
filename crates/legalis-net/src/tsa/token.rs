@@ -249,7 +249,8 @@ fn parse_signed_data(der: &[u8]) -> Result<SignedParts, Asn1Error> {
             }
         }
     }
-    // CRLs [1]: revocation is not checked; skip.
+    // CRLs [1]: chosen by whoever built the token; only the CRLs given to
+    // the verifier count, so skip.
     sd.optional(Tag::context(1, true))?;
     let mut signer_infos = sd.constructed(Tag::SET, "signerInfos")?;
     sd.finish("SignedData")?;

@@ -5,7 +5,7 @@
 //! - Legal ontology integration for standardized terminology
 //! - Case law cross-references for judicial precedent tracking
 //! - Knowledge graph visualization for relationship mapping
-//! - AI-powered legal research with intelligent querying
+//! - Legal research: BM25 ranking over concepts, cases and statutes
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -228,6 +228,10 @@ impl LegalOntology {
         let mut current = concept_id;
 
         while let Some(&parent_id) = self.hierarchy.get(&current) {
+            // A cycle of parents ends the path.
+            if path.contains(&parent_id) {
+                break;
+            }
             path.push(parent_id);
             current = parent_id;
         }
@@ -701,10 +705,10 @@ impl KnowledgeGraph {
 }
 
 // ============================================================================
-// AI-Powered Legal Research
+// Legal Research
 // ============================================================================
 
-/// Query for AI-powered legal research.
+/// Query for legal research.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LegalResearchQuery {
     /// Query text
@@ -753,7 +757,7 @@ impl LegalResearchQuery {
     }
 }
 
-/// Result from AI-powered legal research.
+/// Result of legal research.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LegalResearchResult {
     /// Matched statutes with relevance scores
@@ -888,9 +892,7 @@ impl KnowledgeBaseManager {
 
         // Add concept links
         for link in self.get_statute_concepts(statute_id) {
-            if let Some(ontology) = self.ontologies.values().next()
-                && let Some(concept) = ontology.concepts.get(&link.concept_id)
-            {
+            if let Some(concept) = self.concept(link.concept_id) {
                 let concept_node = KnowledgeNode::Concept {
                     concept_id: concept.concept_id,
                     name: concept.name.clone(),
@@ -936,81 +938,9 @@ impl KnowledgeBaseManager {
 
         graph
     }
-
-    /// Performs AI-powered legal research.
-    pub fn research(&self, query: &LegalResearchQuery) -> LegalResearchResult {
-        let mut result = LegalResearchResult::empty();
-
-        // Simple keyword-based matching for statutes
-        // In a real implementation, this would use embeddings and semantic search
-        let query_lower = query.query.to_lowercase();
-
-        // Search concepts
-        for ontology in self.ontologies.values() {
-            for concept in ontology.concepts.values() {
-                let name_match = concept.name.to_lowercase().contains(&query_lower);
-                let desc_match = concept.description.to_lowercase().contains(&query_lower);
-
-                if name_match || desc_match {
-                    let score = if name_match { 0.9 } else { 0.7 };
-                    if score >= query.min_relevance {
-                        result.concepts.push((concept.concept_id, score));
-                    }
-                }
-            }
-        }
-
-        // Search cases if requested
-        if query.include_cases {
-            for case in self.case_references.values() {
-                let name_match = case.case_name.to_lowercase().contains(&query_lower);
-                let summary_match = case.summary.to_lowercase().contains(&query_lower);
-
-                if name_match || summary_match {
-                    let score = if name_match { 0.9 } else { 0.7 };
-                    if score >= query.min_relevance {
-                        result.cases.push((case.case_id.clone(), score));
-                    }
-                }
-            }
-        }
-
-        // Generate insights
-        if !result.concepts.is_empty() {
-            result.insights.push(format!(
-                "Found {} relevant legal concepts",
-                result.concepts.len()
-            ));
-        }
-
-        if !result.cases.is_empty() {
-            result.insights.push(format!(
-                "Found {} relevant case law references",
-                result.cases.len()
-            ));
-        }
-
-        // Generate related queries
-        if !result.concepts.is_empty()
-            && let Some(ontology) = self.ontologies.values().next()
-        {
-            for &(concept_id, _) in result.concepts.iter().take(3) {
-                if let Some(concept) = ontology.concepts.get(&concept_id) {
-                    result
-                        .related_queries
-                        .push(format!("Related to: {}", concept.name));
-                }
-            }
-        }
-
-        // Limit results
-        result.statutes.truncate(query.max_results);
-        result.concepts.truncate(query.max_results);
-        result.cases.truncate(query.max_results);
-
-        result
-    }
 }
+
+mod research;
 
 // ============================================================================
 // Tests

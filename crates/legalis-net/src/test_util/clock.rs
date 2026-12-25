@@ -97,7 +97,17 @@ impl Clock for ManualClock {
             state.offset = state.offset.saturating_add(duration);
             state.sleeps.push(duration);
         }
-        Box::pin(std::future::ready(()))
+        // Over at once, but not without giving way: a task that only sleeps in
+        // a loop would otherwise never return to the scheduler, and could
+        // neither be aborted nor let its runtime shut down.
+        let mut yielded = false;
+        Box::pin(std::future::poll_fn(move |cx| {
+            if std::mem::replace(&mut yielded, true) {
+                return std::task::Poll::Ready(());
+            }
+            cx.waker().wake_by_ref();
+            std::task::Poll::Pending
+        }))
     }
 }
 

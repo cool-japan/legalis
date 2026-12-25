@@ -1,10 +1,12 @@
 //! Notifications for anomalies and alerts via Slack and Microsoft Teams.
 //!
-//! This module provides functionality for sending notifications about
-//! detected anomalies to Slack and Teams channels.
+//! [`NotificationSender`] posts notifications about detected anomalies to
+//! Slack incoming webhooks and Microsoft Teams Workflows webhooks (feature
+//! `net`) and reports success only when the service accepted the message.
 
 use crate::{AuditResult, analysis};
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "net")]
 use serde_json::json;
 use std::collections::HashMap;
 
@@ -17,8 +19,9 @@ pub enum Severity {
     Critical,
 }
 
-/// Notification destination.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Notification destination. `Debug` output shows only the origin of the
+/// webhook URLs, whose paths are secrets.
+#[derive(Clone, Serialize, Deserialize)]
 pub enum NotificationDestination {
     /// Slack webhook
     Slack {
@@ -29,6 +32,30 @@ pub enum NotificationDestination {
     },
     /// Microsoft Teams webhook
     Teams { webhook_url: String },
+}
+
+impl std::fmt::Debug for NotificationDestination {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use crate::delivery::url_origin_text;
+        match self {
+            Self::Slack {
+                webhook_url,
+                channel,
+                username,
+                icon_emoji,
+            } => f
+                .debug_struct("Slack")
+                .field("webhook_url", &url_origin_text(webhook_url))
+                .field("channel", channel)
+                .field("username", username)
+                .field("icon_emoji", icon_emoji)
+                .finish(),
+            Self::Teams { webhook_url } => f
+                .debug_struct("Teams")
+                .field("webhook_url", &url_origin_text(webhook_url))
+                .finish(),
+        }
+    }
 }
 
 /// Notification configuration.
@@ -197,27 +224,83 @@ impl AnomalyNotification {
 pub struct NotificationService;
 
 impl NotificationService {
-    /// Sends a notification.
+    /// Sends a notification with [`NotificationSender::new`].
+    ///
+    /// # Errors
+    ///
+    /// See [`NotificationSender::send`].
     pub fn send(
         notification: &AnomalyNotification,
         config: &NotificationConfig,
     ) -> AuditResult<NotificationResult> {
-        // Check if notification meets minimum severity
-        let severity_level = match &notification.severity {
-            Severity::Low => 1,
-            Severity::Medium => 2,
-            Severity::High => 3,
-            Severity::Critical => 4,
-        };
+        NotificationSender::new().send(notification, config)
+    }
 
-        let min_level = match &config.min_severity {
-            Severity::Low => 1,
-            Severity::Medium => 2,
-            Severity::High => 3,
-            Severity::Critical => 4,
-        };
+    /// Sends multiple notifications for a batch of anomalies, one after the
+    /// other.
+    pub fn send_batch(
+        notifications: &[AnomalyNotification],
+        config: &NotificationConfig,
+    ) -> Vec<AuditResult<NotificationResult>> {
+        let sender = NotificationSender::new();
+        notifications
+            .iter()
+            .map(|n| sender.send(n, config))
+            .collect()
+    }
+}
 
-        if severity_level < min_level {
+/// Sends notifications over HTTPS (feature `net`).
+///
+/// A notification counts as sent only after the service accepted it: Slack
+/// answers `ok`, Teams with a success status. Each send is one attempt.
+#[derive(Debug, Clone, Default)]
+pub struct NotificationSender {
+    #[cfg(feature = "net")]
+    deliverer: crate::delivery::ReportDeliverer,
+}
+
+impl NotificationSender {
+    /// A sender with the public TLS roots and the proxy settings of the
+    /// environment.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Uses `options` for the HTTP client (trust roots, proxies, client
+    /// identity).
+    #[cfg(feature = "net")]
+    #[must_use]
+    pub fn with_http_options(mut self, options: legalis_net::HttpClientOptions) -> Self {
+        self.deliverer = self.deliverer.with_http_options(options);
+        self
+    }
+
+    /// The limit of one request.
+    #[cfg(feature = "net")]
+    #[must_use]
+    pub fn with_attempt_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.deliverer = self.deliverer.with_attempt_timeout(timeout);
+        self
+    }
+
+    /// Sends a notification, blocking the calling thread (also inside a
+    /// Tokio runtime). A notification below the configured severity is not
+    /// sent; the result then has `skipped` set.
+    ///
+    /// # Errors
+    ///
+    /// A not-configured error without a webhook URL;
+    /// [`crate::AuditError::ExportError`] when the service refused the
+    /// message; an outcome-unknown error when it may or may not have been
+    /// posted. Messages name only the origin of the URL, whose path is a
+    /// secret.
+    pub fn send(
+        &self,
+        notification: &AnomalyNotification,
+        config: &NotificationConfig,
+    ) -> AuditResult<NotificationResult> {
+        if level(&notification.severity) < level(&config.min_severity) {
             return Ok(NotificationResult {
                 success: true,
                 skipped: true,
@@ -225,173 +308,163 @@ impl NotificationService {
                 message_id: None,
             });
         }
-
-        match &config.destination {
-            NotificationDestination::Slack {
-                webhook_url,
-                channel,
-                username,
-                icon_emoji,
-            } => Self::send_slack(
-                notification,
-                webhook_url,
-                channel.as_deref(),
-                username.as_deref(),
-                icon_emoji.as_deref(),
-                config.include_details,
-            ),
-            NotificationDestination::Teams { webhook_url } => {
-                Self::send_teams(notification, webhook_url, config.include_details)
-            }
-        }
+        self.post(&config.destination, notification, config.include_details)?;
+        Ok(NotificationResult {
+            success: true,
+            skipped: false,
+            reason: None,
+            message_id: None,
+        })
     }
 
-    fn send_slack(
+    #[cfg(feature = "net")]
+    fn post(
+        &self,
+        destination: &NotificationDestination,
         notification: &AnomalyNotification,
-        webhook_url: &str,
-        channel: Option<&str>,
-        username: Option<&str>,
-        icon_emoji: Option<&str>,
-        include_details: bool,
-    ) -> AuditResult<NotificationResult> {
-        let color = match notification.severity {
-            Severity::Low => "#36a64f",      // green
-            Severity::Medium => "#ff9900",   // orange
-            Severity::High => "#ff6600",     // dark orange
-            Severity::Critical => "#ff0000", // red
-        };
+        details: bool,
+    ) -> AuditResult<()> {
+        use crate::delivery::channels::{post_slack, post_teams};
+        crate::net_export::block_on(|| async {
+            match destination {
+                NotificationDestination::Slack {
+                    webhook_url,
+                    channel,
+                    username,
+                    icon_emoji,
+                } => {
+                    let mut message = slack_message(notification, details);
+                    for (name, value) in [
+                        ("channel", channel),
+                        ("username", username),
+                        ("icon_emoji", icon_emoji),
+                    ] {
+                        if let Some(value) = value {
+                            message[name] = json!(value);
+                        }
+                    }
+                    post_slack(&self.deliverer, webhook_url, &message).await
+                }
+                NotificationDestination::Teams { webhook_url } => {
+                    let message = teams_message(notification, details);
+                    post_teams(&self.deliverer, webhook_url, &message)
+                        .await
+                        .map(|_| ())
+                }
+            }
+            .map_err(crate::delivery::client::Failure::into_error)
+        })
+    }
 
-        let mut fields = Vec::new();
+    #[cfg(not(feature = "net"))]
+    fn post(
+        &self,
+        _: &NotificationDestination,
+        _: &AnomalyNotification,
+        _: bool,
+    ) -> AuditResult<()> {
+        Err(crate::AuditError::unsupported(
+            "notifications (build with the feature `net`)",
+        ))
+    }
+}
 
-        if include_details {
-            fields.push(json!({
-                "title": "Anomaly Type",
-                "value": notification.anomaly_type,
-                "short": true
-            }));
+fn level(severity: &Severity) -> u8 {
+    match severity {
+        Severity::Low => 1,
+        Severity::Medium => 2,
+        Severity::High => 3,
+        Severity::Critical => 4,
+    }
+}
 
-            fields.push(json!({
-                "title": "Affected Records",
-                "value": notification.affected_count.to_string(),
-                "short": true
-            }));
+/// Name and value of every detail, in a fixed order.
+#[cfg(feature = "net")]
+fn details_of(notification: &AnomalyNotification) -> Vec<(&str, String)> {
+    let mut extra: Vec<(&str, String)> = notification
+        .fields
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.clone()))
+        .collect();
+    extra.sort();
+    let mut out = vec![
+        ("Anomaly Type", notification.anomaly_type.clone()),
+        ("Affected Records", notification.affected_count.to_string()),
+        ("Detected", notification.timestamp.clone()),
+    ];
+    out.append(&mut extra);
+    out
+}
 
-            for (key, value) in &notification.fields {
-                fields.push(json!({
-                    "title": key,
-                    "value": value,
+/// The Slack message (without the overrides of the destination).
+#[cfg(feature = "net")]
+pub(crate) fn slack_message(
+    notification: &AnomalyNotification,
+    details: bool,
+) -> serde_json::Value {
+    use crate::delivery::channels::slack_escape;
+    let color = match notification.severity {
+        Severity::Low => "#36a64f",      // green
+        Severity::Medium => "#ff9900",   // orange
+        Severity::High => "#ff6600",     // dark orange
+        Severity::Critical => "#ff0000", // red
+    };
+    let fields: Vec<serde_json::Value> = if details {
+        details_of(notification)
+            .into_iter()
+            .map(|(name, value)| {
+                json!({
+                    "title": slack_escape(name),
+                    "value": slack_escape(&value),
                     "short": true
-                }));
-            }
-        }
-
-        let mut payload = json!({
-            "attachments": [{
-                "fallback": &notification.title,
-                "color": color,
-                "title": &notification.title,
-                "text": &notification.description,
-                "fields": fields,
-                "footer": "Legalis Audit System",
-                "ts": chrono::Utc::now().timestamp()
-            }]
-        });
-
-        if let Some(ch) = channel {
-            payload["channel"] = json!(ch);
-        }
-        if let Some(user) = username {
-            payload["username"] = json!(user);
-        }
-        if let Some(emoji) = icon_emoji {
-            payload["icon_emoji"] = json!(emoji);
-        }
-
-        // Simulate sending (actual implementation would use HTTP client)
-        tracing::info!(
-            "Slack notification to {}: {}",
-            webhook_url,
-            notification.title
-        );
-
-        Ok(NotificationResult {
-            success: true,
-            skipped: false,
-            reason: None,
-            message_id: Some(format!("slack_{}", uuid::Uuid::new_v4())),
-        })
-    }
-
-    fn send_teams(
-        notification: &AnomalyNotification,
-        webhook_url: &str,
-        include_details: bool,
-    ) -> AuditResult<NotificationResult> {
-        let theme_color = match notification.severity {
-            Severity::Low => "28A745",      // green
-            Severity::Medium => "FFC107",   // amber
-            Severity::High => "FF6F00",     // dark orange
-            Severity::Critical => "DC3545", // red
-        };
-
-        let mut facts = Vec::new();
-
-        if include_details {
-            facts.push(json!({
-                "name": "Anomaly Type",
-                "value": notification.anomaly_type
-            }));
-
-            facts.push(json!({
-                "name": "Affected Records",
-                "value": notification.affected_count.to_string()
-            }));
-
-            for (key, value) in &notification.fields {
-                facts.push(json!({
-                    "name": key,
-                    "value": value
-                }));
-            }
-        }
-
-        let _payload = json!({
-            "@type": "MessageCard",
-            "@context": "https://schema.org/extensions",
-            "summary": &notification.title,
-            "themeColor": theme_color,
-            "title": &notification.title,
-            "text": &notification.description,
-            "sections": [{
-                "facts": facts
-            }]
-        });
-
-        // Simulate sending (actual implementation would use HTTP client)
-        tracing::info!(
-            "Teams notification to {}: {}",
-            webhook_url,
-            notification.title
-        );
-
-        Ok(NotificationResult {
-            success: true,
-            skipped: false,
-            reason: None,
-            message_id: Some(format!("teams_{}", uuid::Uuid::new_v4())),
-        })
-    }
-
-    /// Sends multiple notifications for a batch of anomalies.
-    pub fn send_batch(
-        notifications: &[AnomalyNotification],
-        config: &NotificationConfig,
-    ) -> Vec<AuditResult<NotificationResult>> {
-        notifications
-            .iter()
-            .map(|n| Self::send(n, config))
+                })
+            })
             .collect()
+    } else {
+        Vec::new()
+    };
+    json!({
+        "attachments": [{
+            "fallback": slack_escape(&notification.title),
+            "color": color,
+            "title": slack_escape(&notification.title),
+            "text": slack_escape(&notification.description),
+            "fields": fields,
+            "footer": "Legalis Audit System",
+        }]
+    })
+}
+
+/// The Teams message: an Adaptive Card (the MessageCard format of 0.1.6
+/// belonged to the retired Office 365 connectors).
+#[cfg(feature = "net")]
+pub(crate) fn teams_message(
+    notification: &AnomalyNotification,
+    details: bool,
+) -> serde_json::Value {
+    let color = match notification.severity {
+        Severity::Low => "Good",
+        Severity::Medium => "Warning",
+        Severity::High | Severity::Critical => "Attention",
+    };
+    let mut blocks = vec![
+        json!({
+            "type": "TextBlock",
+            "text": &notification.title,
+            "weight": "Bolder",
+            "color": color,
+            "wrap": true
+        }),
+        json!({ "type": "TextBlock", "text": &notification.description, "wrap": true }),
+    ];
+    if details {
+        let facts: Vec<serde_json::Value> = details_of(notification)
+            .into_iter()
+            .map(|(title, value)| json!({ "title": title, "value": value }))
+            .collect();
+        blocks.push(json!({ "type": "FactSet", "facts": facts }));
     }
+    crate::delivery::channels::adaptive_card(blocks)
 }
 
 /// Result of sending a notification.
@@ -403,7 +476,7 @@ pub struct NotificationResult {
     pub skipped: bool,
     /// Reason for failure or skip
     pub reason: Option<String>,
-    /// Message ID (if successful)
+    /// Message ID; `None` for Slack and Teams, whose webhooks return none
     pub message_id: Option<String>,
 }
 
@@ -474,45 +547,6 @@ mod tests {
     }
 
     #[test]
-    fn test_send_slack_notification() {
-        let notification = AnomalyNotification::new(
-            "Test".to_string(),
-            "Description".to_string(),
-            Severity::High,
-            "Test".to_string(),
-        );
-
-        let config = NotificationConfig::new(NotificationDestination::Slack {
-            webhook_url: "https://hooks.slack.com/test".to_string(),
-            channel: Some("#test".to_string()),
-            username: Some("Audit Bot".to_string()),
-            icon_emoji: Some(":warning:".to_string()),
-        });
-
-        let result = NotificationService::send(&notification, &config).unwrap();
-        assert!(result.success);
-        assert!(!result.skipped);
-    }
-
-    #[test]
-    fn test_send_teams_notification() {
-        let notification = AnomalyNotification::new(
-            "Test".to_string(),
-            "Description".to_string(),
-            Severity::Medium,
-            "Test".to_string(),
-        );
-
-        let config = NotificationConfig::new(NotificationDestination::Teams {
-            webhook_url: "https://outlook.office.com/webhook/test".to_string(),
-        });
-
-        let result = NotificationService::send(&notification, &config).unwrap();
-        assert!(result.success);
-        assert!(!result.skipped);
-    }
-
-    #[test]
     fn test_severity_filtering() {
         let notification = AnomalyNotification::new(
             "Test".to_string(),
@@ -533,5 +567,102 @@ mod tests {
         assert!(result.success);
         assert!(result.skipped);
         assert!(result.reason.is_some());
+    }
+
+    #[cfg(feature = "net")]
+    mod net {
+        use super::*;
+        use legalis_net::test_util::{MockHttpServer, MockResponse};
+
+        type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+        fn notification() -> AnomalyNotification {
+            AnomalyNotification::new(
+                "Volume <!channel>".into(),
+                "a & b".into(),
+                Severity::High,
+                "VolumeAnomaly".into(),
+            )
+            .with_affected_count(7)
+            .add_field("Ratio".into(), "5x".into())
+        }
+
+        fn sender(server: &MockHttpServer) -> NotificationSender {
+            NotificationSender::new()
+                .with_http_options(server.client_options())
+                .with_attempt_timeout(std::time::Duration::from_secs(5))
+        }
+
+        fn slack(url: String) -> NotificationConfig {
+            NotificationConfig::new(NotificationDestination::Slack {
+                webhook_url: url,
+                channel: Some("#audit".into()),
+                username: None,
+                icon_emoji: Some(":warning:".into()),
+            })
+        }
+
+        #[test]
+        fn slack_messages_are_posted_and_need_the_ok() -> TestResult {
+            let server = MockHttpServer::start_tls()?;
+            server
+                .on("POST", "/services/T0/B0/secretsecret")
+                .respond_sequence([
+                    MockResponse::text(200, "ok"),
+                    MockResponse::text(200, "<html>"),
+                    MockResponse::text(404, "no_service"),
+                    MockResponse::reset(),
+                ]);
+            let config = slack(server.url("/services/T0/B0/secretsecret"));
+            let s = sender(&server);
+            let sent = s.send(&notification(), &config)?;
+            assert!(sent.success && !sent.skipped && sent.message_id.is_none());
+            let body: serde_json::Value = server.requests()[0].json()?;
+            assert_eq!(body["channel"], "#audit");
+            assert_eq!(body["icon_emoji"], ":warning:");
+            assert!(body.get("username").is_none());
+            let attachment = &body["attachments"][0];
+            assert_eq!(attachment["title"], "Volume &lt;!channel&gt;");
+            assert_eq!(attachment["fields"][1]["value"], "7");
+            assert_eq!(attachment["fields"][3]["title"], "Ratio");
+            for unknown in [false, false, true] {
+                let err = s.send(&notification(), &config).err().ok_or("accepted")?;
+                assert_eq!(err.is_outcome_unknown(), unknown, "{err}");
+                assert!(!err.to_string().contains("secretsecret"), "{err}");
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn teams_messages_are_adaptive_cards() -> TestResult {
+            let server = MockHttpServer::start_tls()?;
+            server.on("POST", "/workflows/x").respond_sequence([
+                MockResponse::new(202),
+                MockResponse::text(200, "Webhook message delivery failed with error"),
+                MockResponse::text(400, "bad"),
+            ]);
+            let config = NotificationConfig::new(NotificationDestination::Teams {
+                webhook_url: server.url("/workflows/x"),
+            })
+            .with_details(false);
+            let s = sender(&server);
+            assert!(s.send(&notification(), &config)?.success);
+            let body: serde_json::Value = server.requests()[0].json()?;
+            let card = &body["attachments"][0]["content"];
+            assert_eq!(card["type"], "AdaptiveCard");
+            assert_eq!(card["body"][0]["text"], "Volume <!channel>");
+            assert_eq!(card["body"].as_array().map(Vec::len), Some(2));
+            assert!(s.send(&notification(), &config).is_err());
+            assert!(s.send(&notification(), &config).is_err());
+            Ok(())
+        }
+
+        #[test]
+        fn a_missing_url_is_not_configured() {
+            assert!(
+                NotificationService::send(&notification(), &slack(String::new()))
+                    .is_err_and(|e| e.is_not_configured())
+            );
+        }
     }
 }

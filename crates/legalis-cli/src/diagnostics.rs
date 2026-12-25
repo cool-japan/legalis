@@ -240,19 +240,22 @@ pub fn run_diagnostics_with(dirs: &CliDirs) -> DiagnosticReport {
         .audit_log_path()
         .and_then(crate::audit_log::AuditLogger::open_at)
     {
-        Ok(logger) => match logger.verify_integrity() {
-            Ok(true) => checks.push(DiagnosticCheck::ok(
+        Ok(logger) => match logger.verify_chain() {
+            Ok(report) if report.is_tamper_evident() => checks.push(DiagnosticCheck::ok(
                 "audit-log",
-                format!("intact ({} record(s))", logger.count()),
+                format!("intact ({} record(s))", report.records),
             )),
-            Ok(false) => checks.push(DiagnosticCheck::fail(
+            Ok(report) => checks.push(DiagnosticCheck::warn(
                 "audit-log",
-                "integrity check FAILED (possible tampering)",
+                format!(
+                    "{} of {} record(s) were written by release 0.1.6, whose hash does not show \
+                     tampering; run `legalis audit-log verify --migrate`",
+                    report.legacy_records, report.records
+                ),
             )),
-            Err(error) => checks.push(DiagnosticCheck::warn(
-                "audit-log",
-                format!("could not verify: {error}"),
-            )),
+            Err(error) => {
+                checks.push(DiagnosticCheck::fail("audit-log", format!("{error:#}")));
+            }
         },
         Err(error) => checks.push(DiagnosticCheck::warn(
             "audit-log",

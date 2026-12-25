@@ -1,5 +1,10 @@
-//! PostgreSQL storage backend on the Pure-Rust `oxisql-pool` /
-//! `tokio-postgres` stack.
+//! PostgreSQL storage backend on the Pure-Rust `oxisql-postgres` /
+//! `oxisql-pool` / `tokio-postgres` stack.
+//!
+//! Connections are encrypted unless the caller explicitly allows clear text
+//! (see [`PostgresOptions`]): TLS connections go through `oxisql-postgres`
+//! with rustls configured by [`legalis_net::TlsOptions`]; clear-text
+//! connections use the `oxisql-pool` pool.
 //!
 //! Parameters are sent as text and cast on the server
 //! (`$n::text::uuid`, `::timestamptz`, `::jsonb`), because the driver binds
@@ -9,32 +14,61 @@
 
 use super::codec::{EncodedEntry, db_error, encode};
 use super::ops;
+use super::pg_tls::{PostgresOptions, PostgresTls, TlsPool};
 use super::schema::{self, Dialect};
 use super::*;
 use oxisql_core::{Connection, ConnectionPool, Transaction};
 use oxisql_pool::postgres::OxidbPgPool;
+use oxisql_postgres::PgConnection;
 use std::future::Future;
+use std::sync::Arc;
 
 const DIALECT: Dialect = Dialect::Postgres;
 const BACKEND: &str = "postgres";
 
 /// PostgreSQL storage backend with connection pooling.
 ///
-/// Connections are plain TCP (no TLS); use a local socket, a private network
-/// or a TLS-terminating proxy for remote databases. Every operation runs on
-/// its own Tokio task, so a caller that stops awaiting an operation never
-/// returns a connection with an open transaction to the pool.
+/// Connections are TLS-encrypted (`sslmode=require`, server certificate and
+/// host name verified) unless the caller explicitly allowed clear text with
+/// [`PostgresOptions::allow_clear_text`] or an `sslmode=disable` URL. Every
+/// operation runs on its own Tokio task, so a caller that stops awaiting an
+/// operation never returns a connection with an open transaction to the
+/// pool.
 ///
 /// Requires a Tokio runtime.
 #[derive(Clone)]
 pub struct PostgresBackend {
-    pool: OxidbPgPool,
+    pool: Pool,
+}
+
+/// The two pools: clear text through `oxisql-pool`, TLS through
+/// `oxisql-postgres`.
+#[derive(Clone)]
+enum Pool {
+    ClearText(OxidbPgPool),
+    Tls(Arc<TlsPool>),
+}
+
+/// A connection lent to one operation.
+enum Lent {
+    Pooled(Box<dyn Connection + Send>),
+    Tls(Arc<PgConnection>),
+}
+
+impl Lent {
+    fn as_ref(&self) -> &(dyn Connection + Send) {
+        match self {
+            Lent::Pooled(conn) => conn.as_ref(),
+            Lent::Tls(conn) => conn.as_ref(),
+        }
+    }
 }
 
 impl std::fmt::Debug for PostgresBackend {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PostgresBackend")
-            .field("max_connections", &self.pool.max_size())
+            .field("max_connections", &self.max_connections())
+            .field("tls", &self.is_tls())
             .finish_non_exhaustive()
     }
 }
@@ -44,14 +78,34 @@ impl PostgresBackend {
     /// (`postgres://user:password@host:port/dbname`) and brings its schema up
     /// to date.
     ///
+    /// The connection is TLS-encrypted with the Mozilla public roots
+    /// trusted, unless the URL says `sslmode=disable` (clear text, chosen
+    /// explicitly). Use [`PostgresBackend::connect`] for a private CA, client
+    /// certificates or a pool size.
+    ///
     /// # Errors
     ///
-    /// Returns [`RegistryError::InvalidOperation`] if the URL is invalid, the
-    /// server cannot be reached, or the database schema is newer than
-    /// [`CURRENT_SCHEMA_VERSION`].
+    /// Returns [`RegistryError::InvalidOperation`] if the URL is invalid or
+    /// asks for a TLS mode with a clear-text fall-back (`sslmode=prefer`),
+    /// the server cannot be reached or refuses TLS, or the database schema
+    /// is newer than [`CURRENT_SCHEMA_VERSION`].
     pub async fn new(database_url: &str) -> RegistryResult<Self> {
-        let pool = OxidbPgPool::try_from_url(database_url)
-            .map_err(|e| db_error(BACKEND, "creating connection pool", e))?;
+        Self::connect(PostgresOptions::from_url(database_url)?).await
+    }
+
+    /// Connects with explicit options and brings the schema up to date.
+    ///
+    /// # Errors
+    ///
+    /// As for [`PostgresBackend::new`].
+    pub async fn connect(options: PostgresOptions) -> RegistryResult<Self> {
+        let pool = match options.tls_mode() {
+            PostgresTls::Required(tls) => Pool::Tls(Arc::new(TlsPool::new(&options, tls)?)),
+            PostgresTls::AllowClearText => Pool::ClearText(
+                OxidbPgPool::try_from_url(options.url())
+                    .map_err(|e| db_error(BACKEND, "creating connection pool", e))?,
+            ),
+        };
         let backend = Self { pool };
         backend
             .run(|conn| async move { schema::migrate(conn.as_ref(), DIALECT).await.map(|_| ()) })
@@ -76,7 +130,8 @@ impl PostgresBackend {
     /// Returns [`RegistryError::InvalidOperation`] if it does not.
     pub async fn health_check(&self) -> RegistryResult<()> {
         self.run(|conn| async move {
-            conn.ping()
+            conn.as_ref()
+                .ping()
                 .await
                 .map_err(|e| db_error(BACKEND, "health check", e))
         })
@@ -85,13 +140,21 @@ impl PostgresBackend {
 
     /// Maximum number of pooled connections.
     pub fn max_connections(&self) -> usize {
-        self.pool.max_size()
+        match &self.pool {
+            Pool::ClearText(pool) => pool.max_size(),
+            Pool::Tls(pool) => pool.max_size(),
+        }
+    }
+
+    /// Whether connections are TLS-encrypted.
+    pub fn is_tls(&self) -> bool {
+        matches!(self.pool, Pool::Tls(_))
     }
 
     /// Runs `op` on its own task with a pooled connection.
     async fn run<T, F, Fut>(&self, op: F) -> RegistryResult<T>
     where
-        F: FnOnce(Box<dyn Connection + Send>) -> Fut + Send + 'static,
+        F: FnOnce(Lent) -> Fut + Send + 'static,
         Fut: Future<Output = RegistryResult<T>> + Send + 'static,
         T: Send + 'static,
     {
@@ -99,10 +162,22 @@ impl PostgresBackend {
         let runtime = tokio::runtime::Handle::try_current()
             .map_err(|e| db_error(BACKEND, "storage operations require a Tokio runtime", e))?;
         let task = runtime.spawn(async move {
-            let conn = ConnectionPool::get(&pool)
-                .await
-                .map_err(|e| db_error(BACKEND, "acquiring connection", e))?;
-            op(conn).await
+            match pool {
+                Pool::ClearText(pool) => {
+                    let conn = ConnectionPool::get(&pool)
+                        .await
+                        .map_err(|e| db_error(BACKEND, "acquiring connection", e))?;
+                    op(Lent::Pooled(conn)).await
+                }
+                Pool::Tls(pool) => {
+                    let (conn, _permit) = pool.get().await?;
+                    let result = op(Lent::Tls(Arc::clone(&conn))).await;
+                    if result.is_ok() {
+                        pool.put_back(conn);
+                    }
+                    result
+                }
+            }
         });
         match task.await {
             Ok(result) => result,

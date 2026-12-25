@@ -3,6 +3,7 @@
 //! This module analyzes decision-making patterns to identify behavioral characteristics,
 //! trends, and potential issues in automated and human decision processes.
 
+use crate::stats::{Z_95, wilson_lower_bound};
 use crate::{Actor, AuditRecord, AuditResult, DecisionResult};
 use chrono::{DateTime, Datelike, Timelike, Utc};
 use serde::{Deserialize, Serialize};
@@ -97,7 +98,11 @@ pub struct ActorBehaviorProfile {
     pub peak_days: Vec<String>,
     /// Favorite statutes
     pub frequent_statutes: Vec<(String, usize)>,
-    /// Average decision time
+    /// Mean time in seconds between consecutive decisions of the actor
+    /// within a working session (a pause of more than 30 minutes ends a
+    /// session); NaN (written as `null`) when the actor has no two decisions
+    /// in one session.
+    #[serde(deserialize_with = "nan_from_null")]
     pub avg_decision_time_seconds: f64,
     /// Behavioral patterns
     pub patterns: Vec<BehavioralPattern>,
@@ -129,13 +134,46 @@ pub struct DecisionFlowPattern {
     pub occurrence_count: usize,
     /// Average duration
     pub avg_duration_seconds: f64,
-    /// Success rate
+    /// Share of the flows whose last decision was deterministic (not void,
+    /// overridden or left to discretion).
     pub success_rate: f64,
+}
+
+/// A pause longer than this ends a session of an actor.
+const SESSION_GAP_SECONDS: i64 = 30 * 60;
+
+/// serde_json writes NaN as `null`.
+fn nan_from_null<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<f64, D::Error> {
+    Ok(Option::<f64>::deserialize(deserializer)?.unwrap_or(f64::NAN))
+}
+
+/// The mean interval between consecutive decisions within sessions.
+fn average_decision_seconds(records: &[&AuditRecord]) -> Option<f64> {
+    let mut times: Vec<DateTime<Utc>> = records.iter().map(|r| r.timestamp).collect();
+    times.sort_unstable();
+    let intervals: Vec<f64> = times
+        .windows(2)
+        .map(|w| (w[1] - w[0]).num_milliseconds() as f64 / 1000.0)
+        .filter(|&s| s <= SESSION_GAP_SECONDS as f64)
+        .collect();
+    (!intervals.is_empty()).then(|| intervals.iter().sum::<f64>() / intervals.len() as f64)
 }
 
 /// Behavioral pattern recognizer.
 pub struct BehavioralRecognizer {
     config: BehavioralConfig,
+}
+
+/// Earliest and latest time of the records.
+fn time_span<'a>(
+    records: impl Iterator<Item = &'a AuditRecord>,
+) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
+    records.fold(None, |span, r| {
+        Some(match span {
+            None => (r.timestamp, r.timestamp),
+            Some((first, last)) => (first.min(r.timestamp), last.max(r.timestamp)),
+        })
+    })
 }
 
 impl BehavioralRecognizer {
@@ -270,7 +308,8 @@ impl BehavioralRecognizer {
                 .push(record);
         }
 
-        let mut flow_sequences: HashMap<Vec<String>, Vec<f64>> = HashMap::new(); // sequence -> durations
+        // sequence -> (durations, flows that ended deterministically)
+        let mut flow_sequences: HashMap<Vec<String>, (Vec<f64>, usize)> = HashMap::new();
 
         for (_, mut subject_recs) in subject_flows {
             // Sort by timestamp
@@ -283,24 +322,21 @@ impl BehavioralRecognizer {
             // Extract sequence of statutes
             let sequence: Vec<String> = subject_recs.iter().map(|r| r.statute_id.clone()).collect();
 
-            // Calculate duration — len >= 2 is checked above
-            let start = subject_recs
-                .first()
-                .expect("invariant: subject_recs len >= 2")
-                .timestamp;
-            let end = subject_recs
-                .last()
-                .expect("invariant: subject_recs len >= 2")
-                .timestamp;
-            let duration = (end - start).num_seconds() as f64;
+            let (Some(first), Some(last)) = (subject_recs.first(), subject_recs.last()) else {
+                continue;
+            };
+            let duration = (last.timestamp - first.timestamp).num_seconds() as f64;
+            let succeeded = matches!(last.result, DecisionResult::Deterministic { .. });
 
-            flow_sequences.entry(sequence).or_default().push(duration);
+            let entry = flow_sequences.entry(sequence).or_default();
+            entry.0.push(duration);
+            entry.1 += usize::from(succeeded);
         }
 
         let mut patterns = Vec::new();
 
-        for (sequence, durations) in flow_sequences {
-            if durations.len() >= self.config.min_pattern_occurrences {
+        for (sequence, (durations, succeeded)) in flow_sequences {
+            if durations.len() >= self.config.min_pattern_occurrences.max(1) {
                 let avg_duration = durations.iter().sum::<f64>() / durations.len() as f64;
 
                 let pattern = DecisionFlowPattern {
@@ -308,7 +344,7 @@ impl BehavioralRecognizer {
                     statute_sequence: sequence,
                     occurrence_count: durations.len(),
                     avg_duration_seconds: avg_duration,
-                    success_rate: 1.0, // Simplified
+                    success_rate: succeeded as f64 / durations.len() as f64,
                 };
 
                 patterns.push(pattern);
@@ -345,19 +381,9 @@ impl BehavioralRecognizer {
             let override_rate = override_count as f64 / actor_recs.len() as f64;
 
             if override_rate > 0.3 && override_count >= self.config.min_pattern_occurrences {
-                // Safety: actor_recs is non-empty (override_count >= min_pattern_occurrences >= 1)
-                let time_range = (
-                    actor_recs
-                        .iter()
-                        .map(|r| r.timestamp)
-                        .min()
-                        .expect("invariant: actor_recs is non-empty"),
-                    actor_recs
-                        .iter()
-                        .map(|r| r.timestamp)
-                        .max()
-                        .expect("invariant: actor_recs is non-empty"),
-                );
+                let Some(time_range) = time_span(actor_recs.iter().copied()) else {
+                    continue;
+                };
 
                 let mut characteristics = HashMap::new();
                 characteristics.insert(
@@ -403,19 +429,9 @@ impl BehavioralRecognizer {
             let percentage = (night_records.len() as f64 / records.len() as f64) * 100.0;
 
             if percentage > 10.0 {
-                // Safety: night_records is non-empty (len >= min_pattern_occurrences >= 1)
-                let time_range = (
-                    night_records
-                        .iter()
-                        .map(|r| r.timestamp)
-                        .min()
-                        .expect("invariant: night_records is non-empty"),
-                    night_records
-                        .iter()
-                        .map(|r| r.timestamp)
-                        .max()
-                        .expect("invariant: night_records is non-empty"),
-                );
+                let Some(time_range) = time_span(night_records.iter().copied()) else {
+                    return Ok(patterns);
+                };
 
                 let mut characteristics = HashMap::new();
                 characteristics.insert("percentage".to_string(), format!("{:.2}%", percentage));
@@ -455,29 +471,25 @@ impl BehavioralRecognizer {
             }
         }
 
-        if rapid_sequences >= self.config.min_pattern_occurrences {
+        if rapid_sequences >= self.config.min_pattern_occurrences.max(1)
+            && let Some(time_range) = time_span(sorted_records.iter().copied())
+        {
             let mut characteristics = HashMap::new();
             characteristics.insert("rapid_sequences".to_string(), rapid_sequences.to_string());
+
+            // How sure we are of the share of rapid intervals: the lower end
+            // of its 95 % Wilson interval.
+            let confidence = wilson_lower_bound(rapid_sequences, sorted_records.len() - 1, Z_95);
 
             patterns.push(BehavioralPattern {
                 pattern_id: Uuid::new_v4().to_string(),
                 pattern_type: PatternType::Sequential,
                 description: "Rapid decision sequence pattern detected".to_string(),
                 occurrence_count: rapid_sequences,
-                confidence: 0.8,
+                confidence,
                 actors: Vec::new(),
                 statutes: Vec::new(),
-                // Safety: sorted_records is non-empty (rapid_sequences >= min_pattern_occurrences)
-                time_range: (
-                    sorted_records
-                        .first()
-                        .expect("invariant: sorted_records is non-empty")
-                        .timestamp,
-                    sorted_records
-                        .last()
-                        .expect("invariant: sorted_records is non-empty")
-                        .timestamp,
-                ),
+                time_range,
                 characteristics,
             });
         }
@@ -554,8 +566,7 @@ impl BehavioralRecognizer {
         frequent_statutes.sort_by_key(|b| std::cmp::Reverse(b.1));
         frequent_statutes.truncate(5);
 
-        // Calculate average decision time (simplified)
-        let avg_decision_time_seconds = 1.0; // Placeholder
+        let avg_decision_time_seconds = average_decision_seconds(&records).unwrap_or(f64::NAN);
 
         Ok(ActorBehaviorProfile {
             actor_id: actor_id.to_string(),

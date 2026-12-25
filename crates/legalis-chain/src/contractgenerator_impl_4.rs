@@ -4,7 +4,7 @@
 //!
 //! 🤖 Generated with [SplitRS](https://github.com/cool-japan/splitrs)
 
-use legalis_core::Statute;
+use legalis_core::{ComparisonOp, Condition, Statute};
 
 use super::functions::{ChainResult, to_pascal_case};
 use super::types::{
@@ -17,6 +17,7 @@ use super::contractgenerator_type::ContractGenerator;
 
 impl ContractGenerator {
     pub fn generate_base(&self, statute: &Statute) -> ChainResult<GeneratedContract> {
+        let statute = &*self.with_exceptions_as_conditions(statute)?;
         let contract_name = to_pascal_case(&statute.id);
         let mut source = String::new();
         source.push_str("// SPDX-License-Identifier: MIT\n");
@@ -62,6 +63,7 @@ impl ContractGenerator {
         })
     }
     pub fn generate_arbitrum_stylus(&self, statute: &Statute) -> ChainResult<GeneratedContract> {
+        let statute = &*self.with_exceptions_as_conditions(statute)?;
         let contract_name = to_pascal_case(&statute.id);
         let mut source = String::new();
         source.push_str("// Arbitrum Stylus contract (Rust)\n");
@@ -85,7 +87,9 @@ impl ContractGenerator {
         source.push_str(
             "    pub fn check_eligibility(&mut self, age: U256, income: U256) -> bool {\n",
         );
-        source.push_str("        // Eligibility check logic\n");
+        for condition in &statute.preconditions {
+            source.push_str(&self.guard_in_rust(condition, ("U256::from(", ")"), "false"));
+        }
         source.push_str("        true\n");
         source.push_str("    }\n\n");
         source.push_str("    pub fn apply(&mut self, beneficiary: Address) -> bool {\n");
@@ -102,6 +106,7 @@ impl ContractGenerator {
         })
     }
     pub fn generate_solana(&self, statute: &Statute) -> ChainResult<GeneratedContract> {
+        let statute = &*self.with_exceptions_as_conditions(statute)?;
         let contract_name = to_pascal_case(&statute.id);
         let mut source = String::new();
         source.push_str("// Solana program (Rust)\n");
@@ -124,7 +129,9 @@ impl ContractGenerator {
         source.push_str("        age: u64,\n");
         source.push_str("        income: u64,\n");
         source.push_str("    ) -> Result<bool> {\n");
-        source.push_str("        // Eligibility check logic\n");
+        for condition in &statute.preconditions {
+            source.push_str(&self.guard_in_rust(condition, ("", ""), "Ok(false)"));
+        }
         source.push_str("        Ok(true)\n");
         source.push_str("    }\n");
         source.push_str("}\n\n");
@@ -152,6 +159,32 @@ impl ContractGenerator {
             abi: None,
             deployment_script: None,
         })
+    }
+    /// Rust statements that return `refusal` unless `condition` holds, with
+    /// constants written between `constant.0` and `constant.1`.
+    fn guard_in_rust(
+        &self,
+        condition: &Condition,
+        constant: (&str, &str),
+        refusal: &str,
+    ) -> String {
+        let guard = |variable: &str, operator: ComparisonOp, value: u64| {
+            format!(
+                "        if !({variable} {} {}{value}{}) {{ return {refusal}; }}\n",
+                self.comparison_to_rust(operator),
+                constant.0,
+                constant.1
+            )
+        };
+        match condition {
+            Condition::Age { operator, value } => guard("age", *operator, u64::from(*value)),
+            Condition::Income { operator, value } => guard("income", *operator, *value),
+            Condition::And(left, right) => {
+                self.guard_in_rust(left, constant, refusal)
+                    + &self.guard_in_rust(right, constant, refusal)
+            }
+            _ => "        // Custom condition\n".to_string(),
+        }
     }
     pub fn generate_polygon_zkevm(&self, statute: &Statute) -> ChainResult<GeneratedContract> {
         let mut contract = self.generate_zksync_era(statute)?;
@@ -186,6 +219,7 @@ impl ContractGenerator {
         Ok(contract)
     }
     pub fn generate_near(&self, statute: &Statute) -> ChainResult<GeneratedContract> {
+        let statute = &*self.with_exceptions_as_conditions(statute)?;
         let contract_name = to_pascal_case(&statute.id);
         let mut source = String::new();
         source.push_str("// NEAR Protocol contract (Rust)\n");
@@ -212,7 +246,9 @@ impl ContractGenerator {
         source.push_str("        Self { owner }\n");
         source.push_str("    }\n\n");
         source.push_str("    pub fn check_eligibility(&self, age: u64, income: u64) -> bool {\n");
-        source.push_str("        // Eligibility check logic\n");
+        for condition in &statute.preconditions {
+            source.push_str(&self.guard_in_rust(condition, ("", ""), "false"));
+        }
         source.push_str("        true\n");
         source.push_str("    }\n\n");
         source.push_str("    pub fn apply(&mut self, beneficiary: AccountId) -> bool {\n");
@@ -935,6 +971,7 @@ impl ContractGenerator {
         statute: &Statute,
         config: &BatchOperationConfig,
     ) -> ChainResult<GeneratedContract> {
+        let statute = &*self.with_exceptions_as_conditions(statute)?;
         let mut contract = self.generate_solidity(statute)?;
         let mut additional = String::new();
         if config.batch_eligibility {
@@ -1115,6 +1152,7 @@ impl ContractGenerator {
         Ok(files)
     }
     pub fn generate_solidity_interface(&self, statute: &Statute) -> ChainResult<GeneratedContract> {
+        let statute = &*self.with_exceptions_as_conditions(statute)?;
         let contract_name = to_pascal_case(&statute.id);
         let mut source = String::new();
         source.push_str("// SPDX-License-Identifier: MIT\n");

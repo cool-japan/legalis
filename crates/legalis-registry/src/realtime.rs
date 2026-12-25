@@ -197,19 +197,19 @@ impl PresenceTracker {
 
     /// Register or update a user's presence.
     pub fn update_presence(&self, presence: UserPresence) {
-        let mut presences = self.presences.lock().expect("presences mutex poisoned");
+        let mut presences = crate::sync_util::lock(&self.presences);
         presences.insert(presence.user_id.clone(), presence);
     }
 
     /// Get a user's presence.
     pub fn get_presence(&self, user_id: &str) -> Option<UserPresence> {
-        let presences = self.presences.lock().expect("presences mutex poisoned");
+        let presences = crate::sync_util::lock(&self.presences);
         presences.get(user_id).cloned()
     }
 
     /// Get all online users.
     pub fn get_online_users(&self) -> Vec<UserPresence> {
-        let presences = self.presences.lock().expect("presences mutex poisoned");
+        let presences = crate::sync_util::lock(&self.presences);
         presences
             .values()
             .filter(|p| p.status == PresenceStatus::Online)
@@ -219,7 +219,7 @@ impl PresenceTracker {
 
     /// Get users viewing/editing a specific statute.
     pub fn get_users_for_statute(&self, statute_id: &str) -> Vec<UserPresence> {
-        let presences = self.presences.lock().expect("presences mutex poisoned");
+        let presences = crate::sync_util::lock(&self.presences);
         presences
             .values()
             .filter(|p| {
@@ -233,7 +233,7 @@ impl PresenceTracker {
 
     /// Remove inactive users and mark them as offline.
     pub fn cleanup_inactive(&self) -> Vec<String> {
-        let mut presences = self.presences.lock().expect("presences mutex poisoned");
+        let mut presences = crate::sync_util::lock(&self.presences);
         let mut inactive_users = Vec::new();
 
         for (user_id, presence) in presences.iter_mut() {
@@ -250,13 +250,13 @@ impl PresenceTracker {
 
     /// Remove a user's presence.
     pub fn remove_user(&self, user_id: &str) {
-        let mut presences = self.presences.lock().expect("presences mutex poisoned");
+        let mut presences = crate::sync_util::lock(&self.presences);
         presences.remove(user_id);
     }
 
     /// Count online users.
     pub fn online_count(&self) -> usize {
-        let presences = self.presences.lock().expect("presences mutex poisoned");
+        let presences = crate::sync_util::lock(&self.presences);
         presences
             .values()
             .filter(|p| p.status == PresenceStatus::Online)
@@ -294,37 +294,112 @@ pub enum LockType {
     Shared,
 }
 
-impl EditingLock {
-    /// Create a new exclusive lock.
-    pub fn exclusive(statute_id: String, holder: String, duration: Duration) -> Self {
-        let acquired_at = Utc::now();
-        let expires_at = acquired_at
-            + chrono::Duration::from_std(duration)
-                .expect("duration is within chrono representable range");
+/// `start + duration`, or `None` when the sum is not representable.
+fn checked_after(start: DateTime<Utc>, duration: Duration) -> Option<DateTime<Utc>> {
+    chrono::Duration::from_std(duration)
+        .ok()
+        .and_then(|delta| start.checked_add_signed(delta))
+}
 
+/// `start - duration`, or `None` when the difference is not representable.
+fn checked_before(start: DateTime<Utc>, duration: Duration) -> Option<DateTime<Utc>> {
+    chrono::Duration::from_std(duration)
+        .ok()
+        .and_then(|delta| start.checked_sub_signed(delta))
+}
+
+fn duration_error(duration: Duration, from: DateTime<Utc>) -> crate::ServiceError {
+    crate::ServiceError::invalid(format!(
+        "a duration of {} s from {from} is past the last representable instant",
+        duration.as_secs()
+    ))
+}
+
+impl EditingLock {
+    /// Create a new exclusive lock, acquired now.
+    ///
+    /// A `duration` that reaches past the last instant chrono can represent
+    /// gives a lock that expires at that instant
+    /// ([`DateTime::<Utc>::MAX_UTC`]); use [`EditingLock::try_exclusive_at`]
+    /// to have such a duration refused instead.
+    pub fn exclusive(statute_id: String, holder: String, duration: Duration) -> Self {
+        Self::saturating(statute_id, holder, duration, LockType::Exclusive)
+    }
+
+    /// Create a new shared lock, acquired now. A `duration` past the last
+    /// representable instant saturates as for [`EditingLock::exclusive`].
+    pub fn shared(statute_id: String, holder: String, duration: Duration) -> Self {
+        Self::saturating(statute_id, holder, duration, LockType::Shared)
+    }
+
+    fn saturating(
+        statute_id: String,
+        holder: String,
+        duration: Duration,
+        lock_type: LockType,
+    ) -> Self {
+        let acquired_at = Utc::now();
         Self {
             statute_id,
             holder,
             acquired_at,
-            expires_at,
-            lock_type: LockType::Exclusive,
+            expires_at: checked_after(acquired_at, duration).unwrap_or(DateTime::<Utc>::MAX_UTC),
+            lock_type,
         }
     }
 
-    /// Create a new shared lock.
-    pub fn shared(statute_id: String, holder: String, duration: Duration) -> Self {
-        let acquired_at = Utc::now();
-        let expires_at = acquired_at
-            + chrono::Duration::from_std(duration)
-                .expect("duration is within chrono representable range");
+    /// Create an exclusive lock acquired at `acquired_at`.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::ServiceError::InvalidInput`] when `acquired_at + duration`
+    /// is not representable.
+    pub fn try_exclusive_at(
+        statute_id: String,
+        holder: String,
+        duration: Duration,
+        acquired_at: DateTime<Utc>,
+    ) -> crate::ServiceResult<Self> {
+        Self::build(
+            statute_id,
+            holder,
+            acquired_at,
+            duration,
+            LockType::Exclusive,
+        )
+    }
 
-        Self {
+    /// Create a shared lock acquired at `acquired_at`.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::ServiceError::InvalidInput`] when `acquired_at + duration`
+    /// is not representable.
+    pub fn try_shared_at(
+        statute_id: String,
+        holder: String,
+        duration: Duration,
+        acquired_at: DateTime<Utc>,
+    ) -> crate::ServiceResult<Self> {
+        Self::build(statute_id, holder, acquired_at, duration, LockType::Shared)
+    }
+
+    fn build(
+        statute_id: String,
+        holder: String,
+        acquired_at: DateTime<Utc>,
+        duration: Duration,
+        lock_type: LockType,
+    ) -> crate::ServiceResult<Self> {
+        let expires_at = checked_after(acquired_at, duration)
+            .ok_or_else(|| duration_error(duration, acquired_at))?;
+        Ok(Self {
             statute_id,
             holder,
             acquired_at,
             expires_at,
-            lock_type: LockType::Shared,
-        }
+            lock_type,
+        })
     }
 
     /// Check if the lock has expired.
@@ -332,10 +407,24 @@ impl EditingLock {
         Utc::now() > self.expires_at
     }
 
-    /// Extend the lock by a duration.
+    /// Extend the lock by a duration. An extension past the last
+    /// representable instant saturates at [`DateTime::<Utc>::MAX_UTC`]; use
+    /// [`EditingLock::try_extend`] to have it refused instead.
     pub fn extend(&mut self, duration: Duration) {
-        self.expires_at += chrono::Duration::from_std(duration)
-            .expect("duration is within chrono representable range");
+        self.expires_at =
+            checked_after(self.expires_at, duration).unwrap_or(DateTime::<Utc>::MAX_UTC);
+    }
+
+    /// Extend the lock by a duration.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::ServiceError::InvalidInput`] when the new expiry is not
+    /// representable; the lock is left unchanged.
+    pub fn try_extend(&mut self, duration: Duration) -> crate::ServiceResult<()> {
+        self.expires_at = checked_after(self.expires_at, duration)
+            .ok_or_else(|| duration_error(duration, self.expires_at))?;
+        Ok(())
     }
 
     /// Get remaining time until expiration.
@@ -378,7 +467,7 @@ impl LockManager {
         statute_id: String,
         holder: String,
     ) -> Result<EditingLock, String> {
-        let mut locks = self.locks.lock().expect("locks mutex poisoned");
+        let mut locks = crate::sync_util::lock(&self.locks);
 
         // Check if there are any existing locks
         if let Some(existing_locks) = locks.get(&statute_id) {
@@ -393,7 +482,13 @@ impl LockManager {
         }
 
         // Acquire the lock
-        let lock = EditingLock::exclusive(statute_id.clone(), holder, self.default_duration);
+        let lock = EditingLock::try_exclusive_at(
+            statute_id.clone(),
+            holder,
+            self.default_duration,
+            Utc::now(),
+        )
+        .map_err(|err| err.to_string())?;
         locks.insert(statute_id, vec![lock.clone()]);
 
         Ok(lock)
@@ -405,7 +500,7 @@ impl LockManager {
         statute_id: String,
         holder: String,
     ) -> Result<EditingLock, String> {
-        let mut locks = self.locks.lock().expect("locks mutex poisoned");
+        let mut locks = crate::sync_util::lock(&self.locks);
 
         // Check for exclusive locks
         if let Some(existing_locks) = locks.get(&statute_id) {
@@ -420,7 +515,13 @@ impl LockManager {
         }
 
         // Acquire the shared lock
-        let lock = EditingLock::shared(statute_id.clone(), holder, self.default_duration);
+        let lock = EditingLock::try_shared_at(
+            statute_id.clone(),
+            holder,
+            self.default_duration,
+            Utc::now(),
+        )
+        .map_err(|err| err.to_string())?;
         locks.entry(statute_id).or_default().push(lock.clone());
 
         Ok(lock)
@@ -428,7 +529,7 @@ impl LockManager {
 
     /// Release a lock.
     pub fn release(&self, statute_id: &str, holder: &str) -> bool {
-        let mut locks = self.locks.lock().expect("locks mutex poisoned");
+        let mut locks = crate::sync_util::lock(&self.locks);
 
         if let Some(statute_locks) = locks.get_mut(statute_id) {
             let initial_len = statute_locks.len();
@@ -447,7 +548,7 @@ impl LockManager {
 
     /// Get all locks for a statute.
     pub fn get_locks(&self, statute_id: &str) -> Vec<EditingLock> {
-        let locks = self.locks.lock().expect("locks mutex poisoned");
+        let locks = crate::sync_util::lock(&self.locks);
         locks
             .get(statute_id)
             .map(|v| v.iter().filter(|l| !l.is_expired()).cloned().collect())
@@ -456,21 +557,21 @@ impl LockManager {
 
     /// Check if a statute is locked.
     pub fn is_locked(&self, statute_id: &str) -> bool {
-        let locks = self.locks.lock().expect("locks mutex poisoned");
+        let locks = crate::sync_util::lock(&self.locks);
         locks
             .get(statute_id)
             .is_some_and(|v| v.iter().any(|lock| !lock.is_expired()))
     }
 
-    /// Extend a lock.
+    /// Extend a lock. Returns `false` when the holder has no live lock or the
+    /// new expiry would not be representable (the lock is then unchanged).
     pub fn extend_lock(&self, statute_id: &str, holder: &str, duration: Duration) -> bool {
-        let mut locks = self.locks.lock().expect("locks mutex poisoned");
+        let mut locks = crate::sync_util::lock(&self.locks);
 
         if let Some(statute_locks) = locks.get_mut(statute_id) {
             for lock in statute_locks.iter_mut() {
                 if lock.holder == holder && !lock.is_expired() {
-                    lock.extend(duration);
-                    return true;
+                    return lock.try_extend(duration).is_ok();
                 }
             }
         }
@@ -480,7 +581,7 @@ impl LockManager {
 
     /// Clean up expired locks.
     pub fn cleanup_expired(&self) -> usize {
-        let mut locks = self.locks.lock().expect("locks mutex poisoned");
+        let mut locks = crate::sync_util::lock(&self.locks);
         let mut removed_count = 0;
 
         locks.retain(|_, statute_locks| {
@@ -495,7 +596,7 @@ impl LockManager {
 
     /// Get the holder of an exclusive lock, if any.
     pub fn get_exclusive_holder(&self, statute_id: &str) -> Option<String> {
-        let locks = self.locks.lock().expect("locks mutex poisoned");
+        let locks = crate::sync_util::lock(&self.locks);
         locks.get(statute_id).and_then(|v| {
             v.iter()
                 .find(|lock| !lock.is_expired() && lock.lock_type == LockType::Exclusive)
@@ -599,6 +700,7 @@ impl ConflictNotification {
 
 /// Conflict notification manager.
 pub struct ConflictManager {
+    // Lock order: `notifications` before `statute_conflicts`.
     notifications: Arc<Mutex<HashMap<Uuid, ConflictNotification>>>,
     statute_conflicts: Arc<Mutex<HashMap<String, Vec<Uuid>>>>,
 }
@@ -617,16 +719,10 @@ impl ConflictManager {
         let notification_id = notification.notification_id;
         let statute_id = notification.statute_id.clone();
 
-        let mut notifications = self
-            .notifications
-            .lock()
-            .expect("notifications mutex poisoned");
+        let mut notifications = crate::sync_util::lock(&self.notifications);
         notifications.insert(notification_id, notification);
 
-        let mut statute_conflicts = self
-            .statute_conflicts
-            .lock()
-            .expect("statute_conflicts mutex poisoned");
+        let mut statute_conflicts = crate::sync_util::lock(&self.statute_conflicts);
         statute_conflicts
             .entry(statute_id)
             .or_default()
@@ -637,23 +733,14 @@ impl ConflictManager {
 
     /// Get a conflict by ID.
     pub fn get_conflict(&self, notification_id: Uuid) -> Option<ConflictNotification> {
-        let notifications = self
-            .notifications
-            .lock()
-            .expect("notifications mutex poisoned");
+        let notifications = crate::sync_util::lock(&self.notifications);
         notifications.get(&notification_id).cloned()
     }
 
     /// Get all conflicts for a statute.
     pub fn get_conflicts_for_statute(&self, statute_id: &str) -> Vec<ConflictNotification> {
-        let statute_conflicts = self
-            .statute_conflicts
-            .lock()
-            .expect("statute_conflicts mutex poisoned");
-        let notifications = self
-            .notifications
-            .lock()
-            .expect("notifications mutex poisoned");
+        let notifications = crate::sync_util::lock(&self.notifications);
+        let statute_conflicts = crate::sync_util::lock(&self.statute_conflicts);
 
         statute_conflicts
             .get(statute_id)
@@ -667,10 +754,7 @@ impl ConflictManager {
 
     /// Get all pending conflicts.
     pub fn get_pending_conflicts(&self) -> Vec<ConflictNotification> {
-        let notifications = self
-            .notifications
-            .lock()
-            .expect("notifications mutex poisoned");
+        let notifications = crate::sync_util::lock(&self.notifications);
         notifications
             .values()
             .filter(|n| n.status == ConflictStatus::Pending)
@@ -680,10 +764,7 @@ impl ConflictManager {
 
     /// Update conflict status.
     pub fn update_status(&self, notification_id: Uuid, status: ConflictStatus) -> bool {
-        let mut notifications = self
-            .notifications
-            .lock()
-            .expect("notifications mutex poisoned");
+        let mut notifications = crate::sync_util::lock(&self.notifications);
         if let Some(notification) = notifications.get_mut(&notification_id) {
             notification.status = status;
             return true;
@@ -691,20 +772,16 @@ impl ConflictManager {
         false
     }
 
-    /// Remove resolved conflicts older than a threshold.
+    /// Remove resolved conflicts older than a threshold. A threshold that
+    /// reaches before the first representable instant removes nothing
+    /// (nothing is that old).
     pub fn cleanup_resolved(&self, older_than: Duration) -> usize {
-        let threshold = Utc::now()
-            - chrono::Duration::from_std(older_than)
-                .expect("older_than duration is within chrono representable range");
+        let Some(threshold) = checked_before(Utc::now(), older_than) else {
+            return 0;
+        };
 
-        let mut notifications = self
-            .notifications
-            .lock()
-            .expect("notifications mutex poisoned");
-        let mut statute_conflicts = self
-            .statute_conflicts
-            .lock()
-            .expect("statute_conflicts mutex poisoned");
+        let mut notifications = crate::sync_util::lock(&self.notifications);
+        let mut statute_conflicts = crate::sync_util::lock(&self.statute_conflicts);
 
         let to_remove: Vec<Uuid> = notifications
             .iter()
@@ -795,6 +872,7 @@ impl ChangeSubscription {
 
 /// Subscription manager for change streams.
 pub struct SubscriptionManager {
+    // Lock order: `subscriptions` before `subscriber_subscriptions`.
     subscriptions: Arc<Mutex<HashMap<Uuid, ChangeSubscription>>>,
     subscriber_subscriptions: Arc<Mutex<HashMap<String, Vec<Uuid>>>>,
 }
@@ -813,16 +891,10 @@ impl SubscriptionManager {
         let subscription_id = subscription.subscription_id;
         let subscriber = subscription.subscriber.clone();
 
-        let mut subscriptions = self
-            .subscriptions
-            .lock()
-            .expect("subscriptions mutex poisoned");
+        let mut subscriptions = crate::sync_util::lock(&self.subscriptions);
         subscriptions.insert(subscription_id, subscription);
 
-        let mut subscriber_subscriptions = self
-            .subscriber_subscriptions
-            .lock()
-            .expect("subscriber_subscriptions mutex poisoned");
+        let mut subscriber_subscriptions = crate::sync_util::lock(&self.subscriber_subscriptions);
         subscriber_subscriptions
             .entry(subscriber)
             .or_default()
@@ -833,15 +905,10 @@ impl SubscriptionManager {
 
     /// Unsubscribe by subscription ID.
     pub fn unsubscribe(&self, subscription_id: Uuid) -> bool {
-        let mut subscriptions = self
-            .subscriptions
-            .lock()
-            .expect("subscriptions mutex poisoned");
+        let mut subscriptions = crate::sync_util::lock(&self.subscriptions);
         if let Some(subscription) = subscriptions.remove(&subscription_id) {
-            let mut subscriber_subscriptions = self
-                .subscriber_subscriptions
-                .lock()
-                .expect("subscriber_subscriptions mutex poisoned");
+            let mut subscriber_subscriptions =
+                crate::sync_util::lock(&self.subscriber_subscriptions);
             if let Some(subs) = subscriber_subscriptions.get_mut(&subscription.subscriber) {
                 subs.retain(|id| *id != subscription_id);
                 if subs.is_empty() {
@@ -855,14 +922,8 @@ impl SubscriptionManager {
 
     /// Get all subscriptions for a subscriber.
     pub fn get_subscriber_subscriptions(&self, subscriber: &str) -> Vec<ChangeSubscription> {
-        let subscriber_subscriptions = self
-            .subscriber_subscriptions
-            .lock()
-            .expect("subscriber_subscriptions mutex poisoned");
-        let subscriptions = self
-            .subscriptions
-            .lock()
-            .expect("subscriptions mutex poisoned");
+        let subscriptions = crate::sync_util::lock(&self.subscriptions);
+        let subscriber_subscriptions = crate::sync_util::lock(&self.subscriber_subscriptions);
 
         subscriber_subscriptions
             .get(subscriber)
@@ -880,10 +941,7 @@ impl SubscriptionManager {
         statute_id: &str,
         event_type: &str,
     ) -> Vec<ChangeSubscription> {
-        let subscriptions = self
-            .subscriptions
-            .lock()
-            .expect("subscriptions mutex poisoned");
+        let subscriptions = crate::sync_util::lock(&self.subscriptions);
         subscriptions
             .values()
             .filter(|sub| sub.matches_statute(statute_id) && sub.matches_event(event_type))
@@ -893,33 +951,21 @@ impl SubscriptionManager {
 
     /// Get total subscription count.
     pub fn subscription_count(&self) -> usize {
-        let subscriptions = self
-            .subscriptions
-            .lock()
-            .expect("subscriptions mutex poisoned");
+        let subscriptions = crate::sync_util::lock(&self.subscriptions);
         subscriptions.len()
     }
 
     /// Get total subscriber count.
     pub fn subscriber_count(&self) -> usize {
-        let subscriber_subscriptions = self
-            .subscriber_subscriptions
-            .lock()
-            .expect("subscriber_subscriptions mutex poisoned");
+        let subscriber_subscriptions = crate::sync_util::lock(&self.subscriber_subscriptions);
         subscriber_subscriptions.len()
     }
 
     /// Unsubscribe all subscriptions for a subscriber.
     pub fn unsubscribe_all(&self, subscriber: &str) -> usize {
-        let mut subscriber_subscriptions = self
-            .subscriber_subscriptions
-            .lock()
-            .expect("subscriber_subscriptions mutex poisoned");
+        let mut subscriptions = crate::sync_util::lock(&self.subscriptions);
+        let mut subscriber_subscriptions = crate::sync_util::lock(&self.subscriber_subscriptions);
         if let Some(sub_ids) = subscriber_subscriptions.remove(subscriber) {
-            let mut subscriptions = self
-                .subscriptions
-                .lock()
-                .expect("subscriptions mutex poisoned");
             for id in &sub_ids {
                 subscriptions.remove(id);
             }

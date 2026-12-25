@@ -1,10 +1,70 @@
 //! ML-based anomaly detection for audit trails.
 //!
-//! This module provides machine learning-based anomaly detection algorithms
-//! to identify unusual patterns in decision-making behavior.
+//! [`MLAnomalyDetector`] extracts six features from each record (hour of
+//! day, day of week, override flag, discretion flag, number of context
+//! attributes, number of evaluated conditions), learns from historical
+//! records in [`MLAnomalyDetector::train`] and scores new records in
+//! [`MLAnomalyDetector::detect`] with:
+//!
+//! * a per-feature z-score against the training mean and standard
+//!   deviation (always on);
+//! * an [Isolation Forest](iforest) (Liu, Ting and Zhou 2008), when
+//!   [`MLAnomalyConfig::enable_isolation_forest`] is set;
+//! * the [Local Outlier Factor](lof) (Breunig et al. 2000) of each record
+//!   with respect to the training records, when
+//!   [`MLAnomalyConfig::enable_lof`] is set;
+//! * a [one-class SVM](ocsvm) (ν-OCSVM with an RBF kernel, solved as in
+//!   LIBSVM), when [`MLAnomalyConfig::enable_one_class_svm`] is set.
+//!
+//! The three models are fitted on standardised features (training mean and
+//! standard deviation, scale 1 for features that are constant in the
+//! training data). The parameters that [`MLAnomalyConfig`] does not carry
+//! (seed, tree count, neighbour count, `ν`, `γ`, reference-set size) are set
+//! with [`MLModelOptions`] and [`MLAnomalyDetector::with_options`]; training
+//! is deterministic for a given seed.
+//!
+//! # Scores and the sensitivity
+//!
+//! Each detector maps its native statistic to an anomaly score in `[0, 1]`
+//! and flags a record when that score is positive and at least
+//! [`MLAnomalyConfig::sensitivity`]:
+//!
+//! * z-score: as before, `Σ_f max(0, z_f - 3) / 10` over the features,
+//!   divided by the number of features;
+//! * Isolation Forest: `(s - 0.5) / 0.5` for the path-length score
+//!   `s > 0.5` (0.5 is scikit-learn's default threshold; records at the
+//!   edge of the training distribution can score slightly above it, so a
+//!   higher sensitivity suppresses them). Trees split only on features that
+//!   vary in the training data, so a feature that was constant there (an
+//!   override flag when training had no overrides) does not affect `s`;
+//!   the LOF and the SVM, which measure distances, do see it;
+//! * LOF: `1 - 1.5 / LOF` for `LOF > 1.5` (1.5 is scikit-learn's default
+//!   novelty threshold);
+//! * one-class SVM: `min(1, -f(x) / ρ)` for a negative decision value
+//!   `f(x)` (1 for a point infinitely far from every support vector).
+//!
+//! A record flagged by several detectors is reported once, with the highest
+//! score and that detector's name; its
+//! [`MLAnomaly::confidence`] is the share of the detectors run that flagged
+//! it (their agreement), not a probability.
+//! [`MLAnomalyDetector::scores`] returns the native statistics of every
+//! record.
+
+pub mod iforest;
+pub mod lof;
+pub mod ocsvm;
+
+mod data;
+#[cfg(test)]
+mod tests_models;
 
 use crate::{AuditError, AuditRecord, AuditResult};
 use chrono::{DateTime, Datelike, Timelike, Utc};
+use data::Scaler;
+use iforest::{IsolationForest, IsolationForestParams};
+use legalis_core::sim_rng::SimRng;
+use lof::LocalOutlierFactor;
+use ocsvm::{OneClassSvm, OneClassSvmParams};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use uuid::Uuid;
@@ -12,17 +72,18 @@ use uuid::Uuid;
 /// Configuration for ML-based anomaly detection.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MLAnomalyConfig {
-    /// Sensitivity threshold (0.0-1.0), lower values detect more anomalies
+    /// Sensitivity threshold (0.0-1.0) applied to every detector's anomaly
+    /// score (see the module documentation); lower values flag more records.
     pub sensitivity: f64,
     /// Minimum number of records required for training
     pub min_training_samples: usize,
     /// Window size for temporal analysis (in hours)
     pub temporal_window_hours: i64,
-    /// Enable isolation forest algorithm
+    /// Enable the Isolation Forest detector ([`iforest`]).
     pub enable_isolation_forest: bool,
-    /// Enable one-class SVM algorithm
+    /// Enable the one-class SVM detector ([`ocsvm`]).
     pub enable_one_class_svm: bool,
-    /// Enable local outlier factor
+    /// Enable the Local Outlier Factor detector ([`lof`]).
     pub enable_lof: bool,
 }
 
@@ -50,9 +111,9 @@ pub struct MLAnomaly {
     pub anomaly_score: f64,
     /// Contributing factors
     pub factors: Vec<AnomalyFactor>,
-    /// Detection algorithm used
+    /// The detector that gave the highest score
     pub algorithm: String,
-    /// Confidence level (0.0-1.0)
+    /// Share of the detectors run that flagged the record (0.0-1.0)
     pub confidence: f64,
 }
 
@@ -69,6 +130,89 @@ pub struct AnomalyFactor {
     pub contribution: f64,
 }
 
+/// The parameters of the detectors that [`MLAnomalyConfig`] does not carry.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct MLModelOptions {
+    /// Seed of the random choices (Isolation Forest subsamples and splits,
+    /// the reference-set sample).
+    pub seed: u64,
+    /// Isolation Forest parameters.
+    pub isolation_forest: IsolationForestParams,
+    /// Number of neighbours `k` of the Local Outlier Factor.
+    pub lof_neighbors: usize,
+    /// One-class SVM parameters.
+    pub one_class_svm: OneClassSvmParams,
+    /// The most training records the LOF and the one-class SVM keep (a
+    /// seeded sample without replacement when there are more); both cost
+    /// quadratic time in this number.
+    pub max_reference_points: usize,
+}
+
+impl Default for MLModelOptions {
+    fn default() -> Self {
+        Self {
+            seed: 0,
+            isolation_forest: IsolationForestParams::default(),
+            lof_neighbors: 10,
+            one_class_svm: OneClassSvmParams::default(),
+            max_reference_points: 2048,
+        }
+    }
+}
+
+impl MLModelOptions {
+    /// Sets the seed.
+    #[must_use]
+    pub fn with_seed(mut self, seed: u64) -> Self {
+        self.seed = seed;
+        self
+    }
+
+    /// Sets the Isolation Forest parameters.
+    #[must_use]
+    pub fn with_isolation_forest(mut self, params: IsolationForestParams) -> Self {
+        self.isolation_forest = params;
+        self
+    }
+
+    /// Sets the number of LOF neighbours.
+    #[must_use]
+    pub fn with_lof_neighbors(mut self, k: usize) -> Self {
+        self.lof_neighbors = k;
+        self
+    }
+
+    /// Sets the one-class SVM parameters.
+    #[must_use]
+    pub fn with_one_class_svm(mut self, params: OneClassSvmParams) -> Self {
+        self.one_class_svm = params;
+        self
+    }
+
+    /// Sets the reference-set cap.
+    #[must_use]
+    pub fn with_max_reference_points(mut self, max: usize) -> Self {
+        self.max_reference_points = max;
+        self
+    }
+}
+
+/// The native statistics of one record ([`MLAnomalyDetector::scores`]);
+/// `None` for a detector that is not enabled.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct RecordScores {
+    /// The record.
+    pub record_id: Uuid,
+    /// Isolation Forest score `s(x)` in `(0, 1]`.
+    pub isolation_score: Option<f64>,
+    /// Local Outlier Factor with respect to the training records.
+    pub local_outlier_factor: Option<f64>,
+    /// One-class SVM decision value (negative outside the support).
+    pub svm_decision: Option<f64>,
+}
+
 /// Feature vector extracted from an audit record.
 #[derive(Debug, Clone)]
 struct FeatureVector {
@@ -77,11 +221,72 @@ struct FeatureVector {
     feature_names: Vec<String>,
 }
 
+/// The models fitted by [`MLAnomalyDetector::train`].
+#[derive(Debug, Clone)]
+struct TrainedModels {
+    scaler: Scaler,
+    iforest: Option<IsolationForest>,
+    lof: Option<LocalOutlierFactor>,
+    ocsvm: Option<OneClassSvm>,
+}
+
+impl TrainedModels {
+    fn fit(
+        raw: &[Vec<f64>],
+        config: &MLAnomalyConfig,
+        options: &MLModelOptions,
+    ) -> AuditResult<Self> {
+        let scaler = Scaler::fit(raw)?;
+        let scaled = scaler.transform_all(raw)?;
+        let mut rng = SimRng::seed_from_u64(options.seed);
+        let iforest = if config.enable_isolation_forest {
+            Some(IsolationForest::fit(
+                &scaled,
+                options.isolation_forest,
+                &mut rng,
+            )?)
+        } else {
+            None
+        };
+        let needs_reference = config.enable_lof || config.enable_one_class_svm;
+        let reference: Vec<Vec<f64>> =
+            if needs_reference && scaled.len() > options.max_reference_points {
+                let mut chosen = data::sample_without_replacement(
+                    scaled.len(),
+                    options.max_reference_points.max(2),
+                    &mut rng,
+                );
+                chosen.sort_unstable();
+                chosen.into_iter().map(|i| scaled[i].clone()).collect()
+            } else {
+                scaled
+            };
+        let lof = if config.enable_lof {
+            Some(LocalOutlierFactor::fit(&reference, options.lof_neighbors)?)
+        } else {
+            None
+        };
+        let ocsvm = if config.enable_one_class_svm {
+            Some(OneClassSvm::fit(&reference, options.one_class_svm)?)
+        } else {
+            None
+        };
+        Ok(Self {
+            scaler,
+            iforest,
+            lof,
+            ocsvm,
+        })
+    }
+}
+
 /// ML-based anomaly detector.
 pub struct MLAnomalyDetector {
     config: MLAnomalyConfig,
     trained: bool,
     feature_stats: HashMap<String, FeatureStats>,
+    options: MLModelOptions,
+    models: Option<TrainedModels>,
 }
 
 /// Statistics for a feature.
@@ -89,12 +294,34 @@ pub struct MLAnomalyDetector {
 struct FeatureStats {
     mean: f64,
     std_dev: f64,
-    #[allow(dead_code)]
-    min: f64,
-    #[allow(dead_code)]
-    max: f64,
-    #[allow(dead_code)]
-    count: usize,
+}
+
+/// Isolation Forest anomaly score from the path-length score `s`.
+fn isolation_anomaly_score(s: f64) -> f64 {
+    ((s - 0.5) / 0.5).clamp(0.0, 1.0)
+}
+
+/// The LOF value at which [`lof_anomaly_score`] starts to be positive.
+const LOF_THRESHOLD: f64 = 1.5;
+
+/// LOF anomaly score: `1 - 1.5 / LOF` above 1.5, else 0.
+fn lof_anomaly_score(lof: f64) -> f64 {
+    if lof > LOF_THRESHOLD {
+        (1.0 - LOF_THRESHOLD / lof).clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// One-class SVM anomaly score from the decision value.
+fn svm_anomaly_score(decision: f64, rho: f64) -> f64 {
+    if decision >= 0.0 {
+        0.0
+    } else if rho > 0.0 {
+        (-decision / rho).clamp(0.0, 1.0)
+    } else {
+        1.0
+    }
 }
 
 impl MLAnomalyDetector {
@@ -103,16 +330,39 @@ impl MLAnomalyDetector {
         Self::with_config(MLAnomalyConfig::default())
     }
 
-    /// Creates a new ML anomaly detector with custom configuration.
+    /// Creates a new ML anomaly detector with custom configuration and the
+    /// default [`MLModelOptions`].
     pub fn with_config(config: MLAnomalyConfig) -> Self {
+        Self::with_options(config, MLModelOptions::default())
+    }
+
+    /// Creates a detector with a configuration and model options.
+    #[must_use]
+    pub fn with_options(config: MLAnomalyConfig, options: MLModelOptions) -> Self {
         Self {
             config,
             trained: false,
             feature_stats: HashMap::new(),
+            options,
+            models: None,
         }
     }
 
-    /// Trains the detector on historical audit records.
+    /// The model options.
+    #[must_use]
+    pub fn options(&self) -> &MLModelOptions {
+        &self.options
+    }
+
+    /// Trains the detector on historical audit records: the z-score
+    /// statistics and every enabled model.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::InvalidRecord`] for fewer records than
+    /// [`MLAnomalyConfig::min_training_samples`] (or none at all), invalid
+    /// model parameters, or a one-class SVM that does not converge. A failed
+    /// training leaves the detector untrained.
     pub fn train(&mut self, records: &[AuditRecord]) -> AuditResult<()> {
         if records.len() < self.config.min_training_samples {
             return Err(AuditError::InvalidRecord(format!(
@@ -122,254 +372,173 @@ impl MLAnomalyDetector {
             )));
         }
 
-        // Extract features from all records
         let feature_vectors = Self::extract_features(records);
-
-        // Compute statistics for each feature
+        let raw: Vec<Vec<f64>> = feature_vectors.iter().map(|f| f.features.clone()).collect();
+        self.trained = false;
+        self.models = None;
+        let models = TrainedModels::fit(&raw, &self.config, &self.options)?;
         self.feature_stats = Self::compute_feature_stats(&feature_vectors);
-
+        self.models = Some(models);
         self.trained = true;
         Ok(())
     }
 
-    /// Detects anomalies in the given records using trained model.
-    pub fn detect(&self, records: &[AuditRecord]) -> AuditResult<Vec<MLAnomaly>> {
-        if !self.trained {
-            return Err(AuditError::InvalidRecord(
+    fn trained_models(&self) -> AuditResult<&TrainedModels> {
+        match (&self.models, self.trained) {
+            (Some(m), true) => Ok(m),
+            _ => Err(AuditError::InvalidRecord(
                 "Detector must be trained before detection".to_string(),
-            ));
+            )),
         }
-
-        let mut anomalies = Vec::new();
-
-        // Extract features
-        let feature_vectors = Self::extract_features(records);
-
-        for fv in &feature_vectors {
-            let mut total_score = 0.0;
-            let mut factors = Vec::new();
-
-            // Compute anomaly score for each feature
-            for (i, &value) in fv.features.iter().enumerate() {
-                let feature_name = &fv.feature_names[i];
-                if let Some(stats) = self.feature_stats.get(feature_name) {
-                    let z_score = if stats.std_dev > 0.0 {
-                        (value - stats.mean).abs() / stats.std_dev
-                    } else {
-                        0.0
-                    };
-
-                    // Anomaly if z-score > 3 (99.7% rule)
-                    if z_score > 3.0 {
-                        let contribution = (z_score - 3.0) / 10.0; // Normalize
-                        factors.push(AnomalyFactor {
-                            feature: feature_name.clone(),
-                            value,
-                            expected_range: (
-                                stats.mean - 3.0 * stats.std_dev,
-                                stats.mean + 3.0 * stats.std_dev,
-                            ),
-                            contribution: contribution.min(1.0),
-                        });
-                        total_score += contribution;
-                    }
-                }
-            }
-
-            // Normalize total score
-            let anomaly_score = (total_score / fv.features.len() as f64).min(1.0);
-
-            // Create anomaly if score exceeds threshold
-            if anomaly_score >= self.config.sensitivity {
-                // feature_vectors were built from records — record_id is always present
-                let record = records
-                    .iter()
-                    .find(|r| r.id == fv.record_id)
-                    .expect("invariant: fv.record_id originates from records");
-                anomalies.push(MLAnomaly {
-                    record_id: fv.record_id,
-                    timestamp: record.timestamp,
-                    anomaly_score,
-                    factors,
-                    algorithm: "Statistical Z-Score".to_string(),
-                    confidence: 1.0 - self.config.sensitivity,
-                });
-            }
-        }
-
-        // Apply isolation forest if enabled
-        if self.config.enable_isolation_forest {
-            let iso_anomalies = self.isolation_forest_detect(&feature_vectors, records)?;
-            anomalies.extend(iso_anomalies);
-        }
-
-        // Apply LOF if enabled
-        if self.config.enable_lof {
-            let lof_anomalies = self.local_outlier_factor_detect(&feature_vectors, records)?;
-            anomalies.extend(lof_anomalies);
-        }
-
-        // Remove duplicates and sort by score
-        anomalies.sort_by(|a, b| {
-            b.anomaly_score
-                .partial_cmp(&a.anomaly_score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-        anomalies.dedup_by_key(|a| a.record_id);
-
-        Ok(anomalies)
     }
 
-    /// Isolation Forest algorithm for anomaly detection.
-    fn isolation_forest_detect(
-        &self,
-        feature_vectors: &[FeatureVector],
-        records: &[AuditRecord],
-    ) -> AuditResult<Vec<MLAnomaly>> {
-        let mut anomalies = Vec::new();
-
-        // Simplified isolation forest: compute average path length
-        for fv in feature_vectors {
-            let avg_path_length = self.compute_isolation_score(&fv.features, feature_vectors);
-
-            // Anomaly score based on path length
-            let anomaly_score = if avg_path_length < 2.0 {
-                1.0 - (avg_path_length / 2.0)
-            } else {
-                0.0
-            };
-
-            if anomaly_score >= self.config.sensitivity {
-                // feature_vectors were built from records — record_id is always present
-                let record = records
-                    .iter()
-                    .find(|r| r.id == fv.record_id)
-                    .expect("invariant: fv.record_id originates from records");
-                anomalies.push(MLAnomaly {
-                    record_id: fv.record_id,
-                    timestamp: record.timestamp,
-                    anomaly_score,
-                    factors: vec![],
-                    algorithm: "Isolation Forest".to_string(),
-                    confidence: anomaly_score,
-                });
-            }
-        }
-
-        Ok(anomalies)
-    }
-
-    /// Local Outlier Factor (LOF) algorithm for anomaly detection.
-    fn local_outlier_factor_detect(
-        &self,
-        feature_vectors: &[FeatureVector],
-        records: &[AuditRecord],
-    ) -> AuditResult<Vec<MLAnomaly>> {
-        let mut anomalies = Vec::new();
-        let k = 10.min(feature_vectors.len() / 2); // Number of neighbors
-
-        for (idx, fv) in feature_vectors.iter().enumerate() {
-            // Compute k-nearest neighbors
-            let mut distances: Vec<(usize, f64)> = feature_vectors
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| *i != idx)
-                .map(|(i, other)| (i, Self::euclidean_distance(&fv.features, &other.features)))
-                .collect();
-
-            distances.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
-            let neighbors: Vec<_> = distances.iter().take(k).collect();
-
-            if neighbors.is_empty() {
-                continue;
-            }
-
-            // Compute local reachability density
-            let avg_neighbor_dist: f64 = neighbors.iter().map(|(_, d)| d).sum::<f64>() / k as f64;
-
-            // LOF score
-            let lof_score = if avg_neighbor_dist > 0.0 {
-                let local_density = 1.0 / avg_neighbor_dist;
-                let neighbor_densities: Vec<f64> = neighbors
-                    .iter()
-                    .map(|(i, _)| {
-                        let n_dists: Vec<f64> = feature_vectors
-                            .iter()
-                            .enumerate()
-                            .filter(|(j, _)| j != i)
-                            .map(|(_, other)| {
-                                Self::euclidean_distance(
-                                    &feature_vectors[*i].features,
-                                    &other.features,
-                                )
-                            })
-                            .collect();
-                        let avg_n_dist = n_dists.iter().sum::<f64>() / n_dists.len() as f64;
-                        if avg_n_dist > 0.0 {
-                            1.0 / avg_n_dist
-                        } else {
-                            1.0
-                        }
-                    })
-                    .collect();
-
-                let avg_neighbor_density =
-                    neighbor_densities.iter().sum::<f64>() / neighbor_densities.len() as f64;
-
-                if local_density > 0.0 {
-                    avg_neighbor_density / local_density
-                } else {
-                    1.0
-                }
-            } else {
-                1.0
-            };
-
-            // Anomaly score: LOF > 1.5 is considered anomalous
-            let anomaly_score = if lof_score > 1.5 {
-                ((lof_score - 1.5) / 5.0).min(1.0)
-            } else {
-                0.0
-            };
-
-            if anomaly_score >= self.config.sensitivity {
-                // feature_vectors were built from records — record_id is always present
-                let record = records
-                    .iter()
-                    .find(|r| r.id == fv.record_id)
-                    .expect("invariant: fv.record_id originates from records");
-                anomalies.push(MLAnomaly {
-                    record_id: fv.record_id,
-                    timestamp: record.timestamp,
-                    anomaly_score,
-                    factors: vec![],
-                    algorithm: "Local Outlier Factor".to_string(),
-                    confidence: anomaly_score,
-                });
-            }
-        }
-
-        Ok(anomalies)
-    }
-
-    /// Computes isolation score for a data point.
-    fn compute_isolation_score(&self, point: &[f64], all_points: &[FeatureVector]) -> f64 {
-        // Simplified: compute average distance to all other points
-        let distances: Vec<f64> = all_points
+    /// The native statistics of every enabled model for each record, in
+    /// the order of `records`.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::InvalidRecord`] when the detector is not trained.
+    pub fn scores(&self, records: &[AuditRecord]) -> AuditResult<Vec<RecordScores>> {
+        let models = self.trained_models()?;
+        Self::extract_features(records)
             .iter()
-            .map(|fv| Self::euclidean_distance(point, &fv.features))
-            .collect();
-
-        distances.iter().sum::<f64>() / distances.len() as f64
+            .map(|fv| {
+                let x = models.scaler.transform(&fv.features)?;
+                Ok(RecordScores {
+                    record_id: fv.record_id,
+                    isolation_score: models.iforest.as_ref().map(|m| m.score(&x)).transpose()?,
+                    local_outlier_factor: models.lof.as_ref().map(|m| m.score(&x)).transpose()?,
+                    svm_decision: models
+                        .ocsvm
+                        .as_ref()
+                        .map(|m| m.decision_function(&x))
+                        .transpose()?,
+                })
+            })
+            .collect()
     }
 
-    /// Computes Euclidean distance between two feature vectors.
-    fn euclidean_distance(a: &[f64], b: &[f64]) -> f64 {
-        a.iter()
-            .zip(b.iter())
-            .map(|(x, y)| (x - y).powi(2))
-            .sum::<f64>()
-            .sqrt()
+    /// Detects anomalies in the given records using the trained models (see
+    /// the module documentation for the scores).
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::InvalidRecord`] when the detector is not trained.
+    pub fn detect(&self, records: &[AuditRecord]) -> AuditResult<Vec<MLAnomaly>> {
+        let models = self.trained_models()?;
+        let feature_vectors = Self::extract_features(records);
+        let sensitivity = self.config.sensitivity;
+        let flagged = |score: f64| score > 0.0 && score >= sensitivity;
+        let detectors_run = 1
+            + usize::from(models.iforest.is_some())
+            + usize::from(models.lof.is_some())
+            + usize::from(models.ocsvm.is_some());
+
+        let mut candidates: Vec<MLAnomaly> = Vec::new();
+        for (record, fv) in records.iter().zip(&feature_vectors) {
+            let mut push = |score: f64, algorithm: &str, factors: Vec<AnomalyFactor>| {
+                candidates.push(MLAnomaly {
+                    record_id: record.id,
+                    timestamp: record.timestamp,
+                    anomaly_score: score,
+                    factors,
+                    algorithm: algorithm.to_string(),
+                    confidence: 0.0,
+                });
+            };
+
+            let (z_score, z_factors) = self.z_score(fv);
+            if flagged(z_score) {
+                push(z_score, "Statistical Z-Score", z_factors);
+            }
+
+            let x = models.scaler.transform(&fv.features)?;
+            if let Some(forest) = &models.iforest {
+                let s = forest.score(&x)?;
+                let score = isolation_anomaly_score(s);
+                if flagged(score) {
+                    push(
+                        score,
+                        "Isolation Forest",
+                        vec![AnomalyFactor {
+                            feature: "isolation_score".to_string(),
+                            value: s,
+                            expected_range: (0.0, 0.5),
+                            contribution: score,
+                        }],
+                    );
+                }
+            }
+            if let Some(lof) = &models.lof {
+                let factor = lof.score(&x)?;
+                let score = lof_anomaly_score(factor);
+                if flagged(score) {
+                    push(
+                        score,
+                        "Local Outlier Factor",
+                        vec![AnomalyFactor {
+                            feature: "local_outlier_factor".to_string(),
+                            value: factor,
+                            expected_range: (0.0, LOF_THRESHOLD),
+                            contribution: score,
+                        }],
+                    );
+                }
+            }
+            if let Some(svm) = &models.ocsvm {
+                let decision = svm.decision_function(&x)?;
+                let score = svm_anomaly_score(decision, svm.rho());
+                if flagged(score) {
+                    let ceiling = svm.coefficients().iter().sum::<f64>() - svm.rho();
+                    push(
+                        score,
+                        "One-Class SVM",
+                        vec![AnomalyFactor {
+                            feature: "svm_decision".to_string(),
+                            value: decision,
+                            expected_range: (0.0, ceiling.max(0.0)),
+                            contribution: score,
+                        }],
+                    );
+                }
+            }
+        }
+        Ok(merge(candidates, detectors_run))
+    }
+
+    /// The z-score anomaly score of one feature vector and its factors.
+    fn z_score(&self, fv: &FeatureVector) -> (f64, Vec<AnomalyFactor>) {
+        let mut total_score = 0.0;
+        let mut factors = Vec::new();
+        for (value, feature_name) in fv.features.iter().zip(&fv.feature_names) {
+            if let Some(stats) = self.feature_stats.get(feature_name) {
+                let z_score = if stats.std_dev > 0.0 {
+                    (value - stats.mean).abs() / stats.std_dev
+                } else {
+                    0.0
+                };
+                // Anomaly if z-score > 3 (99.7% rule)
+                if z_score > 3.0 {
+                    let contribution = (z_score - 3.0) / 10.0;
+                    factors.push(AnomalyFactor {
+                        feature: feature_name.clone(),
+                        value: *value,
+                        expected_range: (
+                            stats.mean - 3.0 * stats.std_dev,
+                            stats.mean + 3.0 * stats.std_dev,
+                        ),
+                        contribution: contribution.min(1.0),
+                    });
+                    total_score += contribution;
+                }
+            }
+        }
+        let score = if fv.features.is_empty() {
+            0.0
+        } else {
+            (total_score / fv.features.len() as f64).min(1.0)
+        };
+        (score, factors)
     }
 
     /// Extracts feature vectors from audit records.
@@ -425,36 +594,25 @@ impl MLAnomalyDetector {
     /// Computes statistics for each feature across all vectors.
     fn compute_feature_stats(vectors: &[FeatureVector]) -> HashMap<String, FeatureStats> {
         let mut stats_map = HashMap::new();
-
-        if vectors.is_empty() {
+        let Some(first) = vectors.first() else {
             return stats_map;
-        }
-
-        let num_features = vectors[0].features.len();
-
-        for i in 0..num_features {
-            let feature_name = &vectors[0].feature_names[i];
-            let values: Vec<f64> = vectors.iter().map(|v| v.features[i]).collect();
-
-            let count = values.len();
-            let mean = values.iter().sum::<f64>() / count as f64;
-            let variance = values.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / count as f64;
-            let std_dev = variance.sqrt();
-            let min = values.iter().cloned().fold(f64::INFINITY, f64::min);
-            let max = values.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-
+        };
+        for (i, feature_name) in first.feature_names.iter().enumerate() {
+            let values: Vec<f64> = vectors
+                .iter()
+                .filter_map(|v| v.features.get(i).copied())
+                .collect();
+            let count = values.len() as f64;
+            let mean = values.iter().sum::<f64>() / count;
+            let variance = values.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / count;
             stats_map.insert(
                 feature_name.clone(),
                 FeatureStats {
                     mean,
-                    std_dev,
-                    min,
-                    max,
-                    count,
+                    std_dev: variance.sqrt(),
                 },
             );
         }
-
         stats_map
     }
 
@@ -467,6 +625,47 @@ impl MLAnomalyDetector {
     pub fn config(&self) -> &MLAnomalyConfig {
         &self.config
     }
+}
+
+/// Merges the candidates: one entry per record (the highest score, in the
+/// order records first appear), with the factors of every detector that
+/// flagged it and the agreement as confidence; sorted by score, highest
+/// first.
+fn merge(candidates: Vec<MLAnomaly>, detectors_run: usize) -> Vec<MLAnomaly> {
+    let mut order: Vec<Uuid> = Vec::new();
+    let mut best: HashMap<Uuid, (MLAnomaly, Vec<String>)> = HashMap::new();
+    for candidate in candidates {
+        match best.get_mut(&candidate.record_id) {
+            // The same record given twice: each detector counts once.
+            Some((_, seen)) if seen.contains(&candidate.algorithm) => {}
+            Some((kept, seen)) => {
+                seen.push(candidate.algorithm.clone());
+                if candidate.anomaly_score > kept.anomaly_score {
+                    let mut factors = std::mem::take(&mut kept.factors);
+                    factors.extend(candidate.factors.iter().cloned());
+                    *kept = candidate;
+                    kept.factors = factors;
+                } else {
+                    kept.factors.extend(candidate.factors);
+                }
+            }
+            None => {
+                order.push(candidate.record_id);
+                let seen = vec![candidate.algorithm.clone()];
+                best.insert(candidate.record_id, (candidate, seen));
+            }
+        }
+    }
+    let mut merged: Vec<MLAnomaly> = order
+        .into_iter()
+        .filter_map(|id| best.remove(&id))
+        .map(|(mut anomaly, seen)| {
+            anomaly.confidence = seen.len() as f64 / detectors_run.max(1) as f64;
+            anomaly
+        })
+        .collect();
+    merged.sort_by(|a, b| b.anomaly_score.total_cmp(&a.anomaly_score));
+    merged
 }
 
 impl Default for MLAnomalyDetector {
@@ -482,10 +681,10 @@ mod tests {
     use std::collections::HashMap;
 
     fn create_test_record(hour: u32, is_override: bool) -> AuditRecord {
-        let mut timestamp = Utc::now();
-        // Set specific hour
-        timestamp = timestamp
-            .date_naive()
+        // A fixed Monday, so that the day-of-week feature does not depend
+        // on the day the test runs.
+        let timestamp = chrono::NaiveDate::from_ymd_opt(2026, 3, 2)
+            .unwrap()
             .and_hms_opt(hour, 0, 0)
             .unwrap()
             .and_utc();
@@ -600,11 +799,70 @@ mod tests {
         assert_eq!(vectors[0].features.len(), vectors[0].feature_names.len());
     }
 
+    fn fixed_record(day: u32, hour: u32, is_override: bool) -> AuditRecord {
+        let mut r = create_test_record(hour, is_override);
+        r.timestamp = chrono::NaiveDate::from_ymd_opt(2026, 3, 2 + day)
+            .and_then(|d| d.and_hms_opt(hour, 0, 0))
+            .map(|t| t.and_utc())
+            .unwrap_or_default();
+        r
+    }
+
+    fn only(iforest: bool, svm: bool, lof: bool) -> MLAnomalyConfig {
+        MLAnomalyConfig {
+            enable_isolation_forest: iforest,
+            enable_one_class_svm: svm,
+            enable_lof: lof,
+            ..Default::default()
+        }
+    }
+
+    fn training() -> Vec<AuditRecord> {
+        (0..150)
+            .map(|i| fixed_record(0, 9 + (i % 8), false))
+            .collect()
+    }
+
+    #[test]
+    fn pretence_isolation_forest_does_not_flag_training_like_records() {
+        let mut d = MLAnomalyDetector::with_config(only(true, false, false));
+        d.train(&training()).unwrap();
+        let found = d.detect(&[fixed_record(0, 10, false)]).unwrap();
+        assert!(found.iter().all(|a| a.algorithm != "Isolation Forest"));
+    }
+
+    #[test]
+    fn pretence_one_class_svm_flag_detects_outlier() {
+        let mut d = MLAnomalyDetector::with_config(only(false, true, false));
+        d.train(&training()).unwrap();
+        let found = d.detect(&[fixed_record(0, 3, true)]).unwrap();
+        assert!(found.iter().any(|a| a.algorithm == "One-Class SVM"));
+    }
+
+    #[test]
+    fn pretence_lof_flags_outlier_but_not_inlier() {
+        let mut d = MLAnomalyDetector::with_config(only(false, false, true));
+        d.train(&training()).unwrap();
+        let inlier = fixed_record(0, 10, false);
+        let outlier = fixed_record(0, 3, true);
+        let found = d.detect(&[inlier.clone(), outlier.clone()]).unwrap();
+        assert!(
+            found
+                .iter()
+                .any(|a| a.algorithm == "Local Outlier Factor" && a.record_id == outlier.id)
+        );
+        assert!(
+            !found
+                .iter()
+                .any(|a| a.algorithm == "Local Outlier Factor" && a.record_id == inlier.id)
+        );
+    }
+
     #[test]
     fn test_euclidean_distance() {
         let a = vec![0.0, 0.0];
         let b = vec![3.0, 4.0];
-        let distance = MLAnomalyDetector::euclidean_distance(&a, &b);
+        let distance = data::distance(&a, &b);
         assert!((distance - 5.0).abs() < 0.001);
     }
 }

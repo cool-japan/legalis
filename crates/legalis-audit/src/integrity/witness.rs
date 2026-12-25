@@ -1,13 +1,59 @@
 //! Witness signatures for external notarization.
 //!
-//! This module provides functionality for external parties to sign audit records,
-//! providing independent verification and tamper evidence.
+//! A witness - an independent party - signs an audit record with its own
+//! `legalis_crypto::sign` key (hybrid Ed25519 + ML-DSA-65 by default). The
+//! [`WitnessSignature`] keeps the record id, the witness id and name, the
+//! signing time, the algorithm name (legalis-crypto's, for example
+//! `ed25519+ml-dsa-65`), the signature and the public key, both in
+//! legalis-crypto text form.
+//!
+//! # What is signed
+//!
+//! The witness signs, under the context [`WITNESS_SIGNATURE_CONTEXT`], the
+//! 32-byte canonical digest (RFC 8785 JSON in a length-prefixed SHA-256
+//! transcript, domain [`WITNESS_STATEMENT_DOMAIN`]) of the statement
+//! `{format, signature_id, record_id, record_hash, witness_id,
+//! witness_name, timestamp, metadata}`. `record_hash` is the record's own
+//! SHA-256 hash, which covers every field of the record; the verifiers
+//! recompute it, so a signature never verifies for an edited record, for
+//! another record, under another witness name, or with changed metadata
+//! (add metadata before signing: [`SimpleWitnessSigner::try_sign_with_metadata`]).
+//!
+//! # What the checks establish
+//!
+//! * [`WitnessSignature::verify`] / [`WitnessSignature::try_verify`]: the
+//!   embedded public key signed this statement about this record. It does
+//!   NOT say who holds that key - anyone can make a key and write any
+//!   witness name next to it.
+//! * [`WitnessSignature::verify_with`]: additionally, the key is the one
+//!   registered for the witness id in a [`WitnessKeys`] store the verifier
+//!   configured, valid and not revoked at a validation time the verifier
+//!   chooses. Only this shows who witnessed the record.
+//! * The signing `timestamp` is what the witness claimed; it is evidence of
+//!   time only with a verified time-stamp ([`crate::integrity::timestamp`]).
+//!
+//! Signatures made by 0.1.6 (`algorithm` `"simple"`, a 64-bit hash of the
+//! record id) and every other algorithm name never verify.
 
-use crate::AuditRecord;
+use crate::contexts::{WITNESS_SIGNATURE_CONTEXT, WITNESS_STATEMENT_DOMAIN};
+use crate::evidence::CustodianKeys;
+use crate::{AuditError, AuditRecord, AuditResult};
 use chrono::{DateTime, Utc};
+use legalis_core::clock::{Clock, SystemClock};
+use legalis_crypto::canonical::canonical_digest;
+use legalis_crypto::hash::Digest;
+use legalis_crypto::sign::{
+    PublicKey, PublicKeyId, Signature, SignatureAlgorithm, SigningKey, Validity,
+};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::str::FromStr;
+use std::sync::Arc;
+use std::time::SystemTime;
 use uuid::Uuid;
+
+/// The format version of the signed witness statement.
+pub const WITNESS_STATEMENT_FORMAT: u32 = 1;
 
 /// A witness signature on an audit record.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -20,20 +66,36 @@ pub struct WitnessSignature {
     pub witness_id: String,
     /// Witness name or organization
     pub witness_name: String,
-    /// Timestamp when signature was created
+    /// Timestamp when signature was created (claimed by the witness)
     pub timestamp: DateTime<Utc>,
-    /// Signature algorithm (e.g., "ed25519", "rsa2048", "ecdsa")
+    /// Signature algorithm: the legalis-crypto algorithm name of the
+    /// witness key (for example `ed25519+ml-dsa-65`)
     pub algorithm: String,
-    /// The signature bytes (base64 encoded)
+    /// The signature (legalis-crypto text form, base64url)
     pub signature: String,
-    /// Public key of the witness (base64 encoded)
+    /// Public key of the witness (legalis-crypto text form)
     pub public_key: String,
-    /// Additional metadata
+    /// Additional metadata (covered by the signature)
     pub metadata: HashMap<String, String>,
 }
 
+#[derive(Serialize)]
+struct Statement<'a> {
+    format: u32,
+    signature_id: &'a Uuid,
+    record_id: &'a Uuid,
+    record_hash: &'a str,
+    witness_id: &'a str,
+    witness_name: &'a str,
+    timestamp: &'a DateTime<Utc>,
+    metadata: BTreeMap<&'a str, &'a str>,
+}
+
 impl WitnessSignature {
-    /// Creates a new witness signature.
+    /// Creates a witness signature from its parts, timestamped with the
+    /// wall clock. Nothing is checked here: a signature built from text
+    /// that is not a legalis-crypto signature and key never verifies. Sign
+    /// with [`SimpleWitnessSigner`].
     pub fn new(
         record_id: Uuid,
         witness_id: String,
@@ -55,21 +117,152 @@ impl WitnessSignature {
         }
     }
 
-    /// Adds metadata to the signature.
+    /// Adds metadata to the signature. Metadata is covered by the
+    /// signature: adding it after signing makes the signature fail.
     pub fn with_metadata(mut self, key: String, value: String) -> Self {
         self.metadata.insert(key, value);
         self
     }
 
-    /// Verifies this signature against a record.
-    pub fn verify(&self, record: &AuditRecord) -> bool {
-        if record.id != self.record_id {
-            return false;
-        }
+    /// The digest the witness signs, for `record_hash`.
+    fn statement_digest(&self, record_hash: &str) -> AuditResult<Digest<32>> {
+        let statement = Statement {
+            format: WITNESS_STATEMENT_FORMAT,
+            signature_id: &self.id,
+            record_id: &self.record_id,
+            record_hash,
+            witness_id: &self.witness_id,
+            witness_name: &self.witness_name,
+            timestamp: &self.timestamp,
+            metadata: self
+                .metadata
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect(),
+        };
+        canonical_digest(WITNESS_STATEMENT_DOMAIN, &statement).map_err(|e| {
+            AuditError::InvalidRecord(format!("witness statement cannot be encoded: {e}"))
+        })
+    }
 
-        // In a real implementation, this would use cryptographic verification
-        // For now, we just check that the signature and public key are not empty
-        !self.signature.is_empty() && !self.public_key.is_empty()
+    /// The embedded public key, its signature and the digest, after the
+    /// record checks.
+    fn parts(&self, record: &AuditRecord) -> AuditResult<(PublicKey, Signature, Digest<32>)> {
+        let tamper = |what: &str| {
+            AuditError::TamperDetected(format!("witness signature {}: {what}", self.id))
+        };
+        if record.id != self.record_id {
+            return Err(tamper("it is for another record"));
+        }
+        record.try_verify()?;
+        let algorithm = SignatureAlgorithm::from_str(&self.algorithm)
+            .map_err(|_| tamper(&format!("unknown algorithm {:?}", self.algorithm)))?;
+        let key = PublicKey::from_str(&self.public_key)
+            .ok()
+            .filter(|k| k.to_string() == self.public_key)
+            .ok_or_else(|| tamper("the public key is malformed"))?;
+        if key.algorithm() != algorithm {
+            return Err(tamper("the algorithm does not match the key"));
+        }
+        let signature = Signature::from_str(&self.signature)
+            .ok()
+            .filter(|s| s.to_string() == self.signature)
+            .ok_or_else(|| tamper("the signature is malformed"))?;
+        let digest = self.statement_digest(&record.record_hash)?;
+        Ok((key, signature, digest))
+    }
+
+    /// Verifies this signature against a record: the record's hash
+    /// recomputes, and the embedded public key signed the statement about
+    /// it (see the module documentation). Does NOT establish who the
+    /// witness is: use [`WitnessSignature::verify_with`] for that.
+    pub fn verify(&self, record: &AuditRecord) -> bool {
+        self.try_verify(record).is_ok()
+    }
+
+    /// [`WitnessSignature::verify`] with the reason of a failure; returns
+    /// the id of the embedded key.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::TamperDetected`] for another record, an edited record,
+    /// an unknown algorithm, a malformed key or signature, or a signature
+    /// that does not verify; the record hash errors of
+    /// [`AuditRecord::try_verify`].
+    pub fn try_verify(&self, record: &AuditRecord) -> AuditResult<PublicKeyId> {
+        let (key, signature, digest) = self.parts(record)?;
+        key.verify(WITNESS_SIGNATURE_CONTEXT, digest.as_bytes(), &signature)?;
+        Ok(key.key_id())
+    }
+
+    /// Verifies this signature and that it was made by the key registered
+    /// in `keys` for `witness_id`, valid and not revoked at `at`. Returns
+    /// the key's id.
+    ///
+    /// # Errors
+    ///
+    /// As [`WitnessSignature::try_verify`]; [`AuditError::TamperDetected`]
+    /// when the embedded key is not the registered one; the trust store's
+    /// errors (unknown, expired or revoked key).
+    pub fn verify_with(
+        &self,
+        record: &AuditRecord,
+        keys: &WitnessKeys,
+        at: SystemTime,
+    ) -> AuditResult<PublicKeyId> {
+        let (key, signature, digest) = self.parts(record)?;
+        if signature.key_id() != key.key_id() {
+            return Err(AuditError::TamperDetected(format!(
+                "witness signature {}: made by another key than the one embedded",
+                self.id
+            )));
+        }
+        keys.0.verify_holder(
+            &self.witness_id,
+            at,
+            WITNESS_SIGNATURE_CONTEXT,
+            digest.as_bytes(),
+            &signature,
+        )
+    }
+}
+
+/// The keys of the witnesses a verifier trusts: which key may sign for
+/// which witness id, with validity windows and revocation.
+#[derive(Debug, Clone, Default)]
+pub struct WitnessKeys(CustodianKeys);
+
+impl WitnessKeys {
+    /// No keys.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers `key` as the key of witness `witness_id`, valid within
+    /// `validity`.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::InvalidRecord`] for a key that is registered already for
+    /// another witness or with another validity
+    /// ([`CustodianKeys::register`]).
+    pub fn register(
+        &mut self,
+        witness_id: impl Into<String>,
+        key: PublicKey,
+        validity: Validity,
+    ) -> AuditResult<PublicKeyId> {
+        self.0.register(witness_id, key, validity)
+    }
+
+    /// Revokes the key of `witness_id` from time `at` on.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::InvalidRecord`] for an unknown witness.
+    pub fn revoke(&mut self, witness_id: &str, at: SystemTime) -> AuditResult<()> {
+        self.0.revoke(witness_id, at)
     }
 }
 
@@ -88,7 +281,7 @@ impl WitnessRegistry {
         }
     }
 
-    /// Adds a witness signature to the registry.
+    /// Adds a witness signature to the registry (unchecked).
     pub fn add_signature(&mut self, signature: WitnessSignature) {
         self.signatures
             .entry(signature.record_id)
@@ -113,14 +306,46 @@ impl WitnessRegistry {
             .collect()
     }
 
-    /// Verifies all signatures for a specific record.
+    /// Whether the record has at least one signature and every signature
+    /// for it verifies ([`WitnessSignature::verify`]: self-consistency, not
+    /// the witness's identity). A record without signatures gives `false`
+    /// (0.1.6 answered `true`). Use [`WitnessRegistry::verify_record_with`]
+    /// to check the witnesses' keys.
     pub fn verify_record(&self, record: &AuditRecord) -> bool {
         let signatures = self.get_signatures(record.id);
-        if signatures.is_empty() {
-            return true; // No signatures to verify
-        }
+        !signatures.is_empty() && signatures.iter().all(|sig| sig.verify(record))
+    }
 
-        signatures.iter().all(|sig| sig.verify(record))
+    /// Verifies every signature for `record` against the registered
+    /// witness keys at `at` ([`WitnessSignature::verify_with`]) and returns
+    /// the ids of the witnesses whose signatures verified, sorted and
+    /// without repetition.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::InvalidRecord`] when the record has no signatures; the
+    /// first signature that fails.
+    pub fn verify_record_with(
+        &self,
+        record: &AuditRecord,
+        keys: &WitnessKeys,
+        at: SystemTime,
+    ) -> AuditResult<Vec<String>> {
+        let signatures = self.get_signatures(record.id);
+        if signatures.is_empty() {
+            return Err(AuditError::InvalidRecord(format!(
+                "record {} has no witness signatures",
+                record.id
+            )));
+        }
+        let mut witnesses = Vec::new();
+        for sig in signatures {
+            sig.verify_with(record, keys, at)?;
+            witnesses.push(sig.witness_id.clone());
+        }
+        witnesses.sort_unstable();
+        witnesses.dedup();
+        Ok(witnesses)
     }
 
     /// Gets the total number of signatures.
@@ -130,30 +355,32 @@ impl WitnessRegistry {
 
     /// Gets the number of unique witnesses.
     pub fn witness_count(&self) -> usize {
-        let mut witnesses: Vec<&str> = self
+        let witnesses: HashSet<&str> = self
             .signatures
             .values()
             .flatten()
             .map(|sig| sig.witness_id.as_str())
             .collect();
-        witnesses.sort_unstable();
-        witnesses.dedup();
         witnesses.len()
     }
 
-    /// Checks if a record has the minimum required number of signatures.
+    /// Whether a record has signatures from at least `min_signatures`
+    /// distinct witness ids. The signatures are NOT verified here: use
+    /// [`NotarizationPolicy::check`] for a verified quorum.
     pub fn has_quorum(&self, record_id: Uuid, min_signatures: usize) -> bool {
-        self.signatures
-            .get(&record_id)
-            .map(|sigs| sigs.len() >= min_signatures)
-            .unwrap_or(false)
+        let witnesses: HashSet<&str> = self
+            .get_signatures(record_id)
+            .into_iter()
+            .map(|s| s.witness_id.as_str())
+            .collect();
+        !witnesses.is_empty() && witnesses.len() >= min_signatures
     }
 }
 
 /// Witness notarization policy.
 #[derive(Debug, Clone)]
 pub struct NotarizationPolicy {
-    /// Minimum number of required signatures
+    /// Minimum number of required signatures (from distinct witnesses)
     pub min_signatures: usize,
     /// Required witnesses (empty = any witness accepted)
     pub required_witnesses: Vec<String>,
@@ -192,270 +419,195 @@ impl NotarizationPolicy {
         self
     }
 
-    /// Checks if a set of signatures satisfies this policy.
+    /// Checks the counts, the required witnesses and the ages of
+    /// `signatures` against the wall clock. The signatures are NOT
+    /// verified: see [`NotarizationPolicy::check`].
     pub fn is_satisfied(&self, signatures: &[&WitnessSignature]) -> bool {
-        // Check minimum count
-        if signatures.len() < self.min_signatures {
+        self.is_satisfied_at(signatures, Utc::now())
+    }
+
+    /// [`NotarizationPolicy::is_satisfied`] at time `now`. A witness that
+    /// signed several times counts once; a signature dated after `now` is
+    /// refused.
+    pub fn is_satisfied_at(&self, signatures: &[&WitnessSignature], now: DateTime<Utc>) -> bool {
+        let witnesses: HashSet<&str> = signatures.iter().map(|s| s.witness_id.as_str()).collect();
+        if witnesses.len() < self.min_signatures {
             return false;
         }
-
-        // Check required witnesses if specified
-        if !self.required_witnesses.is_empty() {
-            let witness_ids: Vec<&str> = signatures.iter().map(|s| s.witness_id.as_str()).collect();
-            for required in &self.required_witnesses {
-                if !witness_ids.contains(&required.as_str()) {
-                    return false;
-                }
-            }
+        if !self
+            .required_witnesses
+            .iter()
+            .all(|r| witnesses.contains(r.as_str()))
+        {
+            return false;
         }
+        signatures.iter().all(|sig| {
+            let age = now.signed_duration_since(sig.timestamp).num_seconds();
+            age >= 0 && self.max_signature_age.is_none_or(|max| age <= max)
+        })
+    }
 
-        // Check signature age if specified
-        if let Some(max_age) = self.max_signature_age {
-            let now = Utc::now();
-            for sig in signatures {
-                let age = now.signed_duration_since(sig.timestamp).num_seconds();
-                if age > max_age {
-                    return false;
-                }
-            }
+    /// Verifies every signature in `signatures` for `record` against the
+    /// registered keys at `at` and applies the policy to the verified ones,
+    /// with `at` as the current time for the age limit; the minimum counts
+    /// distinct keys as well as distinct witnesses. Returns the witnesses
+    /// that count, sorted.
+    ///
+    /// # Errors
+    ///
+    /// The first signature that fails ([`WitnessSignature::verify_with`]);
+    /// [`AuditError::InvalidRecord`] when the verified signatures do not
+    /// satisfy the policy.
+    pub fn check(
+        &self,
+        record: &AuditRecord,
+        signatures: &[&WitnessSignature],
+        keys: &WitnessKeys,
+        at: SystemTime,
+    ) -> AuditResult<Vec<String>> {
+        let mut signers = HashSet::new();
+        for sig in signatures {
+            signers.insert(sig.verify_with(record, keys, at)?);
         }
-
-        true
+        if signers.len() < self.min_signatures
+            || !self.is_satisfied_at(signatures, DateTime::<Utc>::from(at))
+        {
+            return Err(AuditError::InvalidRecord(format!(
+                "the witness signatures of record {} do not satisfy the notarization policy",
+                record.id
+            )));
+        }
+        let mut witnesses: Vec<String> = signatures.iter().map(|s| s.witness_id.clone()).collect();
+        witnesses.sort_unstable();
+        witnesses.dedup();
+        Ok(witnesses)
     }
 }
 
-/// Simple signature generator for testing (not cryptographically secure).
+/// A witness signer that holds a `legalis_crypto::sign` key.
 pub struct SimpleWitnessSigner {
     witness_id: String,
     witness_name: String,
+    key: Option<SigningKey>,
+    clock: Arc<dyn Clock>,
+}
+
+impl std::fmt::Debug for SimpleWitnessSigner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SimpleWitnessSigner")
+            .field("witness_id", &self.witness_id)
+            .field("witness_name", &self.witness_name)
+            .field("key_id", &self.key.as_ref().map(SigningKey::key_id))
+            .finish_non_exhaustive()
+    }
 }
 
 impl SimpleWitnessSigner {
-    /// Creates a new simple signer.
+    /// A signer with a freshly generated key of the default algorithm
+    /// (hybrid Ed25519 + ML-DSA-65), held only in memory: register
+    /// [`SimpleWitnessSigner::public_key`] with the verifiers, or use
+    /// [`SimpleWitnessSigner::with_key`] for a long-lived key. When no key
+    /// can be generated (no system randomness), every signature it makes is
+    /// empty and never verifies.
     pub fn new(witness_id: String, witness_name: String) -> Self {
+        let key = SigningKey::generate(SignatureAlgorithm::default())
+            .map_err(|e| tracing::error!("witness key generation failed: {e}"))
+            .ok();
         Self {
             witness_id,
             witness_name,
+            key,
+            clock: Arc::new(SystemClock),
         }
     }
 
-    /// Signs an audit record.
+    /// A signer with the given key.
+    pub fn with_key(witness_id: String, witness_name: String, key: SigningKey) -> Self {
+        Self {
+            witness_id,
+            witness_name,
+            key: Some(key),
+            clock: Arc::new(SystemClock),
+        }
+    }
+
+    /// Uses `clock` for the signing time.
+    #[must_use]
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    /// The public key of the signer, if it has one.
+    pub fn public_key(&self) -> Option<&PublicKey> {
+        self.key.as_ref().map(SigningKey::public_key)
+    }
+
+    /// Signs an audit record. When signing fails (no key, or a record whose
+    /// hash does not verify) the result carries an empty signature and
+    /// public key and never verifies; [`SimpleWitnessSigner::try_sign`]
+    /// reports the reason.
     pub fn sign(&self, record: &AuditRecord) -> WitnessSignature {
-        use base64::Engine;
-
-        // Simple signature: hash of record ID + witness ID
-        let data = format!("{}{}", record.id, self.witness_id);
-        let signature = base64::engine::general_purpose::STANDARD
-            .encode(format!("sig:{}", Self::simple_hash(&data)));
-        let public_key =
-            base64::engine::general_purpose::STANDARD.encode(format!("pubkey:{}", self.witness_id));
-
-        WitnessSignature::new(
-            record.id,
-            self.witness_id.clone(),
-            self.witness_name.clone(),
-            "simple".to_string(),
-            signature,
-            public_key,
-        )
+        self.try_sign(record).unwrap_or_else(|e| {
+            tracing::warn!(record = %record.id, "witness signature not made: {e}");
+            let mut unsigned = WitnessSignature::new(
+                record.id,
+                self.witness_id.clone(),
+                self.witness_name.clone(),
+                String::new(),
+                String::new(),
+                String::new(),
+            );
+            unsigned.timestamp = self.clock.now();
+            unsigned
+        })
     }
 
-    fn simple_hash(input: &str) -> String {
-        let mut hash: u64 = 0;
-        for byte in input.bytes() {
-            hash = hash.wrapping_mul(31).wrapping_add(byte as u64);
-        }
-        format!("{:x}", hash)
+    /// Signs an audit record (see the module documentation).
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::not_configured`] without a key; the record hash
+    /// errors of [`AuditRecord::try_verify`]; the signer's errors.
+    pub fn try_sign(&self, record: &AuditRecord) -> AuditResult<WitnessSignature> {
+        self.try_sign_with_metadata(record, HashMap::new())
+    }
+
+    /// [`SimpleWitnessSigner::try_sign`] with metadata covered by the
+    /// signature.
+    ///
+    /// # Errors
+    ///
+    /// As [`SimpleWitnessSigner::try_sign`].
+    pub fn try_sign_with_metadata(
+        &self,
+        record: &AuditRecord,
+        metadata: HashMap<String, String>,
+    ) -> AuditResult<WitnessSignature> {
+        let key = self
+            .key
+            .as_ref()
+            .ok_or_else(|| AuditError::not_configured("witness signing key"))?;
+        record.try_verify()?;
+        let mut signature = WitnessSignature {
+            id: Uuid::new_v4(),
+            record_id: record.id,
+            witness_id: self.witness_id.clone(),
+            witness_name: self.witness_name.clone(),
+            timestamp: self.clock.now(),
+            algorithm: key.algorithm().name().to_string(),
+            signature: String::new(),
+            public_key: key.public_key().to_string(),
+            metadata,
+        };
+        let digest = signature.statement_digest(&record.record_hash)?;
+        signature.signature = key
+            .sign(WITNESS_SIGNATURE_CONTEXT, digest.as_bytes())?
+            .to_string();
+        Ok(signature)
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{Actor, DecisionContext, DecisionResult, EventType};
-    use std::collections::HashMap;
-
-    fn create_test_record() -> AuditRecord {
-        AuditRecord::new(
-            EventType::AutomaticDecision,
-            Actor::System {
-                component: "test".to_string(),
-            },
-            "statute-123".to_string(),
-            Uuid::new_v4(),
-            DecisionContext::default(),
-            DecisionResult::Deterministic {
-                effect_applied: "approved".to_string(),
-                parameters: HashMap::new(),
-            },
-            None,
-        )
-    }
-
-    #[test]
-    fn test_witness_signature_creation() {
-        let record = create_test_record();
-        let signature = WitnessSignature::new(
-            record.id,
-            "witness-1".to_string(),
-            "Test Witness".to_string(),
-            "ed25519".to_string(),
-            "signature-data".to_string(),
-            "public-key-data".to_string(),
-        );
-
-        assert_eq!(signature.record_id, record.id);
-        assert_eq!(signature.witness_id, "witness-1");
-        assert_eq!(signature.algorithm, "ed25519");
-    }
-
-    #[test]
-    fn test_witness_registry() {
-        let record = create_test_record();
-        let mut registry = WitnessRegistry::new();
-
-        let sig1 = WitnessSignature::new(
-            record.id,
-            "witness-1".to_string(),
-            "Witness 1".to_string(),
-            "ed25519".to_string(),
-            "sig1".to_string(),
-            "key1".to_string(),
-        );
-
-        let sig2 = WitnessSignature::new(
-            record.id,
-            "witness-2".to_string(),
-            "Witness 2".to_string(),
-            "ed25519".to_string(),
-            "sig2".to_string(),
-            "key2".to_string(),
-        );
-
-        registry.add_signature(sig1);
-        registry.add_signature(sig2);
-
-        assert_eq!(registry.signature_count(), 2);
-        assert_eq!(registry.witness_count(), 2);
-        assert_eq!(registry.get_signatures(record.id).len(), 2);
-    }
-
-    #[test]
-    fn test_witness_quorum() {
-        let record = create_test_record();
-        let mut registry = WitnessRegistry::new();
-
-        assert!(!registry.has_quorum(record.id, 1));
-
-        let sig = WitnessSignature::new(
-            record.id,
-            "witness-1".to_string(),
-            "Witness 1".to_string(),
-            "ed25519".to_string(),
-            "sig1".to_string(),
-            "key1".to_string(),
-        );
-        registry.add_signature(sig);
-
-        assert!(registry.has_quorum(record.id, 1));
-        assert!(!registry.has_quorum(record.id, 2));
-    }
-
-    #[test]
-    fn test_notarization_policy() {
-        let record = create_test_record();
-        let sig1 = WitnessSignature::new(
-            record.id,
-            "witness-1".to_string(),
-            "Witness 1".to_string(),
-            "ed25519".to_string(),
-            "sig1".to_string(),
-            "key1".to_string(),
-        );
-
-        let sig2 = WitnessSignature::new(
-            record.id,
-            "witness-2".to_string(),
-            "Witness 2".to_string(),
-            "ed25519".to_string(),
-            "sig2".to_string(),
-            "key2".to_string(),
-        );
-
-        let policy = NotarizationPolicy::new(2);
-        assert!(!policy.is_satisfied(&[&sig1]));
-        assert!(policy.is_satisfied(&[&sig1, &sig2]));
-    }
-
-    #[test]
-    fn test_required_witnesses_policy() {
-        let record = create_test_record();
-        let sig1 = WitnessSignature::new(
-            record.id,
-            "witness-1".to_string(),
-            "Witness 1".to_string(),
-            "ed25519".to_string(),
-            "sig1".to_string(),
-            "key1".to_string(),
-        );
-
-        let sig2 = WitnessSignature::new(
-            record.id,
-            "witness-2".to_string(),
-            "Witness 2".to_string(),
-            "ed25519".to_string(),
-            "sig2".to_string(),
-            "key2".to_string(),
-        );
-
-        let policy =
-            NotarizationPolicy::new(1).with_required_witnesses(vec!["witness-1".to_string()]);
-
-        assert!(policy.is_satisfied(&[&sig1]));
-        assert!(!policy.is_satisfied(&[&sig2]));
-        assert!(policy.is_satisfied(&[&sig1, &sig2]));
-    }
-
-    #[test]
-    fn test_simple_witness_signer() {
-        let record = create_test_record();
-        let signer = SimpleWitnessSigner::new("witness-1".to_string(), "Test Witness".to_string());
-
-        let signature = signer.sign(&record);
-        assert_eq!(signature.record_id, record.id);
-        assert_eq!(signature.witness_id, "witness-1");
-        assert!(!signature.signature.is_empty());
-        assert!(!signature.public_key.is_empty());
-    }
-
-    #[test]
-    fn test_get_witness_signatures() {
-        let record1 = create_test_record();
-        let record2 = create_test_record();
-        let mut registry = WitnessRegistry::new();
-
-        let sig1 = WitnessSignature::new(
-            record1.id,
-            "witness-1".to_string(),
-            "Witness 1".to_string(),
-            "ed25519".to_string(),
-            "sig1".to_string(),
-            "key1".to_string(),
-        );
-
-        let sig2 = WitnessSignature::new(
-            record2.id,
-            "witness-1".to_string(),
-            "Witness 1".to_string(),
-            "ed25519".to_string(),
-            "sig2".to_string(),
-            "key2".to_string(),
-        );
-
-        registry.add_signature(sig1);
-        registry.add_signature(sig2);
-
-        let witness_sigs = registry.get_witness_signatures("witness-1");
-        assert_eq!(witness_sigs.len(), 2);
-    }
-}
+#[path = "witness_tests.rs"]
+mod tests;

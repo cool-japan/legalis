@@ -3,6 +3,13 @@
 //! This module provides comprehensive incident response capabilities including
 //! automated remediation, escalation workflows, playbooks, and incident correlation.
 
+mod execution;
+
+pub use execution::{
+    ExecutionStatus, NotifierResponder, PlaybookExecution, ResponseError, ResponseExecutor,
+    ResponseRequest,
+};
+
 use crate::{AuditError, AuditResult};
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
@@ -147,11 +154,18 @@ pub struct EscalationPolicy {
     pub escalation_chain: Vec<String>,
 }
 
+/// The next level and the time of the last attempt of one policy for one
+/// incident.
+type EscalationProgress = (usize, Option<DateTime<Utc>>);
+
 /// Incident responder.
 pub struct IncidentResponder {
     incidents: Vec<Incident>,
     playbooks: Vec<Playbook>,
     escalation_policies: Vec<EscalationPolicy>,
+    executor: Option<Box<dyn ResponseExecutor>>,
+    log: Vec<PlaybookExecution>,
+    escalations: HashMap<(Uuid, String), EscalationProgress>,
 }
 
 impl IncidentResponder {
@@ -161,7 +175,23 @@ impl IncidentResponder {
             incidents: Vec::new(),
             playbooks: Vec::new(),
             escalation_policies: Vec::new(),
+            executor: None,
+            log: Vec::new(),
+            escalations: HashMap::new(),
         }
+    }
+
+    /// Carries out playbooks and escalations with `executor`. Without one,
+    /// nothing is done: the steps are logged as
+    /// [`ExecutionStatus::Planned`] and no action is recorded on incidents.
+    pub fn with_executor(mut self, executor: Box<dyn ResponseExecutor>) -> Self {
+        self.executor = Some(executor);
+        self
+    }
+
+    /// What was planned, done and not done, oldest first.
+    pub fn execution_log(&self) -> &[PlaybookExecution] {
+        &self.log
     }
 
     /// Creates an incident.
@@ -298,42 +328,59 @@ impl IncidentResponder {
         self.escalation_policies.push(policy);
     }
 
-    /// Executes applicable playbooks for an incident.
+    /// Executes applicable playbooks for an incident, in step order. A step
+    /// that is `required` and does not succeed stops its playbook.
     fn execute_playbooks(&mut self, incident_id: Uuid) {
-        let incident = match self.incidents.iter().find(|i| i.id == incident_id) {
-            Some(inc) => inc.clone(),
-            None => return,
+        let Some(incident) = self.incidents.iter().find(|i| i.id == incident_id).cloned() else {
+            return;
         };
 
-        let applicable_playbooks: Vec<_> = self
+        let applicable: Vec<Playbook> = self
             .playbooks
             .iter()
             .filter(|p| p.auto_execute && self.playbook_matches(&incident, p))
             .cloned()
             .collect();
 
-        for playbook in applicable_playbooks {
-            for step in playbook.steps.iter() {
-                let action = match step.action_type {
-                    PlaybookActionType::Alert => ResponseAction::Alert {
-                        channel: "default".to_string(),
-                        sent_at: Utc::now(),
-                    },
-                    PlaybookActionType::Contain => ResponseAction::Quarantine {
-                        resource_id: incident_id.to_string(),
-                        quarantined_at: Utc::now(),
-                    },
-                    PlaybookActionType::Escalate => ResponseAction::Escalate {
-                        escalated_to: "security-team".to_string(),
-                        escalated_at: Utc::now(),
-                    },
-                    _ => ResponseAction::Custom {
-                        action: step.description.clone(),
-                        performed_at: Utc::now(),
-                    },
+        for playbook in applicable {
+            let mut steps: Vec<&PlaybookStep> = playbook.steps.iter().collect();
+            steps.sort_by_key(|s| s.order);
+            let mut stopped = false;
+            for step in steps {
+                let (status, detail, action) = if stopped {
+                    (
+                        ExecutionStatus::NotAttempted,
+                        "an earlier required step did not succeed".to_string(),
+                        None,
+                    )
+                } else {
+                    execution::attempt(
+                        self.executor.as_deref(),
+                        &ResponseRequest {
+                            incident: &incident,
+                            action_type: &step.action_type,
+                            description: &step.description,
+                            target: None,
+                        },
+                    )
                 };
-
-                let _ = self.record_action(incident_id, action);
+                stopped = stopped
+                    || (step.required
+                        && !matches!(status, ExecutionStatus::Done | ExecutionStatus::Planned));
+                if let Some(action) = action
+                    && let Err(e) = self.record_action(incident_id, action)
+                {
+                    tracing::error!("cannot record a response action: {e}");
+                }
+                self.log.push(PlaybookExecution {
+                    incident_id,
+                    source_id: playbook.id.clone(),
+                    step: step.order,
+                    action_type: step.action_type.clone(),
+                    status,
+                    detail,
+                    at: Utc::now(),
+                });
             }
         }
     }
@@ -350,30 +397,75 @@ impl IncidentResponder {
         })
     }
 
-    /// Checks and executes escalations for stale incidents.
+    /// Checks and executes escalations for stale incidents, now.
     pub fn check_escalations(&mut self) -> Vec<Uuid> {
+        self.check_escalations_at(Utc::now())
+    }
+
+    /// Escalates the open incidents that are older than a policy's time
+    /// threshold, one level of its chain per threshold that passes, through
+    /// the configured [`ResponseExecutor`]. Returns the incidents whose
+    /// escalation was carried out. A level is not repeated once it was done or
+    /// its outcome is unknown; a failed one is tried again by the next call.
+    /// Without an executor nothing happens.
+    pub fn check_escalations_at(&mut self, now: DateTime<Utc>) -> Vec<Uuid> {
         let mut escalated = Vec::new();
+        let Some(executor) = self.executor.as_deref() else {
+            return escalated;
+        };
 
-        for policy in self.escalation_policies.clone() {
-            let threshold = Utc::now() - Duration::minutes(policy.time_threshold_minutes);
-
-            for incident in self.incidents.iter_mut() {
-                if incident.severity >= policy.severity_threshold
-                    && incident.triggered_at < threshold
-                    && !matches!(
+        for policy in &self.escalation_policies {
+            let Some(wait) = Duration::try_minutes(policy.time_threshold_minutes) else {
+                tracing::error!(policy = %policy.id, "escalation threshold out of range");
+                continue;
+            };
+            for incident in &mut self.incidents {
+                if incident.severity < policy.severity_threshold
+                    || matches!(
                         incident.status,
                         IncidentStatus::Resolved | IncidentStatus::Closed
                     )
                 {
-                    // Escalate
-                    if let Some(next_level) = policy.escalation_chain.first() {
-                        incident.actions_taken.push(ResponseAction::Escalate {
-                            escalated_to: next_level.clone(),
-                            escalated_at: Utc::now(),
-                        });
-                        escalated.push(incident.id);
-                    }
+                    continue;
                 }
+                let key = (incident.id, policy.id.clone());
+                let (level, last) = self.escalations.get(&key).copied().unwrap_or((0, None));
+                let Some(target) = policy.escalation_chain.get(level) else {
+                    continue;
+                };
+                let since = last.unwrap_or(incident.triggered_at);
+                if since.checked_add_signed(wait).is_none_or(|due| now <= due) {
+                    continue;
+                }
+                let action_type = PlaybookActionType::Escalate;
+                let (status, detail, action) = execution::attempt(
+                    Some(executor),
+                    &ResponseRequest {
+                        incident,
+                        action_type: &action_type,
+                        description: &policy.name,
+                        target: Some(target),
+                    },
+                );
+                if let Some(action) = action {
+                    incident.actions_taken.push(action);
+                    escalated.push(incident.id);
+                }
+                if matches!(
+                    status,
+                    ExecutionStatus::Done | ExecutionStatus::OutcomeUnknown
+                ) {
+                    self.escalations.insert(key, (level + 1, Some(now)));
+                }
+                self.log.push(PlaybookExecution {
+                    incident_id: incident.id,
+                    source_id: policy.id.clone(),
+                    step: level,
+                    action_type,
+                    status,
+                    detail,
+                    at: now,
+                });
             }
         }
 
@@ -432,13 +524,9 @@ impl IncidentResponder {
             return 0.0;
         }
 
-        // resolved_at is Some (filtered above)
         let total_minutes: i64 = resolved
             .iter()
-            .map(|i| {
-                (i.resolved_at.expect("invariant: filtered to is_some()") - i.triggered_at)
-                    .num_minutes()
-            })
+            .filter_map(|i| i.resolved_at.map(|at| (at - i.triggered_at).num_minutes()))
             .sum();
 
         total_minutes as f64 / resolved.len() as f64
@@ -561,7 +649,120 @@ mod tests {
         );
 
         let incident = responder.get_incident(id).unwrap();
-        assert!(!incident.actions_taken.is_empty());
+        assert!(incident.actions_taken.is_empty(), "nothing was sent");
+        assert_eq!(responder.execution_log().len(), 1);
+        assert_eq!(
+            responder.execution_log()[0].status,
+            ExecutionStatus::Planned
+        );
+    }
+
+    fn notify_playbook() -> Playbook {
+        let step = |order, action_type, required| PlaybookStep {
+            order,
+            action_type,
+            description: "d".to_string(),
+            required,
+        };
+        Playbook {
+            id: "p".to_string(),
+            name: "p".to_string(),
+            description: String::new(),
+            triggers: vec![PlaybookTrigger::Severity(IncidentSeverity::Critical)],
+            // Listed out of order on purpose.
+            steps: vec![
+                step(3, PlaybookActionType::Notify, false),
+                step(1, PlaybookActionType::Alert, true),
+                step(2, PlaybookActionType::Contain, true),
+            ],
+            auto_execute: true,
+        }
+    }
+
+    fn open(responder: &mut IncidentResponder) -> Uuid {
+        responder.create_incident(
+            IncidentSeverity::Critical,
+            IncidentCategory::DataBreach,
+            "t".to_string(),
+            "d".to_string(),
+        )
+    }
+
+    #[test]
+    fn steps_run_in_order_and_a_required_failure_stops_them() {
+        use crate::response::test_support::ScriptedNotifier;
+        let notifier = ScriptedNotifier::default();
+        let sent = notifier.sent.clone();
+        let mut responder = IncidentResponder::new()
+            .with_executor(Box::new(NotifierResponder::new(Box::new(notifier), "ops")));
+        responder.add_playbook(notify_playbook());
+        let id = open(&mut responder);
+        // Alert is sent; Contain is unsupported by a notifier and required.
+        let statuses: Vec<_> = responder.execution_log().iter().map(|e| e.status).collect();
+        assert_eq!(
+            statuses,
+            [
+                ExecutionStatus::Done,
+                ExecutionStatus::Unsupported,
+                ExecutionStatus::NotAttempted
+            ]
+        );
+        assert_eq!(*sent.lock().unwrap(), ["Alert: t"]);
+        let actions = &responder.get_incident(id).unwrap().actions_taken;
+        assert_eq!(actions.len(), 1);
+        assert!(
+            matches!(&actions[0], ResponseAction::Alert { channel, .. } if channel == "scripted")
+        );
+    }
+
+    #[test]
+    fn a_failing_executor_is_recorded_as_failed() {
+        use crate::response::test_support::ScriptedNotifier;
+        let notifier = ScriptedNotifier {
+            fail: true,
+            ..Default::default()
+        };
+        let mut responder = IncidentResponder::new()
+            .with_executor(Box::new(NotifierResponder::new(Box::new(notifier), "ops")));
+        responder.add_playbook(notify_playbook());
+        let id = open(&mut responder);
+        assert_eq!(responder.execution_log()[0].status, ExecutionStatus::Failed);
+        assert!(responder.get_incident(id).unwrap().actions_taken.is_empty());
+    }
+
+    #[test]
+    fn escalation_walks_the_chain_once_per_level() {
+        use crate::response::test_support::ScriptedNotifier;
+        let notifier = ScriptedNotifier::default();
+        let sent = notifier.sent.clone();
+        let mut responder = IncidentResponder::new()
+            .with_executor(Box::new(NotifierResponder::new(Box::new(notifier), "ops")));
+        responder.add_escalation_policy(EscalationPolicy {
+            id: "e".to_string(),
+            name: "e".to_string(),
+            severity_threshold: IncidentSeverity::High,
+            time_threshold_minutes: 60,
+            escalation_chain: vec!["lead".to_string(), "cto".to_string()],
+        });
+        let id = open(&mut responder);
+        let start = responder.get_incident(id).unwrap().triggered_at;
+        let at = |minutes| start + Duration::minutes(minutes);
+        assert!(responder.check_escalations_at(at(30)).is_empty());
+        assert_eq!(responder.check_escalations_at(at(61)), [id]);
+        assert!(
+            responder.check_escalations_at(at(62)).is_empty(),
+            "no repeat"
+        );
+        assert_eq!(responder.check_escalations_at(at(122)), [id]);
+        assert!(
+            responder.check_escalations_at(at(1000)).is_empty(),
+            "chain ended"
+        );
+        assert_eq!(
+            *sent.lock().unwrap(),
+            ["Escalation to lead: t", "Escalation to cto: t"]
+        );
+        assert_eq!(responder.get_incident(id).unwrap().actions_taken.len(), 2);
     }
 
     #[test]

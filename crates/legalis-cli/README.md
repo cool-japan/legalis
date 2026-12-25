@@ -195,6 +195,32 @@ legalis completions fish > ~/.config/fish/completions/legalis.fish
 legalis completions powershell > legalis.ps1
 ```
 
+## Audit Log
+
+`legalis audit-log verify` checks the whole log: every line, every record hash
+and every link to the record before it. It exits with an error when a record
+was changed, inserted or reordered, when one was removed from the beginning or
+the middle, and also while the log still holds records written by release
+0.1.6, whose hash does not show tampering.
+
+What the log alone cannot show: that its newest records were cut off, or that
+somebody who can write the file built a whole new chain. Keep a copy of the
+last `record_hash` somewhere else to find that.
+
+```bash
+# Set unreadable lines aside (kept in <log>.quarantine), then verify
+legalis audit-log verify --repair
+
+# Re-seal records of release 0.1.6 in the current format, then verify
+legalis audit-log verify --migrate
+```
+
+After a repair that set lines aside the command says that records may be
+missing: the lines could have been records.
+
+Both options keep the original log next to the new one (`.before-repair`,
+`.v016`). A log whose chain is broken is never migrated.
+
 ## Exit Codes
 
 | Code | Description |

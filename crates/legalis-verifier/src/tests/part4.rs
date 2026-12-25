@@ -92,18 +92,23 @@ fn test_notification_message_to_json() {
     assert!(json.contains("\"message\":"));
 }
 #[test]
+#[allow(deprecated)]
 fn test_send_notification_no_trigger() {
     let config = NotificationConfig::new().with_webhook("https://example.com");
     let message = NotificationMessage::new(NotificationType::Success, "Test", "Message");
     assert!(!send_notification(&config, &message));
 }
 #[test]
-fn test_send_notification_with_trigger() {
+#[allow(deprecated)]
+fn test_send_notification_with_trigger_sends_nothing() {
+    // The 0.1.6 function claimed delivery without sending; it now says it
+    // sent nothing (see notifications::NotificationDispatcher).
     let config = NotificationConfig::new().with_webhook("https://example.com");
     let message = NotificationMessage::new(NotificationType::Error, "Test", "Message");
-    assert!(send_notification(&config, &message));
+    assert!(!send_notification(&config, &message));
 }
 #[test]
+#[allow(deprecated)]
 fn test_send_notification_no_channels() {
     let config = NotificationConfig::new();
     let message = NotificationMessage::new(NotificationType::Error, "Test", "Message");
@@ -241,11 +246,14 @@ fn test_detect_nash_equilibria() {
         is_nash_equilibrium: false,
         description: "Asymmetric".to_string(),
     });
+    // Computed from the payoffs: S2 gains by defecting from (Comply,
+    // Comply), so the flagged outcome is not an equilibrium.
     let equilibria = detect_nash_equilibria(&model);
     assert_eq!(equilibria.len(), 1);
-    assert_eq!(equilibria[0].payoffs, vec![5, 5]);
+    assert_eq!(equilibria[0].payoffs, vec![2, 7]);
 }
 #[test]
+#[allow(deprecated)]
 fn test_predict_game_outcomes_two_players() {
     let stakeholders = vec![
         Stakeholder::new("S1", "Alice").affected_by_statute("statute-1"),
@@ -256,14 +264,13 @@ fn test_predict_game_outcomes_two_players() {
         "Test Law",
         Effect::new(EffectType::Grant, "Grant benefit"),
     )];
+    // The statute states no payoff, so there is no game to derive: the
+    // checked entry point says so, the deprecated one gives an empty model.
+    assert!(crate::game_theory::try_predict_game_outcomes(&stakeholders, &statutes).is_err());
     let model = predict_game_outcomes(&stakeholders, &statutes);
     assert_eq!(model.stakeholders.len(), 2);
-    assert_eq!(model.strategies.len(), 2);
-    assert!(!model.strategies[0].is_empty());
-    assert!(!model.strategies[1].is_empty());
-    assert_eq!(model.outcomes.len(), 4);
-    let equilibria = detect_nash_equilibria(&model);
-    assert_eq!(equilibria.len(), 2);
+    assert!(model.outcomes.is_empty());
+    assert!(detect_nash_equilibria(&model).is_empty());
 }
 #[test]
 fn test_game_theoretic_report() {

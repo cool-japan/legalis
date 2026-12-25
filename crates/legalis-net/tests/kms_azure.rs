@@ -527,6 +527,7 @@ fn key_store_rsa_unwrap_keys() -> Result<(), Box<dyn std::error::Error>> {
         .as_classical()
         .cloned()
         .ok_or("not classical")?;
+    assert!(store.can_rsa_oaep_unwrap(&info.key_id())?);
     let ct = public.rsa_oaep_encrypt(b"data key")?;
     assert_eq!(
         store.rsa_oaep_unwrap(&info.key_id(), &ct)?.expose(),

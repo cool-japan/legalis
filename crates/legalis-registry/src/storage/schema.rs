@@ -173,7 +173,13 @@ fn max_version(dialect: Dialect, rows: &[oxisql_core::Row]) -> RegistryResult<u3
     }
 }
 
-async fn migrate_in(tx: &mut (dyn Transaction + '_), dialect: Dialect) -> RegistryResult<u32> {
+/// Applies the missing migrations; sets `writing` once
+/// [`ops::start_writing`] was called.
+async fn migrate_in(
+    tx: &mut (dyn Transaction + '_),
+    dialect: Dialect,
+    writing: &mut bool,
+) -> RegistryResult<u32> {
     let backend = dialect.backend_name();
     let err = |ctx: &str, e: oxisql_core::OxiSqlError| db_error(backend, ctx, e);
 
@@ -201,6 +207,11 @@ async fn migrate_in(tx: &mut (dyn Transaction + '_), dialect: Dialect) -> Regist
             ),
         ));
     }
+    if current == CURRENT_SCHEMA_VERSION {
+        return Ok(current);
+    }
+    ops::start_writing(tx, dialect, "migration").await?;
+    *writing = true;
     for migration in MIGRATIONS.iter().filter(|m| m.version > current) {
         let ctx = format!("applying schema migration {}", migration.version);
         for statement in migration.statements(dialect) {
@@ -224,7 +235,8 @@ pub(super) async fn migrate(conn: &dyn Connection, dialect: Dialect) -> Registry
         .transaction()
         .await
         .map_err(|e| db_error(backend, "starting migration transaction", e))?;
-    match migrate_in(tx.as_mut(), dialect).await {
+    let mut writing = false;
+    match migrate_in(tx.as_mut(), dialect, &mut writing).await {
         Ok(version) => {
             tx.commit()
                 .await
@@ -232,9 +244,7 @@ pub(super) async fn migrate(conn: &dyn Connection, dialect: Dialect) -> Registry
             Ok(version)
         }
         Err(e) => {
-            // The migration error is the one worth reporting; a failed
-            // rollback leaves nothing committed either way.
-            let _ = tx.rollback().await;
+            ops::undo(tx, dialect, writing).await;
             Err(e)
         }
     }

@@ -372,12 +372,61 @@ pub trait KeyBackend: Send + Sync {
     ///
     /// # Errors
     ///
-    /// [`CryptoError::Unsupported`] unless the backend implements it;
+    /// [`CryptoError::Unsupported`] unless the backend implements it (which
+    /// then also answers [`KeyBackend::can_rsa_oaep_unwrap`]);
     /// [`CryptoError::KeyUnusable`] for a key that is not RSA;
     /// [`CryptoError::VerificationFailed`] for an invalid ciphertext.
     fn rsa_oaep_unwrap(&self, id: &PublicKeyId, ciphertext: &[u8]) -> Result<SecretBytes> {
         let _ = (id, ciphertext);
         Err(unsupported(self, "RSA-OAEP unwrap"))
+    }
+
+    /// Whether [`KeyBackend::rsa_oaep_unwrap`] works with the stored key `id`:
+    /// `false` for a key that is not RSA, and for an RSA key that a remote
+    /// key service keeps for signing only. Ask before encrypting to a stored
+    /// key: encryption needs only the public key and always succeeds, also
+    /// when nothing could decrypt the result.
+    ///
+    /// # Errors
+    ///
+    /// [`CryptoError::KeyNotFound`] for an unknown key.
+    fn can_rsa_oaep_unwrap(&self, id: &PublicKeyId) -> Result<bool> {
+        let _ = id;
+        Ok(false)
+    }
+
+    /// Whether [`KeyBackend::rsa_oaep_unwrap_with_label`] takes a non-empty
+    /// label. Ask before encrypting with one: encryption needs only the public
+    /// key and always succeeds, also when nothing could decrypt the result.
+    fn supports_rsa_oaep_labels(&self) -> bool {
+        false
+    }
+
+    /// As [`KeyBackend::rsa_oaep_unwrap`] for a ciphertext made with the
+    /// OAEP label `label`
+    /// ([`ClassicalPublicKey::rsa_oaep_encrypt_with_label`]).
+    ///
+    /// An empty label is [`KeyBackend::rsa_oaep_unwrap`]. The cloud key
+    /// services offer no label, so a remote backend keeps the default for
+    /// any other.
+    ///
+    /// # Errors
+    ///
+    /// [`CryptoError::Unsupported`] for a non-empty label unless the
+    /// backend implements it (which then also says so in
+    /// [`KeyBackend::supports_rsa_oaep_labels`]); otherwise as for
+    /// [`KeyBackend::rsa_oaep_unwrap`], another label being an invalid
+    /// ciphertext.
+    fn rsa_oaep_unwrap_with_label(
+        &self,
+        id: &PublicKeyId,
+        ciphertext: &[u8],
+        label: &[u8],
+    ) -> Result<SecretBytes> {
+        if label.is_empty() {
+            return self.rsa_oaep_unwrap(id, ciphertext);
+        }
+        Err(unsupported(self, "RSA-OAEP labels"))
     }
 
     /// Encrypts `plaintext` under a stored data key, binding
@@ -705,14 +754,19 @@ impl StoredSecret {
         }
     }
 
+    pub(crate) fn is_rsa(&self) -> bool {
+        matches!(self, StoredSecret::Classical(k) if k.key_type() == ClassicalKeyType::Rsa)
+    }
+
     pub(crate) fn rsa_oaep_unwrap(
         &self,
         id: &PublicKeyId,
         ciphertext: &[u8],
+        label: &[u8],
     ) -> Result<SecretBytes> {
         match self {
             StoredSecret::Classical(k) if k.key_type() == ClassicalKeyType::Rsa => {
-                k.rsa_oaep_decrypt(ciphertext)
+                k.rsa_oaep_decrypt_with_label(ciphertext, label)
             }
             _ => Err(unusable(id, "not an RSA key")),
         }

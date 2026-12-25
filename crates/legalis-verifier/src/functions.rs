@@ -2,6 +2,8 @@
 //!
 //! 🤖 Generated with [SplitRS](https://github.com/cool-japan/splitrs)
 
+use crate::checks::UNDECIDED_PREFIX;
+use crate::checks::logic::Decision;
 use legalis_core::Statute;
 use std::collections::{HashMap, HashSet};
 
@@ -13,6 +15,11 @@ use super::types_5::{ComplexityLevel, VerificationResult};
 ///
 /// Checks for potential discrimination based on protected attributes
 /// like age, gender, race, etc.
+///
+/// **Advisory heuristic.** This looks for keywords in the statute's text and
+/// conditions; it decides nothing and [`crate::StatuteVerifier`] does not use
+/// it. The rules the verifier applies (and the principles it reports as not
+/// checked) are in [`crate::checks::principles`].
 pub fn check_equality(statute: &Statute) -> PrincipleCheckResult {
     let mut issues = Vec::new();
     for condition in &statute.preconditions {
@@ -61,6 +68,11 @@ pub fn check_equality(statute: &Statute) -> PrincipleCheckResult {
 /// Performs due process verification on a statute.
 ///
 /// Checks that adequate procedural safeguards are in place.
+///
+/// **Advisory heuristic.** This looks for keywords in the statute's text and
+/// conditions; it decides nothing and [`crate::StatuteVerifier`] does not use
+/// it. The rules the verifier applies (and the principles it reports as not
+/// checked) are in [`crate::checks::principles`].
 pub fn check_due_process(statute: &Statute) -> PrincipleCheckResult {
     let mut issues = Vec::new();
     let has_discretion = statute.discretion_logic.is_some();
@@ -91,6 +103,11 @@ pub fn check_due_process(statute: &Statute) -> PrincipleCheckResult {
 /// Performs privacy impact assessment on a statute.
 ///
 /// Checks if the statute might impact individual privacy.
+///
+/// **Advisory heuristic.** This looks for keywords in the statute's text and
+/// conditions; it decides nothing and [`crate::StatuteVerifier`] does not use
+/// it. The rules the verifier applies (and the principles it reports as not
+/// checked) are in [`crate::checks::principles`].
 pub fn check_privacy_impact(statute: &Statute) -> PrincipleCheckResult {
     let mut issues = Vec::new();
     let mut suggestions = Vec::new();
@@ -134,6 +151,11 @@ pub fn check_privacy_impact(statute: &Statute) -> PrincipleCheckResult {
 /// Performs proportionality checking on a statute.
 ///
 /// Checks if the statute's effects are proportional to its conditions.
+///
+/// **Advisory heuristic.** This looks for keywords in the statute's text and
+/// conditions; it decides nothing and [`crate::StatuteVerifier`] does not use
+/// it. The rules the verifier applies (and the principles it reports as not
+/// checked) are in [`crate::checks::principles`].
 pub fn check_proportionality(statute: &Statute) -> PrincipleCheckResult {
     let mut issues = Vec::new();
     use legalis_core::EffectType;
@@ -170,6 +192,11 @@ pub fn check_proportionality(statute: &Statute) -> PrincipleCheckResult {
 ///
 /// Checks if the statute creates barriers for people with disabilities
 /// or other accessibility concerns.
+///
+/// **Advisory heuristic.** This looks for keywords in the statute's text and
+/// conditions; it decides nothing and [`crate::StatuteVerifier`] does not use
+/// it. The rules the verifier applies (and the principles it reports as not
+/// checked) are in [`crate::checks::principles`].
 pub fn check_accessibility(statute: &Statute) -> PrincipleCheckResult {
     let mut issues = Vec::new();
     let mut suggestions = Vec::new();
@@ -259,6 +286,11 @@ pub fn check_accessibility(statute: &Statute) -> PrincipleCheckResult {
 /// - Criminal laws and prohibitions
 /// - New obligations and duties
 /// - Revocation of rights
+///
+/// **Advisory heuristic.** This looks for keywords in the statute's text and
+/// conditions; it decides nothing and [`crate::StatuteVerifier`] does not use
+/// it. The rules the verifier applies (and the principles it reports as not
+/// checked) are in [`crate::checks::principles`].
 pub fn check_retroactivity(statute: &Statute) -> PrincipleCheckResult {
     let mut issues = Vec::new();
     let mut suggestions = Vec::new();
@@ -397,6 +429,11 @@ pub fn check_retroactivity(statute: &Statute) -> PrincipleCheckResult {
 ///
 /// Verifies that statutes do not unduly restrict speech, press, assembly,
 /// or other expressive activities without compelling justification.
+///
+/// **Advisory heuristic.** This looks for keywords in the statute's text and
+/// conditions; it decides nothing and [`crate::StatuteVerifier`] does not use
+/// it. The rules the verifier applies (and the principles it reports as not
+/// checked) are in [`crate::checks::principles`].
 pub fn check_freedom_of_expression(statute: &Statute) -> PrincipleCheckResult {
     let mut issues = Vec::new();
     let mut suggestions = Vec::new();
@@ -491,6 +528,11 @@ pub fn check_freedom_of_expression(statute: &Statute) -> PrincipleCheckResult {
 ///
 /// Verifies that statutes respect property rights and provide just compensation
 /// for takings or restrictions on property use.
+///
+/// **Advisory heuristic.** This looks for keywords in the statute's text and
+/// conditions; it decides nothing and [`crate::StatuteVerifier`] does not use
+/// it. The rules the verifier applies (and the principles it reports as not
+/// checked) are in [`crate::checks::principles`].
 pub fn check_property_rights(statute: &Statute) -> PrincipleCheckResult {
     let mut issues = Vec::new();
     let mut suggestions = Vec::new();
@@ -589,6 +631,11 @@ pub fn check_property_rights(statute: &Statute) -> PrincipleCheckResult {
 ///
 /// Verifies that statutes provide adequate procedural safeguards when depriving
 /// individuals of life, liberty, or property interests.
+///
+/// **Advisory heuristic.** This looks for keywords in the statute's text and
+/// conditions; it decides nothing and [`crate::StatuteVerifier`] does not use
+/// it. The rules the verifier applies (and the principles it reports as not
+/// checked) are in [`crate::checks::principles`].
 pub fn check_procedural_due_process(statute: &Statute) -> PrincipleCheckResult {
     let mut issues = Vec::new();
     let mut suggestions = Vec::new();
@@ -672,6 +719,11 @@ pub fn check_procedural_due_process(statute: &Statute) -> PrincipleCheckResult {
 ///
 /// Verifies that statutes treat similarly situated persons equally and
 /// that any differential treatment has adequate justification.
+///
+/// **Advisory heuristic.** This looks for keywords in the statute's text and
+/// conditions; it decides nothing and [`crate::StatuteVerifier`] does not use
+/// it. The rules the verifier applies (and the principles it reports as not
+/// checked) are in [`crate::checks::principles`].
 pub fn check_equal_protection(statute: &Statute) -> PrincipleCheckResult {
     let mut issues = Vec::new();
     let mut suggestions = Vec::new();
@@ -988,7 +1040,12 @@ fn detect_id_collisions(statutes: &[Statute]) -> Vec<StatuteConflict> {
     }
     conflicts
 }
-/// Detects effect conflicts (overlapping conditions with contradictory effects).
+/// Detects effect conflicts between statutes of one jurisdiction (or of
+/// none) whose periods of validity overlap: conflicting effects on the same
+/// subject and a case in which both apply, decided as in
+/// [`legalis_core::contradiction`]. A pair whose overlap is not decided is
+/// reported with [`Severity::Warning`] and a description that starts with
+/// [`UNDECIDED_PREFIX`].
 pub(crate) fn detect_effect_conflicts(statutes: &[Statute]) -> Vec<StatuteConflict> {
     let mut conflicts = Vec::new();
     for i in 0..statutes.len() {
@@ -1006,33 +1063,39 @@ pub(crate) fn detect_effect_conflicts(statutes: &[Statute]) -> Vec<StatuteConfli
             {
                 continue;
             }
-            let conditions_overlap =
-                conditions_overlap(&statute1.preconditions, &statute2.preconditions);
-            if conditions_overlap {
-                let effects_contradict = effects_contradict(&statute1.effect, &statute2.effect);
-                if effects_contradict {
-                    conflicts
-                        .push(
-                            StatuteConflict::new(
-                                    ConflictType::EffectConflict,
-                                    vec![statute1.id.clone(), statute2.id.clone()],
-                                    format!(
-                                        "Statutes '{}' and '{}' have overlapping conditions but contradictory effects",
-                                        statute1.id, statute2.id
-                                    ),
-                                )
-                                .with_suggestion(
-                                    "Add more specific conditions to differentiate the statutes",
-                                )
-                                .with_suggestion(
-                                    "Establish a priority/hierarchy relationship",
-                                )
-                                .with_suggestion(
-                                    "Use temporal validity to separate their applicability",
-                                ),
-                        );
-                }
+            let (description, severity) = match crate::checks::pairs::contradict(statute1, statute2)
+            {
+                Decision::No { .. } => continue,
+                Decision::Yes { evidence } => (
+                    format!(
+                        "Statutes '{}' and '{}' have contradictory effects on '{}' and can apply together{}",
+                        statute1.id,
+                        statute2.id,
+                        statute1.effect.description,
+                        evidence.map(|e| format!(": {e}")).unwrap_or_default()
+                    ),
+                    None,
+                ),
+                Decision::Undecided { reason } => (
+                    format!(
+                        "{UNDECIDED_PREFIX}Statutes '{}' and '{}' have contradictory effects on '{}'; whether they can apply together was not established: {reason}",
+                        statute1.id, statute2.id, statute1.effect.description
+                    ),
+                    Some(Severity::Warning),
+                ),
+            };
+            let mut conflict = StatuteConflict::new(
+                ConflictType::EffectConflict,
+                vec![statute1.id.clone(), statute2.id.clone()],
+                description,
+            )
+            .with_suggestion("Add more specific conditions to differentiate the statutes")
+            .with_suggestion("Establish a priority/hierarchy relationship")
+            .with_suggestion("Use temporal validity to separate their applicability");
+            if let Some(severity) = severity {
+                conflict.severity = severity;
             }
+            conflicts.push(conflict);
         }
     }
     conflicts
@@ -1058,49 +1121,6 @@ pub(super) fn temporal_validity_overlaps(
     let start2 = start2.unwrap_or(NaiveDate::MIN);
     let end2 = end2.unwrap_or(NaiveDate::MAX);
     start1 <= end2 && start2 <= end1
-}
-/// Checks if two sets of conditions overlap (have common scenarios).
-pub(super) fn conditions_overlap(
-    conds1: &[legalis_core::Condition],
-    conds2: &[legalis_core::Condition],
-) -> bool {
-    if conds1.is_empty() && conds2.is_empty() {
-        return true;
-    }
-    if conds1.is_empty() || conds2.is_empty() {
-        return true;
-    }
-    use std::mem::discriminant;
-    for c1 in conds1 {
-        for c2 in conds2 {
-            if discriminant(c1) == discriminant(c2) {
-                return true;
-            }
-        }
-    }
-    false
-}
-/// Checks if two effects contradict each other.
-pub(super) fn effects_contradict(
-    effect1: &legalis_core::Effect,
-    effect2: &legalis_core::Effect,
-) -> bool {
-    use legalis_core::EffectType;
-    match (&effect1.effect_type, &effect2.effect_type) {
-        (EffectType::Grant, EffectType::Revoke)
-        | (EffectType::Revoke, EffectType::Grant)
-        | (EffectType::Grant, EffectType::Prohibition)
-        | (EffectType::Prohibition, EffectType::Grant) => true,
-        (t1, t2) if t1 == t2 => {
-            let desc1_lower = effect1.description.to_lowercase();
-            let desc2_lower = effect2.description.to_lowercase();
-            (desc1_lower.contains("allow") && desc2_lower.contains("prohibit"))
-                || (desc1_lower.contains("prohibit") && desc2_lower.contains("allow"))
-                || (desc1_lower.contains("grant") && desc2_lower.contains("deny"))
-                || (desc1_lower.contains("deny") && desc2_lower.contains("grant"))
-        }
-        _ => false,
-    }
 }
 /// Detects jurisdictional overlaps.
 fn detect_jurisdictional_overlaps(statutes: &[Statute]) -> Vec<StatuteConflict> {
@@ -1291,83 +1311,62 @@ pub fn analyze_complexity(statute: &Statute) -> ComplexityMetrics {
     };
     metrics
 }
-/// Analyzes a condition recursively.
-/// Returns (depth, operator_count, condition_types)
+/// Analyzes a condition without recursion.
+/// Returns (depth, operator_count, condition_types): the depth counts every
+/// node on the longest path (a leaf is 1); `And`, `Or`, `Not` and
+/// `Probabilistic` count one operator each, a `Composite` of n parts and a
+/// `Threshold` over n attributes count n - 1; the types are the variant
+/// names of every node except `And`, `Or` and `Not`.
 fn analyze_condition(condition: &legalis_core::Condition) -> (usize, usize, HashSet<String>) {
     use legalis_core::Condition;
-    match condition {
-        Condition::Age { .. } => (1, 0, ["Age".to_string()].into_iter().collect()),
-        Condition::Income { .. } => (1, 0, ["Income".to_string()].into_iter().collect()),
-        Condition::HasAttribute { .. } => {
-            (1, 0, ["HasAttribute".to_string()].into_iter().collect())
-        }
-        Condition::AttributeEquals { .. } => {
-            (1, 0, ["AttributeEquals".to_string()].into_iter().collect())
-        }
-        Condition::DateRange { .. } => (1, 0, ["DateRange".to_string()].into_iter().collect()),
-        Condition::Geographic { .. } => (1, 0, ["Geographic".to_string()].into_iter().collect()),
-        Condition::EntityRelationship { .. } => (
-            1,
-            0,
-            ["EntityRelationship".to_string()].into_iter().collect(),
-        ),
-        Condition::ResidencyDuration { .. } => (
-            1,
-            0,
-            ["ResidencyDuration".to_string()].into_iter().collect(),
-        ),
-        Condition::Duration { .. } => (1, 0, ["Duration".to_string()].into_iter().collect()),
-        Condition::Percentage { .. } => (1, 0, ["Percentage".to_string()].into_iter().collect()),
-        Condition::SetMembership { .. } => {
-            (1, 0, ["SetMembership".to_string()].into_iter().collect())
-        }
-        Condition::Pattern { .. } => (1, 0, ["Pattern".to_string()].into_iter().collect()),
-        Condition::Calculation { .. } => (1, 0, ["Calculation".to_string()].into_iter().collect()),
-        Condition::Composite { conditions, .. } => {
-            let mut max_depth = 1;
-            let mut total_ops = 0;
-            let mut all_types = HashSet::new();
-            all_types.insert("Composite".to_string());
-            for (_weight, cond) in conditions {
-                let (depth, ops, types) = analyze_condition(cond);
-                max_depth = max_depth.max(depth + 1);
-                total_ops += ops;
-                all_types.extend(types);
+    let mut depth = 0usize;
+    let mut ops = 0usize;
+    let mut types = HashSet::new();
+    let mut stack = vec![(condition, 1usize)];
+    while let Some((node, level)) = stack.pop() {
+        depth = depth.max(level);
+        let name = match node {
+            Condition::Age { .. } => "Age",
+            Condition::Income { .. } => "Income",
+            Condition::HasAttribute { .. } => "HasAttribute",
+            Condition::AttributeEquals { .. } => "AttributeEquals",
+            Condition::DateRange { .. } => "DateRange",
+            Condition::Geographic { .. } => "Geographic",
+            Condition::EntityRelationship { .. } => "EntityRelationship",
+            Condition::ResidencyDuration { .. } => "ResidencyDuration",
+            Condition::Duration { .. } => "Duration",
+            Condition::Percentage { .. } => "Percentage",
+            Condition::SetMembership { .. } => "SetMembership",
+            Condition::Pattern { .. } => "Pattern",
+            Condition::Calculation { .. } => "Calculation",
+            Condition::Composite { conditions, .. } => {
+                ops += conditions.len().saturating_sub(1);
+                "Composite"
             }
-            (max_depth, total_ops + conditions.len() - 1, all_types)
+            Condition::Threshold { attributes, .. } => {
+                ops += attributes.len().saturating_sub(1);
+                "Threshold"
+            }
+            Condition::Fuzzy { .. } => "Fuzzy",
+            Condition::Probabilistic { .. } => {
+                ops += 1;
+                "Probabilistic"
+            }
+            Condition::Temporal { .. } => "Temporal",
+            Condition::Custom { .. } => "Custom",
+            Condition::And(..) | Condition::Or(..) | Condition::Not(..) => {
+                ops += 1;
+                ""
+            }
+        };
+        if !name.is_empty() {
+            types.insert(name.to_string());
         }
-        Condition::Threshold { attributes, .. } => {
-            let mut types = HashSet::new();
-            types.insert("Threshold".to_string());
-            (1, attributes.len().saturating_sub(1), types)
-        }
-        Condition::Fuzzy { .. } => (1, 0, ["Fuzzy".to_string()].into_iter().collect()),
-        Condition::Probabilistic { condition, .. } => {
-            let (depth, ops, mut types) = analyze_condition(condition);
-            types.insert("Probabilistic".to_string());
-            (1 + depth, 1 + ops, types)
-        }
-        Condition::Temporal { .. } => (1, 0, ["Temporal".to_string()].into_iter().collect()),
-        Condition::Custom { .. } => (1, 0, ["Custom".to_string()].into_iter().collect()),
-        Condition::And(left, right) => {
-            let (l_depth, l_ops, l_types) = analyze_condition(left);
-            let (r_depth, r_ops, r_types) = analyze_condition(right);
-            let mut types = l_types;
-            types.extend(r_types);
-            (1 + l_depth.max(r_depth), 1 + l_ops + r_ops, types)
-        }
-        Condition::Or(left, right) => {
-            let (l_depth, l_ops, l_types) = analyze_condition(left);
-            let (r_depth, r_ops, r_types) = analyze_condition(right);
-            let mut types = l_types;
-            types.extend(r_types);
-            (1 + l_depth.max(r_depth), 1 + l_ops + r_ops, types)
-        }
-        Condition::Not(inner) => {
-            let (depth, ops, types) = analyze_condition(inner);
-            (1 + depth, 1 + ops, types)
+        for child in crate::checks::walk::children(node) {
+            stack.push((child, level + 1));
         }
     }
+    (depth, ops, types)
 }
 /// Generates a complexity report for multiple statutes.
 pub fn complexity_report(statutes: &[Statute]) -> String {
@@ -1417,133 +1416,24 @@ pub fn complexity_report(statutes: &[Statute]) -> String {
     report.push_str(&format!("- Maximum Complexity Level: {}\n", max_complexity));
     report
 }
-/// Analyzes code coverage for conditions in statutes.
+/// Analyzes which preconditions can be satisfied at all.
 ///
-/// This function determines which conditions have been evaluated during verification
-/// and which paths through the condition logic have been taken.
+/// A precondition is covered when some context satisfies it (decided exactly,
+/// see [`crate::checks::coverage`]). A precondition that is not decided
+/// (`Pattern`, `Calculation`, `Threshold`, `Fuzzy`, `Temporal` atoms, too
+/// deep nesting) is counted in `total_conditions` and as uncovered, but
+/// neither as satisfiable nor as unsatisfiable; use
+/// [`crate::checks::coverage::analyze`] to list them.
 pub fn analyze_coverage(statutes: &[Statute]) -> CoverageInfo {
-    let mut coverage = CoverageInfo::new();
-    #[cfg(feature = "smt-solver")]
-    {
-        use crate::smt;
-        let mut smt_verifier = smt::SmtVerifier::new();
-        for statute in statutes {
-            let statute_id = statute.id.clone();
-            let mut covered_indices = Vec::new();
-            let mut uncovered_indices = Vec::new();
-            for (idx, condition) in statute.preconditions.iter().enumerate() {
-                coverage.total_conditions += 1;
-                match smt_verifier.is_satisfiable(condition) {
-                    Ok(true) => {
-                        coverage.satisfiable_conditions += 1;
-                        covered_indices.push(idx);
-                    }
-                    Ok(false) => {
-                        coverage.unsatisfiable_conditions += 1;
-                        uncovered_indices.push(idx);
-                    }
-                    Err(_) => {
-                        uncovered_indices.push(idx);
-                    }
-                }
-            }
-            if !covered_indices.is_empty() {
-                coverage
-                    .covered_conditions
-                    .insert(statute_id.clone(), covered_indices);
-            }
-            if !uncovered_indices.is_empty() {
-                coverage
-                    .uncovered_conditions
-                    .insert(statute_id, uncovered_indices);
-            }
-        }
-    }
-    #[cfg(not(feature = "smt-solver"))]
-    {
-        for statute in statutes {
-            let statute_id = statute.id.clone();
-            let indices: Vec<usize> = (0..statute.preconditions.len()).collect();
-            coverage.total_conditions += statute.preconditions.len();
-            coverage.satisfiable_conditions += statute.preconditions.len();
-            if !indices.is_empty() {
-                coverage.covered_conditions.insert(statute_id, indices);
-            }
-        }
-    }
-    coverage.compute_percentage();
-    coverage
+    crate::checks::coverage::analyze(statutes).coverage
 }
-/// Analyzes code coverage for conditions in statutes in parallel (requires 'parallel' feature).
+/// Analyzes condition coverage in parallel (requires the `parallel` feature).
 ///
-/// This function determines which conditions have been evaluated during verification
-/// and which paths through the condition logic have been taken. Uses parallel processing
-/// to speed up analysis for large statute sets.
+/// Same result as [`analyze_coverage`], one task per statute. Undecided
+/// conditions are listed by [`crate::checks::coverage::analyze_parallel`].
 #[cfg(feature = "parallel")]
 pub fn analyze_coverage_parallel(statutes: &[Statute]) -> CoverageInfo {
-    use rayon::prelude::*;
-    use std::sync::Mutex;
-    let coverage = Mutex::new(CoverageInfo::new());
-    #[cfg(feature = "smt-solver")]
-    {
-        use crate::smt;
-        statutes.par_iter().for_each(|statute| {
-            let mut smt_verifier = smt::SmtVerifier::new();
-            let statute_id = statute.id.clone();
-            let mut covered_indices = Vec::new();
-            let mut uncovered_indices = Vec::new();
-            let mut total = 0;
-            let mut satisfiable = 0;
-            let mut unsatisfiable = 0;
-            for (idx, condition) in statute.preconditions.iter().enumerate() {
-                total += 1;
-                match smt_verifier.is_satisfiable(condition) {
-                    Ok(true) => {
-                        satisfiable += 1;
-                        covered_indices.push(idx);
-                    }
-                    Ok(false) => {
-                        unsatisfiable += 1;
-                        uncovered_indices.push(idx);
-                    }
-                    Err(_) => {
-                        uncovered_indices.push(idx);
-                    }
-                }
-            }
-            if let Ok(mut cov) = coverage.lock() {
-                cov.total_conditions += total;
-                cov.satisfiable_conditions += satisfiable;
-                cov.unsatisfiable_conditions += unsatisfiable;
-                if !covered_indices.is_empty() {
-                    cov.covered_conditions
-                        .insert(statute_id.clone(), covered_indices);
-                }
-                if !uncovered_indices.is_empty() {
-                    cov.uncovered_conditions
-                        .insert(statute_id, uncovered_indices);
-                }
-            }
-        });
-    }
-    #[cfg(not(feature = "smt-solver"))]
-    {
-        statutes.par_iter().for_each(|statute| {
-            let statute_id = statute.id.clone();
-            let indices: Vec<usize> = (0..statute.preconditions.len()).collect();
-            let total = statute.preconditions.len();
-            if let Ok(mut cov) = coverage.lock() {
-                cov.total_conditions += total;
-                cov.satisfiable_conditions += total;
-                if !indices.is_empty() {
-                    cov.covered_conditions.insert(statute_id, indices);
-                }
-            }
-        });
-    }
-    let mut final_coverage = coverage.into_inner().expect("coverage mutex poisoned");
-    final_coverage.compute_percentage();
-    final_coverage
+    crate::checks::coverage::analyze_parallel(statutes).coverage
 }
 /// Generates an HTML report for verification results.
 pub fn generate_html_report(result: &VerificationResult, title: &str) -> String {
@@ -1553,7 +1443,7 @@ pub fn generate_html_report(result: &VerificationResult, title: &str) -> String 
     html.push_str("<head>\n");
     html.push_str("  <meta charset=\"UTF-8\">\n");
     html.push_str("  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">\n");
-    html.push_str(&format!("  <title>{}</title>\n", title));
+    html.push_str(&format!("  <title>{}</title>\n", html_escape(title)));
     html.push_str("  <style>\n");
     html.push_str(
         "    body { font-family: Arial, sans-serif; margin: 20px; background: #f5f5f5; }\n",
@@ -1590,7 +1480,7 @@ pub fn generate_html_report(result: &VerificationResult, title: &str) -> String 
     html.push_str("</head>\n");
     html.push_str("<body>\n");
     html.push_str("  <div class=\"container\">\n");
-    html.push_str(&format!("    <h1>{}</h1>\n", title));
+    html.push_str(&format!("    <h1>{}</h1>\n", html_escape(title)));
     let status_class = if result.passed { "pass" } else { "fail" };
     let status_text = if result.passed {
         "✓ Verification Passed"

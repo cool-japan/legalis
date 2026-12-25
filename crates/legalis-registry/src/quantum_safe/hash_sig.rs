@@ -17,18 +17,31 @@
 //! 2. **Merkle many-time signature**, an XMSS-style construction: `2^height`
 //!    independent OTS leaves are hashed into a Merkle tree whose root is the
 //!    long-lived public key. Each signature includes the OTS signature plus the
-//!    authentication path to the root, and the signer tracks used leaves to
-//!    enforce one-time semantics.
+//!    authentication path to the root, and the signer reserves each leaf
+//!    before it signs with it, so that no leaf signs twice.
 //!
-//! This is a real, correct hash-based OTS suitable for long-term archival
-//! integrity. It is **not** a standardized, audited scheme (it omits the WOTS+
-//! few-time optimisations of XMSS / SPHINCS+); standardized lattice and stateless
-//! schemes are deferred — see [`super::agility`].
+//! # State
+//!
+//! Signing twice with one leaf reveals enough of its secret to forge. All
+//! clones of a [`MerkleSigner`] share one set of consumed leaves. Across
+//! restarts the set must be on disk: [`MerkleSigner::create`] starts a
+//! durable record and [`MerkleSigner::open`] resumes from it (see
+//! [`super::leaf_state`]). [`MerkleSigner::from_seed`] keeps the set in memory
+//! only and suits a key that lives as long as the process.
+//!
+//! This is this crate's own construction, **not** a standardized or audited
+//! scheme (it is not XMSS and not interoperable with it). Where carrying
+//! state is a burden, use the standardized stateless schemes of
+//! [`super::pq_schemes`] (ML-DSA-65, SLH-DSA-SHA2-128s).
 
+use super::leaf_state::{self, LeafStateStore};
 use super::{constant_time_eq, from_hex_array, sha256, tagged_hash, to_hex};
+use crate::error::{ServiceError, ServiceResult};
 use crate::{RegistryError, RegistryResult};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
+use std::fmt;
+use std::sync::{Arc, Mutex};
 
 /// Number of bits in the message digest signed by the OTS (SHA-256 → 256).
 pub const OTS_BITS: usize = 256;
@@ -91,10 +104,22 @@ fn digest_bit(digest: &[u8; 32], index: usize) -> u8 {
 }
 
 /// A Lamport one-time key pair, identified by a 32-byte seed.
-#[derive(Debug, Clone)]
+///
+/// It does not remember whether it has signed: the caller must sign at most
+/// one message with it. [`MerkleSigner`] keeps that record for its leaves.
+#[derive(Clone)]
 pub struct LamportKeyPair {
     seed: [u8; 32],
     fingerprint: [u8; 32],
+}
+
+impl fmt::Debug for LamportKeyPair {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LamportKeyPair")
+            .field("seed", &"<redacted>")
+            .field("fingerprint", &to_hex(&self.fingerprint))
+            .finish()
+    }
 }
 
 impl LamportKeyPair {
@@ -250,18 +275,48 @@ pub struct MerkleSignature {
     pub auth_path: Vec<String>,
 }
 
+/// The consumed leaves of a signer, shared by all its clones.
+#[derive(Debug, Default)]
+struct LeafState {
+    used: BTreeSet<u32>,
+    /// Where they are recorded durably, if anywhere.
+    store: Option<Box<dyn LeafStateStore>>,
+}
+
 /// A stateful Merkle signer holding the secret master seed and the precomputed
 /// tree, tracking which one-time leaves have been consumed.
-#[derive(Debug, Clone)]
+///
+/// A clone shares the consumed-leaf set with the original (0.1.6 copied it,
+/// so a clone could sign again with a consumed leaf).
+#[derive(Clone)]
 pub struct MerkleSigner {
     master_seed: [u8; 32],
     height: u8,
-    levels: Vec<Vec<[u8; 32]>>,
-    used: BTreeSet<u32>,
+    levels: Arc<Vec<Vec<[u8; 32]>>>,
+    state: Arc<Mutex<LeafState>>,
+}
+
+impl fmt::Debug for MerkleSigner {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MerkleSigner")
+            .field("master_seed", &"<redacted>")
+            .field("root", &to_hex(&self.root()))
+            .field("height", &self.height)
+            .field("remaining", &self.remaining())
+            .field("durable", &self.is_durable())
+            .finish()
+    }
 }
 
 impl MerkleSigner {
-    /// Builds a signer from a master seed and tree height.
+    /// Builds a signer from a master seed and tree height, with the
+    /// consumed leaves recorded **in memory only**.
+    ///
+    /// Building a second signer from the same seed (for example after a
+    /// restart) starts with no leaf consumed, and signing with it can reuse
+    /// a leaf and break the key. Use this for a seed that is used once, in
+    /// one process; for a long-lived key use [`MerkleSigner::create`] and
+    /// [`MerkleSigner::open`].
     ///
     /// `height` must be in `1..=MAX_MERKLE_HEIGHT`. Keygen hashes every leaf's
     /// one-time public key, so cost grows as `2^height`.
@@ -285,9 +340,128 @@ impl MerkleSigner {
         Ok(Self {
             master_seed,
             height,
-            levels: build_levels(leaves),
-            used: BTreeSet::new(),
+            levels: Arc::new(build_levels(leaves)),
+            state: Arc::new(Mutex::new(LeafState::default())),
         })
+    }
+
+    /// Starts using a **new** key: writes a record with no leaf consumed to
+    /// `store` and returns a signer that records every reservation there.
+    ///
+    /// # Errors
+    ///
+    /// [`ServiceError::Refused`] when `store` already holds a record (the
+    /// key is in use: [`MerkleSigner::open`] it);
+    /// [`ServiceError::Persistence`] when the record cannot be written;
+    /// an invalid `height` as in [`MerkleSigner::from_seed`].
+    pub fn create(
+        master_seed: [u8; 32],
+        height: u8,
+        store: impl LeafStateStore + 'static,
+    ) -> ServiceResult<Self> {
+        let signer = Self::from_seed(master_seed, height)?;
+        let mut store: Box<dyn LeafStateStore> = Box::new(store);
+        if store.load()?.is_some() {
+            return Err(ServiceError::Refused(
+                "a leaf-state record already exists; open it instead of creating the key again"
+                    .into(),
+            ));
+        }
+        store.store(&signer.encode_state(&BTreeSet::new())?)?;
+        crate::sync_util::lock(&signer.state).store = Some(store);
+        Ok(signer)
+    }
+
+    /// Resumes a key started with [`MerkleSigner::create`]: leaves consumed
+    /// before the restart stay consumed.
+    ///
+    /// # Errors
+    ///
+    /// [`ServiceError::NotConfigured`] when `store` holds no record (which
+    /// is never taken for "no leaf consumed"); [`ServiceError::Integrity`]
+    /// when the record is damaged, forged or belongs to another key;
+    /// [`ServiceError::Persistence`] when it cannot be read or another
+    /// signer is using it.
+    pub fn open(
+        master_seed: [u8; 32],
+        height: u8,
+        store: impl LeafStateStore + 'static,
+    ) -> ServiceResult<Self> {
+        let signer = Self::from_seed(master_seed, height)?;
+        let mut store: Box<dyn LeafStateStore> = Box::new(store);
+        let record = store.load()?.ok_or_else(|| {
+            ServiceError::not_configured("leaf-state record of the Merkle signing key")
+        })?;
+        let used = signer.decode_state(&record)?;
+        *crate::sync_util::lock(&signer.state) = LeafState {
+            used,
+            store: Some(store),
+        };
+        Ok(signer)
+    }
+
+    fn encode_state(&self, used: &BTreeSet<u32>) -> ServiceResult<Vec<u8>> {
+        leaf_state::encode(&self.master_seed, self.height, &self.root(), used)
+    }
+
+    fn decode_state(&self, record: &[u8]) -> ServiceResult<BTreeSet<u32>> {
+        leaf_state::decode(&self.master_seed, self.height, &self.root(), record)
+    }
+
+    /// Whether consumed leaves are recorded in a [`LeafStateStore`].
+    #[must_use]
+    pub fn is_durable(&self) -> bool {
+        crate::sync_util::lock(&self.state).store.is_some()
+    }
+
+    /// The lowest leaf not consumed yet, or `None` when the key is
+    /// exhausted. [`MerkleSigner::sign_next`] picks and reserves it in one
+    /// step.
+    #[must_use]
+    pub fn next_unused(&self) -> Option<u32> {
+        let state = crate::sync_util::lock(&self.state);
+        lowest_unused(&state.used, self.leaf_count())
+    }
+
+    /// Consumes `index` (or the lowest unused leaf): checks it, writes the
+    /// new record when the signer is durable, and only then marks it.
+    fn reserve(&self, index: Option<u32>) -> ServiceResult<u32> {
+        let mut guard = crate::sync_util::lock(&self.state);
+        let state = &mut *guard;
+        if let Some(store) = state.store.as_mut() {
+            // Another signer may have consumed leaves through a shared store.
+            if let Some(record) = store.load()? {
+                state.used.extend(self.decode_state(&record)?);
+            }
+        }
+        let leaves = self.leaf_count();
+        let index = match index {
+            Some(index) => index,
+            None => lowest_unused(&state.used, leaves).ok_or_else(|| {
+                RegistryError::InvalidOperation(format!("all {leaves} one-time leaves are used"))
+            })?,
+        };
+        if index >= leaves {
+            return Err(RegistryError::InvalidOperation(format!(
+                "leaf index {index} out of range (have {leaves} leaves)"
+            ))
+            .into());
+        }
+        if state.used.contains(&index) {
+            return Err(RegistryError::InvalidOperation(format!(
+                "leaf {index} already used; hash-based one-time keys must not be reused"
+            ))
+            .into());
+        }
+        // Marked before the write: when the write fails its outcome on disk
+        // is not certain, so the leaf is given up rather than risked.
+        state.used.insert(index);
+        if let Some(store) = state.store.as_mut() {
+            let record =
+                leaf_state::encode(&self.master_seed, self.height, &self.root(), &state.used)?;
+            store.store(&record)?;
+        }
+        Ok(index)
     }
 
     /// Tree height.
@@ -317,16 +491,19 @@ impl MerkleSigner {
         }
     }
 
-    /// Returns `true` if leaf `index` has already been used to sign.
+    /// Returns `true` if leaf `index` has already been used to sign (by
+    /// this signer or a clone of it).
     #[must_use]
     pub fn is_used(&self, index: u32) -> bool {
-        self.used.contains(&index)
+        crate::sync_util::lock(&self.state).used.contains(&index)
     }
 
     /// Number of remaining one-time leaves.
     #[must_use]
     pub fn remaining(&self) -> u32 {
-        self.leaf_count() - self.used.len() as u32
+        let used = crate::sync_util::lock(&self.state).used.len();
+        self.leaf_count()
+            .saturating_sub(u32::try_from(used).unwrap_or(u32::MAX))
     }
 
     fn auth_path(&self, index: u32) -> Vec<String> {
@@ -340,36 +517,46 @@ impl MerkleSigner {
         path
     }
 
-    /// Signs `message` with one-time leaf `index`.
+    /// Signs `message` with one-time leaf `index`. The leaf is consumed (and
+    /// the consumption recorded, for a durable signer) before the signature
+    /// is computed.
     ///
     /// # Errors
     ///
     /// Returns [`RegistryError::InvalidOperation`] if `index` is out of range or
-    /// has already been used (hash-based one-time keys must not be reused).
+    /// has already been used (hash-based one-time keys must not be reused),
+    /// or, for a durable signer, if the consumption cannot be recorded; no
+    /// signature is released then, and the leaf stays consumed.
     pub fn sign(&mut self, index: u32, message: &[u8]) -> RegistryResult<MerkleSignature> {
-        if index >= self.leaf_count() {
-            return Err(RegistryError::InvalidOperation(format!(
-                "leaf index {index} out of range (have {} leaves)",
-                self.leaf_count()
-            )));
-        }
-        if self.used.contains(&index) {
-            return Err(RegistryError::InvalidOperation(format!(
-                "leaf {index} already used; hash-based one-time keys must not be reused"
-            )));
-        }
-        let leaf_seed = derive_leaf_seed(&self.master_seed, index);
-        let keypair = LamportKeyPair::from_seed(leaf_seed);
-        let one_time = keypair.sign(message);
-        let auth_path = self.auth_path(index);
-        self.used.insert(index);
-        Ok(MerkleSignature {
+        let index = self.reserve(Some(index))?;
+        Ok(self.sign_reserved(index, message))
+    }
+
+    /// Signs `message` with the lowest unused leaf.
+    ///
+    /// # Errors
+    ///
+    /// As [`MerkleSigner::sign`]; [`RegistryError::InvalidOperation`] when no
+    /// leaf is left.
+    pub fn sign_next(&mut self, message: &[u8]) -> RegistryResult<MerkleSignature> {
+        let index = self.reserve(None)?;
+        Ok(self.sign_reserved(index, message))
+    }
+
+    /// Signs with a leaf that [`MerkleSigner::reserve`] just returned.
+    fn sign_reserved(&self, index: u32, message: &[u8]) -> MerkleSignature {
+        let keypair = LamportKeyPair::from_seed(derive_leaf_seed(&self.master_seed, index));
+        MerkleSignature {
             index,
             height: self.height,
-            one_time,
-            auth_path,
-        })
+            one_time: keypair.sign(message),
+            auth_path: self.auth_path(index),
+        }
     }
+}
+
+fn lowest_unused(used: &BTreeSet<u32>, leaves: u32) -> Option<u32> {
+    (0..leaves).find(|leaf| !used.contains(leaf))
 }
 
 /// Verifies a Merkle signature against a public key.
@@ -379,7 +566,9 @@ pub fn merkle_verify(
     signature: &MerkleSignature,
     public_key: &MerklePublicKey,
 ) -> bool {
-    if signature.height != public_key.height
+    if signature.height == 0
+        || signature.height > MAX_MERKLE_HEIGHT
+        || signature.height != public_key.height
         || signature.auth_path.len() != signature.height as usize
         || signature.index >= (1u32 << signature.height)
     {

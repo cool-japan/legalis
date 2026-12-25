@@ -403,6 +403,14 @@ impl ContrastiveExplainer {
             ));
         }
 
+        if statute1.exceptions != statute2.exceptions {
+            differences.push(format!(
+                "Different exceptions: {} vs {}",
+                statute1.exceptions.len(),
+                statute2.exceptions.len()
+            ));
+        }
+
         // Compare jurisdictions
         if statute1.jurisdiction != statute2.jurisdiction {
             differences.push(format!(

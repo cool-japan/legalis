@@ -185,18 +185,95 @@ pub(super) async fn delete_in(
     Ok(())
 }
 
-/// Starts a transaction on `conn`.
+/// The savepoint an SQLite transaction is undone to (see [`finish`]).
+#[cfg(feature = "sqlite")]
+const SAVEPOINT: &str = "legalis_registry";
+
+/// Makes an SQLite transaction a writing one, with an update that changes
+/// nothing, and sets the savepoint [`finish`] returns to. PostgreSQL needs
+/// neither.
+pub(super) async fn start_writing(
+    tx: &mut (dyn Transaction + '_),
+    dialect: Dialect,
+    context: &str,
+) -> RegistryResult<()> {
+    match dialect {
+        #[cfg(feature = "sqlite")]
+        Dialect::Sqlite => {
+            for sql in [
+                "UPDATE registry_schema_version SET version = version WHERE version < 0",
+                &format!("SAVEPOINT {SAVEPOINT}"),
+            ] {
+                tx.execute(sql, &[]).await.map_err(|e| {
+                    db_error(dialect.backend_name(), &format!("{context}: begin"), e)
+                })?;
+            }
+        }
+        #[cfg(feature = "postgres")]
+        Dialect::Postgres => {}
+    }
+    Ok(())
+}
+
+/// Starts a writing transaction on `conn`; end it with [`finish`].
 pub(super) async fn begin<'c>(
     conn: &'c dyn Connection,
     dialect: Dialect,
     context: &str,
 ) -> RegistryResult<Box<dyn Transaction + 'c>> {
-    conn.transaction()
+    let mut tx = conn
+        .transaction()
         .await
-        .map_err(|e| db_error(dialect.backend_name(), &format!("{context}: begin"), e))
+        .map_err(|e| db_error(dialect.backend_name(), &format!("{context}: begin"), e))?;
+    match start_writing(tx.as_mut(), dialect, context).await {
+        Ok(()) => Ok(tx),
+        Err(e) => {
+            undo(tx, dialect, false).await;
+            Err(e)
+        }
+    }
 }
 
-/// Commits `tx` when `result` is a success, rolls it back otherwise.
+/// Ends `tx` without its changes; a failure is logged, because the caller
+/// reports the error that led here.
+///
+/// SQLite transactions are never ended with `ROLLBACK`: the engine
+/// (oxisqlite-core 0.4.1) drops transactions committed before when the one
+/// rolled back wrote nothing, and keeps the write lock when it did write, so
+/// that later writes on the connection are ignored without an error.
+/// Instead the changes are undone with `ROLLBACK TO` the savepoint of
+/// [`start_writing`] and the then unchanged transaction is committed; one
+/// that is not `writing` has nothing to undo.
+pub(super) async fn undo(
+    #[cfg_attr(not(feature = "sqlite"), allow(unused_mut))] mut tx: Box<dyn Transaction + '_>,
+    dialect: Dialect,
+    #[cfg_attr(not(feature = "sqlite"), allow(unused_variables))] writing: bool,
+) {
+    let undone = match dialect {
+        #[cfg(feature = "sqlite")]
+        Dialect::Sqlite if !writing => tx.commit().await,
+        #[cfg(feature = "sqlite")]
+        Dialect::Sqlite => match tx.execute(&format!("ROLLBACK TO {SAVEPOINT}"), &[]).await {
+            Ok(_) => tx.commit().await,
+            Err(e) => {
+                let _ = tx.rollback().await;
+                Err(e)
+            }
+        },
+        #[cfg(feature = "postgres")]
+        Dialect::Postgres => tx.rollback().await,
+    };
+    if let Err(error) = undone {
+        tracing::error!(
+            %error,
+            backend = dialect.backend_name(),
+            "a failed operation could not be undone"
+        );
+    }
+}
+
+/// Commits `tx` (from [`begin`]) when `result` is a success, undoes it
+/// otherwise.
 pub(super) async fn finish<T>(
     tx: Box<dyn Transaction + '_>,
     dialect: Dialect,
@@ -211,8 +288,7 @@ pub(super) async fn finish<T>(
             Ok(value)
         }
         Err(e) => {
-            // Report the operation's error; nothing was committed either way.
-            let _ = tx.rollback().await;
+            undo(tx, dialect, true).await;
             Err(e)
         }
     }

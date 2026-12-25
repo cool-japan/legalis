@@ -1,17 +1,32 @@
 //! Global Registry Network - Geo-distributed statute registry with jurisdiction-aware routing.
 //!
-//! This module provides infrastructure for a global network of statute registries with:
-//! - Geo-distributed registry mesh with multi-region support
-//! - Jurisdiction-aware routing for compliance
-//! - Cross-border data sovereignty enforcement
-//! - Global statute namespace management
-//! - Latency-optimized replication strategies
+//! This module keeps the directory of a network of statute registries and
+//! decides on it; it opens no connection of its own:
+//! - [`RegistryMesh`]: the nodes, their heartbeats and the latencies the
+//!   operator's health checks measured between them
+//! - [`JurisdictionRouter`]: the node for a request, by measured latency,
+//!   load or a fixed primary, within the regions a rule allows
+//! - [`SovereigntyManager`]: where data of a jurisdiction may be stored and
+//!   replicated, including the encryption a policy requires
+//! - [`GlobalNamespace`]: qualified statute ids
+//! - [`ReplicationManager`]: the replication strategy and the log of
+//!   replications reported to it
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
+
+use crate::sync_util::lock;
+
+mod mesh;
+mod sovereignty;
+#[cfg(test)]
+mod tests;
+
+pub use mesh::{LatencyEstimate, RegistryMesh};
+pub use sovereignty::{SovereigntyManager, SovereigntyPolicy};
 
 /// Geographic region for a registry node.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -33,20 +48,27 @@ pub enum GeographicRegion {
 }
 
 impl GeographicRegion {
-    /// Get the default latency (in ms) between this region and another.
+    /// An assumed latency (in ms) between this region and another, the same
+    /// in both directions.
+    ///
+    /// These are rough intercontinental round-trip times for pairs nobody
+    /// has measured; [`RegistryMesh`] prefers measurements.
     pub fn default_latency_to(&self, other: &GeographicRegion) -> u64 {
         if self == other {
             return 5; // Same region
         }
 
-        match (self, other) {
-            (GeographicRegion::NorthAmerica, GeographicRegion::EuropeanUnion) => 80,
-            (GeographicRegion::NorthAmerica, GeographicRegion::AsiaPacific) => 150,
-            (GeographicRegion::EuropeanUnion, GeographicRegion::AsiaPacific) => 200,
-            (GeographicRegion::EuropeanUnion, GeographicRegion::Africa) => 100,
-            (GeographicRegion::NorthAmerica, GeographicRegion::LatinAmerica) => 60,
-            _ => 250, // Default cross-continental latency
-        }
+        let one_way = |a: &GeographicRegion, b: &GeographicRegion| match (a, b) {
+            (GeographicRegion::NorthAmerica, GeographicRegion::EuropeanUnion) => Some(80),
+            (GeographicRegion::NorthAmerica, GeographicRegion::AsiaPacific) => Some(150),
+            (GeographicRegion::EuropeanUnion, GeographicRegion::AsiaPacific) => Some(200),
+            (GeographicRegion::EuropeanUnion, GeographicRegion::Africa) => Some(100),
+            (GeographicRegion::NorthAmerica, GeographicRegion::LatinAmerica) => Some(60),
+            _ => None,
+        };
+        one_way(self, other)
+            .or_else(|| one_way(other, self))
+            .unwrap_or(250) // Other pairs of continents
     }
 }
 
@@ -107,8 +129,14 @@ impl RegistryNode {
 
     /// Check if the node is healthy (heartbeat within last 60 seconds).
     pub fn is_healthy(&self) -> bool {
-        let now = Utc::now();
-        (now - self.last_heartbeat).num_seconds() < 60
+        self.is_healthy_at(Utc::now())
+    }
+
+    /// Whether the last heartbeat is less than 60 seconds from `now` (in
+    /// either direction: a heartbeat from the far future is a wrong clock,
+    /// not a sign of life).
+    pub fn is_healthy_at(&self, now: DateTime<Utc>) -> bool {
+        (now - self.last_heartbeat).num_seconds().abs() < 60
     }
 
     /// Update the node's load.
@@ -133,110 +161,6 @@ pub enum NodeStatus {
     Draining,
     /// Node is offline
     Offline,
-}
-
-/// Geo-distributed registry mesh manager.
-#[derive(Debug, Clone)]
-pub struct RegistryMesh {
-    nodes: Arc<Mutex<HashMap<Uuid, RegistryNode>>>,
-    /// Latency matrix between nodes
-    latency_matrix: Arc<Mutex<HashMap<(Uuid, Uuid), u64>>>,
-}
-
-impl RegistryMesh {
-    /// Creates a new empty registry mesh.
-    pub fn new() -> Self {
-        Self {
-            nodes: Arc::new(Mutex::new(HashMap::new())),
-            latency_matrix: Arc::new(Mutex::new(HashMap::new())),
-        }
-    }
-
-    /// Register a new node in the mesh.
-    pub fn register_node(&self, node: RegistryNode) -> Uuid {
-        let node_id = node.node_id;
-        self.nodes
-            .lock()
-            .expect("nodes mutex poisoned")
-            .insert(node_id, node);
-        node_id
-    }
-
-    /// Get a node by ID.
-    pub fn get_node(&self, node_id: Uuid) -> Option<RegistryNode> {
-        self.nodes
-            .lock()
-            .expect("nodes mutex poisoned")
-            .get(&node_id)
-            .cloned()
-    }
-
-    /// List all active nodes.
-    pub fn active_nodes(&self) -> Vec<RegistryNode> {
-        self.nodes
-            .lock()
-            .expect("nodes mutex poisoned")
-            .values()
-            .filter(|n| n.status == NodeStatus::Active && n.is_healthy())
-            .cloned()
-            .collect()
-    }
-
-    /// Find nodes serving a specific jurisdiction.
-    pub fn nodes_for_jurisdiction(&self, jurisdiction: &str) -> Vec<RegistryNode> {
-        self.active_nodes()
-            .into_iter()
-            .filter(|n| n.serves_jurisdiction(jurisdiction))
-            .collect()
-    }
-
-    /// Find the closest node to a given region.
-    pub fn closest_node(&self, region: &GeographicRegion) -> Option<RegistryNode> {
-        self.active_nodes()
-            .into_iter()
-            .min_by_key(|n| n.region.default_latency_to(region))
-    }
-
-    /// Set latency between two nodes.
-    pub fn set_latency(&self, from: Uuid, to: Uuid, latency_ms: u64) {
-        self.latency_matrix
-            .lock()
-            .expect("latency_matrix mutex poisoned")
-            .insert((from, to), latency_ms);
-        self.latency_matrix
-            .lock()
-            .expect("latency_matrix mutex poisoned")
-            .insert((to, from), latency_ms);
-    }
-
-    /// Get latency between two nodes.
-    pub fn get_latency(&self, from: Uuid, to: Uuid) -> Option<u64> {
-        self.latency_matrix
-            .lock()
-            .expect("latency_matrix mutex poisoned")
-            .get(&(from, to))
-            .copied()
-    }
-
-    /// Remove a node from the mesh.
-    pub fn remove_node(&self, node_id: Uuid) -> bool {
-        self.nodes
-            .lock()
-            .expect("nodes mutex poisoned")
-            .remove(&node_id)
-            .is_some()
-    }
-
-    /// Count total nodes in mesh.
-    pub fn node_count(&self) -> usize {
-        self.nodes.lock().expect("nodes mutex poisoned").len()
-    }
-}
-
-impl Default for RegistryMesh {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 /// Jurisdiction-aware routing configuration.
@@ -265,36 +189,44 @@ impl JurisdictionRouter {
     }
 
     /// Route a request based on jurisdiction.
+    ///
+    /// Candidates are the active nodes that serve the jurisdiction and are in
+    /// a region the rule allows ([`RoutingRule::allows_region`]). `None`
+    /// means no rule or no candidate.
+    ///
+    /// [`RoutingStrategy::Closest`] ranks by
+    /// [`RegistryMesh::latency_to_region`]. [`RoutingStrategy::Primary`]
+    /// falls back to the least loaded candidate when the primary is not one.
     pub fn route(&self, jurisdiction: &str, mesh: &RegistryMesh) -> Option<Uuid> {
         let rule = self.get_rule(jurisdiction)?;
-
-        let candidates = mesh.nodes_for_jurisdiction(jurisdiction);
-        if candidates.is_empty() {
-            return None;
-        }
+        let candidates: Vec<RegistryNode> = mesh
+            .nodes_for_jurisdiction(jurisdiction)
+            .into_iter()
+            .filter(|n| rule.allows_region(&n.region))
+            .collect();
+        let least_loaded = |nodes: &[RegistryNode]| {
+            nodes
+                .iter()
+                .min_by(|a, b| a.load.total_cmp(&b.load))
+                .map(|n| n.node_id)
+        };
 
         match &rule.strategy {
-            RoutingStrategy::Closest(region) => candidates
-                .into_iter()
-                .min_by_key(|n| n.region.default_latency_to(region))
-                .map(|n| n.node_id),
-            RoutingStrategy::LeastLoaded => candidates
-                .into_iter()
-                .filter(|n| n.has_capacity())
-                .min_by(|a, b| {
-                    a.load
-                        .partial_cmp(&b.load)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                })
-                .map(|n| n.node_id),
-            RoutingStrategy::Primary(primary_id) => {
-                if candidates.iter().any(|n| n.node_id == *primary_id) {
-                    Some(*primary_id)
-                } else {
-                    // Fallback to first available
-                    candidates.first().map(|n| n.node_id)
-                }
+            RoutingStrategy::Closest(region) => {
+                mesh.closest_of(candidates, region).map(|n| n.node_id)
             }
+            RoutingStrategy::LeastLoaded => {
+                let free: Vec<RegistryNode> = candidates
+                    .into_iter()
+                    .filter(|n| n.has_capacity())
+                    .collect();
+                least_loaded(&free)
+            }
+            RoutingStrategy::Primary(primary) => candidates
+                .iter()
+                .find(|n| n.node_id == *primary)
+                .map(|n| n.node_id)
+                .or_else(|| least_loaded(&candidates)),
         }
     }
 
@@ -368,142 +300,12 @@ impl RoutingRule {
 /// Routing strategy for requests.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum RoutingStrategy {
-    /// Route to closest node in specified region
+    /// Route to the node with the lowest latency to the region
     Closest(GeographicRegion),
     /// Route to least loaded node
     LeastLoaded,
     /// Route to specific primary node
     Primary(Uuid),
-}
-
-/// Data sovereignty compliance manager.
-#[derive(Debug, Clone)]
-pub struct SovereigntyManager {
-    /// Compliance policies by jurisdiction
-    policies: Arc<Mutex<HashMap<String, SovereigntyPolicy>>>,
-}
-
-impl SovereigntyManager {
-    /// Creates a new sovereignty manager.
-    pub fn new() -> Self {
-        Self {
-            policies: Arc::new(Mutex::new(HashMap::new())),
-        }
-    }
-
-    /// Add a sovereignty policy for a jurisdiction.
-    pub fn add_policy(&self, jurisdiction: String, policy: SovereigntyPolicy) {
-        self.policies
-            .lock()
-            .expect("policies mutex poisoned")
-            .insert(jurisdiction, policy);
-    }
-
-    /// Get policy for a jurisdiction.
-    pub fn get_policy(&self, jurisdiction: &str) -> Option<SovereigntyPolicy> {
-        self.policies
-            .lock()
-            .expect("policies mutex poisoned")
-            .get(jurisdiction)
-            .cloned()
-    }
-
-    /// Validate if a node can store data for a jurisdiction.
-    pub fn validate_storage(&self, jurisdiction: &str, node: &RegistryNode) -> bool {
-        let policy = match self.get_policy(jurisdiction) {
-            Some(p) => p,
-            None => return true, // No policy = allow all
-        };
-
-        policy.allowed_regions.contains(&node.region)
-    }
-
-    /// Validate if data can be replicated between regions.
-    pub fn validate_replication(
-        &self,
-        jurisdiction: &str,
-        from_region: &GeographicRegion,
-        to_region: &GeographicRegion,
-    ) -> bool {
-        let policy = match self.get_policy(jurisdiction) {
-            Some(p) => p,
-            None => return true,
-        };
-
-        if !policy.allow_cross_border_replication {
-            return from_region == to_region;
-        }
-
-        policy.allowed_regions.contains(to_region)
-    }
-
-    /// List all jurisdictions with policies.
-    pub fn jurisdictions_with_policies(&self) -> Vec<String> {
-        self.policies
-            .lock()
-            .expect("policies mutex poisoned")
-            .keys()
-            .cloned()
-            .collect()
-    }
-
-    /// Count policies.
-    pub fn policy_count(&self) -> usize {
-        self.policies.lock().expect("policies mutex poisoned").len()
-    }
-}
-
-impl Default for SovereigntyManager {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-/// Data sovereignty policy for a jurisdiction.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SovereigntyPolicy {
-    /// Regions where data can be stored
-    pub allowed_regions: Vec<GeographicRegion>,
-    /// Whether cross-border replication is allowed
-    pub allow_cross_border_replication: bool,
-    /// Encryption required for cross-border transfer
-    pub require_encryption: bool,
-    /// Data retention period in days
-    pub retention_days: Option<u32>,
-}
-
-impl SovereigntyPolicy {
-    /// Creates a strict policy (single region, no cross-border).
-    pub fn strict(region: GeographicRegion) -> Self {
-        Self {
-            allowed_regions: vec![region],
-            allow_cross_border_replication: false,
-            require_encryption: true,
-            retention_days: None,
-        }
-    }
-
-    /// Creates a relaxed policy (multiple regions, cross-border allowed).
-    pub fn relaxed(regions: Vec<GeographicRegion>) -> Self {
-        Self {
-            allowed_regions: regions,
-            allow_cross_border_replication: true,
-            require_encryption: false,
-            retention_days: None,
-        }
-    }
-
-    /// Set retention period.
-    pub fn with_retention(mut self, days: u32) -> Self {
-        self.retention_days = Some(days);
-        self
-    }
-
-    /// Require encryption for cross-border transfers.
-    pub fn require_encryption(mut self) -> Self {
-        self.require_encryption = true;
-        self
-    }
 }
 
 /// Global statute namespace manager.
@@ -523,20 +325,12 @@ impl GlobalNamespace {
 
     /// Register a namespace for a jurisdiction.
     pub fn register_namespace(&self, namespace: String, info: NamespaceInfo) -> bool {
-        self.namespaces
-            .lock()
-            .expect("namespaces mutex poisoned")
-            .insert(namespace, info)
-            .is_none()
+        lock(&self.namespaces).insert(namespace, info).is_none()
     }
 
     /// Get namespace info.
     pub fn get_namespace(&self, namespace: &str) -> Option<NamespaceInfo> {
-        self.namespaces
-            .lock()
-            .expect("namespaces mutex poisoned")
-            .get(namespace)
-            .cloned()
+        lock(&self.namespaces).get(namespace).cloned()
     }
 
     /// Parse a fully qualified statute ID.
@@ -556,29 +350,17 @@ impl GlobalNamespace {
 
     /// List all registered namespaces.
     pub fn list_namespaces(&self) -> Vec<String> {
-        self.namespaces
-            .lock()
-            .expect("namespaces mutex poisoned")
-            .keys()
-            .cloned()
-            .collect()
+        lock(&self.namespaces).keys().cloned().collect()
     }
 
     /// Count namespaces.
     pub fn namespace_count(&self) -> usize {
-        self.namespaces
-            .lock()
-            .expect("namespaces mutex poisoned")
-            .len()
+        lock(&self.namespaces).len()
     }
 
     /// Remove a namespace.
     pub fn remove_namespace(&self, namespace: &str) -> bool {
-        self.namespaces
-            .lock()
-            .expect("namespaces mutex poisoned")
-            .remove(namespace)
-            .is_some()
+        lock(&self.namespaces).remove(namespace).is_some()
     }
 }
 
@@ -690,15 +472,12 @@ impl ReplicationManager {
 
     /// Get current replication strategy.
     pub fn strategy(&self) -> ReplicationStrategy {
-        self.strategy
-            .lock()
-            .expect("strategy mutex poisoned")
-            .clone()
+        lock(&self.strategy).clone()
     }
 
     /// Update replication strategy.
     pub fn set_strategy(&self, strategy: ReplicationStrategy) {
-        *self.strategy.lock().expect("strategy mutex poisoned") = strategy;
+        *lock(&self.strategy) = strategy;
     }
 
     /// Record a replication operation.
@@ -716,16 +495,17 @@ impl ReplicationManager {
             latency_ms,
             success,
         };
-        self.log.lock().expect("log mutex poisoned").push(entry);
+        lock(&self.log).push(entry);
     }
 
     /// Get replication statistics.
     pub fn statistics(&self) -> ReplicationStatistics {
-        let log = self.log.lock().expect("log mutex poisoned");
+        let log = lock(&self.log);
         let total = log.len();
         let successful = log.iter().filter(|e| e.success).count();
         let avg_latency = if total > 0 {
-            log.iter().map(|e| e.latency_ms).sum::<u64>() / total as u64
+            let sum: u128 = log.iter().map(|e| u128::from(e.latency_ms)).sum();
+            u64::try_from(sum / total as u128).unwrap_or(u64::MAX)
         } else {
             0
         };
@@ -740,12 +520,12 @@ impl ReplicationManager {
 
     /// Get replication log entries.
     pub fn get_log(&self) -> Vec<ReplicationLogEntry> {
-        self.log.lock().expect("log mutex poisoned").clone()
+        lock(&self.log).clone()
     }
 
     /// Clear replication log.
     pub fn clear_log(&self) {
-        self.log.lock().expect("log mutex poisoned").clear();
+        lock(&self.log).clear();
     }
 }
 
@@ -784,343 +564,5 @@ impl ReplicationStatistics {
             return 0.0;
         }
         self.successful_replications as f64 / self.total_replications as f64
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_registry_node_creation() {
-        let mut node = RegistryNode::new(
-            GeographicRegion::NorthAmerica,
-            "https://na.registry.example.com".to_string(),
-        );
-
-        assert_eq!(node.region, GeographicRegion::NorthAmerica);
-        assert_eq!(node.status, NodeStatus::Active);
-        assert!(node.is_healthy());
-
-        node.add_jurisdiction("US".to_string());
-        assert!(node.serves_jurisdiction("US"));
-        assert!(!node.serves_jurisdiction("UK"));
-    }
-
-    #[test]
-    fn test_registry_mesh_operations() {
-        let mesh = RegistryMesh::new();
-
-        let node1 = RegistryNode::new(
-            GeographicRegion::NorthAmerica,
-            "https://na.example.com".to_string(),
-        );
-        let node1_id = node1.node_id;
-
-        mesh.register_node(node1);
-        assert_eq!(mesh.node_count(), 1);
-
-        let retrieved = mesh.get_node(node1_id);
-        assert!(retrieved.is_some());
-
-        mesh.remove_node(node1_id);
-        assert_eq!(mesh.node_count(), 0);
-    }
-
-    #[test]
-    fn test_jurisdiction_routing() {
-        let mesh = RegistryMesh::new();
-        let mut router = JurisdictionRouter::new();
-
-        let mut node = RegistryNode::new(
-            GeographicRegion::EuropeanUnion,
-            "https://eu.example.com".to_string(),
-        );
-        node.add_jurisdiction("UK".to_string());
-        let node_id = node.node_id;
-
-        mesh.register_node(node);
-
-        let rule = RoutingRule::closest(GeographicRegion::EuropeanUnion);
-        router.add_rule("UK".to_string(), rule);
-
-        let routed = router.route("UK", &mesh);
-        assert_eq!(routed, Some(node_id));
-    }
-
-    #[test]
-    fn test_sovereignty_policy_strict() {
-        let policy = SovereigntyPolicy::strict(GeographicRegion::EuropeanUnion);
-
-        assert_eq!(policy.allowed_regions.len(), 1);
-        assert!(!policy.allow_cross_border_replication);
-        assert!(policy.require_encryption);
-    }
-
-    #[test]
-    fn test_sovereignty_manager() {
-        let manager = SovereigntyManager::new();
-        let policy = SovereigntyPolicy::strict(GeographicRegion::EuropeanUnion);
-
-        manager.add_policy("GDPR".to_string(), policy);
-        assert_eq!(manager.policy_count(), 1);
-
-        let node = RegistryNode::new(
-            GeographicRegion::EuropeanUnion,
-            "https://eu.example.com".to_string(),
-        );
-
-        assert!(manager.validate_storage("GDPR", &node));
-
-        let us_node = RegistryNode::new(
-            GeographicRegion::NorthAmerica,
-            "https://us.example.com".to_string(),
-        );
-
-        assert!(!manager.validate_storage("GDPR", &us_node));
-    }
-
-    #[test]
-    fn test_global_namespace() {
-        let namespace = GlobalNamespace::new();
-
-        let info = NamespaceInfo::new(
-            "US".to_string(),
-            "United States Federal Law".to_string(),
-            "US Congress".to_string(),
-        );
-
-        assert!(namespace.register_namespace("us-federal".to_string(), info));
-        assert_eq!(namespace.namespace_count(), 1);
-
-        let fqn = namespace.create_fqn("us-federal", "title-18-sec-1001");
-        assert_eq!(fqn, "us-federal::title-18-sec-1001");
-
-        let parsed = namespace.parse_fqn(&fqn);
-        assert_eq!(
-            parsed,
-            Some(("us-federal".to_string(), "title-18-sec-1001".to_string()))
-        );
-    }
-
-    #[test]
-    fn test_replication_strategy() {
-        let sync = ReplicationStrategy::synchronous();
-        assert!(matches!(sync.mode, ReplicationMode::Synchronous));
-        assert_eq!(sync.max_staleness_seconds, 0);
-
-        let async_strat = ReplicationStrategy::asynchronous(60);
-        assert!(matches!(async_strat.mode, ReplicationMode::Asynchronous));
-        assert_eq!(async_strat.max_staleness_seconds, 60);
-
-        let quorum = ReplicationStrategy::quorum(3);
-        assert!(matches!(
-            quorum.mode,
-            ReplicationMode::Quorum { quorum_size: 3 }
-        ));
-    }
-
-    #[test]
-    fn test_replication_manager() {
-        let manager = ReplicationManager::new(ReplicationStrategy::synchronous());
-
-        let source = Uuid::new_v4();
-        let targets = vec![Uuid::new_v4(), Uuid::new_v4()];
-
-        manager.record_replication(source, targets.clone(), 50, true);
-        manager.record_replication(source, targets, 75, true);
-
-        let stats = manager.statistics();
-        assert_eq!(stats.total_replications, 2);
-        assert_eq!(stats.successful_replications, 2);
-        assert_eq!(stats.success_rate(), 1.0);
-    }
-
-    #[test]
-    fn test_geographic_region_latency() {
-        let na = GeographicRegion::NorthAmerica;
-        let eu = GeographicRegion::EuropeanUnion;
-        let ap = GeographicRegion::AsiaPacific;
-
-        assert_eq!(na.default_latency_to(&na), 5);
-        assert_eq!(na.default_latency_to(&eu), 80);
-        assert_eq!(eu.default_latency_to(&ap), 200);
-    }
-
-    #[test]
-    fn test_routing_rule_sovereignty() {
-        let rule = RoutingRule::closest(GeographicRegion::EuropeanUnion)
-            .with_sovereignty(vec![GeographicRegion::EuropeanUnion]);
-
-        assert!(rule.sovereignty_required);
-        assert!(rule.allows_region(&GeographicRegion::EuropeanUnion));
-        assert!(!rule.allows_region(&GeographicRegion::NorthAmerica));
-    }
-
-    #[test]
-    fn test_node_capacity_management() {
-        let mut node = RegistryNode::new(
-            GeographicRegion::AsiaPacific,
-            "https://ap.example.com".to_string(),
-        );
-
-        assert!(node.has_capacity());
-
-        node.set_load(0.95);
-        assert!(!node.has_capacity());
-
-        node.set_load(0.5);
-        assert!(node.has_capacity());
-
-        node.status = NodeStatus::Maintenance;
-        assert!(!node.has_capacity());
-    }
-
-    #[test]
-    fn test_sovereignty_cross_border_validation() {
-        let manager = SovereigntyManager::new();
-        let policy = SovereigntyPolicy::relaxed(vec![
-            GeographicRegion::EuropeanUnion,
-            GeographicRegion::NorthAmerica,
-        ]);
-
-        manager.add_policy("TRANSATLANTIC".to_string(), policy);
-
-        assert!(manager.validate_replication(
-            "TRANSATLANTIC",
-            &GeographicRegion::EuropeanUnion,
-            &GeographicRegion::NorthAmerica
-        ));
-
-        assert!(!manager.validate_replication(
-            "TRANSATLANTIC",
-            &GeographicRegion::EuropeanUnion,
-            &GeographicRegion::AsiaPacific
-        ));
-    }
-
-    #[test]
-    fn test_mesh_closest_node() {
-        let mesh = RegistryMesh::new();
-
-        let na_node = RegistryNode::new(
-            GeographicRegion::NorthAmerica,
-            "https://na.example.com".to_string(),
-        );
-        let eu_node = RegistryNode::new(
-            GeographicRegion::EuropeanUnion,
-            "https://eu.example.com".to_string(),
-        );
-
-        mesh.register_node(na_node);
-        mesh.register_node(eu_node);
-
-        let closest = mesh.closest_node(&GeographicRegion::NorthAmerica);
-        assert!(closest.is_some());
-        assert_eq!(closest.unwrap().region, GeographicRegion::NorthAmerica);
-    }
-
-    #[test]
-    fn test_replication_statistics() {
-        let manager = ReplicationManager::new(ReplicationStrategy::asynchronous(60));
-
-        let source = Uuid::new_v4();
-        manager.record_replication(source, vec![Uuid::new_v4()], 100, true);
-        manager.record_replication(source, vec![Uuid::new_v4()], 200, true);
-        manager.record_replication(source, vec![Uuid::new_v4()], 150, false);
-
-        let stats = manager.statistics();
-        assert_eq!(stats.total_replications, 3);
-        assert_eq!(stats.successful_replications, 2);
-        assert_eq!(stats.failed_replications, 1);
-        assert_eq!(stats.average_latency_ms, 150);
-        assert!((stats.success_rate() - 0.666).abs() < 0.01);
-    }
-
-    #[test]
-    fn test_least_loaded_routing() {
-        let mesh = RegistryMesh::new();
-        let mut router = JurisdictionRouter::new();
-
-        let mut node1 = RegistryNode::new(
-            GeographicRegion::NorthAmerica,
-            "https://na1.example.com".to_string(),
-        );
-        node1.set_load(0.8);
-        node1.add_jurisdiction("US".to_string());
-        let _node1_id = node1.node_id;
-
-        let mut node2 = RegistryNode::new(
-            GeographicRegion::NorthAmerica,
-            "https://na2.example.com".to_string(),
-        );
-        node2.set_load(0.3);
-        node2.add_jurisdiction("US".to_string());
-        let node2_id = node2.node_id;
-
-        mesh.register_node(node1);
-        mesh.register_node(node2);
-
-        let rule = RoutingRule::least_loaded();
-        router.add_rule("US".to_string(), rule);
-
-        let routed = router.route("US", &mesh);
-        assert_eq!(routed, Some(node2_id)); // Should route to less loaded node
-    }
-
-    #[test]
-    fn test_namespace_removal() {
-        let namespace = GlobalNamespace::new();
-        let info = NamespaceInfo::new(
-            "TEST".to_string(),
-            "Test Jurisdiction".to_string(),
-            "Test Authority".to_string(),
-        );
-
-        namespace.register_namespace("test".to_string(), info);
-        assert_eq!(namespace.namespace_count(), 1);
-
-        assert!(namespace.remove_namespace("test"));
-        assert_eq!(namespace.namespace_count(), 0);
-        assert!(!namespace.remove_namespace("test"));
-    }
-
-    #[test]
-    fn test_node_heartbeat() {
-        let mut node = RegistryNode::new(
-            GeographicRegion::Africa,
-            "https://af.example.com".to_string(),
-        );
-
-        let first_heartbeat = node.last_heartbeat;
-        std::thread::sleep(std::time::Duration::from_millis(10));
-        node.heartbeat();
-
-        assert!(node.last_heartbeat > first_heartbeat);
-        assert!(node.is_healthy());
-    }
-
-    #[test]
-    fn test_replication_log_management() {
-        let manager = ReplicationManager::new(ReplicationStrategy::quorum(2));
-
-        manager.record_replication(Uuid::new_v4(), vec![Uuid::new_v4()], 50, true);
-        assert_eq!(manager.get_log().len(), 1);
-
-        manager.clear_log();
-        assert_eq!(manager.get_log().len(), 0);
-    }
-
-    #[test]
-    fn test_mesh_latency_matrix() {
-        let mesh = RegistryMesh::new();
-
-        let node1_id = Uuid::new_v4();
-        let node2_id = Uuid::new_v4();
-
-        mesh.set_latency(node1_id, node2_id, 150);
-
-        assert_eq!(mesh.get_latency(node1_id, node2_id), Some(150));
-        assert_eq!(mesh.get_latency(node2_id, node1_id), Some(150)); // Symmetric
     }
 }

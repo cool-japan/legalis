@@ -1,5 +1,9 @@
 //! Retention policies and GDPR compliance for audit trails.
 
+pub mod pseudonym;
+
+pub use pseudonym::{NO_PSEUDONYM_KEY, Pseudonymizer};
+
 use crate::{AuditRecord, DecisionContext};
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
@@ -17,10 +21,12 @@ pub struct RetentionPolicy {
 }
 
 impl RetentionPolicy {
-    /// Creates a new retention policy with the given max age in days.
+    /// Creates a new retention policy with the given max age in days. An age
+    /// beyond what [`Duration`] can hold saturates (`i64::MAX` days: kept for
+    /// ever).
     pub fn new(days: i64) -> Self {
         Self {
-            max_age: Duration::days(days),
+            max_age: crate::timespan::days(days),
             archive_before_delete: false,
             exemptions: Vec::new(),
         }
@@ -40,14 +46,18 @@ impl RetentionPolicy {
 
     /// Checks if a record should be retained according to the policy.
     pub fn should_retain(&self, record: &AuditRecord) -> bool {
-        // Check exemptions first
+        self.should_retain_at(record, Utc::now())
+    }
+
+    /// [`RetentionPolicy::should_retain`] evaluated at `now` instead of the
+    /// wall clock: exempt statutes are always retained, other records while
+    /// their age at `now` is at most [`RetentionPolicy::max_age`].
+    #[must_use]
+    pub fn should_retain_at(&self, record: &AuditRecord, now: DateTime<Utc>) -> bool {
         if self.exemptions.contains(&record.statute_id) {
             return true;
         }
-
-        // Check age
-        let age = Utc::now().signed_duration_since(record.timestamp);
-        age <= self.max_age
+        now.signed_duration_since(record.timestamp) <= self.max_age
     }
 
     /// Filters records according to the retention policy.
@@ -247,13 +257,19 @@ impl DecisionExplanation {
 pub enum MinimizationStrategy {
     /// Redact sensitive fields with asterisks
     Redact,
-    /// Replace with pseudonyms (consistent hashing)
+    /// Replace with keyed pseudonyms: equal values get equal pseudonyms
+    /// under the same key. Needs a [`Pseudonymizer`]
+    /// ([`DataMinimization::apply_with`])
     Pseudonymize,
     /// Remove entirely
     Remove,
 }
 
 /// Data minimization configuration.
+///
+/// Minimising a record changes its content on purpose, so its `record_hash`
+/// no longer verifies. Minimise copies (an export, an archive for another
+/// purpose), or migrate the chain deliberately.
 #[derive(Debug, Clone)]
 pub struct DataMinimization {
     /// Fields to minimize in context attributes
@@ -287,13 +303,24 @@ impl DataMinimization {
     }
 
     /// Applies data minimization to a record.
+    ///
+    /// [`MinimizationStrategy::Pseudonymize`] needs a key, which this entry
+    /// point does not have: the fields are then replaced with
+    /// [`NO_PSEUDONYM_KEY`] and an error is logged, so that no personal data
+    /// stays behind and nothing passes for a pseudonym. Use
+    /// [`DataMinimization::apply_with`].
     pub fn apply(&self, record: &mut AuditRecord) {
         match self.strategy {
             MinimizationStrategy::Redact => {
-                self.redact_fields(&mut record.context);
+                self.replace_fields(&mut record.context, |_| "***REDACTED***".to_string());
             }
             MinimizationStrategy::Pseudonymize => {
-                self.pseudonymize_fields(&mut record.context);
+                tracing::error!(
+                    record = %record.id,
+                    "pseudonymisation without a key: the fields are redacted instead; \
+                     use DataMinimization::apply_with"
+                );
+                self.replace_fields(&mut record.context, |_| NO_PSEUDONYM_KEY.to_string());
             }
             MinimizationStrategy::Remove => {
                 self.remove_fields(&mut record.context);
@@ -308,36 +335,34 @@ impl DataMinimization {
         }
     }
 
-    fn redact_fields(&self, context: &mut DecisionContext) {
-        for field in &self.attribute_fields {
-            if context.attributes.contains_key(field) {
-                context
-                    .attributes
-                    .insert(field.clone(), "***REDACTED***".to_string());
+    /// Applies data minimization to a record, with `pseudonymizer` for
+    /// [`MinimizationStrategy::Pseudonymize`]. A field that already holds a
+    /// pseudonym of this pseudonymizer is left as it is.
+    pub fn apply_with(&self, record: &mut AuditRecord, pseudonymizer: &Pseudonymizer) {
+        match self.strategy {
+            MinimizationStrategy::Pseudonymize => {
+                self.replace_fields(&mut record.context, |value| pseudonymizer.pseudonym(value))
             }
-        }
-
-        for field in &self.metadata_fields {
-            if context.metadata.contains_key(field) {
-                context
-                    .metadata
-                    .insert(field.clone(), "***REDACTED***".to_string());
-            }
+            MinimizationStrategy::Redact | MinimizationStrategy::Remove => self.apply(record),
         }
     }
 
-    fn pseudonymize_fields(&self, context: &mut DecisionContext) {
+    /// [`DataMinimization::apply_with`] for several records.
+    pub fn apply_batch_with(&self, records: &mut [AuditRecord], pseudonymizer: &Pseudonymizer) {
+        for record in records {
+            self.apply_with(record, pseudonymizer);
+        }
+    }
+
+    fn replace_fields(&self, context: &mut DecisionContext, replace: impl Fn(&str) -> String) {
         for field in &self.attribute_fields {
-            if let Some(value) = context.attributes.get(field) {
-                let pseudo = Self::compute_pseudonym(value);
-                context.attributes.insert(field.clone(), pseudo);
+            if let Some(value) = context.attributes.get_mut(field) {
+                *value = replace(value);
             }
         }
-
         for field in &self.metadata_fields {
-            if let Some(value) = context.metadata.get(field) {
-                let pseudo = Self::compute_pseudonym(value);
-                context.metadata.insert(field.clone(), pseudo);
+            if let Some(value) = context.metadata.get_mut(field) {
+                *value = replace(value);
             }
         }
     }
@@ -350,18 +375,6 @@ impl DataMinimization {
         for field in &self.metadata_fields {
             context.metadata.remove(field);
         }
-    }
-
-    fn compute_pseudonym(value: &str) -> String {
-        // Simple hash-based pseudonymization
-        let hash = {
-            let mut h: u64 = 0;
-            for byte in value.bytes() {
-                h = h.wrapping_mul(31).wrapping_add(byte as u64);
-            }
-            h
-        };
-        format!("PSEUDO_{:016x}", hash)
     }
 }
 
@@ -392,19 +405,44 @@ impl AutoMinimizationPolicy {
         self
     }
 
-    /// Checks if a record should be minimized.
+    /// Checks if a record should be minimized now.
     pub fn should_minimize(&self, record: &AuditRecord) -> bool {
+        self.should_minimize_at(record, Utc::now())
+    }
+
+    /// Checks if a record should be minimized at `now`.
+    pub fn should_minimize_at(&self, record: &AuditRecord, now: DateTime<Utc>) -> bool {
         // Check exemptions
         if self.exemptions.contains(&record.statute_id) {
             return false;
         }
 
         // Check age
-        let age = Utc::now().signed_duration_since(record.timestamp);
+        let age = now.signed_duration_since(record.timestamp);
         age.num_days() >= self.apply_after_days
     }
 
-    /// Applies minimization to eligible records.
+    /// Applies minimization to the records eligible at `now`, with
+    /// `pseudonymizer` for [`MinimizationStrategy::Pseudonymize`], and
+    /// returns how many there were.
+    pub fn apply_with_at(
+        &self,
+        records: &mut [AuditRecord],
+        pseudonymizer: &Pseudonymizer,
+        now: DateTime<Utc>,
+    ) -> usize {
+        let mut minimized = 0;
+        for record in records {
+            if self.should_minimize_at(record, now) {
+                self.minimization.apply_with(record, pseudonymizer);
+                minimized += 1;
+            }
+        }
+        minimized
+    }
+
+    /// Applies minimization to eligible records ([`DataMinimization::apply`]:
+    /// without a key, fields to pseudonymise are redacted).
     pub fn apply(&self, records: &mut [AuditRecord]) -> usize {
         let mut minimized_count = 0;
 
@@ -557,8 +595,27 @@ mod tests {
         minimization.apply(&mut record);
 
         let pseudonym = record.context.attributes.get("ssn").unwrap();
-        assert!(pseudonym.starts_with("PSEUDO_"));
-        assert_ne!(pseudonym, "123-45-6789");
+        assert_eq!(pseudonym, NO_PSEUDONYM_KEY);
+
+        let mut record = create_test_record("statute-1", Uuid::new_v4(), 40);
+        record
+            .context
+            .attributes
+            .insert("ssn".to_string(), "123-45-6789".to_string());
+        let key = Pseudonymizer::new("k1", &[7; 32]).unwrap();
+        let policy = AutoMinimizationPolicy::new(30, minimization);
+        let now = record.timestamp + Duration::days(40);
+        let records = std::slice::from_mut(&mut record);
+        assert_eq!(policy.apply_with_at(records, &key, now), 1);
+        let first = records[0].context.attributes["ssn"].clone();
+        assert!(key.is_pseudonym(&first));
+        // A second run does not pseudonymise the pseudonym.
+        policy.apply_with_at(records, &key, now);
+        assert_eq!(records[0].context.attributes["ssn"], first);
+        assert_eq!(
+            policy.apply_with_at(records, &key, now - Duration::days(20)),
+            0
+        );
     }
 
     #[test]

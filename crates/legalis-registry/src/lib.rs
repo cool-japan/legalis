@@ -13,13 +13,26 @@
 use chrono::{DateTime, Utc};
 use legalis_core::Statute;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use thiserror::Error;
 use uuid::Uuid;
 
+mod akn_doc;
+pub mod crypto_contexts;
+pub mod error;
 mod functions;
 mod functions_2;
+mod incremental;
+pub mod model_provider;
+mod nonce_cache;
+mod pii;
+mod registry_copy;
+mod registry_insights;
+mod retention;
+pub mod runtime;
+mod sync_util;
+mod time_util;
 mod trait_impls;
 mod types;
 mod types_3;
@@ -30,8 +43,13 @@ mod types_6;
 mod types_7;
 mod types_8;
 
+pub use error::{ServiceError, ServiceResult};
 pub use functions::*;
 pub use functions_2::*;
+pub use pii::{CREDIT_CARD_FIELD, MIN_PSEUDONYM_KEY_BYTES};
+pub use registry_insights::{
+    DEFAULT_LINEAGE_CAPACITY, RESIDENCY_METADATA_KEY, SovereigntyDecision, region_for_jurisdiction,
+};
 pub use types::*;
 pub use types_3::*;
 pub use types_4::*;
@@ -101,94 +119,94 @@ pub mod storage;
 #[cfg(feature = "graphql")]
 pub mod graphql;
 
-/// Represents a change in a field between two statute versions.
-/// Represents differences between two statute entries.
-/// A validation error.
-/// Validates that statute ID is not empty.
-/// Validates that title is not empty.
-/// Validates that jurisdiction is valid.
-/// Validates that effective and expiry dates are logical.
-/// Validates that tags are not empty and unique.
-/// A collection of validation rules.
-/// Operation metrics for the registry.
-/// Strategy for resolving conflicts during merge.
-/// A conflict that occurred during merge.
-/// Result of a merge operation.
+// Represents a change in a field between two statute versions.
+// Represents differences between two statute entries.
+// A validation error.
+// Validates that statute ID is not empty.
+// Validates that title is not empty.
+// Validates that jurisdiction is valid.
+// Validates that effective and expiry dates are logical.
+// Validates that tags are not empty and unique.
+// A collection of validation rules.
+// Operation metrics for the registry.
+// Strategy for resolving conflicts during merge.
+// A conflict that occurred during merge.
+// Result of a merge operation.
 // ============================================================================
 // ============================================================================
 // ============================================================================
-/// Result of batch validation.
-/// Cache entry with TTL (Time To Live).
-/// Search cache configuration.
-/// Audit log entry capturing detailed operation information.
-/// Types of auditable operations.
-/// Result of an audited operation.
-/// Audit trail manager for tracking all operations.
-/// Health status of the registry.
-/// Comprehensive health check result.
-/// Health status of individual components.
-/// Difference between two registries.
-/// Details of differences in a specific statute.
-/// Configuration for bulk operations.
-/// Result of a bulk operation.
-/// Performance benchmark result.
-/// Benchmark suite for registry operations.
-/// Rate limit configuration.
-/// Rate limiter for protecting against abuse.
-/// Circuit breaker state.
-/// Circuit breaker configuration.
-/// Circuit breaker for fault tolerance.
-/// Log level for observability.
-/// Structured log entry.
-/// Metric type for observability.
-/// Metric entry for observability.
-/// Observability collector for logs and metrics.
-/// Quality score for a statute entry (0.0 - 100.0).
-/// Quality assessment for a statute entry.
-/// Similarity measure between two statutes.
-/// A potential duplicate statute pair.
-/// Result of duplicate detection.
-/// Data profile for a field in the registry.
-/// Comprehensive data profile for the registry.
-/// Enrichment suggestion for a statute entry.
-/// Type of data enrichment.
-/// Result of automatic enrichment analysis.
-/// Enrichment configuration.
-/// Type of lineage operation.
-/// Lineage entry tracking data provenance.
-/// Data lineage tracker.
-/// Records a lineage entry for a statute.
-/// PII (Personally Identifiable Information) field types.
-/// A detected PII instance in statute content.
-/// Result of PII detection scan.
-/// PII masking strategy.
-/// PII detector and handler.
-/// Data retention rule for automatic cleanup.
-/// Data retention configuration.
-/// Retention rules
-/// Auto-apply retention rules
-/// Dry-run mode (don't actually delete)
-/// Result of applying retention rules.
-/// Audit report format.
-/// Audit report configuration.
-/// Generated audit report.
-/// Creates a new audit report.
-/// Geographic region for data sovereignty.
-/// Data sovereignty configuration.
-/// Compliance dashboard metrics.
-/// Creates a new compliance dashboard.
-/// Permission types for statute operations.
-/// User role in the system.
-/// Attribute-based access control condition.
-/// Access control policy.
-/// Temporary access grant.
-/// User with access control attributes.
-/// Access control manager.
-/// Registered users
-/// Access policies
-/// Temporary access grants
-/// Enable/disable access control
-/// Government database import configuration and execution.
+// Result of batch validation.
+// Cache entry with TTL (Time To Live).
+// Search cache configuration.
+// Audit log entry capturing detailed operation information.
+// Types of auditable operations.
+// Result of an audited operation.
+// Audit trail manager for tracking all operations.
+// Health status of the registry.
+// Comprehensive health check result.
+// Health status of individual components.
+// Difference between two registries.
+// Details of differences in a specific statute.
+// Configuration for bulk operations.
+// Result of a bulk operation.
+// Performance benchmark result.
+// Benchmark suite for registry operations.
+// Rate limit configuration.
+// Rate limiter for protecting against abuse.
+// Circuit breaker state.
+// Circuit breaker configuration.
+// Circuit breaker for fault tolerance.
+// Log level for observability.
+// Structured log entry.
+// Metric type for observability.
+// Metric entry for observability.
+// Observability collector for logs and metrics.
+// Quality score for a statute entry (0.0 - 100.0).
+// Quality assessment for a statute entry.
+// Similarity measure between two statutes.
+// A potential duplicate statute pair.
+// Result of duplicate detection.
+// Data profile for a field in the registry.
+// Comprehensive data profile for the registry.
+// Enrichment suggestion for a statute entry.
+// Type of data enrichment.
+// Result of automatic enrichment analysis.
+// Enrichment configuration.
+// Type of lineage operation.
+// Lineage entry tracking data provenance.
+// Data lineage tracker.
+// Records a lineage entry for a statute.
+// PII (Personally Identifiable Information) field types.
+// A detected PII instance in statute content.
+// Result of PII detection scan.
+// PII masking strategy.
+// PII detector and handler.
+// Data retention rule for automatic cleanup.
+// Data retention configuration.
+// Retention rules
+// Auto-apply retention rules
+// Dry-run mode (don't actually delete)
+// Result of applying retention rules.
+// Audit report format.
+// Audit report configuration.
+// Generated audit report.
+// Creates a new audit report.
+// Geographic region for data sovereignty.
+// Data sovereignty configuration.
+// Compliance dashboard metrics.
+// Creates a new compliance dashboard.
+// Permission types for statute operations.
+// User role in the system.
+// Attribute-based access control condition.
+// Access control policy.
+// Temporary access grant.
+// User with access control attributes.
+// Access control manager.
+// Registered users
+// Access policies
+// Temporary access grants
+// Enable/disable access control
+// Government database import configuration and execution.
 pub mod government_import;
 
 /// Scheduled synchronization for periodic imports.
@@ -203,7 +221,7 @@ pub mod templates;
 /// Approval workflows for statute changes.
 pub mod workflow;
 
-/// Notification system for stakeholders.
+// Notification system for stakeholders.
 pub mod notifications;
 
 /// Task assignment for reviews.
@@ -240,7 +258,7 @@ pub mod ai_features;
 pub mod autonomous;
 /// Event Sourcing 2.0: Advanced event replay, projections, and archiving.
 pub mod event_sourcing_v2;
-/// Global Registry Network module (v0.3.0)
+// Global Registry Network module (v0.3.0)
 pub mod global_network;
 /// case law cross-references, knowledge graph visualization, and AI-powered legal research.
 pub mod knowledge_base;
@@ -254,17 +272,8 @@ mod tests;
 /// - Change stream subscriptions
 pub mod realtime;
 
-/// - Field-level encryption
 pub mod enterprise_security;
 
-/// Regulatory Sandbox module (v0.3.3): isolated statute simulation
-/// environments, impact prediction, A/B testing of statute variants,
-/// regulatory experiment tracking, and rollback-safe statute testing.
 pub mod sandbox;
 
-/// Quantum-Safe Registry module (v0.3.4): post-quantum hash-based signatures for
-/// statute entries and versions, quantum-resistant content hashing for the
-/// registry store, a BB84-style QKD key-agreement model, hybrid classical+PQ
-/// signature envelopes, and quantum-safe audit-trail verification over the
-/// registry's event log.
 pub mod quantum_safe;

@@ -850,3 +850,91 @@ fn test_complex_conditions_with_new_operators() {
     assert_eq!(statute.conditions.len(), 1);
     assert_eq!(statute.exceptions.len(), 1);
 }
+
+fn flat(body: &str) -> legalis_core::Statute {
+    LegalDslParser::new()
+        .parse_statute(&format!("STATUTE s: \"S\" {{\n{body}\n}}"))
+        .expect("parse")
+}
+
+#[test]
+fn an_exception_is_not_a_precondition() {
+    // Closed by the brace, without a description.
+    let s = flat("WHEN HAS a AND NOT HAS b\nTHEN GRANT \"g\"\nEXCEPTION WHEN HAS b");
+    assert_eq!(s.preconditions.len(), 1);
+    assert_eq!(s.exceptions.len(), 1);
+    assert_eq!(s.exceptions[0].condition, Condition::has_attribute("b"));
+    assert!(s.exceptions[0].description.is_empty());
+
+    // Followed by another clause, which must survive.
+    let s = flat(
+        "WHEN HAS a\nTHEN GRANT \"g\"\nEXCEPTION WHEN HAS b \"text\"\n\
+         EXCEPTION WHEN HAS c\nDISCRETION \"d\"",
+    );
+    assert_eq!(s.preconditions, vec![Condition::has_attribute("a")]);
+    let ids: Vec<_> = s.exceptions.iter().map(|e| e.id.as_str()).collect();
+    assert_eq!(ids, ["exception-1", "exception-2"]);
+    assert_eq!(s.exceptions[0].description, "text");
+    assert_eq!(s.discretion_logic.as_deref(), Some("d"));
+}
+
+#[test]
+fn an_exception_given_as_text_only_stays_visible() {
+    let s = flat("WHEN HAS a\nTHEN GRANT \"g\"\nEXCEPTION \"Emergencies\"");
+    assert_eq!(
+        s.exceptions[0].condition,
+        Condition::Custom {
+            description: "Emergencies".to_string()
+        }
+    );
+    let context = legalis_core::AttributeBasedContext::new(std::collections::HashMap::from([(
+        "a".to_string(),
+        "true".to_string(),
+    )]));
+    assert!(legalis_core::applicability::assess(&s, &context).is_undetermined());
+
+    let empty = "STATUTE s: \"S\" { THEN GRANT \"g\" EXCEPTION }";
+    assert!(LegalDslParser::new().parse_statute(empty).is_err());
+}
+
+#[test]
+fn unless_is_a_negated_precondition() {
+    let s = flat("WHEN HAS a\nUNLESS HAS b\nTHEN GRANT \"g\"");
+    assert_eq!(
+        s.preconditions[1],
+        Condition::Not(Box::new(Condition::has_attribute("b")))
+    );
+}
+
+#[test]
+fn a_clause_after_an_exception_without_description_survives_in_the_document() {
+    let document = LegalDslParser::new()
+        .parse_document(
+            "STATUTE s: \"S\" { THEN GRANT \"g\" EXCEPTION WHEN HAS b DISCRETION \"d\" }",
+        )
+        .expect("parse");
+    assert_eq!(document.statutes[0].exceptions.len(), 1);
+    assert_eq!(document.statutes[0].discretion.as_deref(), Some("d"));
+}
+
+#[test]
+fn what_an_amendment_or_a_delegation_says_is_not_said_of_the_statute() {
+    let input = r#"STATUTE s: "T" {
+        VERSION 1
+        WHEN AGE >= 18
+        AMENDMENT old-law VERSION 7 EFFECTIVE_DATE 2001-02-03 "Updated"
+        DELEGATE agency WHEN HAS emergency
+        THEN GRANT "Right"
+    }"#;
+    let parser = LegalDslParser::new();
+    let statute = parser.parse_statute(input).unwrap();
+    assert_eq!(statute.version, 1);
+    assert_eq!(statute.temporal_validity.effective_date, None);
+    assert_eq!(statute.preconditions.len(), 1);
+    assert_eq!(statute.effect.description, "Right");
+
+    // A delegation without description leaves the next clause alone.
+    let document = parser.parse_document(input).unwrap();
+    assert_eq!(document.statutes[0].delegates.len(), 1);
+    assert_eq!(document.statutes[0].effects.len(), 1);
+}

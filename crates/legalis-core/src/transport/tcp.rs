@@ -223,13 +223,14 @@ impl PeerAddress {
 ///
 /// The client side comes from a legalis-net [`legalis_net::TlsOptions`]
 /// (trust anchors, key-exchange policy, client certificate); the server
-/// side is a rustls server configuration with this node's certificate.
-/// legalis-net builds no server configurations, so the caller supplies one
-/// built on [`legalis_net::crypto_provider`]; it should offer
-/// [`TRANSPORT_ALPN`]. For [`PeerAuthentication::TlsClientCertificates`]
-/// the server configuration must demand client certificates (rustls does
-/// not let this be checked when binding; a connection without one is
-/// refused) and the client options must carry this node's certificate.
+/// side is this node's certificate and key
+/// ([`legalis_net::tls::TlsServerOptions`], [`TlsSettings::from_options`])
+/// or a rustls server configuration of the caller's ([`TlsSettings::new`]),
+/// which should offer [`TRANSPORT_ALPN`]. For
+/// [`PeerAuthentication::TlsClientCertificates`] the server side must
+/// demand client certificates (rustls does not let this be checked when
+/// binding; a connection without one is refused) and the client options
+/// must carry this node's certificate.
 #[cfg(feature = "transport-tls")]
 #[derive(Clone)]
 pub struct TlsSettings {
@@ -249,6 +250,22 @@ impl std::fmt::Debug for TlsSettings {
 
 #[cfg(feature = "transport-tls")]
 impl TlsSettings {
+    /// Settings from client trust options and this node's server options
+    /// (certificate, key, demanded client certificates, key exchange).
+    ///
+    /// # Errors
+    ///
+    /// [`TransportError::Configuration`] if legalis-net rejects either.
+    pub fn from_options(
+        client: &legalis_net::TlsOptions,
+        server: &legalis_net::tls::TlsServerOptions,
+    ) -> Result<Self, TransportError> {
+        let server = server
+            .server_config(&[TRANSPORT_ALPN])
+            .map_err(|e| TransportError::Configuration(e.to_string()))?;
+        Self::new(client, Arc::new(server))
+    }
+
     /// Settings from client trust options and a server configuration.
     ///
     /// # Errors

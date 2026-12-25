@@ -49,7 +49,7 @@ fn test_concurrent_writes() {
         handle.join().unwrap();
     }
 
-    let count = trail.lock().unwrap().count();
+    let count = trail.lock().unwrap().try_count().expect("count");
     assert_eq!(count, num_threads * records_per_thread);
 }
 
@@ -84,7 +84,7 @@ fn test_concurrent_reads_and_writes() {
         let trail_clone = Arc::clone(&trail);
         let handle = thread::spawn(move || {
             for _ in 0..30 {
-                let count = trail_clone.lock().unwrap().count();
+                let count = trail_clone.lock().unwrap().try_count().expect("count");
                 assert!(count >= 50); // At least the initial records
             }
         });
@@ -95,7 +95,7 @@ fn test_concurrent_reads_and_writes() {
         handle.join().unwrap();
     }
 
-    let final_count = trail.lock().unwrap().count();
+    let final_count = trail.lock().unwrap().try_count().expect("count");
     assert_eq!(final_count, 50 + (num_writer_threads * 20));
 }
 
@@ -184,7 +184,7 @@ fn test_high_contention_scenario() {
                     }
                     1 => {
                         // Count
-                        let _ = trail_clone.lock().unwrap().count();
+                        let _ = trail_clone.lock().unwrap().try_count().expect("count");
                     }
                     2 => {
                         // Verify integrity
@@ -204,6 +204,6 @@ fn test_high_contention_scenario() {
         handle.join().unwrap();
     }
 
-    let final_count = trail.lock().unwrap().count();
+    let final_count = trail.lock().unwrap().try_count().expect("count");
     assert!(final_count > 0);
 }

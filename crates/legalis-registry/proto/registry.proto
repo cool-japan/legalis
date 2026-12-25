@@ -1,0 +1,48 @@
+// The gRPC interface of legalis-registry (feature `grpc`).
+//
+// Statutes travel as the JSON form of `StatuteEntry` (the same form as the
+// registry's backups), so every field of an entry survives the round trip.
+syntax = "proto3";
+
+package legalis.registry.v1;
+
+service RegistryService {
+  // A statute by id; `found` is false for an unknown id.
+  rpc GetStatute(GetStatuteRequest) returns (GetStatuteResponse);
+  // A page of statutes, optionally filtered by jurisdiction and tags (any).
+  rpc ListStatutes(ListStatutesRequest) returns (ListStatutesResponse);
+  // Registers a statute. Refused unless the server has a write
+  // authenticator that accepts the request's `authorization` metadata.
+  rpc RegisterStatute(RegisterStatuteRequest) returns (RegisterStatuteResponse);
+}
+
+message GetStatuteRequest {
+  string statute_id = 1;
+}
+
+message GetStatuteResponse {
+  bool found = 1;
+  string statute_json = 2;
+}
+
+message ListStatutesRequest {
+  uint32 page = 1;
+  // 0 means the default page size.
+  uint32 page_size = 2;
+  optional string jurisdiction = 3;
+  repeated string tags = 4;
+}
+
+message ListStatutesResponse {
+  repeated string statutes_json = 1;
+  uint64 total_count = 2;
+  bool has_more = 3;
+}
+
+message RegisterStatuteRequest {
+  string statute_json = 1;
+}
+
+message RegisterStatuteResponse {
+  string statute_id = 1;
+}

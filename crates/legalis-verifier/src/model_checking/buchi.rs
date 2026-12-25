@@ -573,37 +573,51 @@ impl<'a> Product<'a> {
     }
 }
 
-/// Outer pass of the nested DFS.
+/// Outer pass of the nested DFS (iterative: the product can have as many
+/// states as the system has, and a recursion that deep would overflow the
+/// stack). An accepting state is tried as a seed in post-order, as in the
+/// recursive formulation of Courcoubetis, Vardi, Wolper and Yannakakis.
 fn dfs_outer(
-    u: usize,
+    start: usize,
     adj: &[Vec<usize>],
     accepting: &[bool],
     visited: &mut [bool],
     flagged: &mut [bool],
 ) -> Option<usize> {
-    visited[u] = true;
-    for &v in &adj[u] {
-        if !visited[v]
-            && let Some(seed) = dfs_outer(v, adj, accepting, visited, flagged)
-        {
-            return Some(seed);
+    visited[start] = true;
+    // (state, index of the next successor to explore)
+    let mut stack: Vec<(usize, usize)> = vec![(start, 0)];
+    while let Some(&mut (u, ref mut next)) = stack.last_mut() {
+        if let Some(&v) = adj[u].get(*next) {
+            *next += 1;
+            if !visited[v] {
+                visited[v] = true;
+                stack.push((v, 0));
+            }
+            continue;
         }
-    }
-    if accepting[u] && dfs_inner(u, u, adj, flagged) {
-        return Some(u);
+        stack.pop();
+        if accepting[u] && dfs_inner(u, u, adj, flagged) {
+            return Some(u);
+        }
     }
     None
 }
 
-/// Inner pass of the nested DFS: looks for an edge back to `seed`.
+/// Inner pass of the nested DFS: whether `seed` is reachable from `u` through
+/// states not flagged by an earlier inner pass.
 fn dfs_inner(u: usize, seed: usize, adj: &[Vec<usize>], flagged: &mut [bool]) -> bool {
     flagged[u] = true;
-    for &v in &adj[u] {
-        if v == seed {
-            return true;
-        }
-        if !flagged[v] && dfs_inner(v, seed, adj, flagged) {
-            return true;
+    let mut stack = vec![u];
+    while let Some(x) = stack.pop() {
+        for &v in &adj[x] {
+            if v == seed {
+                return true;
+            }
+            if !flagged[v] {
+                flagged[v] = true;
+                stack.push(v);
+            }
         }
     }
     false

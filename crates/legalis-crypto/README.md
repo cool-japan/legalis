@@ -22,7 +22,7 @@ implemented.
 | `canonical` | RFC 8785 JSON Canonicalization Scheme for `serde_json::Value` and any `Serialize`, and `canonical_digest(domain, value)`; `parse_strict` reads JSON text rejecting duplicate members and integers a double cannot hold, so no two texts share a digest |
 | `encoding` | strict hex, base64 / base64url, PEM, base32 (RFC 4648, padded and unpadded, upper or lower case), base58btc and Base58Check, bech32 / bech32m (BIP-173 / BIP-350, with segwit addresses) |
 | `multiformats` | unsigned varint, multibase (base16, base32, base58btc, base64 and base64url, upper and lower case, with and without padding where defined), the multicodec table, multihash (SHA-2, SHA-3, Keccak, BLAKE3, identity), CIDv0 / CIDv1, `did:key` for Ed25519, P-256, P-384 and secp256k1 |
-| `classical` | **classical-only** signatures and encryption for interoperability, never a default: ECDSA P-256 / SHA-256, P-384 / SHA-384 and P-521 / SHA-512 (RFC 6979 with the HMAC hash of the message digest, DER and fixed `r ‖ s`, strictly parsed), RSA PKCS#1 v1.5 and PSS with SHA-256 / 384 / 512 (sign and verify; moduli 2048 to 8192 bits, odd exponents ≥ 3 and up to 32 bits), RSA key generation at 2048 / 3072 / 4096 bits, RSA-OAEP-SHA256 encryption and decryption; SPKI, PKCS#8 and PKCS#1 RSA keys as DER and PEM, public and private JWK, RFC 7638 thumbprints. ECDSA verification accepts both `s` halves (as X.509 and JWS need), so ECDSA signatures are malleable and must never serve as identifiers or de-duplication keys. `jwt` uses this module for ES* / RS* / PS* |
+| `classical` | **classical-only** signatures and encryption for interoperability, never a default: ECDSA P-256 / SHA-256, P-384 / SHA-384 and P-521 / SHA-512 (RFC 6979 with the HMAC hash of the message digest, DER and fixed `r ‖ s`, strictly parsed), RSA PKCS#1 v1.5 and PSS with SHA-256 / 384 / 512 (sign and verify; moduli 2048 to 8192 bits, odd exponents ≥ 3 and up to 32 bits), RSA key generation at 2048 / 3072 / 4096 bits, RSA-OAEP-SHA256 encryption and decryption (with or without a label); SPKI, PKCS#8 and PKCS#1 RSA keys as DER and PEM, public and private JWK, RFC 7638 thumbprints. ECDSA verification accepts both `s` halves (as X.509 and JWS need), so ECDSA signatures are malleable and must never serve as identifiers or de-duplication keys. `jwt` uses this module for ES* / RS* / PS* |
 | `mac` | HMAC-SHA256 / HMAC-SHA512 with constant-time verification returning `Result`; `hmac_secret` for a tag that is itself a secret (zeroised) |
 | `kdf` | HKDF-SHA256 (extract / expand); PBKDF2-HMAC-SHA256 / SHA512 (RFC 8018, bounded iterations and output, for protocols such as SCRAM that fix it); Argon2id password hashes (PHC strings) and password-derived key-wrapping keys, with parameter bounds |
 | `rand` | the workspace's only CSPRNG entry point: bytes, arrays, tokens; a seeded generator for tests behind the `test-util` feature |
@@ -178,7 +178,7 @@ nothing.
 * **JWS `ES512` and P-521 JWKs.** P-521 keys are available in `classical`
   and `external`, not in `jwt`.
 * **Multi-prime RSA keys** (private JWK `oth`, more than two primes).
-* **PKCS#1 v1.5 encryption, RSA-OAEP with other hashes or a label, ECDH on
+* **PKCS#1 v1.5 encryption, RSA-OAEP with other hashes, ECDH on
   P-256 / P-384 / P-521, and other curves (brainpool).**
 * **In `external`:** Ed448 signing, RSA-PSS signing with a salt other than
   the digest length, ML-DSA private keys in the expanded-key-only PKCS#8

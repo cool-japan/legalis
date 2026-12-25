@@ -88,6 +88,10 @@ Each conversion generates a report with:
 - Features lost or approximated
 - Warnings and suggestions
 
+No export format writes the exceptions of a statute (`Statute::exceptions`).
+`LegalConverter::export` names every statute whose exceptions are missing from
+the output, so such an export is never reported as lossless.
+
 ## License
 
 Apache-2.0

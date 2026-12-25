@@ -1,22 +1,54 @@
-//! AI-Powered Features Module (v0.2.5)
+//! AI-assisted features of the statute registry.
 //!
-//! This module provides AI-driven capabilities for the statute registry:
-//! - AI-generated statute summaries
-//! - Automated tagging with classification
-//! - AI-powered search query expansion
-//! - Intelligent duplicate detection
-//! - Predictive statute recommendations
+//! What each engine does, and with what:
+//!
+//! | Engine | Without a language model ([`AiProvider::Mock`], the default) | With a language model |
+//! |---|---|---|
+//! | [`SummarizationEngine`] | extractive TextRank summary of the statute's own text ([`textrank`], [`summarize`]) | the model's summary of the statute's text |
+//! | [`TagClassifier`] | naive Bayes trained on the registry's tagged statutes ([`tagging`]) | zero-shot choice among the known tags |
+//! | [`QueryExpander`] | synonyms from a SKOS thesaurus, associations from the registry's text ([`thesaurus`]) | additionally, synonyms proposed by the model |
+//! | [`DuplicateDetector`] | shingle resemblance, MinHash and LSH over the full statute text ([`dedup`]) | semantic matches only with an embedding model ([`DuplicateDetector::with_embedding_model`]) |
+//! | [`RecommendationEngine`] | jurisdiction, tag overlap and title word overlap | (not used) |
+//!
+//! Which model a provider names, and the errors for a missing key or model
+//! file, are described in [`models`]. Nothing here returns placeholder
+//! text: an engine that lacks what it needs returns an error
+//! ([`AiError::is_not_configured`], [`AiError::InsufficientData`]).
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 use thiserror::Error;
 
 use crate::StatuteEntry;
+use crate::model_provider::{CompletionModel, CompletionRequest, EmbeddingModel};
+use crate::sync_util::lock;
+
+pub mod dedup;
+pub mod models;
+#[cfg(feature = "skos")]
+pub mod skos;
+pub mod statute_text;
+pub mod summarize;
+pub mod tagging;
+pub mod textrank;
+pub mod thesaurus;
+
+use statute_text::{full_text, words};
+use tagging::NaiveBayesTagModel;
+use thesaurus::{CooccurrenceModel, Thesaurus};
 
 // ============================================================================
 // Error Types
 // ============================================================================
 
+/// An error of the AI features.
+///
+/// A missing configuration (API key, model, endpoint) is
+/// [`AiError::ServiceUnavailable`] (or [`AiError::ModelNotFound`]) with a
+/// message starting `not configured: `; a capability this build cannot
+/// provide starts `unsupported: `. [`AiError::is_not_configured`] and
+/// [`AiError::is_unsupported`] tell them apart.
 #[derive(Debug, Error, Clone, PartialEq)]
 pub enum AiError {
     #[error("AI service unavailable: {0}")]
@@ -41,14 +73,45 @@ pub type AiResult<T> = Result<T, AiError>;
 // AI Service Configuration
 // ============================================================================
 
-/// AI service provider
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// The language model behind the AI features (see [`models`]).
+///
+/// `Mock` means "no language model": every engine then runs its offline
+/// algorithm on the registry's own data. The name is kept from 0.1.6.
+#[derive(Clone, Serialize, Deserialize)]
 pub enum AiProvider {
     OpenAI { api_key: String, model: String },
     Anthropic { api_key: String, model: String },
     Cohere { api_key: String, model: String },
     Local { model_path: String },
-    Mock, // For testing
+    Mock,
+}
+
+impl std::fmt::Debug for AiProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let key = |key: &String| if key.is_empty() { "" } else { "<redacted>" };
+        match self {
+            AiProvider::OpenAI { api_key, model } => f
+                .debug_struct("OpenAI")
+                .field("api_key", &key(api_key))
+                .field("model", model)
+                .finish(),
+            AiProvider::Anthropic { api_key, model } => f
+                .debug_struct("Anthropic")
+                .field("api_key", &key(api_key))
+                .field("model", model)
+                .finish(),
+            AiProvider::Cohere { api_key, model } => f
+                .debug_struct("Cohere")
+                .field("api_key", &key(api_key))
+                .field("model", model)
+                .finish(),
+            AiProvider::Local { model_path } => f
+                .debug_struct("Local")
+                .field("model_path", &legalis_net::redact::redact_url(model_path))
+                .finish(),
+            AiProvider::Mock => f.write_str("Mock"),
+        }
+    }
 }
 
 /// AI service configuration
@@ -71,6 +134,31 @@ impl Default for AiConfig {
     }
 }
 
+/// A slot for a model behind a trait object. The mutex keeps the engines
+/// `UnwindSafe` / `RefUnwindSafe` as in 0.1.6 (a bare `Arc<dyn Trait>` is
+/// neither).
+type ModelSlot<T> = Mutex<Option<Arc<T>>>;
+
+fn slot_get<T: ?Sized>(slot: &Mutex<Option<Arc<T>>>) -> Option<Arc<T>> {
+    lock(slot).clone()
+}
+
+/// The completion model of an engine: the injected one, else the one the
+/// provider names (built once and kept), else `None` for `Mock`.
+fn resolve_completion_model(
+    slot: &ModelSlot<dyn CompletionModel>,
+    provider: &AiProvider,
+) -> AiResult<Option<Arc<dyn CompletionModel>>> {
+    if let Some(model) = slot_get(slot) {
+        return Ok(Some(model));
+    }
+    let model = models::completion_model_for(provider)?;
+    if let Some(model) = &model {
+        *lock(slot) = Some(Arc::clone(model));
+    }
+    Ok(model)
+}
+
 // ============================================================================
 // Statute Summarization
 // ============================================================================
@@ -84,7 +172,10 @@ pub enum SummaryLength {
     Comprehensive, // Full analysis
 }
 
-/// Generated statute summary
+/// Generated statute summary.
+///
+/// `confidence` is the lexical coverage of the summary (see [`summarize`]),
+/// not a probability of correctness.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StatuteSummary {
     pub statute_id: String,
@@ -127,10 +218,11 @@ impl StatuteSummary {
     }
 }
 
-/// Statute summarization engine
+/// Statute summarisation engine (see [`summarize`] for how it summarises).
 pub struct SummarizationEngine {
     config: AiConfig,
     cache: HashMap<String, StatuteSummary>,
+    model: ModelSlot<dyn CompletionModel>,
 }
 
 impl SummarizationEngine {
@@ -138,42 +230,53 @@ impl SummarizationEngine {
         Self {
             config,
             cache: HashMap::new(),
+            model: Mutex::new(None),
         }
     }
 
-    /// Generate summary for a statute
+    /// Uses `model` for every summary, whatever the configured provider
+    /// (for an endpoint other than the provider's public API, a local
+    /// runtime, or a test server).
+    #[must_use]
+    pub fn with_completion_model(self, model: Arc<dyn CompletionModel>) -> Self {
+        *lock(&self.model) = Some(model);
+        self
+    }
+
+    /// Generate summary for a statute.
+    ///
+    /// # Errors
+    ///
+    /// [`AiError::InsufficientData`] for a statute without text; for a
+    /// language-model provider without key, model name or model file an
+    /// error for which [`AiError::is_not_configured`] holds (or
+    /// [`AiError::is_unsupported`] for model weights without a runtime);
+    /// the model's own failures as [`AiError::ProcessingFailed`].
     pub fn summarize(
         &mut self,
         statute: &StatuteEntry,
         length: SummaryLength,
     ) -> AiResult<StatuteSummary> {
-        let cache_key = format!("{}:{:?}", statute.statute.id, length);
+        // The summary depends on all of the entry's text, not only its id.
+        let content = format!("{}\n{}", full_text(statute), statute.jurisdiction);
+        let cache_key = format!(
+            "{}:{:?}:{}",
+            statute.statute.id,
+            length,
+            legalis_crypto::hash::sha256(content.as_bytes()).to_hex()
+        );
 
-        // Check cache
         if self.config.cache_enabled
             && let Some(cached) = self.cache.get(&cache_key)
         {
             return Ok(cached.clone());
         }
 
-        // Generate summary based on provider
-        let summary = match &self.config.provider {
-            AiProvider::Mock => self.generate_mock_summary(statute, length),
-            AiProvider::OpenAI { model, .. } => {
-                self.generate_openai_summary(statute, length, model)
-            }
-            AiProvider::Anthropic { model, .. } => {
-                self.generate_anthropic_summary(statute, length, model)
-            }
-            AiProvider::Cohere { model, .. } => {
-                self.generate_cohere_summary(statute, length, model)
-            }
-            AiProvider::Local { model_path } => {
-                self.generate_local_summary(statute, length, model_path)
-            }
-        }?;
+        let summary = match resolve_completion_model(&self.model, &self.config.provider)? {
+            None => summarize::extractive_summary(statute, length)?,
+            Some(model) => summarize::model_summary(statute, length, &self.config, model.as_ref())?,
+        };
 
-        // Cache result
         if self.config.cache_enabled {
             self.cache.insert(cache_key, summary.clone());
         }
@@ -184,141 +287,6 @@ impl SummarizationEngine {
     /// Clear summary cache
     pub fn clear_cache(&mut self) {
         self.cache.clear();
-    }
-
-    fn generate_mock_summary(
-        &self,
-        statute: &StatuteEntry,
-        length: SummaryLength,
-    ) -> AiResult<StatuteSummary> {
-        let summary_text = match length {
-            SummaryLength::Brief => {
-                format!("Brief summary of statute: {}", statute.statute.title)
-            }
-            SummaryLength::Standard => {
-                let date_str = statute
-                    .effective_date
-                    .map(|d| d.to_string())
-                    .unwrap_or_else(|| "an unspecified date".to_string());
-                format!(
-                    "This statute ({}) addresses {}. It was enacted on {} and is currently {}.",
-                    statute.statute.id,
-                    statute.statute.title,
-                    date_str,
-                    format!("{:?}", statute.status).to_lowercase()
-                )
-            }
-            SummaryLength::Detailed => {
-                let date_str = statute
-                    .effective_date
-                    .map(|d| d.to_string())
-                    .unwrap_or_else(|| "an unspecified date".to_string());
-                format!(
-                    "Detailed analysis of statute {}: {}. This legislation, effective from {}, \
-                     establishes important provisions in the jurisdiction of {}. The statute's \
-                     primary effect is to {}.",
-                    statute.statute.id,
-                    statute.statute.title,
-                    date_str,
-                    statute.jurisdiction,
-                    statute.statute.effect.description
-                )
-            }
-            SummaryLength::Comprehensive => {
-                let date_str = statute
-                    .effective_date
-                    .map(|d| d.to_string())
-                    .unwrap_or_else(|| "Not specified".to_string());
-                format!(
-                    "Comprehensive overview of statute {}: {}\n\nEffective Date: {}\n\
-                     Jurisdiction: {}\nStatus: {:?}\n\nPrimary Effect: {}\n\n\
-                     This statute represents a significant legal framework that impacts \
-                     multiple aspects of the regulated domain.",
-                    statute.statute.id,
-                    statute.statute.title,
-                    date_str,
-                    statute.jurisdiction,
-                    statute.status,
-                    statute.statute.effect.description
-                )
-            }
-        };
-
-        Ok(
-            StatuteSummary::new(&statute.statute.id, summary_text, length)
-                .with_confidence(0.95)
-                .with_model("mock"),
-        )
-    }
-
-    #[allow(dead_code)]
-    fn generate_openai_summary(
-        &self,
-        statute: &StatuteEntry,
-        length: SummaryLength,
-        model: &str,
-    ) -> AiResult<StatuteSummary> {
-        // Placeholder for OpenAI integration
-        Ok(StatuteSummary::new(
-            &statute.statute.id,
-            format!("OpenAI summary ({}) for: {}", model, statute.statute.title),
-            length,
-        )
-        .with_model(model))
-    }
-
-    #[allow(dead_code)]
-    fn generate_anthropic_summary(
-        &self,
-        statute: &StatuteEntry,
-        length: SummaryLength,
-        model: &str,
-    ) -> AiResult<StatuteSummary> {
-        // Placeholder for Anthropic integration
-        Ok(StatuteSummary::new(
-            &statute.statute.id,
-            format!(
-                "Anthropic summary ({}) for: {}",
-                model, statute.statute.title
-            ),
-            length,
-        )
-        .with_model(model))
-    }
-
-    #[allow(dead_code)]
-    fn generate_cohere_summary(
-        &self,
-        statute: &StatuteEntry,
-        length: SummaryLength,
-        model: &str,
-    ) -> AiResult<StatuteSummary> {
-        // Placeholder for Cohere integration
-        Ok(StatuteSummary::new(
-            &statute.statute.id,
-            format!("Cohere summary ({}) for: {}", model, statute.statute.title),
-            length,
-        )
-        .with_model(model))
-    }
-
-    #[allow(dead_code)]
-    fn generate_local_summary(
-        &self,
-        statute: &StatuteEntry,
-        length: SummaryLength,
-        model_path: &str,
-    ) -> AiResult<StatuteSummary> {
-        // Placeholder for local model integration
-        Ok(StatuteSummary::new(
-            &statute.statute.id,
-            format!(
-                "Local model summary ({}) for: {}",
-                model_path, statute.statute.title
-            ),
-            length,
-        )
-        .with_model(model_path))
     }
 }
 
@@ -371,10 +339,21 @@ impl SuggestedTag {
     }
 }
 
-/// Tag classification engine
+/// Posterior from which a learned tag is suggested.
+pub const TAG_DECISION_THRESHOLD: f64 = 0.5;
+
+/// Tag classification engine.
+///
+/// Without a language model it suggests tags learned from tagged statutes
+/// ([`TagClassifier::train`], [`tagging`]); with one it asks the model to
+/// choose among the known tags. In both cases the entry's jurisdiction and
+/// effect type are reported as metadata tags with confidence 1 (they are
+/// facts of the entry, not predictions).
 pub struct TagClassifier {
     config: AiConfig,
     known_tags: Vec<String>,
+    learned: Option<NaiveBayesTagModel>,
+    model: ModelSlot<dyn CompletionModel>,
 }
 
 impl TagClassifier {
@@ -382,59 +361,181 @@ impl TagClassifier {
         Self {
             config,
             known_tags: Vec::new(),
+            learned: None,
+            model: Mutex::new(None),
         }
     }
 
+    /// Restricts suggestions to these tags (and gives a language model the
+    /// list to choose from).
     pub fn with_known_tags(mut self, tags: Vec<String>) -> Self {
         self.known_tags = tags;
         self
     }
 
-    /// Suggest tags for a statute
-    pub fn suggest_tags(&self, statute: &StatuteEntry) -> AiResult<Vec<SuggestedTag>> {
-        match &self.config.provider {
-            AiProvider::Mock => self.suggest_tags_mock(statute),
-            _ => {
-                // Placeholder for real AI integration
-                self.suggest_tags_mock(statute)
-            }
-        }
+    /// Uses `model` for zero-shot tagging, whatever the configured provider.
+    #[must_use]
+    pub fn with_completion_model(self, model: Arc<dyn CompletionModel>) -> Self {
+        *lock(&self.model) = Some(model);
+        self
     }
 
-    fn suggest_tags_mock(&self, statute: &StatuteEntry) -> AiResult<Vec<SuggestedTag>> {
+    /// Learns tags from `statutes` (their text, labelled with their tags);
+    /// returns the number of tags learned.
+    ///
+    /// # Errors
+    ///
+    /// [`AiError::InsufficientData`] when no statute carries a (known) tag.
+    pub fn train(&mut self, statutes: &[StatuteEntry]) -> AiResult<usize> {
+        let restrict: Option<BTreeSet<String>> = if self.known_tags.is_empty() {
+            None
+        } else {
+            Some(self.known_tags.iter().cloned().collect())
+        };
+        let model = NaiveBayesTagModel::train(statutes, restrict.as_ref());
+        if model.is_empty() {
+            return Err(AiError::InsufficientData(
+                "no training statute carries a tag".to_string(),
+            ));
+        }
+        let count = model.tags().count();
+        self.learned = Some(model);
+        Ok(count)
+    }
+
+    /// [`TagClassifier::train`] in builder form.
+    ///
+    /// # Errors
+    ///
+    /// As for [`TagClassifier::train`].
+    pub fn with_training_set(mut self, statutes: &[StatuteEntry]) -> AiResult<Self> {
+        self.train(statutes)?;
+        Ok(self)
+    }
+
+    /// The learned model, if trained.
+    #[must_use]
+    pub fn learned_model(&self) -> Option<&NaiveBayesTagModel> {
+        self.learned.as_ref()
+    }
+
+    fn metadata_tags(statute: &StatuteEntry) -> Vec<SuggestedTag> {
         let mut tags = Vec::new();
-
-        // Extract tags from title
-        let title_lower = statute.statute.title.to_lowercase();
-        if title_lower.contains("tax") {
-            tags.push(SuggestedTag::new("taxation", 0.9).with_reasoning("Title mentions tax"));
-        }
-        if title_lower.contains("health") {
+        if !statute.jurisdiction.trim().is_empty() {
             tags.push(
-                SuggestedTag::new("healthcare", 0.85).with_reasoning("Title mentions health"),
+                SuggestedTag::new(&statute.jurisdiction, 1.0)
+                    .with_reasoning("metadata: jurisdiction of the entry"),
             );
         }
-        if title_lower.contains("environment") {
-            tags.push(
-                SuggestedTag::new("environmental", 0.88)
-                    .with_reasoning("Title mentions environment"),
-            );
-        }
-        if title_lower.contains("education") {
-            tags.push(
-                SuggestedTag::new("education", 0.9).with_reasoning("Title mentions education"),
-            );
-        }
-
-        // Add jurisdiction-based tag
-        tags.push(
-            SuggestedTag::new(&statute.jurisdiction, 1.0).with_reasoning("Jurisdiction metadata"),
-        );
-
-        // Add effect type tag
         let effect_tag = format!("{:?}", statute.statute.effect.effect_type).to_lowercase();
-        tags.push(SuggestedTag::new(effect_tag, 0.95).with_reasoning("Based on effect type"));
+        tags.push(SuggestedTag::new(effect_tag, 1.0).with_reasoning("metadata: effect type"));
+        tags
+    }
 
+    /// Suggest tags for a statute.
+    ///
+    /// # Errors
+    ///
+    /// Without a language model: [`AiError::InsufficientData`] until the
+    /// classifier was trained. With one: [`AiError::InvalidInput`] when no
+    /// tags are known to choose from, the provider's configuration errors
+    /// ([`AiError::is_not_configured`]) and the model's failures.
+    pub fn suggest_tags(&self, statute: &StatuteEntry) -> AiResult<Vec<SuggestedTag>> {
+        if let Some(model) = resolve_completion_model(&self.model, &self.config.provider)? {
+            let mut tags = Self::metadata_tags(statute);
+            tags.extend(self.suggest_with_model(statute, model.as_ref())?);
+            return Ok(tags);
+        }
+        let learned = self.learned.as_ref().ok_or_else(|| {
+            AiError::InsufficientData(
+                "the tag classifier is not trained: call train with tagged statutes".to_string(),
+            )
+        })?;
+        let mut tags = Self::metadata_tags(statute);
+        for posterior in learned.posteriors_for(statute) {
+            if posterior.probability < TAG_DECISION_THRESHOLD {
+                continue;
+            }
+            tags.push(
+                SuggestedTag::new(&posterior.tag, posterior.probability as f32).with_reasoning(
+                    format!(
+                        "naive Bayes posterior {:.3}, learned from {} of {} tagged statutes",
+                        posterior.probability,
+                        posterior.support,
+                        learned.document_count()
+                    ),
+                ),
+            );
+        }
+        Ok(tags)
+    }
+
+    fn candidate_tags(&self) -> Vec<String> {
+        if !self.known_tags.is_empty() {
+            return self.known_tags.clone();
+        }
+        self.learned
+            .as_ref()
+            .map(|m| m.tags().map(str::to_string).collect())
+            .unwrap_or_default()
+    }
+
+    fn suggest_with_model(
+        &self,
+        statute: &StatuteEntry,
+        model: &dyn CompletionModel,
+    ) -> AiResult<Vec<SuggestedTag>> {
+        let candidates = self.candidate_tags();
+        if candidates.is_empty() {
+            return Err(AiError::InvalidInput(
+                "zero-shot tagging needs known tags to choose from (with_known_tags)".to_string(),
+            ));
+        }
+        let prompt = format!(
+            "Choose the tags that apply to the statute below from this list: {}.\n\
+             Answer with a JSON object that maps each applicable tag to your probability \
+             (0 to 1) that it applies, and nothing else.\n\nStatute:\n{}",
+            serde_json::to_string(&candidates)
+                .map_err(|e| AiError::ProcessingFailed(e.to_string()))?,
+            full_text(statute)
+        );
+        let completion = model.complete(
+            &CompletionRequest::new(prompt)
+                .with_system("You classify statutes. Answer only with JSON.")
+                .with_max_tokens(
+                    u32::try_from(self.config.max_tokens)
+                        .unwrap_or(u32::MAX)
+                        .max(1),
+                )
+                .with_temperature(0.0),
+        )?;
+        let object = extract_json(&completion.text, '{', '}')
+            .and_then(|v| v.as_object().cloned())
+            .ok_or_else(|| {
+                AiError::ProcessingFailed(format!(
+                    "model {} did not answer with a JSON object",
+                    completion.model
+                ))
+            })?;
+        let allowed: HashSet<&String> = candidates.iter().collect();
+        let mut tags = Vec::new();
+        for (tag, value) in object {
+            let Some(p) = value
+                .as_f64()
+                .filter(|p| p.is_finite() && (0.0..=1.0).contains(p))
+            else {
+                continue;
+            };
+            if !allowed.contains(&tag) {
+                // A tag outside the list is the model's invention: dropped.
+                continue;
+            }
+            tags.push(SuggestedTag::new(&tag, p as f32).with_reasoning(format!(
+                "probability stated by model {} (zero-shot, not calibrated)",
+                completion.model
+            )));
+        }
+        tags.sort_by(|a, b| b.confidence.0.total_cmp(&a.confidence.0));
         Ok(tags)
     }
 
@@ -447,6 +548,16 @@ impl TagClassifier {
             .map(|t| t.tag)
             .collect())
     }
+}
+
+/// The first JSON value between `open` and the last `close` in `text`.
+fn extract_json(text: &str, open: char, close: char) -> Option<serde_json::Value> {
+    let start = text.find(open)?;
+    let end = text.rfind(close)?;
+    if end < start {
+        return None;
+    }
+    serde_json::from_str(&text[start..=end]).ok()
 }
 
 // ============================================================================
@@ -483,109 +594,163 @@ impl ExpandedQuery {
     }
 }
 
-/// Query expansion engine
+/// Associated words reported per query term.
+pub const MAX_ASSOCIATIONS_PER_TERM: usize = 5;
+/// Largest number of terms taken from a language model's answer.
+pub const MAX_MODEL_TERMS: usize = 20;
+/// Longest term taken from a language model's answer, in characters.
+pub const MAX_MODEL_TERM_CHARS: usize = 64;
+
+/// Query expansion engine.
+///
+/// It knows only what it is given: a thesaurus ([`QueryExpander::with_thesaurus`])
+/// for synonyms (`synonyms`, `expanded_terms`) and broader, narrower and
+/// related concepts (`related_concepts`); the registry's text
+/// ([`QueryExpander::learn_from_corpus`]) for associated words
+/// (`related_concepts`); and, with a language model, the model's synonyms
+/// (`expanded_terms`). A new expander has none of these and expands
+/// nothing.
 pub struct QueryExpander {
-    #[allow(dead_code)]
     config: AiConfig,
-    synonym_map: HashMap<String, Vec<String>>,
+    thesaurus: Thesaurus,
+    cooccurrence: Option<CooccurrenceModel>,
+    model: ModelSlot<dyn CompletionModel>,
 }
 
 impl QueryExpander {
     pub fn new(config: AiConfig) -> Self {
         Self {
             config,
-            synonym_map: Self::build_legal_synonyms(),
+            thesaurus: Thesaurus::new(),
+            cooccurrence: None,
+            model: Mutex::new(None),
         }
     }
 
-    /// Expand search query with synonyms and related terms
+    /// Uses `thesaurus` for synonyms and related concepts.
+    #[must_use]
+    pub fn with_thesaurus(mut self, thesaurus: Thesaurus) -> Self {
+        self.thesaurus = thesaurus;
+        self
+    }
+
+    /// The thesaurus.
+    #[must_use]
+    pub fn thesaurus(&self) -> &Thesaurus {
+        &self.thesaurus
+    }
+
+    /// Learns word associations from the text of `statutes`.
+    pub fn learn_from_corpus(&mut self, statutes: &[StatuteEntry]) {
+        self.cooccurrence = Some(CooccurrenceModel::from_entries(statutes));
+    }
+
+    /// Uses these word associations.
+    #[must_use]
+    pub fn with_cooccurrence(mut self, model: CooccurrenceModel) -> Self {
+        self.cooccurrence = Some(model);
+        self
+    }
+
+    /// Uses `model` for model-proposed synonyms, whatever the provider.
+    #[must_use]
+    pub fn with_completion_model(self, model: Arc<dyn CompletionModel>) -> Self {
+        *lock(&self.model) = Some(model);
+        self
+    }
+
+    /// Expand search query with synonyms and related terms.
+    ///
+    /// # Errors
+    ///
+    /// For a language-model provider: its configuration errors
+    /// ([`AiError::is_not_configured`]) and the model's failures. Without
+    /// one, never.
     pub fn expand(&self, query: &str) -> AiResult<ExpandedQuery> {
         let mut expanded = ExpandedQuery::new(query);
+        let mut seen: HashSet<String> = words(query).into_iter().collect();
+        let add_expanded = |expanded: &mut ExpandedQuery, seen: &mut HashSet<String>, t: &str| {
+            if seen.insert(legalis_core::text::normalize::matching_key(t)) {
+                expanded.expanded_terms.push(t.to_string());
+            }
+        };
 
-        // Split query into terms
-        let terms: Vec<&str> = query.split_whitespace().collect();
-
-        for term in &terms {
-            let term_lower = term.to_lowercase();
-
-            // Find synonyms
-            if let Some(synonyms) = self.synonym_map.get(&term_lower) {
+        // The whole query may be a (multi-word) label; then its words.
+        let mut keys: Vec<String> = vec![query.trim().to_string()];
+        for term in words(query) {
+            if !keys.contains(&term) {
+                keys.push(term);
+            }
+        }
+        let mut related_seen = HashSet::new();
+        for key in &keys {
+            if key.is_empty() {
+                continue;
+            }
+            let synonyms = self.thesaurus.synonyms(key);
+            if !synonyms.is_empty() {
+                for synonym in &synonyms {
+                    add_expanded(&mut expanded, &mut seen, synonym);
+                }
                 expanded
                     .synonyms
-                    .insert(term_lower.clone(), synonyms.clone());
-                expanded.expanded_terms.extend(synonyms.clone());
+                    .insert(key.to_lowercase(), synonyms.clone());
             }
-
-            // Add related legal concepts
-            self.add_related_concepts(&term_lower, &mut expanded);
+            let mut related = self.thesaurus.related(key);
+            if let Some(cooccurrence) = &self.cooccurrence {
+                related.extend(
+                    cooccurrence
+                        .associations(&key.to_lowercase(), MAX_ASSOCIATIONS_PER_TERM)
+                        .into_iter()
+                        .map(|a| a.word),
+                );
+            }
+            for concept in related {
+                let concept_key = legalis_core::text::normalize::matching_key(&concept);
+                if !seen.contains(&concept_key) && related_seen.insert(concept_key) {
+                    expanded.related_concepts.push(concept);
+                }
+            }
         }
 
+        if let Some(model) = resolve_completion_model(&self.model, &self.config.provider)? {
+            for term in self.model_terms(query, model.as_ref())? {
+                add_expanded(&mut expanded, &mut seen, &term);
+            }
+        }
         Ok(expanded)
     }
 
-    fn build_legal_synonyms() -> HashMap<String, Vec<String>> {
-        let mut map = HashMap::new();
-
-        map.insert(
-            "statute".to_string(),
-            vec![
-                "law".to_string(),
-                "regulation".to_string(),
-                "act".to_string(),
-            ],
-        );
-        map.insert(
-            "regulation".to_string(),
-            vec![
-                "rule".to_string(),
-                "statute".to_string(),
-                "ordinance".to_string(),
-            ],
-        );
-        map.insert(
-            "tax".to_string(),
-            vec![
-                "taxation".to_string(),
-                "levy".to_string(),
-                "duty".to_string(),
-            ],
-        );
-        map.insert(
-            "penalty".to_string(),
-            vec![
-                "fine".to_string(),
-                "sanction".to_string(),
-                "punishment".to_string(),
-            ],
-        );
-        map.insert(
-            "enforce".to_string(),
-            vec![
-                "implement".to_string(),
-                "apply".to_string(),
-                "execute".to_string(),
-            ],
-        );
-
-        map
-    }
-
-    fn add_related_concepts(&self, term: &str, expanded: &mut ExpandedQuery) {
-        match term {
-            "tax" | "taxation" => {
-                expanded.related_concepts.push("revenue".to_string());
-                expanded.related_concepts.push("fiscal".to_string());
-            }
-            "health" | "healthcare" => {
-                expanded.related_concepts.push("medical".to_string());
-                expanded.related_concepts.push("wellness".to_string());
-            }
-            "environment" | "environmental" => {
-                expanded.related_concepts.push("climate".to_string());
-                expanded.related_concepts.push("pollution".to_string());
-            }
-            _ => {}
-        }
+    fn model_terms(&self, query: &str, model: &dyn CompletionModel) -> AiResult<Vec<String>> {
+        let completion = model.complete(
+            &CompletionRequest::new(format!(
+                "List search terms with the same meaning as this legal search query, as a JSON \
+                 array of strings and nothing else (at most {MAX_MODEL_TERMS}): {query}"
+            ))
+            .with_system("You expand legal search queries. Answer only with JSON.")
+            .with_max_tokens(
+                u32::try_from(self.config.max_tokens)
+                    .unwrap_or(u32::MAX)
+                    .max(1),
+            )
+            .with_temperature(0.0),
+        )?;
+        let array = extract_json(&completion.text, '[', ']')
+            .and_then(|v| v.as_array().cloned())
+            .ok_or_else(|| {
+                AiError::ProcessingFailed(format!(
+                    "model {} did not answer with a JSON array",
+                    completion.model
+                ))
+            })?;
+        Ok(array
+            .iter()
+            .filter_map(|v| v.as_str())
+            .map(str::trim)
+            .filter(|t| !t.is_empty() && t.chars().count() <= MAX_MODEL_TERM_CHARS)
+            .take(MAX_MODEL_TERMS)
+            .map(str::to_string)
+            .collect())
     }
 }
 
@@ -625,7 +790,7 @@ impl DuplicateMatch {
     }
 }
 
-/// Type of duplication detected
+/// Type of duplication detected (see [`DuplicateDetector::compare_statutes`]).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub enum DuplicateType {
     Exact,     // Identical content
@@ -634,11 +799,19 @@ pub enum DuplicateType {
     Partial,   // Significant overlap
 }
 
-/// Duplicate detection engine
+/// Resemblance from which a match is near-exact.
+pub const NEAR_EXACT_RESEMBLANCE: f64 = 0.9;
+
+/// Collections from this size on are searched with MinHash / LSH instead of
+/// comparing every pair.
+pub const LSH_MIN_COLLECTION: usize = 256;
+
+/// Duplicate detection engine.
 pub struct DuplicateDetector {
     #[allow(dead_code)]
     config: AiConfig,
     threshold: f32,
+    embedding: ModelSlot<dyn EmbeddingModel>,
 }
 
 impl DuplicateDetector {
@@ -646,6 +819,7 @@ impl DuplicateDetector {
         Self {
             config,
             threshold: 0.85,
+            embedding: Mutex::new(None),
         }
     }
 
@@ -654,84 +828,213 @@ impl DuplicateDetector {
         self
     }
 
-    /// Detect duplicates in a collection of statutes
-    pub fn detect_duplicates(&self, statutes: &[StatuteEntry]) -> AiResult<Vec<DuplicateMatch>> {
-        let mut duplicates = Vec::new();
+    /// Reports pairs whose text embeddings have a cosine similarity of at
+    /// least the threshold as [`DuplicateType::Semantic`] (when their
+    /// wording is not similar enough for another type).
+    #[must_use]
+    pub fn with_embedding_model(self, model: Arc<dyn EmbeddingModel>) -> Self {
+        *lock(&self.embedding) = Some(model);
+        self
+    }
 
-        for i in 0..statutes.len() {
-            for j in (i + 1)..statutes.len() {
-                if let Some(duplicate_match) = self.compare_statutes(&statutes[i], &statutes[j])? {
-                    duplicates.push(duplicate_match);
+    fn threshold(&self) -> f64 {
+        f64::from(self.threshold)
+    }
+
+    /// Detect duplicates in a collection of statutes.
+    ///
+    /// Below [`LSH_MIN_COLLECTION`] statutes every pair is compared; from
+    /// there on candidate pairs come from an LSH index over MinHash
+    /// signatures ([`dedup`]) and are confirmed with the exact resemblance:
+    /// every reported pair is real, and a pair at the threshold `s` is
+    /// missed with probability `(1 - s^4)^32` (e.g. 6e-11 at 0.85, 0.008 at
+    /// 0.5). Semantic matches compare every pair's embeddings.
+    ///
+    /// # Errors
+    ///
+    /// The embedding model's failures.
+    pub fn detect_duplicates(&self, statutes: &[StatuteEntry]) -> AiResult<Vec<DuplicateMatch>> {
+        let shingles: Vec<BTreeSet<u64>> = statutes.iter().map(dedup::body_shingles).collect();
+        let digests: Vec<_> = statutes.iter().map(content_digest).collect();
+        let pairs: Vec<(usize, usize)> = if statutes.len() < LSH_MIN_COLLECTION {
+            (0..statutes.len())
+                .flat_map(|i| ((i + 1)..statutes.len()).map(move |j| (i, j)))
+                .collect()
+        } else {
+            let mut index = dedup::LshIndex::new(dedup::DEFAULT_BANDS)
+                .ok_or_else(|| AiError::ProcessingFailed("invalid LSH band count".to_string()))?;
+            for set in &shingles {
+                index.insert(&dedup::MinHashSignature::of(set));
+            }
+            index.candidate_pairs()
+        };
+        let mut duplicates = Vec::new();
+        let mut matched = HashSet::new();
+        for (i, j) in pairs {
+            if let Some(found) = self.lexical_match(
+                (&statutes[i], &shingles[i], &digests[i]),
+                (&statutes[j], &shingles[j], &digests[j]),
+            ) {
+                matched.insert((i, j));
+                duplicates.push(found);
+            }
+        }
+        if let Some(model) = slot_get(&self.embedding) {
+            let vectors = self.embeddings(model.as_ref(), statutes)?;
+            for i in 0..statutes.len() {
+                for j in (i + 1)..statutes.len() {
+                    if matched.contains(&(i, j)) {
+                        continue;
+                    }
+                    if let Some(found) =
+                        self.semantic_match(&statutes[i], &statutes[j], &vectors[i], &vectors[j])
+                    {
+                        duplicates.push(found);
+                    }
                 }
             }
         }
-
         Ok(duplicates)
     }
 
-    /// Compare two statutes for similarity
+    /// Compare two statutes for similarity.
+    ///
+    /// * [`DuplicateType::Exact`]: the statutes are identical apart from
+    ///   their ids and version numbers (equal canonical digests).
+    /// * [`DuplicateType::NearExact`]: the resemblance of their bodies
+    ///   (shingle Jaccard coefficient, [`dedup`]; titles are not part of the
+    ///   body) is at least [`NEAR_EXACT_RESEMBLANCE`] and the threshold.
+    /// * [`DuplicateType::Partial`]: the resemblance is at least the
+    ///   threshold.
+    /// * [`DuplicateType::Semantic`]: only with an embedding model, when the
+    ///   cosine similarity of the texts' embeddings is at least the
+    ///   threshold.
+    ///
+    /// # Errors
+    ///
+    /// The embedding model's failures.
     pub fn compare_statutes(
         &self,
         statute1: &StatuteEntry,
         statute2: &StatuteEntry,
     ) -> AiResult<Option<DuplicateMatch>> {
-        // Check for exact ID match
-        if statute1.statute.id == statute2.statute.id {
-            return Ok(Some(
-                DuplicateMatch::new(
-                    &statute1.statute.id,
-                    &statute2.statute.id,
-                    1.0,
-                    DuplicateType::Exact,
-                )
-                .with_reasoning("Identical statute IDs"),
-            ));
+        let a = dedup::body_shingles(statute1);
+        let b = dedup::body_shingles(statute2);
+        let (da, db) = (content_digest(statute1), content_digest(statute2));
+        if let Some(found) = self.lexical_match((statute1, &a, &da), (statute2, &b, &db)) {
+            return Ok(Some(found));
         }
-
-        // Calculate title similarity
-        let title_similarity =
-            self.calculate_text_similarity(&statute1.statute.title, &statute2.statute.title);
-
-        if title_similarity >= self.threshold {
-            let duplicate_type = if title_similarity >= 0.98 {
-                DuplicateType::Exact
-            } else if title_similarity >= 0.90 {
-                DuplicateType::NearExact
-            } else {
-                DuplicateType::Semantic
-            };
-
-            return Ok(Some(
-                DuplicateMatch::new(
-                    &statute1.statute.id,
-                    &statute2.statute.id,
-                    title_similarity,
-                    duplicate_type,
-                )
-                .with_reasoning(format!("Title similarity: {:.2}", title_similarity)),
-            ));
-        }
-
-        Ok(None)
+        let Some(model) = slot_get(&self.embedding) else {
+            return Ok(None);
+        };
+        let pair = [statute1.clone(), statute2.clone()];
+        let vectors = self.embeddings(model.as_ref(), &pair)?;
+        Ok(self.semantic_match(statute1, statute2, &vectors[0], &vectors[1]))
     }
 
-    fn calculate_text_similarity(&self, text1: &str, text2: &str) -> f32 {
-        // Simple Jaccard similarity for mock implementation
-        let text1_lower = text1.to_lowercase();
-        let text2_lower = text2.to_lowercase();
-
-        let words1: std::collections::HashSet<_> = text1_lower.split_whitespace().collect();
-        let words2: std::collections::HashSet<_> = text2_lower.split_whitespace().collect();
-
-        let intersection = words1.intersection(&words2).count();
-        let union = words1.union(&words2).count();
-
-        if union == 0 {
-            0.0
+    fn lexical_match(
+        &self,
+        (statute1, a, digest1): (&StatuteEntry, &BTreeSet<u64>, &Option<ContentDigest>),
+        (statute2, b, digest2): (&StatuteEntry, &BTreeSet<u64>, &Option<ContentDigest>),
+    ) -> Option<DuplicateMatch> {
+        let id1 = &statute1.statute.id;
+        let id2 = &statute2.statute.id;
+        if digest1.is_some() && digest1 == digest2 {
+            return Some(
+                DuplicateMatch::new(id1, id2, 1.0, DuplicateType::Exact).with_reasoning(
+                    "identical statutes apart from id and version (equal canonical digests)",
+                ),
+            );
+        }
+        let resemblance = dedup::resemblance(a, b);
+        if resemblance < self.threshold() {
+            return None;
+        }
+        let duplicate_type = if resemblance >= NEAR_EXACT_RESEMBLANCE {
+            DuplicateType::NearExact
         } else {
-            intersection as f32 / union as f32
-        }
+            DuplicateType::Partial
+        };
+        Some(
+            DuplicateMatch::new(id1, id2, resemblance as f32, duplicate_type).with_reasoning(
+                format!(
+                    "resemblance of the statute bodies (Jaccard coefficient of {}-word shingles): {resemblance:.3}",
+                    dedup::SHINGLE_WORDS
+                ),
+            ),
+        )
     }
+
+    fn embeddings(
+        &self,
+        model: &dyn EmbeddingModel,
+        statutes: &[StatuteEntry],
+    ) -> AiResult<Vec<Vec<f32>>> {
+        let texts: Vec<String> = statutes.iter().map(full_text).collect();
+        let mut vectors = Vec::with_capacity(texts.len());
+        for chunk in texts.chunks(crate::model_provider::MAX_EMBEDDING_BATCH) {
+            vectors.extend(model.embed(chunk)?);
+        }
+        if vectors.len() != texts.len() {
+            return Err(AiError::ProcessingFailed(format!(
+                "{} embeddings for {} statutes",
+                vectors.len(),
+                texts.len()
+            )));
+        }
+        Ok(vectors)
+    }
+
+    fn semantic_match(
+        &self,
+        statute1: &StatuteEntry,
+        statute2: &StatuteEntry,
+        a: &[f32],
+        b: &[f32],
+    ) -> Option<DuplicateMatch> {
+        let cosine = cosine(a, b)?;
+        (cosine >= self.threshold()).then(|| {
+            DuplicateMatch::new(
+                &statute1.statute.id,
+                &statute2.statute.id,
+                cosine as f32,
+                DuplicateType::Semantic,
+            )
+            .with_reasoning(format!(
+                "cosine similarity of the text embeddings: {cosine:.3}"
+            ))
+        })
+    }
+}
+
+type ContentDigest = legalis_crypto::hash::Digest<32>;
+
+/// The canonical digest of the entry's statute with id and version blanked
+/// (`None` for a statute without a canonical form, which then never counts
+/// as an exact duplicate).
+fn content_digest(entry: &StatuteEntry) -> Option<ContentDigest> {
+    let mut statute = entry.statute.clone();
+    statute.id.clear();
+    statute.version = 0;
+    legalis_core::digest::statute_digest(&statute).ok()
+}
+
+/// The cosine of two vectors; `None` for different lengths or a zero vector.
+fn cosine(a: &[f32], b: &[f32]) -> Option<f64> {
+    if a.len() != b.len() || a.is_empty() {
+        return None;
+    }
+    let dot: f64 = a
+        .iter()
+        .zip(b)
+        .map(|(x, y)| f64::from(*x) * f64::from(*y))
+        .sum();
+    let norm_a: f64 = a.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>().sqrt();
+    let norm_b: f64 = b.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>().sqrt();
+    if norm_a == 0.0 || norm_b == 0.0 {
+        return None;
+    }
+    Some(dot / (norm_a * norm_b))
 }
 
 // ============================================================================
@@ -978,45 +1281,89 @@ mod tests {
         assert_eq!(tag.reasoning, "Contains tax-related content");
     }
 
+    fn tagged(id: &str, title: &str, tags: &[&str]) -> StatuteEntry {
+        let mut entry = create_test_statute(id, title);
+        entry.tags = tags.iter().map(|t| t.to_string()).collect();
+        entry
+    }
+
     #[test]
     fn test_tag_classifier() {
+        let training = vec![
+            tagged("T1", "Income Tax Act", &["taxation"]),
+            tagged("T2", "Corporate Tax Reform", &["taxation"]),
+            tagged("E1", "Education Standards Act", &["education"]),
+            tagged("E2", "School Education Funding", &["education"]),
+        ];
         let statute = create_test_statute("TAX001", "Income Tax Reform Act");
-        let classifier = TagClassifier::new(AiConfig::default());
-
+        let untrained = TagClassifier::new(AiConfig::default());
+        assert!(matches!(
+            untrained.suggest_tags(&statute),
+            Err(AiError::InsufficientData(_))
+        ));
+        let classifier = TagClassifier::new(AiConfig::default())
+            .with_training_set(&training)
+            .unwrap();
         let tags = classifier.suggest_tags(&statute).unwrap();
-        assert!(!tags.is_empty());
-
-        // Should suggest "taxation" tag
-        let has_tax_tag = tags.iter().any(|t| t.tag == "taxation");
-        assert!(has_tax_tag);
+        assert!(tags.iter().any(|t| t.tag == "taxation"));
+        assert!(!tags.iter().any(|t| t.tag == "education"));
+        // Metadata tags are facts with confidence 1.
+        assert!(tags.iter().any(|t| t.tag == "US" && t.confidence.0 == 1.0));
     }
 
     #[test]
     fn test_tag_classification() {
+        let training = vec![
+            tagged("T1", "Income Tax Act", &["taxation"]),
+            tagged("E1", "Education Standards Act", &["education"]),
+            tagged("E2", "Higher Education Act", &["education"]),
+        ];
         let statute = create_test_statute("EDU001", "Education Standards Act");
-        let classifier = TagClassifier::new(AiConfig::default());
-
+        let classifier = TagClassifier::new(AiConfig::default())
+            .with_training_set(&training)
+            .unwrap();
         let categories = classifier.classify(&statute).unwrap();
-        assert!(!categories.is_empty());
+        assert!(categories.contains(&"education".to_string()));
+        assert!(!categories.contains(&"taxation".to_string()));
     }
 
     #[test]
     fn test_query_expansion() {
-        let expander = QueryExpander::new(AiConfig::default());
+        let mut thesaurus = thesaurus::Thesaurus::new();
+        thesaurus.add_concept(
+            thesaurus::SkosConcept::new("ex:statute", "statute").with_alt_labels(["law", "act"]),
+        );
+        let expander = QueryExpander::new(AiConfig::default()).with_thesaurus(thesaurus);
         let expanded = expander.expand("tax statute").unwrap();
 
         assert_eq!(expanded.original_query, "tax statute");
-        assert!(!expanded.expanded_terms.is_empty());
+        assert_eq!(expanded.expanded_terms, vec!["law", "act"]);
+        assert!(
+            QueryExpander::new(AiConfig::default())
+                .expand("tax statute")
+                .unwrap()
+                .expanded_terms
+                .is_empty()
+        );
     }
 
     #[test]
     fn test_query_expansion_synonyms() {
-        let expander = QueryExpander::new(AiConfig::default());
+        let mut thesaurus = thesaurus::Thesaurus::new();
+        thesaurus.add_concept(
+            thesaurus::SkosConcept::new("ex:regulation", "regulation")
+                .with_alt_labels(["rule", "ordinance"]),
+        );
+        let expander = QueryExpander::new(AiConfig::default()).with_thesaurus(thesaurus);
         let expanded = expander.expand("regulation").unwrap();
 
         // Should include synonyms for "regulation"
         let all_terms = expanded.all_terms();
         assert!(all_terms.len() > 1);
+        assert_eq!(
+            expanded.synonyms.get("regulation"),
+            Some(&vec!["rule".to_string(), "ordinance".to_string()])
+        );
     }
 
     #[test]
@@ -1155,5 +1502,12 @@ mod tests {
 
         let mock = AiProvider::Mock;
         assert!(matches!(mock, AiProvider::Mock));
+        assert!(
+            !format!("{openai:?}").contains("test"),
+            "key in Debug output"
+        );
     }
 }
+
+#[cfg(test)]
+mod tests_engines;

@@ -21,8 +21,43 @@
 //! ```
 
 use crate::Statute;
+use crate::checks::UNDECIDED_PREFIX;
+use crate::checks::logic::{Decision, can_apply_together};
+use crate::checks::pairs::{effects_conflict_by_subject, opposite_effects};
+use crate::error::VerifierError;
+use legalis_core::similarity::{statute_similarity, text_similarity};
+use legalis_core::text::normalize::matching_key;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+#[cfg(test)]
+mod tests_real;
+mod treaty;
+
+pub use treaty::{
+    RequirementOutcome, RequirementStatus, TreatyAssessment, TreatyInstrument, TreatyRequirement,
+    TreatyRule, TreatyScope,
+};
+
+/// The severity of a conflict established by a common case.
+const SEVERITY_ESTABLISHED: u8 = 100;
+/// The severity of a pair whose conflict was not decided.
+const SEVERITY_UNDECIDED: u8 = 50;
+
+/// Whether a jurisdiction names an international body: the word `UN` (in
+/// capitals), the word "international" or the words "United Nations".
+fn is_international_jurisdiction(jurisdiction: &str) -> bool {
+    let words: Vec<&str> = jurisdiction
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    words
+        .iter()
+        .any(|w| *w == "UN" || w.eq_ignore_ascii_case("international"))
+        || words
+            .windows(2)
+            .any(|w| w[0].eq_ignore_ascii_case("united") && w[1].eq_ignore_ascii_case("nations"))
+}
 
 /// Configuration for cross-domain verification
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -33,7 +68,8 @@ pub struct CrossDomainConfig {
     pub enable_international_conflicts: bool,
     /// Enable cross-border analysis
     pub enable_cross_border: bool,
-    /// Minimum similarity threshold for cross-jurisdiction conflicts (0.0-1.0)
+    /// How similar (0.0-1.0) two differing effect descriptions must be for
+    /// opposed effects on them to be reported as an ambiguity
     pub similarity_threshold: f64,
     /// Enable automatic harmonization suggestions
     pub enable_harmonization_suggestions: bool,
@@ -204,7 +240,12 @@ impl TreatyComplianceResult {
     pub fn add_violation(&mut self, violation: String) {
         self.violations.push(violation);
         self.is_compliant = false;
-        self.compliance_score = 100 - (self.violations.len() as u8 * 20);
+        // 20 points per violation, never below 0 (the score of five or more
+        // violations is 0).
+        let lost = u32::try_from(self.violations.len())
+            .unwrap_or(u32::MAX)
+            .saturating_mul(20);
+        self.compliance_score = u8::try_from(100u32.saturating_sub(lost)).unwrap_or(0);
     }
 
     /// Add relevant article
@@ -325,44 +366,50 @@ impl GlobalConsistencyCheck {
 pub struct CrossDomainVerifier {
     /// Configuration
     config: CrossDomainConfig,
-    /// Known treaties and conventions
-    treaties: HashMap<String, Vec<String>>,
+    /// The treaties registered for compliance checks, by id
+    treaties: HashMap<String, TreatyInstrument>,
 }
 
 impl CrossDomainVerifier {
-    /// Create a new cross-domain verifier
+    /// Create a new cross-domain verifier. No treaty is registered: this
+    /// crate does not ship encodings of real treaties (see
+    /// [`register_treaty`](Self::register_treaty)).
     pub fn new(config: CrossDomainConfig) -> Self {
-        let mut treaties = HashMap::new();
-
-        // Initialize known international treaties
-        treaties.insert(
-            "GDPR".to_string(),
-            vec![
-                "Data Protection".to_string(),
-                "Privacy Rights".to_string(),
-                "Consent Management".to_string(),
-            ],
-        );
-        treaties.insert(
-            "TRIPS".to_string(),
-            vec![
-                "Intellectual Property".to_string(),
-                "Patent Protection".to_string(),
-                "Trademark Rights".to_string(),
-            ],
-        );
-        treaties.insert(
-            "Vienna Convention".to_string(),
-            vec![
-                "Treaty Interpretation".to_string(),
-                "Good Faith".to_string(),
-            ],
-        );
-
-        Self { config, treaties }
+        Self {
+            config,
+            treaties: HashMap::new(),
+        }
     }
 
-    /// Verify cross-jurisdictional coherence
+    /// Register a treaty for compliance checks, replacing an earlier one with
+    /// the same id.
+    pub fn register_treaty(&mut self, treaty: TreatyInstrument) {
+        self.treaties.insert(treaty.id.clone(), treaty);
+    }
+
+    /// The ids of the registered treaties, sorted.
+    #[must_use]
+    pub fn treaty_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self.treaties.keys().cloned().collect();
+        ids.sort();
+        ids
+    }
+
+    /// Verify cross-jurisdictional coherence.
+    ///
+    /// Two statutes of different jurisdictions conflict
+    /// ([`ConflictType::DirectContradiction`], severity 100) when their
+    /// effects are opposed (Grant / Revoke, Obligation / Prohibition) on the
+    /// same subject - effect descriptions equal up to spelling
+    /// ([`matching_key`]) - and a case exists in which both apply, which is
+    /// decided from their conditions and periods of validity. Titles play no
+    /// role. When the overlap is not decided, or the descriptions are only
+    /// similar (at least `similarity_threshold`), the pair is reported as
+    /// [`ConflictType::JurisdictionalAmbiguity`], severity 50, with a
+    /// description that starts with "undecided: ".
+    ///
+    /// A harmonization gap is a subject that some of the jurisdictions
+    /// regulate and others do not.
     pub fn verify_cross_jurisdictional_coherence(
         &self,
         statutes: &[Statute],
@@ -409,142 +456,129 @@ impl CrossDomainVerifier {
         result
     }
 
-    /// Detect cross-jurisdictional conflict
+    /// The conflict between two statutes of different jurisdictions, if any
+    /// (see [`Self::verify_cross_jurisdictional_coherence`]).
     fn detect_cross_jurisdictional_conflict(
         &self,
         s1: &Statute,
         s2: &Statute,
     ) -> Option<CrossJurisdictionalConflict> {
-        // Check if statutes address similar topics but with different requirements
-        let similarity = self.calculate_topic_similarity(s1, s2);
-
-        if similarity >= self.config.similarity_threshold {
-            // Check if effects are contradictory
-            if self.effects_are_contradictory(&s1.effect, &s2.effect) {
-                let severity = ((similarity * 100.0) as u8).min(95);
-                let j1 = s1.jurisdiction.as_deref().unwrap_or("Unknown");
-                let j2 = s2.jurisdiction.as_deref().unwrap_or("Unknown");
-
-                let mut conflict = CrossJurisdictionalConflict::new(
-                    vec![s1.id.clone(), s2.id.clone()],
-                    vec![j1.to_string(), j2.to_string()],
-                    ConflictType::DirectContradiction,
-                    severity,
-                )
-                .with_description(format!(
-                    "Contradictory requirements between {} ({}) and {} ({})",
-                    s1.id, j1, s2.id, j2
-                ));
-
-                if self.config.enable_harmonization_suggestions {
-                    conflict = conflict.with_harmonization(format!(
-                        "Consider adopting international standard or mutual recognition agreement between {} and {}",
-                        j1, j2
-                    ));
-                }
-
-                return Some(conflict);
-            }
+        if !opposite_effects(&s1.effect, &s2.effect) {
+            return None;
         }
-
-        None
-    }
-
-    /// Calculate topic similarity between statutes
-    fn calculate_topic_similarity(&self, s1: &Statute, s2: &Statute) -> f64 {
-        // Simple Jaccard similarity based on title words
-        let words1: HashSet<String> = s1
-            .title
-            .to_lowercase()
-            .split_whitespace()
-            .map(|s| s.to_string())
-            .collect();
-        let words2: HashSet<String> = s2
-            .title
-            .to_lowercase()
-            .split_whitespace()
-            .map(|s| s.to_string())
-            .collect();
-
-        let intersection = words1.intersection(&words2).count();
-        let union = words1.union(&words2).count();
-
-        if union == 0 {
-            0.0
-        } else {
-            intersection as f64 / union as f64
+        let j1 = s1.jurisdiction.as_deref().unwrap_or("Unknown");
+        let j2 = s2.jurisdiction.as_deref().unwrap_or("Unknown");
+        let (a, b) = (&s1.effect.description, &s2.effect.description);
+        let same_subject = effects_conflict_by_subject(&s1.effect, &s2.effect);
+        if !same_subject && text_similarity(a, b) < self.config.similarity_threshold {
+            return None;
         }
-    }
-
-    /// Check if effects are contradictory
-    fn effects_are_contradictory(
-        &self,
-        effect1: &legalis_core::Effect,
-        effect2: &legalis_core::Effect,
-    ) -> bool {
-        use legalis_core::EffectType;
-
-        matches!(
-            (&effect1.effect_type, &effect2.effect_type),
-            (EffectType::Grant, EffectType::Revoke)
-                | (EffectType::Revoke, EffectType::Grant)
-                | (EffectType::Prohibition, EffectType::Obligation)
-                | (EffectType::Obligation, EffectType::Prohibition)
+        let overlap = can_apply_together(s1, s2);
+        let (kind, severity, description) = match overlap {
+            Decision::No { .. } => return None,
+            Decision::Yes { evidence } if same_subject => (
+                ConflictType::DirectContradiction,
+                SEVERITY_ESTABLISHED,
+                format!(
+                    "Contradictory requirements on '{a}' between {} ({j1}) and {} ({j2}), which can apply together{}",
+                    s1.id,
+                    s2.id,
+                    evidence.map(|e| format!(": {e}")).unwrap_or_default()
+                ),
+            ),
+            Decision::Yes { .. } => (
+                ConflictType::JurisdictionalAmbiguity,
+                SEVERITY_UNDECIDED,
+                format!(
+                    "{UNDECIDED_PREFIX}{} ({j1}) and {} ({j2}) have opposed effects on '{a}' and '{b}'; whether these similar descriptions mean the same subject was not established",
+                    s1.id, s2.id
+                ),
+            ),
+            Decision::Undecided { reason } => (
+                ConflictType::JurisdictionalAmbiguity,
+                SEVERITY_UNDECIDED,
+                format!(
+                    "{UNDECIDED_PREFIX}{} ({j1}) and {} ({j2}) have opposed effects on '{a}' and '{b}'; whether they can apply together was not established: {reason}",
+                    s1.id, s2.id
+                ),
+            ),
+        };
+        let mut conflict = CrossJurisdictionalConflict::new(
+            vec![s1.id.clone(), s2.id.clone()],
+            vec![j1.to_string(), j2.to_string()],
+            kind,
+            severity,
         )
+        .with_description(description);
+        if self.config.enable_harmonization_suggestions {
+            conflict = conflict.with_harmonization(format!(
+                "Consider adopting international standard or mutual recognition agreement between {j1} and {j2}"
+            ));
+        }
+        Some(conflict)
     }
 
-    /// Detect harmonization gaps
+    /// Subjects (effect descriptions, compared by [`matching_key`]) that some
+    /// but not all of the jurisdictions of `statutes` regulate, in the order
+    /// of their keys.
     fn detect_harmonization_gaps(&self, statutes: &[Statute]) -> Vec<String> {
-        let mut gaps = Vec::new();
-
-        // Group statutes by jurisdiction
-        let mut by_jurisdiction: HashMap<String, Vec<&Statute>> = HashMap::new();
+        let mut jurisdictions: BTreeSet<&str> = BTreeSet::new();
+        let mut subjects: BTreeMap<String, (&str, BTreeSet<&str>)> = BTreeMap::new();
         for statute in statutes {
-            if let Some(jurisdiction) = &statute.jurisdiction {
-                by_jurisdiction
-                    .entry(jurisdiction.clone())
-                    .or_default()
-                    .push(statute);
-            }
+            let Some(jurisdiction) = statute.jurisdiction.as_deref().filter(|j| !j.is_empty())
+            else {
+                continue;
+            };
+            jurisdictions.insert(jurisdiction);
+            let subject = statute.effect.description.as_str();
+            subjects
+                .entry(matching_key(subject))
+                .or_insert_with(|| (subject, BTreeSet::new()))
+                .1
+                .insert(jurisdiction);
         }
-
-        // Check for topics covered in some jurisdictions but not others
-        let mut all_topics: HashMap<String, HashSet<String>> = HashMap::new();
-
-        for (jurisdiction, stats) in &by_jurisdiction {
-            for statute in stats {
-                // Extract topic from title (simplified)
-                let topic = statute.title.split_whitespace().next().unwrap_or("Unknown");
-                all_topics
-                    .entry(topic.to_string())
-                    .or_default()
-                    .insert(jurisdiction.clone());
-            }
-        }
-
-        // Find topics not covered in all jurisdictions
-        let total_jurisdictions = by_jurisdiction.len();
-        for (topic, jurisdictions) in &all_topics {
-            if jurisdictions.len() < total_jurisdictions && total_jurisdictions > 1 {
-                let missing: Vec<_> = by_jurisdiction
-                    .keys()
-                    .filter(|j| !jurisdictions.contains(*j))
-                    .cloned()
-                    .collect();
-
-                gaps.push(format!(
-                    "Topic '{}' is regulated in {} but not in: {}",
-                    topic,
-                    jurisdictions.iter().next().unwrap_or(&String::new()),
+        subjects
+            .values()
+            .filter(|(_, regulated)| regulated.len() < jurisdictions.len())
+            .map(|(subject, regulated)| {
+                let missing: Vec<&str> = jurisdictions.difference(regulated).copied().collect();
+                let regulated: Vec<&str> = regulated.iter().copied().collect();
+                format!(
+                    "Topic '{subject}' is regulated in {} but not in: {}",
+                    regulated.join(", "),
                     missing.join(", ")
-                ));
-            }
-        }
-
-        gaps
+                )
+            })
+            .collect()
     }
 
-    /// Verify treaty compliance
+    /// Assess a statute against a registered treaty, requirement by
+    /// requirement (see [`TreatyRule`]).
+    ///
+    /// # Errors
+    ///
+    /// [`VerifierError::NotConfigured`] when no treaty with this id is
+    /// registered: nothing can be said about compliance with it.
+    pub fn try_verify_treaty_compliance(
+        &self,
+        statute: &Statute,
+        treaty_id: &str,
+    ) -> Result<TreatyAssessment, VerifierError> {
+        let treaty = self.treaties.get(treaty_id).ok_or_else(|| {
+            VerifierError::not_configured(format!(
+                "treaty {treaty_id:?} (register it with register_treaty)"
+            ))
+        })?;
+        Ok(treaty::assess(statute, treaty))
+    }
+
+    /// Verify treaty compliance in the shape of 0.1.6.
+    ///
+    /// An unregistered treaty gives a non-compliant result with the violation
+    /// `Unknown treaty` (nothing was checked); a requirement the procedure
+    /// could not decide is listed as a violation `not established`. See
+    /// [`try_verify_treaty_compliance`](Self::try_verify_treaty_compliance)
+    /// for the three-way outcome.
     pub fn verify_treaty_compliance(
         &self,
         statute: &Statute,
@@ -552,33 +586,49 @@ impl CrossDomainVerifier {
     ) -> TreatyComplianceResult {
         let mut result =
             TreatyComplianceResult::new(treaty_id.to_string(), statute.id.clone(), true);
-
-        // Check if treaty is known
-        if let Some(treaty_requirements) = self.treaties.get(treaty_id) {
-            // Simple compliance check based on keywords
-            let statute_text = format!("{} {}", statute.title, statute.effect.description);
-            let statute_lower = statute_text.to_lowercase();
-
-            for requirement in treaty_requirements {
-                result.add_article(requirement.clone());
-
-                // Check if statute addresses this requirement
-                let req_lower = requirement.to_lowercase();
-                let req_keywords: Vec<&str> = req_lower.split_whitespace().collect();
-                let matches = req_keywords.iter().any(|kw| statute_lower.contains(kw));
-
-                if !matches {
-                    result.add_violation(format!("Does not explicitly address: {}", requirement));
+        match self.try_verify_treaty_compliance(statute, treaty_id) {
+            Err(_) => result.add_violation(format!(
+                "Unknown treaty: {treaty_id} (not registered; nothing was checked)"
+            )),
+            Ok(assessment) => {
+                for outcome in &assessment.outcomes {
+                    result.add_article(outcome.article.clone());
+                    match &outcome.status {
+                        RequirementStatus::Violated { reason } => {
+                            result.add_violation(format!("{}: {reason}", outcome.article));
+                        }
+                        RequirementStatus::Undecided { reason } => {
+                            result.add_violation(format!(
+                                "{}: not established ({reason})",
+                                outcome.article
+                            ));
+                        }
+                        _ => {}
+                    }
                 }
             }
-        } else {
-            result.add_violation(format!("Unknown treaty: {}", treaty_id));
         }
-
         result
     }
 
-    /// Analyze cross-border regulation
+    /// Analyze cross-border regulation.
+    ///
+    /// A statute of one jurisdiction has *counterparts* in the other: the
+    /// statutes whose effect description is the same after normalisation.
+    /// For every statute of either jurisdiction:
+    ///
+    /// * with no counterpart, its score is 0 and a difference is recorded;
+    /// * if any counterpart conflicts with it (effects conflict and both can
+    ///   apply together, decided exactly), its score is 0 and the conflict
+    ///   is recorded; a counterpart whose conflict is undecided is recorded
+    ///   as a difference and scores 0;
+    /// * otherwise its score is the highest
+    ///   [`statute_similarity`] among its counterparts, and a pair below 1.0
+    ///   is recorded as a harmonization opportunity.
+    ///
+    /// The compatibility score is the mean score over all statutes of both
+    /// jurisdictions, in percent, rounded. With no statute of either
+    /// jurisdiction it is 0 and a difference says so.
     pub fn analyze_cross_border(
         &self,
         source_jurisdiction: &str,
@@ -589,88 +639,180 @@ impl CrossDomainVerifier {
             source_jurisdiction.to_string(),
             target_jurisdiction.to_string(),
         );
+        let mut source: Vec<&Statute> = Vec::new();
+        let mut target: Vec<&Statute> = Vec::new();
 
         // Categorize statutes
         for statute in statutes {
             if let Some(jurisdiction) = &statute.jurisdiction {
                 if jurisdiction == source_jurisdiction {
                     analysis.add_source_statute(statute.id.clone());
+                    source.push(statute);
                 } else if jurisdiction == target_jurisdiction {
                     analysis.add_target_statute(statute.id.clone());
+                    target.push(statute);
                 }
             }
         }
 
-        // Analyze differences
-        if analysis.source_statutes.len() != analysis.target_statutes.len() {
+        let total = source.len() + target.len();
+        if total == 0 {
             analysis.add_difference(format!(
-                "Different number of applicable statutes: {} in source vs {} in target",
-                analysis.source_statutes.len(),
-                analysis.target_statutes.len()
+                "no statute of {source_jurisdiction} or {target_jurisdiction} to compare"
             ));
+            analysis.compatibility_score = 0;
+            return analysis;
         }
 
-        // Check for harmonization opportunities
-        if !analysis.differences.is_empty() {
-            analysis.add_harmonization_opportunity(format!(
-                "Establish mutual recognition agreement between {} and {}",
-                source_jurisdiction, target_jurisdiction
-            ));
+        let mut sum = 0.0f64;
+        let score_of = |own: &Statute,
+                        others: &[&Statute],
+                        own_side: &str,
+                        other_side: &str,
+                        analysis: &mut CrossBorderAnalysis|
+         -> f64 {
+            let key = matching_key(&own.effect.description);
+            let counterparts: Vec<&&Statute> = others
+                .iter()
+                .filter(|o| matching_key(&o.effect.description) == key)
+                .collect();
+            if counterparts.is_empty() {
+                analysis.add_difference(format!(
+                    "{} ({own_side}) regulates '{}' and {other_side} has no counterpart",
+                    own.id, own.effect.description
+                ));
+                analysis.add_harmonization_opportunity(format!(
+                    "Consider regulating '{}' in {other_side}",
+                    own.effect.description
+                ));
+                return 0.0;
+            }
+            let mut best = 0.0f64;
+            let mut conflicted = false;
+            for other in counterparts {
+                if effects_conflict_by_subject(&own.effect, &other.effect) {
+                    match crate::checks::logic::can_apply_together(own, other) {
+                        crate::checks::logic::Decision::Yes { evidence } => {
+                            conflicted = true;
+                            analysis.add_difference(format!(
+                                "{} ({own_side}) and {} ({other_side}) conflict: {}",
+                                own.id,
+                                other.id,
+                                evidence.unwrap_or_default()
+                            ));
+                            continue;
+                        }
+                        crate::checks::logic::Decision::Undecided { reason } => {
+                            conflicted = true;
+                            analysis.add_difference(format!(
+                                "{} ({own_side}) and {} ({other_side}) have conflicting effects and their overlap is undecided: {reason}",
+                                own.id, other.id
+                            ));
+                            continue;
+                        }
+                        crate::checks::logic::Decision::No { .. } => {}
+                    }
+                }
+                let similarity = statute_similarity(own, other);
+                if similarity < 1.0 {
+                    analysis.add_harmonization_opportunity(format!(
+                        "Align {} ({own_side}) and {} ({other_side}): similarity {similarity:.2}",
+                        own.id, other.id
+                    ));
+                }
+                best = best.max(similarity);
+            }
+            if conflicted { 0.0 } else { best }
+        };
+        for s in &source {
+            sum += score_of(
+                s,
+                &target,
+                source_jurisdiction,
+                target_jurisdiction,
+                &mut analysis,
+            );
         }
-
+        for t in &target {
+            sum += score_of(
+                t,
+                &source,
+                target_jurisdiction,
+                source_jurisdiction,
+                &mut analysis,
+            );
+        }
+        let percent = (sum / total as f64 * 100.0).round().clamp(0.0, 100.0);
+        // 0.0..=100.0 by the clamp.
+        analysis.compatibility_score = percent as u8;
         analysis
     }
 
-    /// Check international law conflicts
+    /// Conflicts between international law and the other statutes: opposed
+    /// effects on the same subject (as in
+    /// [`Self::verify_cross_jurisdictional_coherence`]) that can apply
+    /// together. A statute is international when its jurisdiction contains
+    /// the word `UN`, `International` or the words `United Nations`; every
+    /// other statute, also one without a jurisdiction, counts as national.
+    /// Compliance with a particular treaty is checked by
+    /// [`Self::try_verify_treaty_compliance`].
     pub fn check_international_law_conflicts(
         &self,
         statutes: &[Statute],
     ) -> Vec<CrossJurisdictionalConflict> {
+        let (international, national): (Vec<&Statute>, Vec<&Statute>) =
+            statutes.iter().partition(|s| {
+                s.jurisdiction
+                    .as_deref()
+                    .is_some_and(is_international_jurisdiction)
+            });
         let mut conflicts = Vec::new();
-
-        // Categorize statutes by jurisdiction level
-        let mut international_statutes = Vec::new();
-        let mut national_statutes = Vec::new();
-
-        for statute in statutes {
-            if let Some(jurisdiction) = &statute.jurisdiction {
-                if jurisdiction.contains("UN") || jurisdiction.contains("International") {
-                    international_statutes.push(statute);
-                } else {
-                    national_statutes.push(statute);
+        for int_statute in &international {
+            for nat_statute in &national {
+                if !effects_conflict_by_subject(&int_statute.effect, &nat_statute.effect) {
+                    continue;
                 }
-            } else {
-                national_statutes.push(statute);
-            }
-        }
-
-        // Check for conflicts between international and national law
-        for int_statute in &international_statutes {
-            for nat_statute in &national_statutes {
-                if self.effects_are_contradictory(&int_statute.effect, &nat_statute.effect) {
-                    let int_jurisdiction = int_statute.jurisdiction.as_deref().unwrap_or("Unknown");
-                    let nat_jurisdiction = nat_statute.jurisdiction.as_deref().unwrap_or("Unknown");
-
-                    let conflict = CrossJurisdictionalConflict::new(
+                let int_jurisdiction = int_statute.jurisdiction.as_deref().unwrap_or("Unknown");
+                let nat_jurisdiction = nat_statute.jurisdiction.as_deref().unwrap_or("Unknown");
+                let subject = &nat_statute.effect.description;
+                let (kind, severity, description) = match can_apply_together(
+                    int_statute,
+                    nat_statute,
+                ) {
+                    Decision::No { .. } => continue,
+                    Decision::Yes { evidence } => (
+                        ConflictType::TreatyViolation,
+                        SEVERITY_ESTABLISHED,
+                        format!(
+                            "National law {} conflicts with international law {} on '{subject}'{}",
+                            nat_statute.id,
+                            int_statute.id,
+                            evidence.map(|e| format!(": {e}")).unwrap_or_default()
+                        ),
+                    ),
+                    Decision::Undecided { reason } => (
+                        ConflictType::JurisdictionalAmbiguity,
+                        SEVERITY_UNDECIDED,
+                        format!(
+                            "{UNDECIDED_PREFIX}national law {} and international law {} have opposed effects on '{subject}'; whether they can apply together was not established: {reason}",
+                            nat_statute.id, int_statute.id
+                        ),
+                    ),
+                };
+                conflicts.push(
+                    CrossJurisdictionalConflict::new(
                         vec![int_statute.id.clone(), nat_statute.id.clone()],
                         vec![int_jurisdiction.to_string(), nat_jurisdiction.to_string()],
-                        ConflictType::TreatyViolation,
-                        85,
+                        kind,
+                        severity,
                     )
-                    .with_description(format!(
-                        "National law {} conflicts with international law {}",
-                        nat_statute.id, int_statute.id
-                    ))
+                    .with_description(description)
                     .with_harmonization(format!(
-                        "National law should be amended to comply with international obligations under {}",
-                        int_jurisdiction
-                    ));
-
-                    conflicts.push(conflict);
-                }
+                        "National law should be amended to comply with international obligations under {int_jurisdiction}"
+                    )),
+                );
             }
         }
-
         conflicts
     }
 
@@ -865,8 +1007,8 @@ mod tests {
     fn test_cross_domain_verifier_creation() {
         let config = CrossDomainConfig::default();
         let verifier = CrossDomainVerifier::new(config);
-        assert!(verifier.treaties.contains_key("GDPR"));
-        assert!(verifier.treaties.contains_key("TRIPS"));
+        // No treaty is built in: the table of 0.1.6 only matched keywords.
+        assert!(verifier.treaties.is_empty());
     }
 
     #[test]
@@ -908,25 +1050,6 @@ mod tests {
     }
 
     #[test]
-    fn test_verify_treaty_compliance_known_treaty() {
-        let config = CrossDomainConfig::default();
-        let verifier = CrossDomainVerifier::new(config);
-
-        let statute = Statute::new(
-            "DATA-2026",
-            "Data Protection Act",
-            Effect::new(
-                EffectType::Obligation,
-                "Protect personal data and ensure privacy rights",
-            ),
-        );
-
-        let result = verifier.verify_treaty_compliance(&statute, "GDPR");
-        assert_eq!(result.treaty_id, "GDPR");
-        assert!(!result.relevant_articles.is_empty());
-    }
-
-    #[test]
     fn test_verify_treaty_compliance_unknown_treaty() {
         let config = CrossDomainConfig::default();
         let verifier = CrossDomainVerifier::new(config);
@@ -940,6 +1063,11 @@ mod tests {
         let result = verifier.verify_treaty_compliance(&statute, "UNKNOWN_TREATY");
         assert!(!result.is_compliant);
         assert!(!result.violations.is_empty());
+        assert!(
+            verifier
+                .try_verify_treaty_compliance(&statute, "UNKNOWN_TREATY")
+                .is_err_and(|e| e.is_not_configured())
+        );
     }
 
     #[test]
@@ -965,6 +1093,9 @@ mod tests {
         let analysis = verifier.analyze_cross_border("US", "EU", &statutes);
         assert_eq!(analysis.source_statutes.len(), 1);
         assert_eq!(analysis.target_statutes.len(), 1);
+        // Different subject matter: neither statute has a counterpart.
+        assert_eq!(analysis.compatibility_score, 0);
+        assert_eq!(analysis.differences.len(), 2);
     }
 
     #[test]

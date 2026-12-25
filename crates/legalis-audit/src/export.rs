@@ -1,11 +1,15 @@
 //! Export functionality for audit trails.
 
+use crate::text::{csv_text, html_escape};
 use crate::{AuditError, AuditRecord, AuditResult, ComplianceReport};
 use serde_json::{Value, json};
 use std::io::Write;
 use std::path::Path;
 
-/// Exports audit records to CSV format.
+/// Exports audit records to CSV format: RFC 4180 quoting, one record per
+/// row. A field that starts with `=`, `+`, `-`, `@`, a tab or a carriage
+/// return is written with a leading apostrophe, so that a spreadsheet does
+/// not evaluate it.
 pub fn to_csv<W: Write>(records: &[AuditRecord], writer: &mut W) -> AuditResult<()> {
     // Write header
     writeln!(
@@ -34,11 +38,11 @@ pub fn to_csv<W: Write>(records: &[AuditRecord], writer: &mut W) -> AuditResult<
             record.id,
             record.timestamp.to_rfc3339(),
             event_type,
-            actor_type,
-            record.statute_id,
+            csv_text(&actor_type),
+            csv_text(&record.statute_id),
             record.subject_id,
             result_type,
-            record.record_hash
+            csv_text(&record.record_hash)
         )?;
     }
 
@@ -222,7 +226,8 @@ pub fn to_pdf<P: AsRef<Path>>(
     ))
 }
 
-/// Exports a compliance report to HTML format.
+/// Exports a compliance report to HTML format, with a table of the last 50
+/// records (newest first). Every text is escaped.
 pub fn to_html(
     records: &[AuditRecord],
     report: &ComplianceReport,
@@ -236,7 +241,7 @@ pub fn to_html(
     html.push_str(
         "    <meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">\n",
     );
-    html.push_str(&format!("    <title>{}</title>\n", title));
+    html.push_str(&format!("    <title>{}</title>\n", html_escape(title)));
     html.push_str("    <style>\n");
     html.push_str("        body { font-family: Arial, sans-serif; margin: 20px; background-color: #f5f5f5; }\n");
     html.push_str("        .container { max-width: 1200px; margin: 0 auto; background-color: white; padding: 30px; border-radius: 8px; box-shadow: 0 2px 4px rgba(0,0,0,0.1); }\n");
@@ -267,7 +272,7 @@ pub fn to_html(
     html.push_str("    <div class=\"container\">\n");
 
     // Title
-    html.push_str(&format!("        <h1>{}</h1>\n", title));
+    html.push_str(&format!("        <h1>{}</h1>\n", html_escape(title)));
     html.push_str(&format!(
         "        <p class=\"timestamp\">Generated: {}</p>\n",
         report.generated_at.to_rfc3339()
@@ -340,8 +345,8 @@ pub fn to_html(
     html.push_str("            </thead>\n");
     html.push_str("            <tbody>\n");
 
-    // Show up to 50 most recent records
-    for record in records.iter().take(50) {
+    // The last 50 records of the chain, newest first.
+    for record in records.iter().rev().take(50) {
         let event_type = format!("{:?}", record.event_type);
         let actor_str = match &record.actor {
             crate::Actor::System { component } => format!("System: {}", component),
@@ -363,9 +368,12 @@ pub fn to_html(
         html.push_str(&format!("                    <td>{}</td>\n", event_type));
         html.push_str(&format!(
             "                    <td>{}</td>\n",
-            record.statute_id
+            html_escape(&record.statute_id)
         ));
-        html.push_str(&format!("                    <td>{}</td>\n", actor_str));
+        html.push_str(&format!(
+            "                    <td>{}</td>\n",
+            html_escape(&actor_str)
+        ));
         html.push_str(&format!(
             "                    <td><span class=\"badge {}\">{}</span></td>\n",
             badge_class, result_str

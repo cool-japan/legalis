@@ -350,6 +350,25 @@ fn exercise_extensions(store: &dyn KeyBackend) {
             .expose(),
         b"kms-wrapped key"
     );
+    assert!(store.supports_rsa_oaep_labels());
+    assert!(store.can_rsa_oaep_unwrap(&rsa_info.key_id()).unwrap());
+    assert!(!store.can_rsa_oaep_unwrap(&ec_info.key_id()).unwrap());
+    let labelled = rsa_pub
+        .rsa_oaep_encrypt_with_label(b"labelled", b"case 7")
+        .unwrap();
+    assert_eq!(
+        store
+            .rsa_oaep_unwrap_with_label(&rsa_info.key_id(), &labelled, b"case 7")
+            .unwrap()
+            .expose(),
+        b"labelled"
+    );
+    assert!(
+        store
+            .rsa_oaep_unwrap(&rsa_info.key_id(), &labelled)
+            .unwrap_err()
+            .is_verification_failure()
+    );
     store.retire(&rsa_info.key_id()).unwrap();
     assert_eq!(
         store
@@ -496,6 +515,13 @@ fn default_methods_are_typed_unsupported() {
         .is_unsupported()
     );
     assert!(b.rsa_oaep_unwrap(&id, b"c").unwrap_err().is_unsupported());
+    assert!(!b.supports_rsa_oaep_labels());
+    assert!(!b.can_rsa_oaep_unwrap(&id).unwrap());
+    assert!(
+        b.rsa_oaep_unwrap_with_label(&id, b"c", b"label")
+            .unwrap_err()
+            .is_unsupported()
+    );
     assert!(b.seal(&id, b"p", b"").unwrap_err().is_unsupported());
     assert!(b.open(&id, b"p", b"").unwrap_err().is_unsupported());
     assert!(b.generate_data_key(&id, b"").unwrap_err().is_unsupported());
