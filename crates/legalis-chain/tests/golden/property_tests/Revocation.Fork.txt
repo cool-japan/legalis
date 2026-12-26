@@ -1,0 +1,131 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+import {Test} from "forge-std/Test.sol";
+import {Revocation} from "../src/Revocation.sol";
+
+// Fuzz and invariant tests for Revocation, derived from its source.
+// They run on the state of a live chain: that of the block FORK_BLOCK_NUMBER at the node
+// FORK_RPC_URL.
+// Run with: forge test --match-contract RevocationFork
+
+address constant OWNER = address(0xA11CE);
+address constant STRANGER = address(0xBAD);
+
+contract RevocationForkTest is Test {
+    Revocation internal target;
+    address internal owner;
+
+    function setUp() public {
+        vm.createSelectFork(vm.envString("FORK_RPC_URL"), vm.envUint("FORK_BLOCK_NUMBER"));
+        vm.startPrank(OWNER);
+        target = new Revocation();
+        vm.stopPrank();
+        owner = target.owner();
+    }
+
+    /// Nobody but the owner can call applyEffect(address)
+    function testFuzz_onlyOwner_applyEffect(address caller, address a0) public {
+        vm.assume(caller != owner);
+        vm.prank(caller);
+        (bool accepted, bytes memory answer) = address(target).call(
+            abi.encodeWithSignature("applyEffect(address)", a0)
+        );
+        assertFalse(accepted, "only the owner may call applyEffect(address)");
+        assertTrue(_isRefusal(answer, "Only owner can apply effects"), "refused for another reason");
+    }
+
+    /// The owner applies the effect, and the contract records it
+    function testFuzz_applyEffect_records(address who) public {
+        vm.assume(who.code.length == 0 && uint160(who) > 0xffff);
+        vm.assume(who != owner);
+        vm.prank(owner);
+        target.applyEffect(who);
+        assertTrue(target.effectApplied(who), "not recorded");
+    }
+
+    /// checkEligibility accepts exactly the facts that meet the rule
+    function test_checkEligibility_followsTheRule() public {
+        vm.record();
+        bool wanted;
+        try this.expected() returns (bool answer) {
+            wanted = answer;
+        } catch {}
+        (bool accepted, bytes memory result) = address(target).call(
+            abi.encodeWithSignature("checkEligibility()")
+        );
+        accepted = accepted && abi.decode(result, (bool));
+        assertEq(accepted, wanted, "checkEligibility does not follow the rule");
+        (, bytes32[] memory writes) = vm.accesses(address(target));
+        assertEq(writes.length, 0, "checkEligibility writes to the storage");
+    }
+
+    /// The rule of the source of the contract
+    function expected() external pure returns (bool) {
+        return true;
+    }
+
+    function _isRefusal(bytes memory answer, string memory text) private pure returns (bool) {
+        return keccak256(answer) == keccak256(abi.encodeWithSignature("Error(string)", text));
+    }
+}
+
+/// Calls that Foundry puts together at random
+contract RevocationForkHandler is Test {
+    Revocation internal immutable target;
+    /// How often the owner applied the effect to each beneficiary
+    mapping(address => uint256) public applied;
+
+    constructor(Revocation contractUnderTest) {
+        target = contractUnderTest;
+    }
+
+    function beneficiary(uint256 seed) public pure returns (address) {
+        return address(uint160(0xBE0000 + seed % 4));
+    }
+
+    function stranger_applyEffect(address a0) public {
+        vm.prank(STRANGER);
+        (bool accepted, ) = address(target).call(
+            abi.encodeWithSignature("applyEffect(address)", beneficiary(uint160(a0)))
+        );
+        accepted;
+    }
+
+    function owner_applyEffect(uint256 seed) public {
+        address who = beneficiary(seed);
+        address owner = target.owner();
+        vm.prank(owner);
+        target.applyEffect(who);
+        applied[who]++;
+    }
+}
+
+contract RevocationForkInvariantTest is Test {
+    RevocationForkHandler internal handler;
+    Revocation internal target;
+    address internal owner;
+
+    function setUp() public {
+        vm.createSelectFork(vm.envString("FORK_RPC_URL"), vm.envUint("FORK_BLOCK_NUMBER"));
+        vm.startPrank(OWNER);
+        target = new Revocation();
+        vm.stopPrank();
+        owner = target.owner();
+        handler = new RevocationForkHandler(target);
+        targetContract(address(handler));
+    }
+
+    /// No call changes the owner
+    function invariant_ownerStays() public view {
+        assertEq(target.owner(), owner);
+    }
+
+    /// The record holds what the owner applied, and nothing else
+    function invariant_recordIsOfTheOwner() public view {
+        for (uint256 i = 0; i < 4; i++) {
+            address who = handler.beneficiary(i);
+            assertEq(target.effectApplied(who), handler.applied(who) > 0);
+        }
+    }
+}

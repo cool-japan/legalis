@@ -11,7 +11,8 @@
 //!   manifest grants `filesystem`, confined to the working directory;
 //! - the value of the last expression (or `return`) is the return value.
 //!
-//! Not available: `import` (no module resolver), `eval`.
+//! Not available: `import` (no module resolver), `eval`, `sleep` (it would
+//! outlast the timeout).
 //!
 //! Limits: the wall-clock `timeout` is checked from Rhai's progress callback
 //! (and is sticky: once tripped every later operation stops the script, so
@@ -43,7 +44,7 @@ use super::engine::{
 use super::rhai_fs::{DENIED_PREFIX, FsGrant};
 use super::{ScriptContext, ScriptPermissions};
 use rhai::module_resolvers::DummyModuleResolver;
-use rhai::{Array, Dynamic, Engine, EvalAltResult, Map, OptimizationLevel, Scope};
+use rhai::{Array, Dynamic, Engine, EvalAltResult, FLOAT, INT, Map, OptimizationLevel, Scope};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -183,6 +184,10 @@ fn local_date() -> String {
         .to_string()
 }
 
+fn no_sleep() -> Result<(), Box<EvalAltResult>> {
+    Err("sleep is not available to scripts".into())
+}
+
 impl RhaiEngine {
     /// A Rhai engine.
     pub fn new() -> Self {
@@ -241,6 +246,10 @@ impl RhaiEngine {
             None
         });
         engine.register_fn("date", local_date);
+        // The `sleep` of the standard package blocks the thread, where the
+        // timeout is not checked.
+        engine.register_fn("sleep", |_: INT| no_sleep());
+        engine.register_fn("sleep", |_: FLOAT| no_sleep());
         if let Some(grant) = fs {
             engine.register_static_module("fs", grant.module().into());
         }
@@ -598,6 +607,21 @@ mod tests {
                 result,
                 Err(ScriptError::UnsupportedPermission { .. })
             ));
+        }
+    }
+
+    #[test]
+    fn a_script_cannot_sleep_past_its_timeout() {
+        let root = tempfile::TempDir::new().expect("tempdir");
+        for sleeping in ["sleep(3)", "sleep(3.0)", "Fn(\"sleep\").call(3)"] {
+            let started = Instant::now();
+            let outcome = run(sleeping, root.path(), &ScriptPermissions::default());
+            assert_eq!(
+                failure_kind(&outcome),
+                Some(FailureKind::Runtime),
+                "{sleeping}"
+            );
+            assert!(started.elapsed().as_secs() < 2, "{sleeping}");
         }
     }
 

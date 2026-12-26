@@ -1,0 +1,81 @@
+// Certora specification for MeansTest, derived from its source.
+// Run with: certoraRun src/MeansTest.sol:MeansTest --verify MeansTest:MeansTest.spec
+
+methods {
+    function checkEligibility(uint256, string memory, uint256, bool, bool, uint256, uint256, uint256) external returns (bool);
+    function applyEffect(address) external;
+    function owner() external returns (address) envfree;
+    function eligible(address) external returns (bool) envfree;
+}
+
+// Nobody but the owner can call applyEffect(address)
+rule onlyOwner_applyEffect(address a0) {
+    env e;
+    address contractOwner = owner();
+
+    applyEffect@withrevert(e, a0);
+
+    assert !lastReverted => e.msg.sender == contractOwner;
+}
+
+// No call changes the owner
+rule ownerStays(method f) {
+    env e;
+    calldataarg args;
+    address before = owner();
+
+    f(e, args);
+
+    assert owner() == before;
+}
+
+// The contract has an owner from the start
+invariant ownerIsSomebody()
+    owner() != 0
+    {
+        preserved constructor() with (env e) {
+            require e.msg.sender != 0;
+        }
+    }
+
+// applyEffect does not ask checkEligibility: the owner answers for whom the effect is
+// applied to, and no rule here says that this account was eligible.
+
+// The owner applies the effect, and the contract records it
+rule applyEffectRecords(address who) {
+    env e;
+    applyEffect(e, who);
+
+    assert eligible(who);
+}
+
+// Nobody but the owner changes a record
+rule recordIsOfTheOwner(method f, address who) {
+    env e;
+    calldataarg args;
+    address contractOwner = owner();
+    bool before = eligible(who);
+
+    f(e, args);
+
+    assert eligible(who) != before => e.msg.sender == contractOwner;
+}
+
+// checkEligibility accepts only facts that meet each of these conditions
+// Not stated here, because this language has no counterpart of it:
+//   !has_class || (keccak256(bytes(attr_class)) != 0xf73fdb35152ce6e1f5faa0cb05256df9b576f1f2bdb022521bf224a1bcb3a991)
+// The tests for Foundry and Halmos cover it.
+rule eligibilityFollowsTheRule(uint256 age, string attr_class, uint256 duration_years, bool has_class, bool has_disability_card_1ae62388, uint256 income, uint256 num_assets, uint256 num_debts) {
+    env e;
+
+    bool result = checkEligibility@withrevert(e, age, attr_class, duration_years, has_class, has_disability_card_1ae62388, income, num_assets, num_debts);
+    bool accepted = !lastReverted && result;
+
+    assert accepted => ((((age >= 65) ? 5 : 0) + (has_disability_card_1ae62388 ? 3 : 0) + ((income <= 10000) ? 2 : 0)) >= 5);
+    assert accepted => ((2 * num_assets) < (num_debts + 3000));
+    assert accepted => (income != 2000);
+    assert accepted => (duration_years == 3);
+    assert accepted => (num_assets <= 1525);
+    assert accepted => (e.block.timestamp <= 1962255844);
+    assert accepted => (e.block.timestamp >= 1704067200);
+}

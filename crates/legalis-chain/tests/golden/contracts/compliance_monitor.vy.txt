@@ -1,0 +1,84 @@
+# @version ^0.3.0
+# @title ComplianceMonitorPayments
+# @notice Compliance monitoring for payments
+# @dev Risk scores are computed off-chain and sent by the oracle
+
+enum ComplianceStatus:
+    COMPLIANT
+    WARNING
+    VIOLATION
+    CRITICAL
+
+owner: public(address)
+risk_oracle: public(address)
+scope: public(String[64])
+alert_threshold: public(uint8)
+# Blocks between two checks, and the block of the last one
+monitoring_frequency: public(uint256)
+last_check: public(uint256)
+auto_enforcement: public(bool)
+# Set by automatic enforcement; contracts under supervision have to read it
+suspended: public(bool)
+current_status: public(ComplianceStatus)
+
+event ComplianceChecked:
+    timestamp: uint256
+    status: ComplianceStatus
+
+event AlertTriggered:
+    risk_score: uint8
+
+event EnforcementAction:
+    suspended: bool
+    timestamp: uint256
+
+@external
+def __init__(oracle: address):
+    first_oracle: address = oracle
+    assert first_oracle != empty(address), "Oracle required"
+    self.owner = msg.sender
+    self.risk_oracle = first_oracle
+    self.scope = "payments"
+    self.alert_threshold = 30
+    self.monitoring_frequency = 100
+    self.auto_enforcement = True
+    self.current_status = ComplianceStatus.COMPLIANT
+    self.last_check = block.number
+
+@external
+def check_compliance(risk_score: uint8) -> uint8:
+    """Record a risk score (0 to 100) and update the status"""
+    assert msg.sender == self.risk_oracle, "Not authorized"
+    assert risk_score <= 100, "Invalid score"
+    assert block.number >= self.last_check + self.monitoring_frequency, "Too soon"
+    self.last_check = block.number
+
+    if risk_score >= 75:
+        self.current_status = ComplianceStatus.CRITICAL
+        if self.auto_enforcement and not self.suspended:
+            self.suspended = True
+            log EnforcementAction(True, block.timestamp)
+    elif risk_score >= 50:
+        self.current_status = ComplianceStatus.VIOLATION
+    elif risk_score >= self.alert_threshold:
+        self.current_status = ComplianceStatus.WARNING
+    else:
+        self.current_status = ComplianceStatus.COMPLIANT
+    if risk_score >= self.alert_threshold:
+        log AlertTriggered(risk_score)
+
+    log ComplianceChecked(block.timestamp, self.current_status)
+    return risk_score
+
+@external
+def resume():
+    """Lift a suspension"""
+    assert msg.sender == self.owner, "Not authorized"
+    assert self.suspended, "Not suspended"
+    self.suspended = False
+    log EnforcementAction(False, block.timestamp)
+
+@external
+@view
+def is_monitoring_due() -> bool:
+    return block.number >= self.last_check + self.monitoring_frequency

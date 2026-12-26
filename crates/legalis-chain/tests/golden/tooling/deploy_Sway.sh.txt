@@ -1,0 +1,19 @@
+#!/bin/bash
+# Sway (Fuel Network) deployment script
+set -euo pipefail
+
+echo "Deploying aid to Fuel Network..."
+
+# Nobody could apply the effect of a contract without an owner
+if grep -q 'OWNER: Address = Address::zero()' src/main.sw; then
+  echo "Set OWNER in src/main.sw first" >&2
+  exit 1
+fi
+
+# Build the Sway contract
+forc build
+
+# Deploy the contract
+forc deploy --url "$FUEL_RPC_URL" --signing-key "$SIGNING_KEY"
+
+echo "Deployment complete!"

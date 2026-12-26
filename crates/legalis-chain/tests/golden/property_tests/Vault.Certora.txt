@@ -1,0 +1,20 @@
+// Certora specification for Vault, derived from its source.
+// Run with: certoraRun src/Vault.sol:Vault --verify Vault:Vault.spec
+
+methods {
+    function initialize(address) external;
+    function initializeV2(uint256) external;
+    function getValue() external returns (uint256);
+    function setValue(uint256) external;
+    function owner() external returns (address) envfree;
+}
+
+// Nobody but the owner can call setValue(uint256)
+rule onlyOwner_setValue(uint256 a0) {
+    env e;
+    address contractOwner = owner();
+
+    setValue@withrevert(e, a0);
+
+    assert !lastReverted => e.msg.sender == contractOwner;
+}

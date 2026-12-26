@@ -1,0 +1,50 @@
+contract;
+
+// Revocation of Licences
+// Contract: Revocation
+
+use std::{auth::msg_sender, hash::Hash};
+
+configurable {
+    /// The only account that can apply the effect: set it for the deployment
+    OWNER: Address = Address::zero(),
+}
+
+storage {
+    record: StorageMap<Identity, bool> = StorageMap {},
+}
+
+// Inputs (a text is the SHA-256 digest of its UTF-8 bytes):
+//   age: age in completed years
+//   income: income in whole units of currency
+abi Statute {
+    fn check_eligibility(age: u64, income: u64) -> bool;
+
+    #[storage(write)]
+    fn apply_effect(applicant: Identity) -> bool;
+
+    #[storage(read)]
+    fn is_effect_applied(applicant: Identity) -> bool;
+}
+
+impl Statute for Contract {
+    fn check_eligibility(age: u64, income: u64) -> bool {
+        true
+    }
+
+    /// Revoke: Licence to let
+    #[storage(write)]
+    fn apply_effect(applicant: Identity) -> bool {
+        require(
+            msg_sender().unwrap() == Identity::Address(OWNER),
+            "Only owner can apply effect",
+        );
+        storage.record.insert(applicant, true);
+        true
+    }
+
+    #[storage(read)]
+    fn is_effect_applied(applicant: Identity) -> bool {
+        storage.record.get(applicant).try_read().unwrap_or(false)
+    }
+}

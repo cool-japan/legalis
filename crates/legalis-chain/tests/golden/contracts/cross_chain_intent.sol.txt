@@ -1,0 +1,144 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+/// @dev Accepts EIP-712 statements of registered signers
+abstract contract AttestedStatements {
+    address public immutable signerAdmin;
+    mapping(address => bool) public isSigner;
+    /// @notice The nonce of the next statement about a subject
+    mapping(bytes32 => uint256) public nonces;
+    bytes32 private immutable _nameHash;
+
+    event SignerSet(address indexed signer, bool accepted);
+
+    constructor(string memory name, address firstSigner) {
+        require(firstSigner != address(0), "Signer required");
+        signerAdmin = msg.sender;
+        _nameHash = keccak256(bytes(name));
+        isSigner[firstSigner] = true;
+        emit SignerSet(firstSigner, true);
+    }
+
+    /// @notice Register or remove a signer
+    function setSigner(address signer, bool accepted) external {
+        require(msg.sender == signerAdmin, "Not authorized");
+        require(signer != address(0), "Signer required");
+        isSigner[signer] = accepted;
+        emit SignerSet(signer, accepted);
+    }
+
+    /// @notice The EIP-712 domain separator
+    function domainSeparator() public view returns (bytes32) {
+        return keccak256(abi.encode(
+            keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"),
+            _nameHash,
+            keccak256("1"),
+            block.chainid,
+            address(this)
+        ));
+    }
+
+    /// @dev Whether a registered signer signed the statement
+    function _isAttested(bytes32 structHash, uint256 deadline, bytes calldata signature)
+        internal view returns (bool)
+    {
+        if (block.timestamp > deadline || signature.length != 65) return false;
+        bytes32 r = bytes32(signature[0:32]);
+        bytes32 s = bytes32(signature[32:64]);
+        uint8 v = uint8(signature[64]);
+        // Of the two signatures (r, s) and (r, -s) only the lower one is accepted.
+        if (uint256(s) > 0x7fffffffffffffffffffffffffffffff5d576e7357a4501ddfe92f46681b20a0) return false;
+        bytes32 digest = keccak256(abi.encodePacked("\x19\x01", domainSeparator(), structHash));
+        address signer = ecrecover(digest, v, r, s);
+        return signer != address(0) && isSigner[signer];
+    }
+
+    /// @dev Requires the statement and uses up the nonce it was signed with
+    function _requireAttested(
+        bytes32 subject,
+        bytes32 structHash,
+        uint256 deadline,
+        bytes calldata signature
+    ) internal {
+        require(_isAttested(structHash, deadline, signature), "Statement not attested");
+        nonces[subject] += 1;
+    }
+}
+
+/// @title CrossChainIntentPayments
+/// @notice Cross-chain intent settlement for: payments
+/// @dev From payments to payments; signers relay messages of payments
+/// (payments)
+contract CrossChainIntentPayments is AttestedStatements {
+    address public owner;
+    string public intentId;
+    string public sourceChain;
+    string public targetChain;
+    string public bridgeProtocol;
+    /// @notice Blocks between lock and settlement
+    uint256 public settlementDelay;
+    uint256 public lockedAt;
+    /// @notice Hash of the bridge message that settled the intent
+    bytes32 public settlementMessage;
+
+    enum SettlementStatus { Pending, Locked, Settled }
+    SettlementStatus public status;
+
+    /// @notice Type of the statement a signer signs
+    bytes32 public constant INTENT_SETTLEMENT_TYPEHASH = keccak256(
+        "IntentSettlement(string intentId,string sourceChain,string targetChain,bytes32 messageHash,uint256 nonce,uint256 deadline)"
+    );
+
+    event IntentInitiated(string id, string source, string target);
+    event IntentLocked(string id, uint256 timestamp);
+    event IntentSettled(string id, uint256 timestamp);
+
+    constructor(address firstSigner) AttestedStatements("CrossChainIntentPayments", firstSigner) {
+        owner = msg.sender;
+        intentId = "payments";
+        sourceChain = "payments";
+        targetChain = "payments";
+        bridgeProtocol = "payments";
+        settlementDelay = 20;
+        status = SettlementStatus.Pending;
+
+        emit IntentInitiated(intentId, sourceChain, targetChain);
+    }
+
+    /// @notice Lock the intent
+    function lockIntent() external {
+        require(msg.sender == owner, "Not authorized");
+        require(status == SettlementStatus.Pending, "Invalid status");
+
+        status = SettlementStatus.Locked;
+        lockedAt = block.number;
+        emit IntentLocked(intentId, block.timestamp);
+    }
+
+    /// @notice Settle the intent with a signed message of the bridge
+    function settleIntent(bytes32 messageHash, uint256 deadline, bytes calldata signature) external {
+        require(msg.sender == owner, "Not authorized");
+        require(status == SettlementStatus.Locked, "Not locked");
+        require(block.number >= lockedAt + settlementDelay, "Settlement delay not elapsed");
+        bytes32 subject = keccak256(abi.encode(INTENT_SETTLEMENT_TYPEHASH));
+        bytes32 statement = keccak256(abi.encode(
+            INTENT_SETTLEMENT_TYPEHASH, keccak256(bytes(intentId)), keccak256(bytes(sourceChain)), keccak256(bytes(targetChain)), messageHash, nonces[subject], deadline
+        ));
+        _requireAttested(subject, statement, deadline, signature);
+
+        status = SettlementStatus.Settled;
+        settlementMessage = messageHash;
+        emit IntentSettled(intentId, block.timestamp);
+    }
+
+    /// @notice Whether a registered signer signed the message for this intent
+    function verifyProof(bytes32 messageHash, uint256 deadline, bytes calldata signature)
+        external view returns (bool)
+    {
+        bytes32 subject = keccak256(abi.encode(INTENT_SETTLEMENT_TYPEHASH));
+        bytes32 statement = keccak256(abi.encode(
+            INTENT_SETTLEMENT_TYPEHASH, keccak256(bytes(intentId)), keccak256(bytes(sourceChain)), keccak256(bytes(targetChain)), messageHash, nonces[subject], deadline
+        ));
+        return _isAttested(statement, deadline, signature);
+    }
+}

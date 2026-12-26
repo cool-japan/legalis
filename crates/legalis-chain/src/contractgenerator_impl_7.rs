@@ -5,57 +5,16 @@
 //! 🤖 Generated with [SplitRS](https://github.com/cool-japan/splitrs)
 
 use super::functions::ChainResult;
-use super::types::AiVulnDetectionConfig;
 use super::types_19::{ChainError, GeneratedContract, TargetPlatform};
 
 use super::contractgenerator_type::ContractGenerator;
+use legalis_core::clock::{Clock, SystemClock};
 
 impl ContractGenerator {
-    /// Generates rollup helper contract.
-    #[allow(dead_code)]
-    pub fn generate_rollup_helper(&self, name: &str) -> ChainResult<GeneratedContract> {
-        match self.platform {
-            TargetPlatform::Solidity => {
-                let mut source = String::from("// SPDX-License-Identifier: MIT\n");
-                source.push_str("pragma solidity ^0.8.0;\n\n");
-                source.push_str(&format!("/// @title {} Rollup Helper\n", name));
-                source.push_str("/// @notice Helper contract for rollup operations\n");
-                source.push_str(&format!("contract {}RollupHelper {{\n", name));
-                source.push_str("    /// @notice Verify batch proof\n");
-                source.push_str("    function verifyBatch(\n");
-                source.push_str("        bytes32 stateRoot,\n");
-                source.push_str("        bytes calldata proof\n");
-                source.push_str("    ) external pure returns (bool) {\n");
-                source.push_str("        // Simplified proof verification\n");
-                source.push_str(
-                    "        return keccak256(proof) != bytes32(0) && stateRoot != bytes32(0);\n",
-                );
-                source.push_str("    }\n\n");
-                source.push_str("    /// @notice Compress transaction data\n");
-                source
-                    .push_str(
-                        "    function compressData(bytes calldata data) external pure returns (bytes memory) {\n",
-                    );
-                source.push_str("        // Simple compression (RLE-like)\n");
-                source.push_str("        return data;\n");
-                source.push_str("    }\n");
-                source.push_str("}\n");
-                Ok(GeneratedContract {
-                    name: format!("{}RollupHelper", name),
-                    source,
-                    platform: self.platform,
-                    abi: None,
-                    deployment_script: None,
-                })
-            }
-            _ => Err(ChainError::GenerationError(
-                "Rollup helper not supported for this platform".to_string(),
-            )),
-        }
-    }
     /// Generates data availability contract.
     #[allow(dead_code)]
     pub fn generate_data_availability(&self, name: &str) -> ChainResult<GeneratedContract> {
+        crate::ident::checked_name("contract name", name)?;
         match self.platform {
             TargetPlatform::Solidity => {
                 let mut source = String::from("// SPDX-License-Identifier: MIT\n");
@@ -92,115 +51,10 @@ impl ContractGenerator {
             )),
         }
     }
-    /// Generates LayerZero integration contract.
-    #[allow(dead_code)]
-    pub fn generate_layerzero_integration(&self, name: &str) -> ChainResult<GeneratedContract> {
-        match self.platform {
-            TargetPlatform::Solidity => {
-                let mut source = String::from("// SPDX-License-Identifier: MIT\n");
-                source.push_str("pragma solidity ^0.8.0;\n\n");
-                source.push_str("interface ILayerZeroEndpoint {\n");
-                source.push_str("    function send(\n");
-                source.push_str("        uint16 dstChainId,\n");
-                source.push_str("        bytes calldata destination,\n");
-                source.push_str("        bytes calldata payload,\n");
-                source.push_str("        address payable refundAddress,\n");
-                source.push_str("        address zroPaymentAddress,\n");
-                source.push_str("        bytes calldata adapterParams\n");
-                source.push_str("    ) external payable;\n");
-                source.push_str("}\n\n");
-                source.push_str(&format!("/// @title {} LayerZero Integration\n", name));
-                source.push_str(&format!("contract {}LayerZero {{\n", name));
-                source.push_str("    ILayerZeroEndpoint public endpoint;\n\n");
-                source
-                    .push_str("    event MessageSent(uint16 indexed dstChainId, bytes payload);\n");
-                source.push_str(
-                    "    event MessageReceived(uint16 indexed srcChainId, bytes payload);\n\n",
-                );
-                source.push_str("    constructor(address _endpoint) {\n");
-                source.push_str("        endpoint = ILayerZeroEndpoint(_endpoint);\n");
-                source.push_str("    }\n\n");
-                source.push_str("    /// @notice Send cross-chain message\n");
-                source.push_str("    function sendMessage(\n");
-                source.push_str("        uint16 dstChainId,\n");
-                source.push_str("        bytes calldata destination,\n");
-                source.push_str("        bytes calldata payload\n");
-                source.push_str("    ) external payable {\n");
-                source.push_str("        endpoint.send{value: msg.value}(\n");
-                source.push_str("            dstChainId,\n");
-                source.push_str("            destination,\n");
-                source.push_str("            payload,\n");
-                source.push_str("            payable(msg.sender),\n");
-                source.push_str("            address(0),\n");
-                source.push_str("            bytes(\"\")\n");
-                source.push_str("        );\n");
-                source.push_str("        emit MessageSent(dstChainId, payload);\n");
-                source.push_str("    }\n");
-                source.push_str("}\n");
-                Ok(GeneratedContract {
-                    name: format!("{}LayerZero", name),
-                    source,
-                    platform: self.platform,
-                    abi: None,
-                    deployment_script: None,
-                })
-            }
-            _ => Err(ChainError::GenerationError(
-                "LayerZero not supported for this platform".to_string(),
-            )),
-        }
-    }
-    /// Generates Axelar integration contract.
-    #[allow(dead_code)]
-    pub fn generate_axelar_integration(&self, name: &str) -> ChainResult<GeneratedContract> {
-        match self.platform {
-            TargetPlatform::Solidity => {
-                let mut source = String::from("// SPDX-License-Identifier: MIT\n");
-                source.push_str("pragma solidity ^0.8.0;\n\n");
-                source.push_str("interface IAxelarGateway {\n");
-                source.push_str("    function callContract(\n");
-                source.push_str("        string calldata destinationChain,\n");
-                source.push_str("        string calldata contractAddress,\n");
-                source.push_str("        bytes calldata payload\n");
-                source.push_str("    ) external;\n");
-                source.push_str("}\n\n");
-                source.push_str(&format!("/// @title {} Axelar Integration\n", name));
-                source.push_str(&format!("contract {}Axelar {{\n", name));
-                source.push_str("    IAxelarGateway public gateway;\n\n");
-                source.push_str(
-                    "    event CrossChainCall(string indexed destinationChain, bytes payload);\n\n",
-                );
-                source.push_str("    constructor(address _gateway) {\n");
-                source.push_str("        gateway = IAxelarGateway(_gateway);\n");
-                source.push_str("    }\n\n");
-                source.push_str("    /// @notice Call contract on another chain\n");
-                source.push_str("    function callRemote(\n");
-                source.push_str("        string calldata destinationChain,\n");
-                source.push_str("        string calldata contractAddress,\n");
-                source.push_str("        bytes calldata payload\n");
-                source.push_str("    ) external {\n");
-                source.push_str(
-                    "        gateway.callContract(destinationChain, contractAddress, payload);\n",
-                );
-                source.push_str("        emit CrossChainCall(destinationChain, payload);\n");
-                source.push_str("    }\n");
-                source.push_str("}\n");
-                Ok(GeneratedContract {
-                    name: format!("{}Axelar", name),
-                    source,
-                    platform: self.platform,
-                    abi: None,
-                    deployment_script: None,
-                })
-            }
-            _ => Err(ChainError::GenerationError(
-                "Axelar not supported for this platform".to_string(),
-            )),
-        }
-    }
     /// Generates Wormhole integration contract.
     #[allow(dead_code)]
     pub fn generate_wormhole_integration(&self, name: &str) -> ChainResult<GeneratedContract> {
+        crate::ident::checked_name("contract name", name)?;
         match self.platform {
             TargetPlatform::Solidity => {
                 let mut source = String::from("// SPDX-License-Identifier: MIT\n");
@@ -249,15 +103,20 @@ impl ContractGenerator {
     /// Generates Chainlink CCIP integration contract.
     #[allow(dead_code)]
     pub fn generate_chainlink_ccip(&self, name: &str) -> ChainResult<GeneratedContract> {
+        crate::ident::checked_name("contract name", name)?;
         match self.platform {
             TargetPlatform::Solidity => {
                 let mut source = String::from("// SPDX-License-Identifier: MIT\n");
                 source.push_str("pragma solidity ^0.8.0;\n\n");
                 source.push_str("interface IRouterClient {\n");
+                source.push_str("    struct EVMTokenAmount {\n");
+                source.push_str("        address token;\n");
+                source.push_str("        uint256 amount;\n");
+                source.push_str("    }\n\n");
                 source.push_str("    struct EVM2AnyMessage {\n");
                 source.push_str("        bytes receiver;\n");
                 source.push_str("        bytes data;\n");
-                source.push_str("        address[] tokenAmounts;\n");
+                source.push_str("        EVMTokenAmount[] tokenAmounts;\n");
                 source.push_str("        address feeToken;\n");
                 source.push_str("        bytes extraArgs;\n");
                 source.push_str("    }\n\n");
@@ -289,7 +148,8 @@ impl ContractGenerator {
                     );
                 source.push_str("            receiver: receiver,\n");
                 source.push_str("            data: data,\n");
-                source.push_str("            tokenAmounts: new address[](0),\n");
+                source
+                    .push_str("            tokenAmounts: new IRouterClient.EVMTokenAmount[](0),\n");
                 source.push_str("            feeToken: address(0),\n");
                 source.push_str("            extraArgs: \"\"\n");
                 source.push_str("        });\n\n");
@@ -317,6 +177,7 @@ impl ContractGenerator {
     /// Generates Hyperlane integration contract.
     #[allow(dead_code)]
     pub fn generate_hyperlane_integration(&self, name: &str) -> ChainResult<GeneratedContract> {
+        crate::ident::checked_name("contract name", name)?;
         match self.platform {
             TargetPlatform::Solidity => {
                 let mut source = String::from("// SPDX-License-Identifier: MIT\n");
@@ -326,7 +187,7 @@ impl ContractGenerator {
                 source.push_str("        uint32 destinationDomain,\n");
                 source.push_str("        bytes32 recipientAddress,\n");
                 source.push_str("        bytes calldata messageBody\n");
-                source.push_str("    ) external returns (bytes32);\n");
+                source.push_str("    ) external payable returns (bytes32);\n");
                 source.push_str("}\n\n");
                 source.push_str(&format!("/// @title {} Hyperlane Integration\n", name));
                 source.push_str(&format!("contract {}Hyperlane {{\n", name));
@@ -338,16 +199,16 @@ impl ContractGenerator {
                 source.push_str("    constructor(address _mailbox) {\n");
                 source.push_str("        mailbox = IMailbox(_mailbox);\n");
                 source.push_str("    }\n\n");
-                source.push_str("    /// @notice Send cross-chain message via Hyperlane\n");
+                source.push_str("    /// @notice Send cross-chain message via Hyperlane; the value pays the fee\n");
                 source.push_str("    function sendMessage(\n");
                 source.push_str("        uint32 destinationDomain,\n");
                 source.push_str("        bytes32 recipient,\n");
                 source.push_str("        bytes calldata message\n");
-                source.push_str("    ) external returns (bytes32) {\n");
+                source.push_str("    ) external payable returns (bytes32) {\n");
                 source
-                    .push_str(
-                        "        bytes32 messageId = mailbox.dispatch(destinationDomain, recipient, message);\n",
-                    );
+                    .push_str("        bytes32 messageId = mailbox.dispatch{value: msg.value}(\n");
+                source.push_str("            destinationDomain, recipient, message\n");
+                source.push_str("        );\n");
                 source.push_str("        emit MessageDispatched(messageId, destinationDomain);\n");
                 source.push_str("        return messageId;\n");
                 source.push_str("    }\n");
@@ -364,626 +225,6 @@ impl ContractGenerator {
                 "Hyperlane not supported for this platform".to_string(),
             )),
         }
-    }
-    /// Generates concentrated liquidity AMM contract.
-    #[allow(dead_code)]
-    #[allow(clippy::too_many_arguments)]
-    pub fn generate_concentrated_liquidity_amm(
-        &self,
-        name: &str,
-    ) -> ChainResult<GeneratedContract> {
-        match self.platform {
-            TargetPlatform::Solidity => {
-                let mut source = String::from("// SPDX-License-Identifier: MIT\n");
-                source.push_str("pragma solidity ^0.8.0;\n\n");
-                source.push_str(&format!("/// @title {} Concentrated Liquidity AMM\n", name));
-                source.push_str("/// @notice Uniswap V3-style concentrated liquidity\n");
-                source.push_str(&format!("contract {}ConcentratedAMM {{\n", name));
-                source.push_str("    struct Position {\n");
-                source.push_str("        uint128 liquidity;\n");
-                source.push_str("        int24 tickLower;\n");
-                source.push_str("        int24 tickUpper;\n");
-                source.push_str("    }\n\n");
-                source.push_str("    mapping(address => Position) public positions;\n");
-                source.push_str("    int24 public currentTick;\n\n");
-                source
-                    .push_str(
-                        "    event LiquidityAdded(address indexed provider, uint128 amount, int24 tickLower, int24 tickUpper);\n\n",
-                    );
-                source.push_str("    /// @notice Add liquidity to specific price range\n");
-                source.push_str("    function addLiquidity(\n");
-                source.push_str("        uint128 amount,\n");
-                source.push_str("        int24 tickLower,\n");
-                source.push_str("        int24 tickUpper\n");
-                source.push_str("    ) external {\n");
-                source
-                    .push_str("        require(tickLower < tickUpper, \"Invalid tick range\");\n");
-                source.push_str(
-                    "        positions[msg.sender] = Position(amount, tickLower, tickUpper);\n",
-                );
-                source.push_str(
-                    "        emit LiquidityAdded(msg.sender, amount, tickLower, tickUpper);\n",
-                );
-                source.push_str("    }\n");
-                source.push_str("}\n");
-                Ok(GeneratedContract {
-                    name: format!("{}ConcentratedAMM", name),
-                    source,
-                    platform: self.platform,
-                    abi: None,
-                    deployment_script: None,
-                })
-            }
-            _ => Err(ChainError::GenerationError(
-                "Concentrated liquidity AMM not supported for this platform".to_string(),
-            )),
-        }
-    }
-    /// Generates perpetual futures contract.
-    #[allow(dead_code)]
-    pub fn generate_perpetual_futures(&self, name: &str) -> ChainResult<GeneratedContract> {
-        match self.platform {
-            TargetPlatform::Solidity => {
-                let mut source = String::from("// SPDX-License-Identifier: MIT\n");
-                source.push_str("pragma solidity ^0.8.0;\n\n");
-                source.push_str(&format!("/// @title {} Perpetual Futures\n", name));
-                source.push_str(&format!("contract {}Perpetuals {{\n", name));
-                source.push_str("    struct Position {\n");
-                source.push_str("        uint256 size;\n");
-                source.push_str("        uint256 collateral;\n");
-                source.push_str("        uint256 entryPrice;\n");
-                source.push_str("        bool isLong;\n");
-                source.push_str("    }\n\n");
-                source.push_str("    mapping(address => Position) public positions;\n");
-                source.push_str("    uint256 public fundingRate;\n\n");
-                source
-                    .push_str(
-                        "    event PositionOpened(address indexed trader, uint256 size, bool isLong);\n\n",
-                    );
-                source.push_str("    /// @notice Open perpetual position\n");
-                source
-                    .push_str(
-                        "    function openPosition(uint256 size, uint256 collateral, bool isLong) external {\n",
-                    );
-                source.push_str(
-                    "        positions[msg.sender] = Position(size, collateral, 1000, isLong);\n",
-                );
-                source.push_str("        emit PositionOpened(msg.sender, size, isLong);\n");
-                source.push_str("    }\n");
-                source.push_str("}\n");
-                Ok(GeneratedContract {
-                    name: format!("{}Perpetuals", name),
-                    source,
-                    platform: self.platform,
-                    abi: None,
-                    deployment_script: None,
-                })
-            }
-            _ => Err(ChainError::GenerationError(
-                "Perpetual futures not supported for this platform".to_string(),
-            )),
-        }
-    }
-    /// Generates options contract with Black-Scholes pricing.
-    #[allow(dead_code)]
-    pub fn generate_options_contract(&self, name: &str) -> ChainResult<GeneratedContract> {
-        match self.platform {
-            TargetPlatform::Solidity => {
-                let mut source = String::from("// SPDX-License-Identifier: MIT\n");
-                source.push_str("pragma solidity ^0.8.0;\n\n");
-                source.push_str(&format!("/// @title {} Options Contract\n", name));
-                source.push_str(&format!("contract {}Options {{\n", name));
-                source.push_str("    struct Option {\n");
-                source.push_str("        uint256 strike;\n");
-                source.push_str("        uint256 expiry;\n");
-                source.push_str("        bool isCall;\n");
-                source.push_str("    }\n\n");
-                source.push_str("    mapping(uint256 => Option) public options;\n\n");
-                source.push_str(
-                    "    /// @notice Calculate option price using simplified Black-Scholes\n",
-                );
-                source.push_str("    function calculatePrice(\n");
-                source.push_str("        uint256 strike,\n");
-                source.push_str("        uint256 spot,\n");
-                source.push_str("        uint256 timeToExpiry\n");
-                source.push_str("    ) public pure returns (uint256) {\n");
-                source.push_str("        // Simplified pricing\n");
-                source.push_str("        if (spot > strike) {\n");
-                source.push_str("            return (spot - strike) * timeToExpiry / 365;\n");
-                source.push_str("        }\n");
-                source.push_str("        return 0;\n");
-                source.push_str("    }\n");
-                source.push_str("}\n");
-                Ok(GeneratedContract {
-                    name: format!("{}Options", name),
-                    source,
-                    platform: self.platform,
-                    abi: None,
-                    deployment_script: None,
-                })
-            }
-            _ => Err(ChainError::GenerationError(
-                "Options contract not supported for this platform".to_string(),
-            )),
-        }
-    }
-    /// Generates lending protocol contract.
-    #[allow(dead_code)]
-    pub fn generate_lending_protocol(&self, name: &str) -> ChainResult<GeneratedContract> {
-        match self.platform {
-            TargetPlatform::Solidity => {
-                let mut source = String::from("// SPDX-License-Identifier: MIT\n");
-                source.push_str("pragma solidity ^0.8.0;\n\n");
-                source.push_str(&format!("/// @title {} Lending Protocol\n", name));
-                source.push_str(&format!("contract {}Lending {{\n", name));
-                source.push_str("    mapping(address => uint256) public deposits;\n");
-                source.push_str("    mapping(address => uint256) public borrows;\n");
-                source.push_str("    uint256 public interestRate = 500; // 5%\n\n");
-                source.push_str("    event Deposited(address indexed user, uint256 amount);\n");
-                source.push_str("    event Borrowed(address indexed user, uint256 amount);\n\n");
-                source.push_str("    /// @notice Deposit collateral\n");
-                source.push_str("    function deposit() external payable {\n");
-                source.push_str("        deposits[msg.sender] += msg.value;\n");
-                source.push_str("        emit Deposited(msg.sender, msg.value);\n");
-                source.push_str("    }\n\n");
-                source.push_str("    /// @notice Borrow against collateral\n");
-                source.push_str("    function borrow(uint256 amount) external {\n");
-                source
-                    .push_str(
-                        "        require(deposits[msg.sender] * 2 >= amount, \"Insufficient collateral\");\n",
-                    );
-                source.push_str("        borrows[msg.sender] += amount;\n");
-                source.push_str("        emit Borrowed(msg.sender, amount);\n");
-                source.push_str("    }\n");
-                source.push_str("}\n");
-                Ok(GeneratedContract {
-                    name: format!("{}Lending", name),
-                    source,
-                    platform: self.platform,
-                    abi: None,
-                    deployment_script: None,
-                })
-            }
-            _ => Err(ChainError::GenerationError(
-                "Lending protocol not supported for this platform".to_string(),
-            )),
-        }
-    }
-    /// Generates yield aggregator contract.
-    #[allow(dead_code)]
-    pub fn generate_yield_aggregator(&self, name: &str) -> ChainResult<GeneratedContract> {
-        match self.platform {
-            TargetPlatform::Solidity => {
-                let mut source = String::from("// SPDX-License-Identifier: MIT\n");
-                source.push_str("pragma solidity ^0.8.0;\n\n");
-                source.push_str(&format!("/// @title {} Yield Aggregator\n", name));
-                source.push_str(&format!("contract {}YieldAggregator {{\n", name));
-                source.push_str("    struct Strategy {\n");
-                source.push_str("        address protocol;\n");
-                source.push_str("        uint256 allocation;\n");
-                source.push_str("        uint256 apy;\n");
-                source.push_str("    }\n\n");
-                source.push_str("    Strategy[] public strategies;\n");
-                source.push_str("    mapping(address => uint256) public deposits;\n\n");
-                source.push_str("    /// @notice Deposit and auto-allocate to best strategy\n");
-                source.push_str("    function deposit() external payable {\n");
-                source.push_str("        deposits[msg.sender] += msg.value;\n");
-                source.push_str("        // Auto-allocate to highest APY strategy\n");
-                source.push_str("    }\n");
-                source.push_str("}\n");
-                Ok(GeneratedContract {
-                    name: format!("{}YieldAggregator", name),
-                    source,
-                    platform: self.platform,
-                    abi: None,
-                    deployment_script: None,
-                })
-            }
-            _ => Err(ChainError::GenerationError(
-                "Yield aggregator not supported for this platform".to_string(),
-            )),
-        }
-    }
-    /// Generates liquid staking derivative contract.
-    #[allow(dead_code)]
-    pub fn generate_liquid_staking(&self, name: &str) -> ChainResult<GeneratedContract> {
-        match self.platform {
-            TargetPlatform::Solidity => {
-                let mut source = String::from("// SPDX-License-Identifier: MIT\n");
-                source.push_str("pragma solidity ^0.8.0;\n\n");
-                source.push_str(&format!("/// @title {} Liquid Staking\n", name));
-                source.push_str(&format!("contract {}LiquidStaking {{\n", name));
-                source.push_str("    mapping(address => uint256) public staked;\n");
-                source.push_str("    mapping(address => uint256) public derivatives;\n\n");
-                source.push_str("    /// @notice Stake and receive derivative tokens\n");
-                source.push_str("    function stake() external payable {\n");
-                source.push_str("        staked[msg.sender] += msg.value;\n");
-                source.push_str("        derivatives[msg.sender] += msg.value;\n");
-                source.push_str("    }\n");
-                source.push_str("}\n");
-                Ok(GeneratedContract {
-                    name: format!("{}LiquidStaking", name),
-                    source,
-                    platform: self.platform,
-                    abi: None,
-                    deployment_script: None,
-                })
-            }
-            _ => Err(ChainError::GenerationError(
-                "Liquid staking not supported for this platform".to_string(),
-            )),
-        }
-    }
-    /// Generates algorithmic stablecoin contract.
-    #[allow(dead_code)]
-    pub fn generate_algorithmic_stablecoin(&self, name: &str) -> ChainResult<GeneratedContract> {
-        match self.platform {
-            TargetPlatform::Solidity => {
-                let mut source = String::from("// SPDX-License-Identifier: MIT\n");
-                source.push_str("pragma solidity ^0.8.0;\n\n");
-                source.push_str(&format!("/// @title {} Algorithmic Stablecoin\n", name));
-                source.push_str(&format!("contract {}Stablecoin {{\n", name));
-                source.push_str("    uint256 public targetPrice = 1e18; // $1\n");
-                source.push_str("    uint256 public totalSupply;\n");
-                source.push_str("    mapping(address => uint256) public balances;\n\n");
-                source.push_str("    /// @notice Rebase supply to maintain peg\n");
-                source.push_str("    function rebase(uint256 currentPrice) external {\n");
-                source.push_str("        if (currentPrice > targetPrice) {\n");
-                source.push_str("            // Expand supply\n");
-                source.push_str("            totalSupply = totalSupply * 11 / 10;\n");
-                source.push_str("        } else if (currentPrice < targetPrice) {\n");
-                source.push_str("            // Contract supply\n");
-                source.push_str("            totalSupply = totalSupply * 9 / 10;\n");
-                source.push_str("        }\n");
-                source.push_str("    }\n");
-                source.push_str("}\n");
-                Ok(GeneratedContract {
-                    name: format!("{}Stablecoin", name),
-                    source,
-                    platform: self.platform,
-                    abi: None,
-                    deployment_script: None,
-                })
-            }
-            _ => Err(ChainError::GenerationError(
-                "Algorithmic stablecoin not supported for this platform".to_string(),
-            )),
-        }
-    }
-    /// Generates real-world asset (RWA) tokenization contract.
-    #[allow(dead_code)]
-    pub fn generate_rwa_tokenization(&self, name: &str) -> ChainResult<GeneratedContract> {
-        match self.platform {
-            TargetPlatform::Solidity => {
-                let mut source = String::from("// SPDX-License-Identifier: MIT\n");
-                source.push_str("pragma solidity ^0.8.0;\n\n");
-                source.push_str(&format!("/// @title {} RWA Tokenization\n", name));
-                source.push_str(&format!("contract {}RWA {{\n", name));
-                source.push_str("    struct Asset {\n");
-                source.push_str("        string identifier;\n");
-                source.push_str("        uint256 value;\n");
-                source.push_str("        address owner;\n");
-                source.push_str("        bool verified;\n");
-                source.push_str("    }\n\n");
-                source.push_str("    mapping(uint256 => Asset) public assets;\n");
-                source.push_str("    uint256 public assetCount;\n\n");
-                source
-                    .push_str(
-                        "    event AssetTokenized(uint256 indexed assetId, string identifier, uint256 value);\n\n",
-                    );
-                source.push_str("    /// @notice Tokenize real-world asset\n");
-                source.push_str("    function tokenizeAsset(\n");
-                source.push_str("        string calldata identifier,\n");
-                source.push_str("        uint256 value\n");
-                source.push_str("    ) external returns (uint256) {\n");
-                source.push_str("        uint256 assetId = assetCount++;\n");
-                source.push_str(
-                    "        assets[assetId] = Asset(identifier, value, msg.sender, false);\n",
-                );
-                source.push_str("        emit AssetTokenized(assetId, identifier, value);\n");
-                source.push_str("        return assetId;\n");
-                source.push_str("    }\n");
-                source.push_str("}\n");
-                Ok(GeneratedContract {
-                    name: format!("{}RWA", name),
-                    source,
-                    platform: self.platform,
-                    abi: None,
-                    deployment_script: None,
-                })
-            }
-            _ => Err(ChainError::GenerationError(
-                "RWA tokenization not supported for this platform".to_string(),
-            )),
-        }
-    }
-    /// Generates cross-chain NFT standard contract (ERC-721 compatible across chains).
-    #[allow(dead_code)]
-    pub fn generate_cross_chain_nft(&self, name: &str) -> ChainResult<GeneratedContract> {
-        match self.platform {
-            TargetPlatform::Solidity => {
-                let mut source = String::from("// SPDX-License-Identifier: MIT\n");
-                source.push_str("pragma solidity ^0.8.0;\n\n");
-                source.push_str("import \"@openzeppelin/contracts/token/ERC721/ERC721.sol\";\n");
-                source.push_str("import \"@openzeppelin/contracts/access/Ownable.sol\";\n\n");
-                source.push_str(&format!("/// @title {} Cross-Chain NFT\n", name));
-                source.push_str("/// @notice NFT that can be bridged across multiple chains\n");
-                source.push_str(&format!(
-                    "contract {}CrossChainNFT is ERC721, Ownable {{\n",
-                    name
-                ));
-                source.push_str("    struct CrossChainMetadata {\n");
-                source.push_str("        uint256 originChainId;\n");
-                source.push_str("        uint256 originTokenId;\n");
-                source.push_str("        address originContract;\n");
-                source.push_str("    }\n\n");
-                source.push_str(
-                    "    mapping(uint256 => CrossChainMetadata) public crossChainData;\n",
-                );
-                source.push_str("    mapping(bytes32 => bool) public bridgedTokens;\n");
-                source.push_str("    uint256 public nextTokenId;\n\n");
-                source.push_str(
-                    "    event TokenBridged(uint256 indexed tokenId, uint256 toChainId);\n",
-                );
-                source.push_str(
-                    "    event TokenReceived(uint256 indexed tokenId, uint256 fromChainId);\n\n",
-                );
-                source.push_str("    constructor() ERC721(\"CrossChainNFT\", \"XNFT\") {}\n\n");
-                source.push_str("    /// @notice Bridge NFT to another chain\n");
-                source.push_str(
-                    "    function bridgeOut(uint256 tokenId, uint256 toChainId) external {\n",
-                );
-                source
-                    .push_str("        require(ownerOf(tokenId) == msg.sender, \"Not owner\");\n");
-                source.push_str("        _burn(tokenId);\n");
-                source.push_str("        emit TokenBridged(tokenId, toChainId);\n");
-                source.push_str("    }\n\n");
-                source.push_str("    /// @notice Receive NFT from another chain\n");
-                source.push_str("    function bridgeIn(\n");
-                source.push_str("        address to,\n");
-                source.push_str("        uint256 originChainId,\n");
-                source.push_str("        uint256 originTokenId,\n");
-                source.push_str("        address originContract\n");
-                source.push_str("    ) external onlyOwner returns (uint256) {\n");
-                source
-                    .push_str(
-                        "        bytes32 bridgeHash = keccak256(abi.encodePacked(originChainId, originTokenId, originContract));\n",
-                    );
-                source.push_str(
-                    "        require(!bridgedTokens[bridgeHash], \"Already bridged\");\n\n",
-                );
-                source.push_str("        uint256 newTokenId = nextTokenId++;\n");
-                source.push_str("        _mint(to, newTokenId);\n");
-                source
-                    .push_str(
-                        "        crossChainData[newTokenId] = CrossChainMetadata(originChainId, originTokenId, originContract);\n",
-                    );
-                source.push_str("        bridgedTokens[bridgeHash] = true;\n");
-                source.push_str("        emit TokenReceived(newTokenId, originChainId);\n");
-                source.push_str("        return newTokenId;\n");
-                source.push_str("    }\n");
-                source.push_str("}\n");
-                Ok(GeneratedContract {
-                    name: format!("{}CrossChainNFT", name),
-                    source,
-                    platform: self.platform,
-                    abi: None,
-                    deployment_script: None,
-                })
-            }
-            _ => Err(ChainError::GenerationError(
-                "Cross-chain NFT not supported for this platform".to_string(),
-            )),
-        }
-    }
-    /// Generates cross-chain token standard contract (ERC-20 compatible across chains).
-    #[allow(dead_code)]
-    pub fn generate_cross_chain_token(&self, name: &str) -> ChainResult<GeneratedContract> {
-        match self.platform {
-            TargetPlatform::Solidity => {
-                let mut source = String::from("// SPDX-License-Identifier: MIT\n");
-                source.push_str("pragma solidity ^0.8.0;\n\n");
-                source.push_str("import \"@openzeppelin/contracts/token/ERC20/ERC20.sol\";\n");
-                source.push_str("import \"@openzeppelin/contracts/access/Ownable.sol\";\n\n");
-                source.push_str(&format!("/// @title {} Cross-Chain Token\n", name));
-                source.push_str("/// @notice Token that can be bridged across multiple chains\n");
-                source.push_str(&format!(
-                    "contract {}CrossChainToken is ERC20, Ownable {{\n",
-                    name
-                ));
-                source.push_str("    mapping(uint256 => uint256) public chainBalances;\n");
-                source.push_str("    mapping(bytes32 => bool) public processedTransfers;\n\n");
-                source
-                    .push_str(
-                        "    event TokensBridged(address indexed from, uint256 amount, uint256 toChainId);\n",
-                    );
-                source
-                    .push_str(
-                        "    event TokensReceived(address indexed to, uint256 amount, uint256 fromChainId);\n\n",
-                    );
-                source
-                    .push_str(
-                        "    constructor(uint256 initialSupply) ERC20(\"CrossChainToken\", \"XTK\") {\n",
-                    );
-                source.push_str("        _mint(msg.sender, initialSupply);\n");
-                source.push_str("    }\n\n");
-                source.push_str("    /// @notice Bridge tokens to another chain\n");
-                source.push_str(
-                    "    function bridgeOut(uint256 amount, uint256 toChainId) external {\n",
-                );
-                source.push_str(
-                    "        require(balanceOf(msg.sender) >= amount, \"Insufficient balance\");\n",
-                );
-                source.push_str("        _burn(msg.sender, amount);\n");
-                source.push_str("        chainBalances[toChainId] += amount;\n");
-                source.push_str("        emit TokensBridged(msg.sender, amount, toChainId);\n");
-                source.push_str("    }\n\n");
-                source.push_str("    /// @notice Receive tokens from another chain\n");
-                source.push_str("    function bridgeIn(\n");
-                source.push_str("        address to,\n");
-                source.push_str("        uint256 amount,\n");
-                source.push_str("        uint256 fromChainId,\n");
-                source.push_str("        bytes32 transferId\n");
-                source.push_str("    ) external onlyOwner {\n");
-                source.push_str(
-                    "        require(!processedTransfers[transferId], \"Already processed\");\n",
-                );
-                source
-                    .push_str(
-                        "        require(chainBalances[fromChainId] >= amount, \"Insufficient locked balance\");\n\n",
-                    );
-                source.push_str("        chainBalances[fromChainId] -= amount;\n");
-                source.push_str("        _mint(to, amount);\n");
-                source.push_str("        processedTransfers[transferId] = true;\n");
-                source.push_str("        emit TokensReceived(to, amount, fromChainId);\n");
-                source.push_str("    }\n");
-                source.push_str("}\n");
-                Ok(GeneratedContract {
-                    name: format!("{}CrossChainToken", name),
-                    source,
-                    platform: self.platform,
-                    abi: None,
-                    deployment_script: None,
-                })
-            }
-            _ => Err(ChainError::GenerationError(
-                "Cross-chain token not supported for this platform".to_string(),
-            )),
-        }
-    }
-    /// Generates unified liquidity pool contract.
-    #[allow(dead_code)]
-    pub fn generate_unified_liquidity(&self, name: &str) -> ChainResult<GeneratedContract> {
-        match self.platform {
-            TargetPlatform::Solidity => {
-                let mut source = String::from("// SPDX-License-Identifier: MIT\n");
-                source.push_str("pragma solidity ^0.8.0;\n\n");
-                source.push_str(&format!("/// @title {} Unified Liquidity Pool\n", name));
-                source.push_str("/// @notice Aggregates liquidity across multiple chains\n");
-                source.push_str(&format!("contract {}UnifiedLiquidity {{\n", name));
-                source.push_str("    struct Pool {\n");
-                source.push_str("        uint256 totalLiquidity;\n");
-                source.push_str("        mapping(uint256 => uint256) chainLiquidity;\n");
-                source.push_str("        mapping(address => uint256) userShares;\n");
-                source.push_str("    }\n\n");
-                source.push_str("    mapping(bytes32 => Pool) public pools;\n\n");
-                source
-                    .push_str(
-                        "    event LiquidityAdded(bytes32 indexed poolId, address indexed provider, uint256 amount, uint256 chainId);\n",
-                    );
-                source
-                    .push_str(
-                        "    event LiquidityRemoved(bytes32 indexed poolId, address indexed provider, uint256 amount);\n\n",
-                    );
-                source.push_str("    /// @notice Add liquidity to unified pool\n");
-                source
-                    .push_str(
-                        "    function addLiquidity(bytes32 poolId, uint256 chainId) external payable {\n",
-                    );
-                source.push_str("        require(msg.value > 0, \"Amount must be positive\");\n");
-                source.push_str("        Pool storage pool = pools[poolId];\n");
-                source.push_str("        pool.totalLiquidity += msg.value;\n");
-                source.push_str("        pool.chainLiquidity[chainId] += msg.value;\n");
-                source.push_str("        pool.userShares[msg.sender] += msg.value;\n");
-                source.push_str(
-                    "        emit LiquidityAdded(poolId, msg.sender, msg.value, chainId);\n",
-                );
-                source.push_str("    }\n\n");
-                source.push_str("    /// @notice Remove liquidity from unified pool\n");
-                source.push_str(
-                    "    function removeLiquidity(bytes32 poolId, uint256 amount) external {\n",
-                );
-                source.push_str("        Pool storage pool = pools[poolId];\n");
-                source
-                    .push_str(
-                        "        require(pool.userShares[msg.sender] >= amount, \"Insufficient shares\");\n",
-                    );
-                source.push_str("        pool.userShares[msg.sender] -= amount;\n");
-                source.push_str("        pool.totalLiquidity -= amount;\n");
-                source.push_str("        payable(msg.sender).transfer(amount);\n");
-                source.push_str("        emit LiquidityRemoved(poolId, msg.sender, amount);\n");
-                source.push_str("    }\n\n");
-                source.push_str("    /// @notice Get total liquidity across all chains\n");
-                source
-                    .push_str(
-                        "    function getTotalLiquidity(bytes32 poolId) external view returns (uint256) {\n",
-                    );
-                source.push_str("        return pools[poolId].totalLiquidity;\n");
-                source.push_str("    }\n");
-                source.push_str("}\n");
-                Ok(GeneratedContract {
-                    name: format!("{}UnifiedLiquidity", name),
-                    source,
-                    platform: self.platform,
-                    abi: None,
-                    deployment_script: None,
-                })
-            }
-            _ => Err(ChainError::GenerationError(
-                "Unified liquidity not supported for this platform".to_string(),
-            )),
-        }
-    }
-    /// Generates interactive tutorials for contract usage.
-    #[allow(dead_code)]
-    pub fn generate_interactive_tutorial(
-        &self,
-        contract: &GeneratedContract,
-    ) -> ChainResult<String> {
-        let mut tutorial = format!("# Interactive Tutorial: {}\n\n", contract.name);
-        tutorial.push_str("## Introduction\n\n");
-        tutorial.push_str(&format!(
-            "This tutorial will guide you through using the {} contract.\n\n",
-            contract.name
-        ));
-        tutorial.push_str("## Prerequisites\n\n");
-        tutorial.push_str("- MetaMask or similar Web3 wallet installed\n");
-        tutorial.push_str("- Test ETH on your chosen network\n");
-        tutorial.push_str("- Basic understanding of smart contracts\n\n");
-        tutorial.push_str("## Step 1: Deployment\n\n");
-        tutorial.push_str("```bash\n");
-        tutorial.push_str("# Deploy the contract using Hardhat\n");
-        tutorial.push_str("npx hardhat run scripts/deploy.js --network testnet\n");
-        tutorial.push_str("```\n\n");
-        tutorial.push_str("## Step 2: Interaction\n\n");
-        tutorial.push_str("```javascript\n");
-        tutorial.push_str("// Connect to the contract\n");
-        tutorial.push_str("const contract = await ethers.getContractAt(\n");
-        tutorial.push_str(&format!("  \"{}\",\n", contract.name));
-        tutorial.push_str("  contractAddress\n");
-        tutorial.push_str(");\n\n");
-        tutorial.push_str("// Call a function\n");
-        tutorial.push_str("const tx = await contract.yourFunction();\n");
-        tutorial.push_str("await tx.wait();\n");
-        tutorial.push_str("console.log(\"Transaction completed!\");\n");
-        tutorial.push_str("```\n\n");
-        tutorial.push_str("## Step 3: Verification\n\n");
-        tutorial.push_str("Verify your contract on Etherscan:\n\n");
-        tutorial.push_str("```bash\n");
-        tutorial.push_str("npx hardhat verify --network testnet DEPLOYED_CONTRACT_ADDRESS\n");
-        tutorial.push_str("```\n\n");
-        tutorial.push_str("## Common Patterns\n\n");
-        tutorial.push_str("### Reading State\n\n");
-        tutorial.push_str("```javascript\n");
-        tutorial.push_str("const value = await contract.getValue();\n");
-        tutorial.push_str("console.log(\"Current value:\", value.toString());\n");
-        tutorial.push_str("```\n\n");
-        tutorial.push_str("### Writing State\n\n");
-        tutorial.push_str("```javascript\n");
-        tutorial.push_str("const tx = await contract.setValue(newValue);\n");
-        tutorial.push_str("await tx.wait();\n");
-        tutorial.push_str("```\n\n");
-        tutorial.push_str("## Troubleshooting\n\n");
-        tutorial.push_str(
-            "- **Transaction Reverted**: Check your gas limit and ensure you have enough balance\n",
-        );
-        tutorial.push_str("- **Nonce Too Low**: Clear pending transactions in your wallet\n");
-        tutorial.push_str("- **Out of Gas**: Increase gas limit in transaction\n\n");
-        tutorial.push_str("## Next Steps\n\n");
-        tutorial.push_str("- Explore advanced features\n");
-        tutorial.push_str("- Integrate with frontend applications\n");
-        tutorial.push_str("- Deploy to mainnet (after thorough testing!)\n");
-        Ok(tutorial)
     }
     /// Generates security best practices guide.
     #[allow(dead_code)]
@@ -1293,20 +534,42 @@ impl ContractGenerator {
         checklist.push_str("- [ ] Communication templates prepared\n");
         Ok(checklist)
     }
-    /// Generates architecture decision record (ADR).
-    #[allow(dead_code)]
+    /// The form of an architecture decision record (ADR) with the decision,
+    /// the contract and today's date filled in. The rest is for its author.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::generate_adr_at`].
     pub fn generate_adr(
         &self,
         contract: &GeneratedContract,
         decision: &str,
     ) -> ChainResult<String> {
+        self.generate_adr_at(contract, decision, &SystemClock)
+    }
+
+    /// The same form with the date of `clock`, in UTC.
+    ///
+    /// # Errors
+    ///
+    /// One for an empty decision.
+    pub fn generate_adr_at(
+        &self,
+        contract: &GeneratedContract,
+        decision: &str,
+        clock: &dyn Clock,
+    ) -> ChainResult<String> {
+        let decision = crate::ident::comment(decision);
+        if decision.trim().is_empty() {
+            return crate::generate::refuse("the record needs a decision");
+        }
         let mut adr = String::from("# Architecture Decision Record\n\n");
         adr.push_str(&format!("## ADR: {}\n\n", decision));
-        adr.push_str(&format!("**Contract:** {}\n", contract.name));
         adr.push_str(&format!(
-            "**Date:** {}\n",
-            chrono::Utc::now().format("%Y-%m-%d")
+            "**Contract:** {}\n",
+            crate::ident::comment(&contract.name)
         ));
+        adr.push_str(&format!("**Date:** {}\n", clock.now().format("%Y-%m-%d")));
         adr.push_str("**Status:** Proposed | Accepted | Deprecated | Superseded\n\n");
         adr.push_str("## Context\n\n");
         adr.push_str("Describe the context and problem statement that led to this decision.\n\n");
@@ -1328,72 +591,5 @@ impl ContractGenerator {
         adr.push_str("## Implementation Notes\n\n");
         adr.push_str("Technical details about implementing this decision.\n");
         Ok(adr)
-    }
-    /// Generates AI-assisted vulnerability detection report.
-    ///
-    /// Uses heuristic pattern matching and semantic analysis to detect vulnerabilities.
-    pub fn generate_ai_vuln_detection(
-        &self,
-        contract: &GeneratedContract,
-        config: &AiVulnDetectionConfig,
-    ) -> ChainResult<String> {
-        let mut report = String::from("# AI-Assisted Vulnerability Detection Report\n\n");
-        report.push_str(&format!("**Contract:** {}\n", contract.name));
-        report.push_str(&format!("**Platform:** {:?}\n", contract.platform));
-        report.push_str(&format!(
-            "**Date:** {}\n\n",
-            chrono::Utc::now().format("%Y-%m-%d")
-        ));
-        report.push_str("## Configuration\n\n");
-        report.push_str(&format!("- Heuristics: {}\n", config.enable_heuristics));
-        report.push_str(&format!("- ML Detection: {}\n", config.enable_ml));
-        report.push_str(&format!(
-            "- Confidence Threshold: {}%\n",
-            config.confidence_threshold
-        ));
-        report.push_str(&format!(
-            "- Semantic Analysis: {}\n\n",
-            config.enable_semantic_analysis
-        ));
-        report.push_str("## Detection Results\n\n");
-        if config.enable_heuristics {
-            report.push_str("### Heuristic Pattern Analysis\n\n");
-            report.push_str("Analyzed common vulnerability patterns:\n");
-            report.push_str("- ✓ Reentrancy patterns\n");
-            report.push_str("- ✓ Integer overflow/underflow\n");
-            report.push_str("- ✓ Unchecked external calls\n");
-            report.push_str("- ✓ Access control issues\n");
-            report.push_str("- ✓ Front-running vulnerabilities\n");
-            report.push_str("- ✓ Flash loan attacks\n");
-            report.push_str("- ✓ Oracle manipulation\n\n");
-        }
-        if config.enable_ml {
-            report.push_str("### Machine Learning Analysis\n\n");
-            report.push_str("ML models applied:\n");
-            report
-                .push_str(
-                    "- **Pattern Recognition Model**: Analyzed code structure for known vulnerability patterns\n",
-                );
-            report.push_str("- **Anomaly Detection**: Identified unusual code patterns\n");
-            report
-                .push_str(
-                    "- **Context-Aware Analysis**: Evaluated contract in context of its interactions\n\n",
-                );
-        }
-        if config.enable_semantic_analysis {
-            report.push_str("### Semantic Analysis\n\n");
-            report.push_str("Deep semantic analysis performed:\n");
-            report.push_str("- Control flow analysis\n");
-            report.push_str("- Data flow tracking\n");
-            report.push_str("- State mutation analysis\n");
-            report.push_str("- Cross-function interaction analysis\n\n");
-        }
-        report.push_str("## Recommendations\n\n");
-        report.push_str("1. Review all findings above confidence threshold\n");
-        report.push_str("2. Conduct manual code review for borderline cases\n");
-        report.push_str("3. Run additional static analysis tools\n");
-        report.push_str("4. Perform thorough testing including fuzzing\n");
-        report.push_str("5. Consider formal verification for critical functions\n");
-        Ok(report)
     }
 }

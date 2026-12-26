@@ -1,0 +1,38 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+
+/// @title Revocation of Licences
+/// @notice Auto-generated for zkSync Era (zkEVM L2)
+/// @dev Plain Solidity; compile with zksolc for zkSync Era
+contract Revocation {
+    event EligibilityChecked(address indexed entity, bool result);
+    event EffectApplied(address indexed beneficiary, string effectType);
+
+    address public immutable owner;
+    mapping(address => bool) public eligible;
+
+    constructor() {
+        owner = msg.sender;
+    }
+
+    function checkEligibility(uint256 age, uint256 income) public returns (bool) {
+        emit EligibilityChecked(msg.sender, true);
+        return true;
+    }
+
+    /// @dev Only owner can call; the state changes before any external call.
+    /// Effect: Revoke: Licence to let
+    function applyEffect(address beneficiary) public returns (bool) {
+        require(msg.sender == owner, "Only owner can apply effects");
+        require(beneficiary != address(0), "Invalid beneficiary");
+
+        // State change before external interactions (CEI pattern)
+        eligible[beneficiary] = false;
+        effectApplied[beneficiary] = true;
+        emit EffectApplied(beneficiary, "Revoke");
+        return true;
+    }
+
+    /// @notice Whether the effect applies to an entity
+    mapping(address => bool) public effectApplied;
+}

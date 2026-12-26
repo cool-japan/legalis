@@ -1,0 +1,31 @@
+[
+  {
+    "seq": 0,
+    "timestamp": "2026-01-02T03:04:05Z",
+    "actor": "alice",
+    "action": "diff:write",
+    "resource": "statute:law-1",
+    "outcome": "Success",
+    "severity": "Info",
+    "message": "",
+    "metadata": {},
+    "prev_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+    "entry_hash": "93b21de39d0b7e24b7f4b3e998e42af71eb1f19b9580aac6d01007623cd59931"
+  },
+  {
+    "seq": 1,
+    "timestamp": "2026-01-02T03:04:05Z",
+    "actor": "bob",
+    "action": "diff:read",
+    "resource": "statute:law-1",
+    "outcome": "Denied",
+    "severity": "Info",
+    "message": "",
+    "metadata": {
+      "a": "b",
+      "ip": "10.0.0.1"
+    },
+    "prev_hash": "93b21de39d0b7e24b7f4b3e998e42af71eb1f19b9580aac6d01007623cd59931",
+    "entry_hash": "900c60f9c590af5297ad96eae4c0c2bb302f7f5ab05112c7c36cd49c0f154c1b"
+  }
+]

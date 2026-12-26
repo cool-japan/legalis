@@ -1,0 +1,143 @@
+pragma circom 2.0.0;
+
+include "circomlib/circuits/bitify.circom";
+include "circomlib/circuits/comparators.circom";
+include "circomlib/circuits/poseidon.circom";
+
+// Housing Support Act
+// Circuit: HousingSupportPrivateCircuit
+//
+// Facts, in the order of the commitment (a text is the first 31 bytes of the
+// Keccak-256 digest of its UTF-8 bytes, big-endian):
+//   age: age in completed years
+//   income: income in whole units of currency
+//   rel_employment: whether the entity has any relationship employment
+//   residency_months: completed months of residence
+//   in_country_JP: whether the entity is in the country "JP"
+//   has_status: whether the entity has the attribute "status"
+//   attr_status: value of the attribute "status"
+//   pct_ownership: percentage of "ownership"
+
+template HousingSupportPrivateCircuit() {
+    signal input factsCommitment;
+    signal input publicStatuteId;
+    signal input publicTimestamp;
+    signal input beneficiary;
+    signal input salt;
+    signal current_time;
+    signal input age;
+    signal input income;
+    signal input rel_employment;
+    signal input residency_months;
+    signal input in_country_JP;
+    signal input has_status;
+    signal input attr_status;
+    signal input pct_ownership;
+    signal eligible;
+    signal output nullifier;
+
+    current_time <== publicTimestamp;
+    component current_time_bits = Num2Bits(64);
+    current_time_bits.in <== current_time;
+    component age_bits = Num2Bits(64);
+    age_bits.in <== age;
+    component income_bits = Num2Bits(64);
+    income_bits.in <== income;
+    rel_employment * (rel_employment - 1) === 0;
+    component residency_months_bits = Num2Bits(64);
+    residency_months_bits.in <== residency_months;
+    in_country_JP * (in_country_JP - 1) === 0;
+    has_status * (has_status - 1) === 0;
+    component pct_ownership_bits = Num2Bits(64);
+    pct_ownership_bits.in <== pct_ownership;
+    component s_1 = GreaterEqThan(64);
+    s_1.in[0] <== current_time;
+    s_1.in[1] <== 1711929600;
+    signal condition_1;
+    condition_1 <== s_1.out;
+    component s_2 = LessThan(64);
+    s_2.in[0] <== current_time;
+    s_2.in[1] <== 2027462400;
+    signal condition_2;
+    condition_2 <== s_2.out;
+    component s_3 = GreaterEqThan(64);
+    s_3.in[0] <== age;
+    s_3.in[1] <== 18;
+    signal condition_3;
+    condition_3 <== s_3.out;
+    component s_4 = LessThan(64);
+    s_4.in[0] <== income;
+    s_4.in[1] <== 30000;
+    component s_5 = LessThan(64);
+    s_5.in[0] <== income;
+    s_5.in[1] <== 45000;
+    signal s_6;
+    s_6 <== s_5.out * (1 - rel_employment);
+    signal s_7;
+    s_7 <== (1 - s_4.out) * (1 - s_6);
+    signal condition_4;
+    condition_4 <== (1 - s_7);
+    component s_8 = GreaterEqThan(64);
+    s_8.in[0] <== residency_months;
+    s_8.in[1] <== 24;
+    signal condition_5;
+    condition_5 <== s_8.out;
+    signal condition_6;
+    condition_6 <== in_country_JP;
+    signal condition_7;
+    condition_7 <== has_status;
+    component s_9 = IsEqual();
+    s_9.in[0] <== attr_status;
+    s_9.in[1] <== 326990385851183136422327464586750518257561456837744505499889716576518002599;
+    component s_10 = IsEqual();
+    s_10.in[0] <== attr_status;
+    s_10.in[1] <== 405088730762669318877863787745649701902652548218268360807691828288055073509;
+    signal condition_8;
+    condition_8 <== (s_9.out + s_10.out);
+    component s_11 = LessEqThan(64);
+    s_11.in[0] <== pct_ownership;
+    s_11.in[1] <== 50;
+    signal condition_9;
+    condition_9 <== s_11.out;
+    signal s_12;
+    s_12 <== condition_1 * condition_2;
+    signal s_13;
+    s_13 <== s_12 * condition_3;
+    signal s_14;
+    s_14 <== s_13 * condition_4;
+    signal s_15;
+    s_15 <== s_14 * condition_5;
+    signal s_16;
+    s_16 <== s_15 * condition_6;
+    signal s_17;
+    s_17 <== s_16 * condition_7;
+    signal s_18;
+    s_18 <== s_17 * condition_8;
+    signal s_19;
+    s_19 <== s_18 * condition_9;
+    eligible <== s_19;
+    eligible === 1;
+    publicStatuteId === 305733524010644048161498253692792904960737407026032702969362313216551609388;
+    component timestamp_bits = Num2Bits(64);
+    timestamp_bits.in <== publicTimestamp;
+    component beneficiary_bits = Num2Bits(160);
+    beneficiary_bits.in <== beneficiary;
+    component commitment = Poseidon(10);
+    commitment.inputs[0] <== age;
+    commitment.inputs[1] <== income;
+    commitment.inputs[2] <== rel_employment;
+    commitment.inputs[3] <== residency_months;
+    commitment.inputs[4] <== in_country_JP;
+    commitment.inputs[5] <== has_status;
+    commitment.inputs[6] <== attr_status;
+    commitment.inputs[7] <== pct_ownership;
+    commitment.inputs[8] <== beneficiary;
+    commitment.inputs[9] <== salt;
+    commitment.out === factsCommitment;
+    component spent = Poseidon(2);
+    spent.inputs[0] <== salt;
+    spent.inputs[1] <== publicStatuteId;
+    nullifier <== spent.out;
+}
+
+component main {public [factsCommitment, publicStatuteId, publicTimestamp]} = HousingSupportPrivateCircuit();

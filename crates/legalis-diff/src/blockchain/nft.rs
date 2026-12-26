@@ -4,16 +4,61 @@
 //! [`DiffNft`] has a deterministic `token_id` derived from the diff's content
 //! hash (so the same diff always yields the same token and duplicates are
 //! rejected), ERC-721-style [`NftMetadata`], an owner [`Address`], and a
-//! tamper-evident [`ProvenanceEntry`] chain recording every mint and transfer.
+//! hash chain of [`ProvenanceEntry`]s recording every mint and transfer.
 //! The [`NftRegistry`] is the in-memory collection that mints, transfers, burns
 //! and indexes tokens by owner; serialising a token's metadata to a token URI
 //! is supported for off-chain display.
+//!
+//! # Who may transfer
+//!
+//! The owner's address is the hash of a public key
+//! ([`address_of`](super::authorization::address_of)), and the registry
+//! carries out only what that key signed: [`NftRegistry::prepare`] gives the
+//! [`NftRequest`] to sign, [`NftRegistry::submit`] takes the
+//! [`SignedNftOperation`]. The signatures of the transfers are kept, and an
+//! [`NftProof`] lets anyone check them. A token whose owner is not such an
+//! address (a label) can never be moved. Minting is not signed: it is the word
+//! of whoever runs the registry.
+//!
+//! ```
+//! use legalis_core::{Effect, EffectType, Statute};
+//! use legalis_crypto::sign::SigningKey;
+//! use legalis_diff::blockchain::authorization::address_of;
+//! use legalis_diff::blockchain::nft::NftOperation;
+//! use legalis_diff::blockchain::{Address, NftRegistry};
+//!
+//! let old = Statute::new("law", "Title", Effect::new(EffectType::Grant, "Benefit"));
+//! let mut new = old.clone();
+//! new.effect = Effect::new(EffectType::Revoke, "Revoked");
+//! let diff = legalis_diff::diff(&old, &new)?;
+//!
+//! let key = SigningKey::generate(Default::default())?;
+//! let mut registry = NftRegistry::with_id("registry.example");
+//! let token = registry.mint(&diff, &address_of(key.public_key()))?;
+//!
+//! let to = Address::from_label("archive");
+//! let request = registry.prepare(&token, NftOperation::Transfer { to: to.clone() })?;
+//! registry.submit(&request.sign(&key)?)?;
+//! assert_eq!(registry.owner_of(&token), Some(to));
+//! registry.proof(&token)?.verify("registry.example")?;
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
 
 use super::ledger::DiffRecord;
-use super::{Address, current_timestamp, sha256_hex, sha256_parts};
+use super::{Address, sha256_hex, sha256_parts};
+use crate::runtime::unix_seconds;
 use crate::{DiffError, DiffResult, Severity, StatuteDiff};
+use legalis_core::clock::{Clock, SystemClock};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::sync::Arc;
+
+mod signed;
+
+pub use signed::{NftOperation, NftProof, NftRequest, SignedNftOperation};
+
+/// [`NftRegistry::id`] of a registry that was not given a name.
+const DEFAULT_ID: &str = "legalis-diff";
 
 const ZERO_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
@@ -88,12 +133,17 @@ pub struct DiffNft {
 }
 
 impl DiffNft {
-    /// Recomputes and verifies the provenance chain's hash linkage and that the
-    /// final entry's owner matches [`DiffNft::owner`].
+    /// Whether the provenance chain is consistent: the hashes are the ones of
+    /// the entries, each entry starts from the owner the one before it ended
+    /// with, and the last one ends with [`DiffNft::owner`].
+    ///
+    /// Whoever altered the chain could have computed the hashes anew. That the
+    /// owners agreed to the transfers is checked by [`NftProof::verify`].
     pub fn verify_provenance(&self) -> bool {
         let mut previous_hash = ZERO_HASH.to_string();
+        let mut previous_owner = None;
         for entry in &self.provenance {
-            if entry.previous_hash != previous_hash {
+            if entry.previous_hash != previous_hash || entry.from.as_deref() != previous_owner {
                 return false;
             }
             let expected = provenance_hash(
@@ -107,6 +157,7 @@ impl DiffNft {
                 return false;
             }
             previous_hash = entry.entry_hash.clone();
+            previous_owner = Some(entry.to.as_str());
         }
         match self.provenance.last() {
             Some(last) => last.to == self.owner,
@@ -127,16 +178,63 @@ impl DiffNft {
 }
 
 /// An in-memory registry (collection) of diff NFTs.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct NftRegistry {
+    id: String,
     tokens: HashMap<String, DiffNft>,
     owner_index: HashMap<String, Vec<String>>,
+    histories: HashMap<String, History>,
+    clock: Arc<dyn Clock>,
+}
+
+/// The signed operations on a token.
+#[derive(Debug, Clone, Default)]
+struct History {
+    /// How many there ever were. Burning a token and minting it again does not
+    /// start anew, or an old signature could be used again.
+    sequence: u64,
+    /// Those since the token was minted last.
+    operations: Vec<SignedNftOperation>,
+}
+
+impl Default for NftRegistry {
+    fn default() -> Self {
+        Self::with_id(DEFAULT_ID)
+    }
 }
 
 impl NftRegistry {
-    /// Creates an empty registry.
+    /// Creates an empty registry, named `legalis-diff` like every other
+    /// registry made this way. The same token of the same owner can exist in
+    /// several of them, and a signature for one can then be good for another:
+    /// where there are several, use [`Self::with_id`].
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates an empty registry with a name that no other registry has. The
+    /// owners sign it with every operation.
+    pub fn with_id(id: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            tokens: HashMap::new(),
+            owner_index: HashMap::new(),
+            histories: HashMap::new(),
+            clock: Arc::new(SystemClock),
+        }
+    }
+
+    /// Takes the times of minting and transferring from a clock.
+    #[must_use]
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    /// The name of the registry.
+    #[must_use]
+    pub fn id(&self) -> &str {
+        &self.id
     }
 
     /// Number of live tokens.
@@ -176,8 +274,16 @@ impl NftRegistry {
     ///
     /// # Errors
     ///
-    /// Returns [`DiffError::NftError`] if a token for this diff already exists.
+    /// Returns [`DiffError::NftError`] if a token for this diff already exists or
+    /// the record contradicts the diff it holds
+    /// ([`DiffRecord::verify_content`]).
     pub fn mint_from_record(&mut self, record: &DiffRecord, owner: &Address) -> DiffResult<String> {
+        if !record.verify_content()? {
+            return Err(DiffError::NftError(format!(
+                "the record for statute '{}' contradicts the diff it holds",
+                record.statute_id
+            )));
+        }
         self.mint_with_hash(
             &record.statute_id,
             &record.diff_hash,
@@ -202,7 +308,7 @@ impl NftRegistry {
                 diff_hash, statute_id
             )));
         }
-        let now = current_timestamp();
+        let now = unix_seconds(self.clock.as_ref());
         let metadata = NftMetadata {
             name: format!("Statute Diff: {}", statute_id),
             description: format!(
@@ -233,6 +339,9 @@ impl NftRegistry {
             .or_default()
             .push(token_id.clone());
         self.tokens.insert(token_id.clone(), nft);
+        if let Some(history) = self.histories.get_mut(&token_id) {
+            history.operations.clear();
+        }
         Ok(token_id)
     }
 
@@ -256,77 +365,160 @@ impl NftRegistry {
             .unwrap_or_default()
     }
 
-    /// Transfers a token from its current owner to `to`.
+    /// The operation on a token as its owner has to sign it. It is good for
+    /// the present state of the token only.
     ///
     /// # Errors
     ///
-    /// Returns [`DiffError::NftError`] if the token does not exist or `from` is
-    /// not the current owner.
-    pub fn transfer(&mut self, token_id: &str, from: &Address, to: &Address) -> DiffResult<()> {
-        let nft = self
-            .tokens
-            .get_mut(token_id)
-            .ok_or_else(|| DiffError::NftError(format!("unknown token '{}'", token_id)))?;
-        if nft.owner != from.as_str() {
-            return Err(DiffError::NftError(format!(
-                "'{}' does not own token '{}'",
-                from, token_id
-            )));
-        }
-        if from == to {
-            return Err(DiffError::NftError(
-                "cannot transfer a token to its current owner".to_string(),
-            ));
-        }
-        let previous_hash = nft
-            .provenance
-            .last()
-            .map(|e| e.entry_hash.clone())
-            .unwrap_or_else(|| ZERO_HASH.to_string());
-        let entry = make_provenance(
-            token_id,
-            Some(from.as_str()),
-            to.as_str(),
-            current_timestamp(),
-            &previous_hash,
-        );
-        nft.provenance.push(entry);
-        nft.owner = to.to_string();
-
-        // Update ownership index.
-        if let Some(list) = self.owner_index.get_mut(from.as_str()) {
-            list.retain(|t| t != token_id);
-        }
-        self.owner_index
-            .entry(to.to_string())
-            .or_default()
-            .push(token_id.to_string());
-        Ok(())
-    }
-
-    /// Burns (permanently removes) a token owned by `owner`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DiffError::NftError`] if the token does not exist or `owner` is
-    /// not the current owner.
-    pub fn burn(&mut self, token_id: &str, owner: &Address) -> DiffResult<()> {
+    /// [`DiffError::NftError`] if the token does not exist or would go to its
+    /// current owner.
+    pub fn prepare(&self, token_id: &str, operation: NftOperation) -> DiffResult<NftRequest> {
         let nft = self
             .tokens
             .get(token_id)
             .ok_or_else(|| DiffError::NftError(format!("unknown token '{}'", token_id)))?;
-        if nft.owner != owner.as_str() {
+        if matches!(&operation, NftOperation::Transfer { to } if to.as_str() == nft.owner) {
+            return Err(DiffError::NftError(
+                "cannot transfer a token to its current owner".to_string(),
+            ));
+        }
+        Ok(NftRequest {
+            registry: self.id.clone(),
+            token_id: token_id.to_string(),
+            owner: Address::from_label(nft.owner.as_str()),
+            sequence: self.histories.get(token_id).map_or(0, |h| h.sequence),
+            provenance_head: provenance_head(nft).to_string(),
+            operation,
+        })
+    }
+
+    /// Carries out an operation that the owner of the token signed.
+    ///
+    /// # Errors
+    ///
+    /// Nothing changes on an error:
+    ///
+    /// - [`DiffError::NftError`] when the token does not exist, or the request
+    ///   is not the one [`Self::prepare`] gives now (it is for another
+    ///   registry, or the token was moved since).
+    /// - [`DiffError::AccessDenied`] or [`DiffError::AuthenticationFailed`]
+    ///   when the owner did not sign it.
+    pub fn submit(&mut self, signed: &SignedNftOperation) -> DiffResult<()> {
+        let request = signed.request();
+        let token_id = request.token_id();
+        if self.prepare(token_id, request.operation().clone())? != *request {
             return Err(DiffError::NftError(format!(
-                "'{}' does not own token '{}'",
-                owner, token_id
+                "the request is not for the present state of token '{token_id}' in the registry \
+                 '{}'",
+                self.id
             )));
         }
-        self.tokens.remove(token_id);
-        if let Some(list) = self.owner_index.get_mut(owner.as_str()) {
+        signed.verify()?;
+        let sequence = request
+            .sequence
+            .checked_add(1)
+            .ok_or_else(|| DiffError::NftError("sequence numbers used up".to_string()))?;
+        match request.operation() {
+            NftOperation::Transfer { to } => {
+                let now = unix_seconds(self.clock.as_ref());
+                if let Some(nft) = self.tokens.get_mut(token_id) {
+                    nft.provenance.push(make_provenance(
+                        token_id,
+                        Some(request.owner().as_str()),
+                        to.as_str(),
+                        now,
+                        &request.provenance_head,
+                    ));
+                    nft.owner = to.to_string();
+                }
+                self.owner_index
+                    .entry(to.to_string())
+                    .or_default()
+                    .push(token_id.to_string());
+            }
+            NftOperation::Burn => {
+                self.tokens.remove(token_id);
+            }
+        }
+        if let Some(list) = self.owner_index.get_mut(request.owner().as_str()) {
             list.retain(|t| t != token_id);
         }
+        let history = self.histories.entry(token_id.to_string()).or_default();
+        history.sequence = sequence;
+        history.operations.push(signed.clone());
         Ok(())
     }
+
+    /// The signed operations on a token since it was minted; for a burned
+    /// token, the last one is the burn.
+    #[must_use]
+    pub fn operations_of(&self, token_id: &str) -> &[SignedNftOperation] {
+        self.histories
+            .get(token_id)
+            .map_or(&[], |history| history.operations.as_slice())
+    }
+
+    /// The token with the signatures of all its transfers.
+    ///
+    /// # Errors
+    ///
+    /// [`DiffError::NftError`] if the token does not exist.
+    pub fn proof(&self, token_id: &str) -> DiffResult<NftProof> {
+        let token = self
+            .tokens
+            .get(token_id)
+            .ok_or_else(|| DiffError::NftError(format!("unknown token '{}'", token_id)))?;
+        Ok(NftProof {
+            token: token.clone(),
+            transfers: self.operations_of(token_id).to_vec(),
+        })
+    }
+
+    /// Always refuses: `from` is public, so it does not show that the owner
+    /// agrees.
+    ///
+    /// # Errors
+    ///
+    /// Always [`DiffError::AccessDenied`].
+    #[deprecated(
+        since = "0.1.7",
+        note = "always refused: not signed by the owner; use prepare, NftRequest::sign and submit"
+    )]
+    pub fn transfer(&mut self, token_id: &str, from: &Address, to: &Address) -> DiffResult<()> {
+        Err(unsigned(&format!(
+            "the transfer of token '{token_id}' from {from} to {to}"
+        )))
+    }
+
+    /// Always refuses: `owner` is public, so it does not show that the owner
+    /// agrees.
+    ///
+    /// # Errors
+    ///
+    /// Always [`DiffError::AccessDenied`].
+    #[deprecated(
+        since = "0.1.7",
+        note = "always refused: not signed by the owner; use prepare, NftRequest::sign and submit"
+    )]
+    pub fn burn(&mut self, token_id: &str, owner: &Address) -> DiffResult<()> {
+        Err(unsigned(&format!(
+            "the burning of token '{token_id}' of {owner}"
+        )))
+    }
+}
+
+fn unsigned(what: &str) -> DiffError {
+    DiffError::AccessDenied(format!(
+        "{what} is not signed by the owner; use NftRegistry::prepare, NftRequest::sign and \
+         NftRegistry::submit"
+    ))
+}
+
+/// The hash of the last provenance entry.
+fn provenance_head(nft: &DiffNft) -> &str {
+    nft.provenance
+        .last()
+        .map_or(ZERO_HASH, |entry| entry.entry_hash.as_str())
 }
 
 /// Returns whether a diff is significant enough to warrant minting an NFT.
@@ -393,186 +585,4 @@ fn make_provenance(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::diff;
-    use legalis_core::{Effect, EffectType, Statute};
-
-    fn breaking_diff(id: &str) -> StatuteDiff {
-        let old = Statute::new(id, "Old", Effect::new(EffectType::Grant, "Benefit"));
-        let mut new = old.clone();
-        new.effect = Effect::new(EffectType::Revoke, "Revoked");
-        diff(&old, &new).expect("diff")
-    }
-
-    fn minor_diff(id: &str) -> StatuteDiff {
-        let old = Statute::new(id, "Old", Effect::new(EffectType::Grant, "Benefit"));
-        let mut new = old.clone();
-        new.title = "New".to_string();
-        diff(&old, &new).expect("diff")
-    }
-
-    #[test]
-    fn test_is_mint_worthy() {
-        assert!(is_mint_worthy(&breaking_diff("a")));
-        assert!(!is_mint_worthy(&minor_diff("b")));
-    }
-
-    #[test]
-    fn test_mint_creates_token() {
-        let mut registry = NftRegistry::new();
-        assert!(registry.is_empty());
-        let owner = Address::from_key(b"curator");
-        let token_id = registry.mint(&breaking_diff("law"), &owner).expect("mint");
-        assert_eq!(registry.len(), 1);
-        let nft = registry.get(&token_id).expect("token");
-        assert_eq!(nft.owner, owner.to_string());
-        assert_eq!(nft.metadata.statute_id, "law");
-        assert_eq!(nft.metadata.severity, Severity::Major);
-        assert!(token_id.starts_with("nft-"));
-    }
-
-    #[test]
-    fn test_mint_is_deterministic_and_rejects_duplicate() {
-        let mut registry = NftRegistry::new();
-        let owner = Address::from_key(b"curator");
-        let d = breaking_diff("law");
-        let id1 = registry.mint(&d, &owner).expect("mint1");
-        // Minting the same diff again must fail (deterministic token id).
-        let err = registry.mint(&d, &owner);
-        assert!(matches!(err, Err(DiffError::NftError(_))));
-        assert_eq!(registry.len(), 1);
-        // Determinism: a fresh registry mints the same diff to the same token id.
-        let mut other = NftRegistry::new();
-        let id2 = other.mint(&d, &owner).expect("mint-other");
-        assert_eq!(id1, id2);
-    }
-
-    #[test]
-    fn test_mint_from_record() {
-        let mut registry = NftRegistry::new();
-        let owner = Address::from_key(b"curator");
-        let record = DiffRecord::from_diff(&breaking_diff("rec"), "alice").expect("record");
-        let token_id = registry.mint_from_record(&record, &owner).expect("mint");
-        let nft = registry.get(&token_id).expect("token");
-        assert_eq!(nft.metadata.diff_hash, record.diff_hash);
-    }
-
-    #[test]
-    fn test_provenance_on_mint() {
-        let mut registry = NftRegistry::new();
-        let owner = Address::from_key(b"curator");
-        let token_id = registry.mint(&breaking_diff("law"), &owner).expect("mint");
-        let nft = registry.get(&token_id).expect("token");
-        assert_eq!(nft.provenance.len(), 1);
-        assert_eq!(nft.provenance[0].from, None);
-        assert!(nft.verify_provenance());
-    }
-
-    #[test]
-    fn test_transfer_updates_owner_and_provenance() {
-        let mut registry = NftRegistry::new();
-        let alice = Address::from_key(b"alice");
-        let bob = Address::from_key(b"bob");
-        let token_id = registry.mint(&breaking_diff("law"), &alice).expect("mint");
-        registry
-            .transfer(&token_id, &alice, &bob)
-            .expect("transfer");
-        let nft = registry.get(&token_id).expect("token");
-        assert_eq!(nft.owner, bob.to_string());
-        assert_eq!(nft.provenance.len(), 2);
-        assert_eq!(nft.provenance[1].from.as_deref(), Some(alice.as_str()));
-        assert!(nft.verify_provenance());
-        assert_eq!(registry.tokens_of(&bob), vec![token_id.clone()]);
-        assert!(registry.tokens_of(&alice).is_empty());
-    }
-
-    #[test]
-    fn test_transfer_requires_ownership() {
-        let mut registry = NftRegistry::new();
-        let alice = Address::from_key(b"alice");
-        let bob = Address::from_key(b"bob");
-        let mallory = Address::from_key(b"mallory");
-        let token_id = registry.mint(&breaking_diff("law"), &alice).expect("mint");
-        // Mallory does not own it.
-        assert!(registry.transfer(&token_id, &mallory, &bob).is_err());
-    }
-
-    #[test]
-    fn test_transfer_to_self_rejected() {
-        let mut registry = NftRegistry::new();
-        let alice = Address::from_key(b"alice");
-        let token_id = registry.mint(&breaking_diff("law"), &alice).expect("mint");
-        assert!(registry.transfer(&token_id, &alice, &alice).is_err());
-    }
-
-    #[test]
-    fn test_transfer_unknown_token() {
-        let mut registry = NftRegistry::new();
-        let alice = Address::from_key(b"alice");
-        let bob = Address::from_key(b"bob");
-        assert!(registry.transfer("nft-missing", &alice, &bob).is_err());
-    }
-
-    #[test]
-    fn test_burn() {
-        let mut registry = NftRegistry::new();
-        let alice = Address::from_key(b"alice");
-        let token_id = registry.mint(&breaking_diff("law"), &alice).expect("mint");
-        registry.burn(&token_id, &alice).expect("burn");
-        assert!(registry.is_empty());
-        assert!(registry.get(&token_id).is_none());
-        assert!(registry.tokens_of(&alice).is_empty());
-    }
-
-    #[test]
-    fn test_burn_requires_ownership() {
-        let mut registry = NftRegistry::new();
-        let alice = Address::from_key(b"alice");
-        let mallory = Address::from_key(b"mallory");
-        let token_id = registry.mint(&breaking_diff("law"), &alice).expect("mint");
-        assert!(registry.burn(&token_id, &mallory).is_err());
-    }
-
-    #[test]
-    fn test_provenance_tamper_detected() {
-        let mut registry = NftRegistry::new();
-        let alice = Address::from_key(b"alice");
-        let bob = Address::from_key(b"bob");
-        let token_id = registry.mint(&breaking_diff("law"), &alice).expect("mint");
-        registry
-            .transfer(&token_id, &alice, &bob)
-            .expect("transfer");
-        let nft = registry.tokens.get_mut(&token_id).expect("token");
-        // Tamper with a provenance recipient.
-        nft.provenance[1].to = "0xhacker".to_string();
-        assert!(!nft.verify_provenance());
-    }
-
-    #[test]
-    fn test_token_uri_roundtrip() {
-        let mut registry = NftRegistry::new();
-        let alice = Address::from_key(b"alice");
-        let token_id = registry.mint(&breaking_diff("law"), &alice).expect("mint");
-        let nft = registry.get(&token_id).expect("token");
-        let uri = nft.token_uri().expect("uri");
-        let parsed: NftMetadata = serde_json::from_str(&uri).expect("parse");
-        assert_eq!(parsed, nft.metadata);
-        assert!(uri.contains("Statute Diff"));
-    }
-
-    #[test]
-    fn test_two_statutes_distinct_tokens() {
-        let mut registry = NftRegistry::new();
-        let owner = Address::from_key(b"curator");
-        let id1 = registry
-            .mint(&breaking_diff("alpha"), &owner)
-            .expect("mint1");
-        let id2 = registry
-            .mint(&breaking_diff("beta"), &owner)
-            .expect("mint2");
-        assert_ne!(id1, id2);
-        assert_eq!(registry.len(), 2);
-        assert_eq!(registry.tokens_of(&owner).len(), 2);
-    }
-}
+mod tests;

@@ -1,0 +1,68 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+import {Test} from "forge-std/Test.sol";
+import {CoinPayment} from "../src/CoinPayment.sol";
+
+// Symbolic tests for CoinPayment, derived from its source.
+// Run with: kontrol build && kontrol prove --match-test CoinPaymentKontrolTest.prove_
+
+address constant OWNER = address(0xA11CE);
+address constant STRANGER = address(0xBAD);
+
+contract CoinPaymentKontrolTest is Test {
+    CoinPayment internal target;
+    address internal owner;
+
+    function setUp() public {
+        vm.startPrank(OWNER);
+        target = new CoinPayment();
+        vm.stopPrank();
+        owner = target.owner();
+    }
+
+    /// Nobody but the owner can call applyEffect(address)
+    function prove_onlyOwner_applyEffect(address caller, address a0) public {
+        vm.assume(caller != owner);
+        vm.prank(caller);
+        (bool accepted, bytes memory answer) = address(target).call(
+            abi.encodeWithSignature("applyEffect(address)", a0)
+        );
+        assertFalse(accepted, "only the owner may call applyEffect(address)");
+        assertTrue(_isRefusal(answer, "Only owner can apply effects"), "refused for another reason");
+    }
+
+    /// The owner applies the effect, and the contract records it
+    function prove_applyEffect_records() public {
+        address who = address(0xBE0000);
+        uint256 before = who.balance;
+        vm.deal(owner, target.PAYMENT());
+        uint256 payment = target.PAYMENT();
+        vm.prank(owner);
+        target.applyEffect{value: payment}(who);
+        assertEq(target.paid(who), payment, "not recorded");
+        assertEq(who.balance, before + payment, "not paid");
+    }
+
+    /// checkEligibility accepts exactly the facts that meet the rule
+    function prove_checkEligibility_followsTheRule() public {
+        bool wanted;
+        try this.expected() returns (bool answer) {
+            wanted = answer;
+        } catch {}
+        (bool accepted, bytes memory result) = address(target).call(
+            abi.encodeWithSignature("checkEligibility()")
+        );
+        accepted = accepted && abi.decode(result, (bool));
+        assertEq(accepted, wanted, "checkEligibility does not follow the rule");
+    }
+
+    /// The rule of the source of the contract
+    function expected() external pure returns (bool) {
+        return true;
+    }
+
+    function _isRefusal(bytes memory answer, string memory text) private pure returns (bool) {
+        return keccak256(answer) == keccak256(abi.encodeWithSignature("Error(string)", text));
+    }
+}

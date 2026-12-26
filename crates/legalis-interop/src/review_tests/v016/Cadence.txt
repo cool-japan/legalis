@@ -1,0 +1,21 @@
+pub contract LegalisContract {
+
+    /// Right to sign
+    pub fun adult-rights() {
+        // Implementation
+    }
+
+    /// Pay the tax
+    pub fun tax-duty() {
+        // Implementation
+    }
+
+    /// Sell alcohol
+    pub fun ban() {
+        // Implementation
+    }
+
+    init() {
+        // Initialize contract
+    }
+}

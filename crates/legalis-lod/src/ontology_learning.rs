@@ -118,7 +118,11 @@ impl LearnedOntology {
 
         // Classes
         for class in &self.classes {
-            let class_uri = format!("{}{}", self.base_uri, class.uri);
+            let class_uri = format!(
+                "{}{}",
+                self.base_uri,
+                crate::iri::encode_segment(&class.uri)
+            );
 
             triples.push(Triple {
                 subject: class_uri.clone(),
@@ -145,7 +149,11 @@ impl LearnedOntology {
                 triples.push(Triple {
                     subject: class_uri.clone(),
                     predicate: "rdfs:subClassOf".to_string(),
-                    object: RdfValue::Uri(format!("{}{}", self.base_uri, parent)),
+                    object: RdfValue::Uri(format!(
+                        "{}{}",
+                        self.base_uri,
+                        crate::iri::encode_segment(parent)
+                    )),
                 });
             }
 
@@ -162,7 +170,11 @@ impl LearnedOntology {
 
         // Properties
         for property in &self.properties {
-            let prop_uri = format!("{}{}", self.base_uri, property.uri);
+            let prop_uri = format!(
+                "{}{}",
+                self.base_uri,
+                crate::iri::encode_segment(&property.uri)
+            );
 
             let prop_type = match property.property_type {
                 PropertyType::ObjectProperty => "owl:ObjectProperty",
@@ -194,7 +206,11 @@ impl LearnedOntology {
                 triples.push(Triple {
                     subject: prop_uri.clone(),
                     predicate: "rdfs:domain".to_string(),
-                    object: RdfValue::Uri(format!("{}{}", self.base_uri, domain)),
+                    object: RdfValue::Uri(format!(
+                        "{}{}",
+                        self.base_uri,
+                        crate::iri::encode_segment(domain)
+                    )),
                 });
             }
 
@@ -202,7 +218,11 @@ impl LearnedOntology {
                 triples.push(Triple {
                     subject: prop_uri.clone(),
                     predicate: "rdfs:range".to_string(),
-                    object: RdfValue::Uri(format!("{}{}", self.base_uri, range)),
+                    object: RdfValue::Uri(format!(
+                        "{}{}",
+                        self.base_uri,
+                        crate::iri::encode_segment(range)
+                    )),
                 });
             }
 
@@ -252,227 +272,9 @@ pub struct OntologyStats {
     pub avg_property_confidence: f64,
 }
 
-/// Pattern-based ontology learner.
-pub struct PatternBasedLearner {
-    /// Base URI for generated ontology
-    base_uri: String,
-    /// Minimum confidence threshold
-    confidence_threshold: f64,
-    /// Learned classes
-    classes: HashMap<String, LearnedClass>,
-    /// Learned properties
-    properties: HashMap<String, LearnedProperty>,
-}
+mod learner;
 
-impl PatternBasedLearner {
-    /// Creates a new pattern-based learner.
-    pub fn new(base_uri: impl Into<String>) -> Self {
-        Self {
-            base_uri: base_uri.into(),
-            confidence_threshold: 0.5,
-            classes: HashMap::new(),
-            properties: HashMap::new(),
-        }
-    }
-
-    /// Sets the confidence threshold.
-    pub fn with_threshold(mut self, threshold: f64) -> Self {
-        self.confidence_threshold = threshold;
-        self
-    }
-
-    /// Learns ontology from text.
-    pub fn learn(&mut self, text: &str) -> LearnedOntology {
-        // Extract classes from definitions
-        self.extract_classes(text);
-
-        // Extract properties from relations
-        self.extract_properties(text);
-
-        // Build ontology
-        let mut ontology = LearnedOntology::new(self.base_uri.clone(), "Learned Legal Ontology");
-
-        for class in self.classes.values() {
-            if class.confidence >= self.confidence_threshold {
-                ontology.add_class(class.clone());
-            }
-        }
-
-        for property in self.properties.values() {
-            if property.confidence >= self.confidence_threshold {
-                ontology.add_property(property.clone());
-            }
-        }
-
-        ontology
-    }
-
-    fn extract_classes(&mut self, text: &str) {
-        // Look for definition patterns: "X means", "X is defined as", "X shall mean"
-        let sentences: Vec<&str> = text.split('.').collect();
-
-        for sentence in sentences {
-            if sentence.contains("means") || sentence.contains("defined as") {
-                self.extract_class_from_definition(sentence);
-            }
-
-            // Look for class hierarchies: "X is a type of Y", "X is a Y"
-            if sentence.contains("is a type of") || sentence.contains("is a") {
-                self.extract_class_hierarchy(sentence);
-            }
-        }
-    }
-
-    fn extract_class_from_definition(&mut self, sentence: &str) {
-        // Simple pattern: extract quoted terms or capitalized terms before "means"
-        if let Some(pos) = sentence.find("means") {
-            let before = &sentence[..pos];
-
-            // Try to extract quoted term
-            if let Some(class_name) = self.extract_quoted(before) {
-                self.add_class(
-                    class_name.clone(),
-                    class_name,
-                    Some(sentence.trim().to_string()),
-                    0.8,
-                );
-            }
-        }
-    }
-
-    fn extract_class_hierarchy(&mut self, sentence: &str) {
-        // Pattern: "X is a type of Y" or "X is a Y"
-        if let Some(pos) = sentence.find("is a type of") {
-            let parts: Vec<&str> = sentence[..pos].split_whitespace().collect();
-            if let Some(subclass) = parts.last() {
-                let remaining = &sentence[pos + 12..]; // Skip "is a type of"
-                if let Some(superclass) = remaining.split_whitespace().next() {
-                    self.add_class_with_parent(
-                        subclass.to_string(),
-                        subclass.to_string(),
-                        superclass.to_string(),
-                        0.7,
-                    );
-                }
-            }
-        }
-    }
-
-    fn extract_properties(&mut self, text: &str) {
-        // Look for property patterns: "X has Y", "X contains Y", "X references Y"
-        let sentences: Vec<&str> = text.split('.').collect();
-
-        for sentence in sentences {
-            // "has" pattern
-            if sentence.contains(" has ") {
-                self.extract_property_pattern(sentence, " has ", "has", 0.7);
-            }
-
-            // "contains" pattern
-            if sentence.contains(" contains ") {
-                self.extract_property_pattern(sentence, " contains ", "contains", 0.7);
-            }
-
-            // "references" pattern
-            if sentence.contains(" references ") {
-                self.extract_property_pattern(sentence, " references ", "references", 0.8);
-            }
-        }
-    }
-
-    fn extract_property_pattern(
-        &mut self,
-        sentence: &str,
-        pattern: &str,
-        prop_name: &str,
-        confidence: f64,
-    ) {
-        if let Some(pos) = sentence.find(pattern) {
-            let before = &sentence[..pos];
-            let after = &sentence[pos + pattern.len()..];
-
-            // Extract subject and object
-            if let Some(subject) = before.split_whitespace().last()
-                && let Some(object) = after.split_whitespace().next()
-            {
-                self.add_property(
-                    prop_name.to_string(),
-                    prop_name.to_string(),
-                    Some(subject.to_string()),
-                    Some(object.to_string()),
-                    PropertyType::ObjectProperty,
-                    confidence,
-                );
-            }
-        }
-    }
-
-    fn extract_quoted(&self, text: &str) -> Option<String> {
-        if let Some(start) = text.find('"')
-            && let Some(end) = text[start + 1..].find('"')
-        {
-            return Some(text[start + 1..start + 1 + end].to_string());
-        }
-        None
-    }
-
-    fn add_class(
-        &mut self,
-        uri: String,
-        label: String,
-        description: Option<String>,
-        confidence: f64,
-    ) {
-        let class = LearnedClass {
-            uri: uri.clone(),
-            label,
-            description,
-            parents: Vec::new(),
-            examples: Vec::new(),
-            confidence,
-        };
-        self.classes.insert(uri, class);
-    }
-
-    fn add_class_with_parent(
-        &mut self,
-        uri: String,
-        label: String,
-        parent: String,
-        confidence: f64,
-    ) {
-        let class = LearnedClass {
-            uri: uri.clone(),
-            label,
-            description: None,
-            parents: vec![parent],
-            examples: Vec::new(),
-            confidence,
-        };
-        self.classes.insert(uri, class);
-    }
-
-    fn add_property(
-        &mut self,
-        uri: String,
-        label: String,
-        domain: Option<String>,
-        range: Option<String>,
-        property_type: PropertyType,
-        confidence: f64,
-    ) {
-        let property = LearnedProperty {
-            uri: uri.clone(),
-            label,
-            description: None,
-            domain,
-            range,
-            property_type,
-            confidence,
-        };
-        self.properties.insert(uri, property);
-    }
-}
+pub use learner::{PatternBasedLearner, PropertySupport};
 
 #[cfg(test)]
 mod tests {
@@ -586,7 +388,7 @@ mod tests {
         let text = r#"The term "plaintiff" means a person who brings a case to court."#;
 
         learner.learn(text);
-        assert!(learner.classes.contains_key("plaintiff"));
+        assert!(learner.knows_class("plaintiff"));
     }
 
     #[test]
@@ -595,7 +397,7 @@ mod tests {
         let text = "The document references the statute.";
 
         learner.learn(text);
-        assert!(learner.properties.contains_key("references"));
+        assert!(learner.knows_property("references"));
     }
 
     #[test]
@@ -676,7 +478,7 @@ mod tests {
         "#;
 
         learner.learn(text);
-        assert!(learner.classes.len() >= 2);
+        assert!(learner.class_count() >= 2);
     }
 
     #[test]
@@ -685,7 +487,7 @@ mod tests {
         let text = "The statute references the law. The document contains provisions.";
 
         learner.learn(text);
-        assert!(learner.properties.len() >= 2);
+        assert!(learner.property_count() >= 2);
     }
 
     #[test]

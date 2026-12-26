@@ -1,0 +1,49 @@
+module legalis::coin_payment {
+    use std::signer;
+    use aptos_std::table::{Self, Table};
+    use aptos_framework::event;
+    use aptos_framework::aptos_account;
+
+    /// What one application of the effect pays, in octas
+    const PAYMENT: u64 = 150000000;
+
+    /// Housing Allowance Act
+    struct StatuteContract has key {
+        owner: address,
+        record: Table<address, u64>,
+    }
+
+    #[event]
+    struct EffectApplied has drop, store {
+        beneficiary: address,
+    }
+
+    // Runs once, when the module is published
+    fun init_module(publisher: &signer) {
+        move_to(publisher, StatuteContract {
+            owner: signer::address_of(publisher),
+            record: table::new(),
+        });
+    }
+
+    // Inputs:
+    public fun check_eligibility(): bool {
+        true
+    }
+
+    /// Only the owner. MonetaryTransfer: Housing allowance (amount = 1.50, currency = APT)
+    public entry fun apply_effect(account: &signer, beneficiary: address) acquires StatuteContract {
+        let contract = borrow_global_mut<StatuteContract>(@legalis);
+        assert!(signer::address_of(account) == contract.owner, 0);
+        let total = table::borrow_mut_with_default(&mut contract.record, beneficiary, 0);
+        *total = *total + PAYMENT;
+        aptos_account::transfer(account, beneficiary, PAYMENT);
+        event::emit(EffectApplied { beneficiary });
+    }
+
+    #[view]
+    /// Total paid to a beneficiary, in the smallest units
+    public fun paid(beneficiary: address): u64 acquires StatuteContract {
+        *table::borrow_with_default(&borrow_global<StatuteContract>(@legalis).record, beneficiary, &0)
+    }
+}

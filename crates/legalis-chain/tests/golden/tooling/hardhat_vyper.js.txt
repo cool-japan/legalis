@@ -1,0 +1,31 @@
+// Hardhat multi-network configuration
+// Needs: npm install --save-dev hardhat@2 @nomicfoundation/hardhat-toolbox@hh2 @nomiclabs/hardhat-vyper@hh2
+require('@nomicfoundation/hardhat-toolbox');
+require('@nomiclabs/hardhat-vyper');
+
+module.exports = {
+  vyper: { version: '0.3.10' },
+  defaultNetwork: 'hardhat',
+  networks: {
+    mainnet: {
+      url: 'https://mainnet.example.com',
+      chainId: 1,
+      accounts: process.env.PRIVATE_KEY ? [process.env.PRIVATE_KEY] : [],
+      gas: 5000000,
+      gasPrice: 50000000000,
+    },
+    base: {
+      url: 'https://base.example.com',
+      chainId: 1,
+      accounts: process.env.PRIVATE_KEY ? [process.env.PRIVATE_KEY] : [],
+    },
+  },
+  // This file has keys in it: keep it out of the repository
+  etherscan: {
+    apiKey: ({ mainnet: 'KEY1', base: 'KEY2' })[
+      process.argv.includes('--network')
+        ? process.argv[process.argv.indexOf('--network') + 1]
+        : process.env.HARDHAT_NETWORK || 'hardhat'
+    ] || ''
+  }
+};

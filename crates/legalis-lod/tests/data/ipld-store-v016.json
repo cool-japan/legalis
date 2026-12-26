@@ -1,0 +1,127 @@
+{
+  "dag-json/a237ff5aeb5ba2db0f97984191f2292ae74758994656c2003c9e3d09ba0d20ed": {
+    "cid": {
+      "hash": "a237ff5aeb5ba2db0f97984191f2292ae74758994656c2003c9e3d09ba0d20ed",
+      "codec": "dag-json"
+    },
+    "data": {
+      "type": "Statute",
+      "id": "civil-1",
+      "title": "Civil Code",
+      "graph_cid": {
+        "hash": "697975d74fca8d44f58a84e20be6ea1f8406ff9a4c6633d4f833f288bf31b32d",
+        "codec": "dag-json"
+      }
+    }
+  },
+  "dag-json/658872967b9d5b769bd7876fdd5bd220fa5276ecf8b886b915b7679fb183ffd0": {
+    "cid": {
+      "hash": "658872967b9d5b769bd7876fdd5bd220fa5276ecf8b886b915b7679fb183ffd0",
+      "codec": "dag-json"
+    },
+    "data": {
+      "type": "Triple",
+      "subject": "ex:statute/3",
+      "predicate": "dcterms:title",
+      "object": {
+        "value_type": "Uri",
+        "uri": "https://example.org/ü"
+      }
+    }
+  },
+  "dag-json/491058194f24065b2bc9a4b6ae7bb4d4db7ddaf05977ff108e724423c8b2dee0": {
+    "cid": {
+      "hash": "491058194f24065b2bc9a4b6ae7bb4d4db7ddaf05977ff108e724423c8b2dee0",
+      "codec": "dag-json"
+    },
+    "data": {
+      "type": "NamedGraph",
+      "name": "civil-code",
+      "graph_cid": {
+        "hash": "697975d74fca8d44f58a84e20be6ea1f8406ff9a4c6633d4f833f288bf31b32d",
+        "codec": "dag-json"
+      },
+      "metadata": {
+        "title": "Civil Code",
+        "version": "1",
+        "source": "e-Gov",
+        "jurisdiction": "JP"
+      }
+    }
+  },
+  "dag-json/fb4c49f26cc6c826ca3196535930a2c217a3a33c79a9bd13297885651e4e272f": {
+    "cid": {
+      "hash": "fb4c49f26cc6c826ca3196535930a2c217a3a33c79a9bd13297885651e4e272f",
+      "codec": "dag-json"
+    },
+    "data": {
+      "type": "Triple",
+      "subject": "ex:statute/1",
+      "predicate": "dcterms:title",
+      "object": {
+        "value_type": "Literal",
+        "value": "民法 \"第一条\"\n",
+        "lang": "ja"
+      }
+    }
+  },
+  "dag-json/8eb198554b2dc954e58e5ad53a1c9c6f21a0fdf291bdd902056c52fc75fcbbd5": {
+    "cid": {
+      "hash": "8eb198554b2dc954e58e5ad53a1c9c6f21a0fdf291bdd902056c52fc75fcbbd5",
+      "codec": "dag-json"
+    },
+    "data": {
+      "type": "Triple",
+      "subject": "ex:statute/2",
+      "predicate": "dcterms:title",
+      "object": {
+        "value_type": "TypedLiteral",
+        "value": "42",
+        "datatype": "xsd:integer"
+      }
+    }
+  },
+  "dag-json/362c21c5e368d5bdc8a4dc05eb7eaefd1e76d914fd6a457839f865af93134f4c": {
+    "cid": {
+      "hash": "362c21c5e368d5bdc8a4dc05eb7eaefd1e76d914fd6a457839f865af93134f4c",
+      "codec": "dag-json"
+    },
+    "data": {
+      "type": "Triple",
+      "subject": "ex:statute/4",
+      "predicate": "dcterms:title",
+      "object": {
+        "value_type": "Literal",
+        "value": "plain",
+        "lang": null
+      }
+    }
+  },
+  "dag-json/697975d74fca8d44f58a84e20be6ea1f8406ff9a4c6633d4f833f288bf31b32d": {
+    "cid": {
+      "hash": "697975d74fca8d44f58a84e20be6ea1f8406ff9a4c6633d4f833f288bf31b32d",
+      "codec": "dag-json"
+    },
+    "data": {
+      "type": "Graph",
+      "triples": [
+        {
+          "hash": "fb4c49f26cc6c826ca3196535930a2c217a3a33c79a9bd13297885651e4e272f",
+          "codec": "dag-json"
+        },
+        {
+          "hash": "8eb198554b2dc954e58e5ad53a1c9c6f21a0fdf291bdd902056c52fc75fcbbd5",
+          "codec": "dag-json"
+        },
+        {
+          "hash": "658872967b9d5b769bd7876fdd5bd220fa5276ecf8b886b915b7679fb183ffd0",
+          "codec": "dag-json"
+        },
+        {
+          "hash": "362c21c5e368d5bdc8a4dc05eb7eaefd1e76d914fd6a457839f865af93134f4c",
+          "codec": "dag-json"
+        }
+      ]
+    }
+  }
+}

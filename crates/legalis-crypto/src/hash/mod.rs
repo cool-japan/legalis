@@ -15,8 +15,14 @@
 //!   and for formats that mandate them (git object ids, Bitcoin HASH160).
 //!   Separate types; never accepted where a secure digest is expected.
 //!
-//! SHA-2, SHA-3 and BLAKE3 come from `oxicrypto-hash`; Keccak-256 comes from
-//! RustCrypto `sha3`, because OxiCrypto has no Keccak-256.
+//! * Functions for records and contracts that name them, which no format of
+//!   this crate uses: [`sha384`], [`sha512_256`], [`shake256`],
+//!   [`sha3_224`], [`sha3_384`], [`sha3_512`], [`blake3_xof`],
+//!   [`whirlpool()`], and [`groestl224`] to [`groestl512`].
+//!
+//! SHA-2, SHA3-256 and BLAKE3 come from `oxicrypto-hash`; Keccak-256 and the
+//! other lengths of SHA-3 come from RustCrypto `sha3`, because OxiCrypto has
+//! no Keccak-256; Whirlpool and Groestl come from RustCrypto, too.
 //!
 //! # Example
 //!
@@ -40,6 +46,7 @@ mod algorithm;
 mod digest;
 mod interop;
 pub mod legacy;
+mod named;
 mod prefixed;
 mod streaming;
 mod transcript;
@@ -47,6 +54,10 @@ mod transcript;
 pub use algorithm::{HashAlgorithm, blake3, keccak256, sha3_256, sha256, sha512};
 pub use digest::Digest;
 pub use interop::{MAX_SHAKE_OUTPUT, digest_secret, sha384, sha512_256, shake256};
+pub use named::{
+    MAX_BLAKE3_OUTPUT, blake3_xof, groestl224, groestl256, groestl384, groestl512, sha3_224,
+    sha3_384, sha3_512, whirlpool,
+};
 pub use prefixed::{PrefixedDigest, digest};
 pub use streaming::{Hasher, digest_reader};
 pub use transcript::{MAX_DOMAIN_LEN, Transcript};

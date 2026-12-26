@@ -10,6 +10,7 @@
 //! expensive.
 
 use super::{CostOptimizerConfig, validate_cost_optimizer};
+use crate::ident::checked_name;
 use crate::tokenization::jurisdiction_compliance_tag;
 use crate::{ChainResult, ContractGenerator, GeneratedContract};
 
@@ -20,6 +21,7 @@ impl ContractGenerator {
         config: &CostOptimizerConfig,
     ) -> ChainResult<GeneratedContract> {
         validate_cost_optimizer(config)?;
+        checked_name("CostOptimizerConfig.name", &config.name)?;
         let compliance_tag = jurisdiction_compliance_tag(config.jurisdiction);
         let has_guard = config.basefee_ceiling_wei > 0;
         let has_refunds = config.enable_refunds;
@@ -91,9 +93,6 @@ impl ContractGenerator {
 
         // -- Events ------------------------------------------------------------
         source.push_str("    event BatchExecuted(uint256 count, uint256 estimatedGasSaved);\n");
-        if has_guard {
-            source.push_str("    event Deferred(uint256 basefee);\n");
-        }
         if has_refunds {
             source.push_str("    event SlotCleared(bytes32 indexed slot);\n");
         }
@@ -137,7 +136,6 @@ impl ContractGenerator {
         );
         if has_guard {
             source.push_str("        if (!urgent && _shouldDefer()) {\n");
-            source.push_str("            emit Deferred(block.basefee);\n");
             source.push_str("            revert(\"Cost: deferred, basefee too high\");\n");
             source.push_str("        }\n");
         }

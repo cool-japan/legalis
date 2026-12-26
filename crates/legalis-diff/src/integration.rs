@@ -1,13 +1,37 @@
 //! Integration features for external systems and workflows.
 //!
-//! This module provides:
-//! - Git integration for version control
-//! - GitHub/GitLab PR diff integration
-//! - Notification webhooks for changes
-//! - Diff-based CI/CD triggers
-//! - Diff API for external tools
+//! - [`WebhookClient`] sends signed notifications ([`WebhookPayload`]).
+//! - [`HostingClient`] comments on pull requests of GitHub and GitLab
+//!   ([`PullRequestIntegration`]) and opens new ones.
+//! - [`CiCdTrigger`] describes when a change matters to a build and what to do
+//!   then; [`TriggerExecutor`] does it.
+//! - [`DiffApiClient`] asks a remote service for diffs ([`DiffApi`]).
+//!
+//! The descriptions are plain data. Whatever reaches a network or starts a
+//! program takes its addresses, credentials and permissions from the caller,
+//! and reports [`crate::service_error::ServiceError::NotConfigured`] without
+//! them. The synchronous methods block the calling thread; each has an `async`
+//! sibling. Git repositories are in [`crate::vcs_integration`].
 
+mod command;
+mod diff_client;
+mod executor;
+mod hosting;
+mod webhook;
+
+pub use diff_client::DiffApiClient;
+pub use executor::{
+    ActionOutcome, ActionReport, ActionResult, BuildFailure, TriggerExecutor, TriggerInput,
+    TriggerReport,
+};
+pub use hosting::{HostedItem, HostingClient};
+pub use webhook::WebhookClient;
+
+use crate::scripting::ScriptEngine;
+use crate::service_error::{ServiceError, ServiceResult};
 use crate::{DiffError, DiffResult, StatuteDiff};
+use legalis_core::clock::{Clock, SystemClock};
+use legalis_net::redact::REDACTED;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -60,10 +84,16 @@ impl WebhookPayload {
     /// assert_eq!(payload.event, WebhookEvent::DiffCreated);
     /// ```
     pub fn new(event: WebhookEvent, diff: StatuteDiff) -> Self {
+        Self::new_at(event, diff, &SystemClock)
+    }
+
+    /// Creates a new webhook payload at the time of a clock.
+    #[must_use]
+    pub fn new_at(event: WebhookEvent, diff: StatuteDiff, clock: &dyn Clock) -> Self {
         Self {
             event,
             diff,
-            timestamp: chrono::Utc::now(),
+            timestamp: clock.now(),
             metadata: HashMap::new(),
         }
     }
@@ -108,18 +138,25 @@ pub enum TriggerCondition {
     AffectsEligibility,
     /// Affects outcome
     AffectsOutcome,
-    /// Custom condition (script or expression)
+    /// Custom condition: an expression in the language of
+    /// [`crate::scripting`] that is true or false, for example
+    /// `diff.change_count > 2 && diff.impact.affects_eligibility`. `diff` has
+    /// the properties `statute_id`, `change_count`, `changes` (each with
+    /// `change_type`, `target` and `description`) and `impact` (with
+    /// `severity`, `affects_eligibility`, `affects_outcome` and
+    /// `discretion_changed`).
     Custom(String),
 }
 
-/// Actions to execute when a trigger is activated.
+/// Actions to execute when a trigger is activated. [`TriggerExecutor`]
+/// carries them out.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum TriggerAction {
-    /// Run a shell command
+    /// Run a command: a program and its arguments, without a shell
     RunCommand(String),
     /// Send a webhook notification
     SendWebhook { url: String, event: WebhookEvent },
-    /// Create a Git commit
+    /// Create a Git commit of the new version of the statute
     CreateCommit { message: String },
     /// Create a pull request
     CreatePullRequest {
@@ -166,7 +203,8 @@ impl CiCdTrigger {
         self
     }
 
-    /// Evaluates whether this trigger should fire for a given diff.
+    /// Evaluates whether this trigger should fire for a given diff. A trigger
+    /// that is not enabled never does.
     ///
     /// # Examples
     ///
@@ -177,18 +215,28 @@ impl CiCdTrigger {
     /// let old = Statute::new("law", "Old", Effect::new(EffectType::Grant, "Benefit"));
     /// let mut new = old.clone();
     /// new.effect = Effect::new(EffectType::Revoke, "Revoke");
+    /// let change = diff(&old, &new)?;
     ///
-    /// let diff_result = diff(&old, &new).unwrap();
-    /// let trigger = CiCdTrigger::new("breaking-check", TriggerCondition::BreakingChange);
-    ///
-    /// assert!(trigger.should_trigger(&diff_result));
+    /// let breaking = CiCdTrigger::new("breaking-check", TriggerCondition::BreakingChange);
+    /// assert!(breaking.try_should_trigger(&change)?);
+    /// let many = TriggerCondition::Custom("diff.change_count > 2".to_string());
+    /// assert!(!CiCdTrigger::new("many", many).try_should_trigger(&change)?);
+    /// // A condition that cannot be evaluated is not simply false.
+    /// let broken = TriggerCondition::Custom("diff.change_cuont > 2".to_string());
+    /// assert!(CiCdTrigger::new("broken", broken).try_should_trigger(&change).is_err());
+    /// # Ok::<(), legalis_diff::DiffError>(())
     /// ```
-    pub fn should_trigger(&self, diff: &StatuteDiff) -> bool {
+    ///
+    /// # Errors
+    ///
+    /// [`ServiceError::InvalidInput`] for a custom condition that does not
+    /// compile, fails, exceeds the limits of
+    /// [`crate::scripting::ScriptLimits`], or is neither true nor false.
+    pub fn try_should_trigger(&self, diff: &StatuteDiff) -> ServiceResult<bool> {
         if !self.enabled {
-            return false;
+            return Ok(false);
         }
-
-        match &self.condition {
+        Ok(match &self.condition {
             TriggerCondition::AnyChange => !diff.changes.is_empty(),
             TriggerCondition::BreakingChange => {
                 diff.impact.severity >= crate::Severity::Major
@@ -201,15 +249,54 @@ impl CiCdTrigger {
             }
             TriggerCondition::AffectsEligibility => diff.impact.affects_eligibility,
             TriggerCondition::AffectsOutcome => diff.impact.affects_outcome,
-            TriggerCondition::Custom(_) => {
-                // Custom conditions would need to be evaluated by an external script
-                false
-            }
-        }
+            TriggerCondition::Custom(expression) => self.evaluate(expression, diff)?,
+        })
+    }
+
+    fn evaluate(&self, expression: &str, diff: &StatuteDiff) -> ServiceResult<bool> {
+        let refuse =
+            |why: String| ServiceError::invalid(format!("condition of {:?}: {why}", self.name));
+        let mut engine = ScriptEngine::new();
+        engine
+            .load_script("condition", expression)
+            .map_err(|err| refuse(err.to_string()))?;
+        let value = engine
+            .evaluate("condition", diff)
+            .map_err(|err| refuse(err.to_string()))?;
+        value
+            .as_bool()
+            .map_err(|kind| refuse(format!("a value of type {kind}, neither true nor false")))
+    }
+
+    /// [`Self::try_should_trigger`], with `false` for a condition that cannot
+    /// be evaluated.
+    #[deprecated(
+        since = "0.1.7",
+        note = "a broken condition looks like one that does not hold; use try_should_trigger"
+    )]
+    pub fn should_trigger(&self, diff: &StatuteDiff) -> bool {
+        self.try_should_trigger(diff).unwrap_or(false)
     }
 }
 
-/// GitHub/GitLab pull request integration.
+/// Text of a statute for a comment, as a code span: nothing in it is markup,
+/// and it notifies nobody. The fence is longer than every run of backticks
+/// inside (CommonMark 0.31.2, section 6.1).
+fn code_span(text: &str) -> String {
+    let text: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let longest = text.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+    if longest == 0 {
+        return format!("`{}`", if text.is_empty() { " " } else { &text });
+    }
+    let fence = "`".repeat(longest + 1);
+    format!("{fence} {text} {fence}")
+}
+
+/// GitHub/GitLab pull request integration: names a pull request.
+/// [`Self::post_comment`] writes to it through a [`HostingClient`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PullRequestIntegration {
     /// PR number
@@ -285,7 +372,7 @@ impl PullRequestIntegration {
         let mut comment = String::new();
 
         comment.push_str("## Statute Diff Summary\n\n");
-        comment.push_str(&format!("**Statute:** `{}`\n", diff.statute_id));
+        comment.push_str(&format!("**Statute:** {}\n", code_span(&diff.statute_id)));
         comment.push_str(&format!("**Changes:** {}\n", diff.changes.len()));
         comment.push_str(&format!("**Severity:** {:?}\n\n", diff.impact.severity));
 
@@ -322,24 +409,32 @@ impl PullRequestIntegration {
         if !diff.changes.is_empty() {
             comment.push_str("\n### Changes\n\n");
             for change in &diff.changes {
+                // The key of a metadata target comes from the statute.
                 comment.push_str(&format!(
                     "- **{:?}** {}: {}\n",
-                    change.change_type, change.target, change.description
+                    change.change_type,
+                    code_span(&change.target.to_string()),
+                    code_span(&change.description)
                 ));
+                for (label, value) in [("old", &change.old_value), ("new", &change.new_value)] {
+                    if let Some(value) = value {
+                        comment.push_str(&format!("  - {label}: {}\n", code_span(value)));
+                    }
+                }
             }
         }
 
         if !diff.impact.notes.is_empty() {
             comment.push_str("\n### Notes\n\n");
             for note in &diff.impact.notes {
-                comment.push_str(&format!("- {}\n", note));
+                comment.push_str(&format!("- {}\n", code_span(note)));
             }
         }
 
         comment
     }
 
-    /// Gets the PR URL.
+    /// Gets the PR URL on the public service (`github.com`, `gitlab.com`).
     pub fn get_url(&self) -> String {
         match self.platform {
             Platform::GitHub => {
@@ -358,13 +453,22 @@ impl PullRequestIntegration {
     }
 }
 
-/// API endpoint for external tools.
-#[derive(Debug, Clone)]
+/// API endpoint for external tools. [`DiffApiClient`] sends requests to it.
+#[derive(Clone)]
 pub struct DiffApi {
     /// Base URL for the API
     pub base_url: String,
     /// API key for authentication
     pub api_key: Option<String>,
+}
+
+impl std::fmt::Debug for DiffApi {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DiffApi")
+            .field("base_url", &legalis_net::redact::redact_url(&self.base_url))
+            .field("api_key", &self.api_key.as_ref().map(|_| REDACTED))
+            .finish()
+    }
 }
 
 impl DiffApi {
@@ -393,7 +497,7 @@ impl DiffApi {
 
     /// Generates a REST API endpoint for diff operations.
     pub fn get_endpoint(&self, operation: &str) -> String {
-        format!("{}/diff/{}", self.base_url, operation)
+        format!("{}/diff/{}", self.base_url.trim_end_matches('/'), operation)
     }
 
     /// Generates headers for API requests.
@@ -468,7 +572,7 @@ mod tests {
         let diff = test_diff();
         let trigger = CiCdTrigger::new("test", TriggerCondition::AnyChange);
 
-        assert!(trigger.should_trigger(&diff));
+        assert!(trigger.try_should_trigger(&diff).unwrap());
     }
 
     #[test]
@@ -476,7 +580,7 @@ mod tests {
         let diff = breaking_diff();
         let trigger = CiCdTrigger::new("test", TriggerCondition::BreakingChange);
 
-        assert!(trigger.should_trigger(&diff));
+        assert!(trigger.try_should_trigger(&diff).unwrap());
     }
 
     #[test]
@@ -487,7 +591,7 @@ mod tests {
             TriggerCondition::SeverityThreshold(crate::Severity::Major),
         );
 
-        assert!(trigger.should_trigger(&diff));
+        assert!(trigger.try_should_trigger(&diff).unwrap());
     }
 
     #[test]
@@ -495,7 +599,7 @@ mod tests {
         let diff = test_diff();
         let trigger = CiCdTrigger::new("test", TriggerCondition::AnyChange).set_enabled(false);
 
-        assert!(!trigger.should_trigger(&diff));
+        assert!(!trigger.try_should_trigger(&diff).unwrap());
     }
 
     #[test]

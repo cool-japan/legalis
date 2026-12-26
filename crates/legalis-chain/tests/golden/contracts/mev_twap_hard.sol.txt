@@ -1,0 +1,193 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+import {IERC20Metadata} from "@openzeppelin/contracts/token/ERC20/extensions/IERC20Metadata.sol";
+import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
+import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
+
+/// @dev An average price, as ContractGenerator::generate_twap_oracle writes it
+interface IAveragePrice {
+    function decimals() external view returns (uint8);
+
+    function getTwap() external view returns (uint256);
+}
+
+/// @dev Carries out intents
+interface IIntentSolver {
+    /// @notice Bring about the outcome of an intent, with the ether that comes along
+    /// @param intentId The name of the intent at the contract that calls
+    /// @param instructions What the owner of the intent and the solver agreed on
+    function solve(bytes32 intentId, bytes calldata instructions) external payable;
+}
+
+/// @title MevProtectedIntentHard
+/// @notice The deposit is returned
+/// @dev An intent: a solver brings the outcome about, and is paid when it is there.
+/// The solver converts ether into a token, close to the average price or better
+/// Wishes for the solver, not checked here: network default, protection against reordering, other chains allowed
+contract MevProtectedIntentHard {
+    using SafeERC20 for IERC20Metadata;
+
+    enum IntentStatus { Pending, Completed, Cancelled }
+
+    struct Intent {
+        string id;
+        string outcome;
+        uint256 deadline;
+        IntentStatus status;
+        address solver;
+        uint256 solverFee;
+    }
+
+    Intent public intent;
+    address public immutable owner;
+    /// @notice The name of the intent for solvers
+    bytes32 public immutable intentId;
+    /// @notice Most that a solver is paid, in basis points of the ether it is given
+    uint256 public constant MAX_FEE_BPS = 1000;
+    /// @notice Most gas for the solver
+    uint256 public constant MAX_GAS = 300000;
+    /// @notice Least wei that the solver has to send here
+    uint256 public constant MIN_OUTPUT = 500;
+    bool private entered;
+
+    event IntentCreated(string id, string outcome, uint256 deadline);
+    event IntentCompleted(string id, address indexed solver, uint256 fee, uint256 timestamp);
+    event IntentCancelled(string id);
+
+    modifier onlyOwner() {
+        require(msg.sender == owner, "Not authorized");
+        _;
+    }
+
+    modifier nonReentrant() {
+        require(!entered, "Reentrant call");
+        entered = true;
+        _;
+        entered = false;
+    }
+
+    /// @notice State the intent. The ether for it comes along or later
+    constructor(IERC20Metadata outputToken, IAveragePrice averagePrice) payable {
+        owner = msg.sender;
+        intentId = keccak256(abi.encode(block.chainid, address(this), "hard"));
+        intent = Intent({
+            id: "hard",
+            outcome: "The deposit is returned",
+            deadline: 4000000000,
+            status: IntentStatus.Pending,
+            solver: address(0),
+            solverFee: 0
+        });
+        require(address(outputToken).code.length > 0, "Not a token");
+        require(address(averagePrice).code.length > 0, "Not a price");
+        token = outputToken;
+        average = averagePrice;
+        // Units of the token per wei, times the units of the price
+        scale = 10 ** (18 + uint256(averagePrice.decimals()));
+        unit = 10 ** uint256(outputToken.decimals());
+        emit IntentCreated(intent.id, intent.outcome, intent.deadline);
+    }
+
+    receive() external payable {}
+
+    /// @notice Whether all preconditions hold now
+    function checkPreconditions() public view returns (bool) {
+        if (!(block.timestamp >= 1000)) return false;
+        return true;
+    }
+
+    /// @notice Whether all postconditions hold now
+    function checkPostconditions() public view returns (bool) {
+        if (!(0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed.balance >= 1000)) return false;
+        return true;
+    }
+
+    /// @notice Have a solver bring about the outcome
+    /// @param solver A contract with the interface IIntentSolver
+    /// @param value Wei that the solver is given for it
+    /// @param fee Wei that the solver is paid afterwards
+    /// @param instructions What the solver is told
+    function executeIntent(address solver, uint256 value, uint256 fee, bytes calldata instructions)
+        external
+        onlyOwner
+        nonReentrant
+    {
+        uint256 least = leastOutput(value);
+        uint256 balance = token.balanceOf(address(this));
+        _execute(solver, value, fee, instructions);
+        require(token.balanceOf(address(this)) >= balance + least, "Worse than the average price");
+    }
+
+    IERC20Metadata public immutable token;
+    IAveragePrice public immutable average;
+    uint256 private immutable scale;
+    uint256 private immutable unit;
+    /// @notice How far below the average price a solver may stay, in basis points
+    uint256 public constant MAX_SLIPPAGE_BPS = 100;
+
+    /// @notice Least units of the token for `value` wei
+    function leastOutput(uint256 value) public view returns (uint256) {
+        uint256 price = average.getTwap();
+        require(price > 0, "No price");
+        uint256 fair = Math.mulDiv(value * unit, price, scale, Math.Rounding.Ceil);
+        uint256 least = Math.mulDiv(fair, 10_000 - MAX_SLIPPAGE_BPS, 10_000, Math.Rounding.Ceil);
+        require(least > 0, "Nothing to convert");
+        return least;
+    }
+
+    /// @notice Take the tokens that were delivered
+    function withdrawToken() external onlyOwner nonReentrant {
+        token.safeTransfer(owner, token.balanceOf(address(this)));
+    }
+
+    /// @notice Give up the intent, and take back the ether
+    function cancelIntent() external onlyOwner nonReentrant {
+        require(intent.status == IntentStatus.Pending, "Cannot cancel");
+        intent.status = IntentStatus.Cancelled;
+        emit IntentCancelled(intent.id);
+        _send(owner, _available());
+    }
+
+    /// @notice Take the ether that is left when the intent is completed or cancelled
+    function withdraw() external onlyOwner nonReentrant {
+        require(intent.status != IntentStatus.Pending, "Intent pending");
+        _send(owner, _available());
+    }
+
+    function _available() private view returns (uint256) {
+        return address(this).balance;
+    }
+
+    function _requireReady(uint256 value, uint256 fee) private view {
+        require(intent.status == IntentStatus.Pending, "Intent not pending");
+        require(block.timestamp <= intent.deadline, "Intent expired");
+        require(fee <= value * MAX_FEE_BPS / 10_000, "Fee too high");
+        require(_available() >= value + fee, "Not enough ether");
+        require(checkPreconditions(), "Preconditions not met");
+        // Nobody is paid for what is there already.
+        require(!checkPostconditions(), "Outcome already there");
+    }
+
+    function _execute(address solver, uint256 value, uint256 fee, bytes memory instructions) private {
+        _requireReady(value, fee);
+        require(solver.code.length > 0, "Solver has no code");
+        intent.status = IntentStatus.Completed;
+        intent.solver = solver;
+        intent.solverFee = fee;
+        uint256 rest = address(this).balance - value;
+        IIntentSolver(solver).solve{value: value, gas: MAX_GAS}(intentId, instructions);
+        uint256 output = address(this).balance - rest;
+        require(output >= MIN_OUTPUT, "Output too small");
+        _send(solver, fee);
+        require(checkPostconditions(), "Postconditions not met");
+        emit IntentCompleted(intent.id, solver, fee, block.timestamp);
+    }
+
+    function _send(address to, uint256 amount) private {
+        if (amount > 0) {
+            (bool sent, ) = to.call{value: amount}("");
+            require(sent, "Transfer failed");
+        }
+    }
+}

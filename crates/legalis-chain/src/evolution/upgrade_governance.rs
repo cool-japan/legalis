@@ -5,6 +5,7 @@
 //! the only execution path is a timelocked proxy upgrade.
 
 use super::{ProxyKind, UpgradeGovernanceConfig, validate_upgrade_governance};
+use crate::ident::{checked_address, checked_name};
 use crate::tokenization::jurisdiction_compliance_tag;
 use crate::{ChainResult, ContractGenerator, GeneratedContract};
 
@@ -15,6 +16,12 @@ impl ContractGenerator {
         config: &UpgradeGovernanceConfig,
     ) -> ChainResult<GeneratedContract> {
         validate_upgrade_governance(config)?;
+        checked_name("UpgradeGovernanceConfig.name", &config.name)?;
+        let proxy = checked_address("UpgradeGovernanceConfig.proxy", &config.proxy)?;
+        let governance_token = checked_address(
+            "UpgradeGovernanceConfig.governance_token",
+            &config.governance_token,
+        )?;
         let compliance_tag = jurisdiction_compliance_tag(config.jurisdiction);
         let is_transparent = config.proxy_kind == ProxyKind::Transparent;
 
@@ -44,7 +51,7 @@ impl ContractGenerator {
         source.push_str(&format!("/// @title {}\n", config.name));
         source.push_str(&format!(
             "/// @notice Token-weighted governor whose sole power is to upgrade proxy {} ({}).\n",
-            config.proxy,
+            proxy,
             config.proxy_kind.label()
         ));
         source.push_str(&format!(
@@ -77,11 +84,11 @@ impl ContractGenerator {
         source.push_str(&format!("contract {} is ReentrancyGuard {{\n", config.name));
         source.push_str(&format!(
             "    IVotes public immutable governanceToken = IVotes({});\n",
-            config.governance_token
+            governance_token
         ));
         source.push_str(&format!(
             "    /// @notice Proxy this governor is authorised to upgrade.\n    address public constant TARGET_PROXY = {};\n",
-            config.proxy
+            proxy
         ));
         source.push_str(&format!(
             "    /// @notice Blocks between proposal creation and voting start.\n    uint256 public constant VOTING_DELAY = {};\n",

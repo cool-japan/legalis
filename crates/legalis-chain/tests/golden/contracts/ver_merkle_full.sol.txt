@@ -1,0 +1,150 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+import {MerkleProof} from "@openzeppelin/contracts/utils/cryptography/MerkleProof.sol";
+
+/// @dev Accounts whose confirmations count, each once. They are fixed when the contract is made
+abstract contract Committee {
+    address[] public members;
+    /// @dev Position in `members` plus 1
+    mapping(address => uint256) private seats;
+
+    constructor(address[] memory initialMembers) {
+        require(initialMembers.length > 0 && initialMembers.length <= 256, "Invalid number of members");
+        for (uint256 i = 0; i < initialMembers.length; i++) {
+            address member = initialMembers[i];
+            require(member != address(0) && seats[member] == 0, "Invalid member");
+            seats[member] = i + 1;
+        }
+        members = initialMembers;
+    }
+
+    modifier onlyMember() {
+        require(seats[msg.sender] != 0, "Not a member");
+        _;
+    }
+
+    function isMember(address account) public view returns (bool) {
+        return seats[account] != 0;
+    }
+
+    function memberCount() public view returns (uint256) {
+        return members.length;
+    }
+
+    /// @dev `confirmed` with the bit of a member, which must not be set yet
+    function _confirmedBy(uint256 confirmed, address member) internal view returns (uint256) {
+        uint256 bit = uint256(1) << (seats[member] - 1);
+        require(confirmed & bit == 0, "Already confirmed");
+        return confirmed | bit;
+    }
+}
+
+/// @title DelayTolerantVerificationDeep
+/// @notice Verification of data by verifiers whose answers take long
+/// @dev Method: the root of a tree of requests is confirmed
+contract DelayTolerantVerificationDeep is Committee {
+    /// @notice Seconds that an answer may take
+    uint256 public constant MAX_DELAY = 1000;
+    /// @notice For the order in which verifiers work; the contract does not use it
+    string public constant PRIORITY = "high";
+    /// @notice Equal answers that decide, more than half of the verifiers
+    uint256 public immutable threshold;
+
+    enum Status { Pending, Verified, Failed, Expired }
+
+    struct Request {
+        /// @dev What is verified
+        bytes32 dataHash;
+        address requester;
+        uint256 deadline;
+        /// @dev What the verifiers decided
+        Status status;
+        uint256 approvals;
+        uint256 rejections;
+    }
+
+    mapping(uint256 => Request) public requests;
+    uint256 public requestCount;
+    /// @dev Bit i is set when member i has answered
+    mapping(uint256 => uint256) private answered;
+    /// @notice Merkle roots that verifiers have confirmed
+    mapping(bytes32 => uint256) public rootConfirmations;
+    mapping(bytes32 => uint256) private confirmedRoots;
+    mapping(uint256 => bytes32[]) private intermediate;
+
+    event VerificationRequested(uint256 indexed requestId, bytes32 dataHash, uint256 deadline);
+    event VerificationCompleted(uint256 indexed requestId, Status status);
+    event RootConfirmed(bytes32 indexed root, address indexed verifier, uint256 confirmations);
+    event IntermediateResult(uint256 indexed requestId, address indexed verifier, bytes32 resultHash);
+
+    /// @param verifiers Who verifies
+    /// @param needed Equal answers that decide
+    constructor(address[] memory verifiers, uint256 needed) Committee(verifiers) {
+        require(needed <= verifiers.length && needed * 2 > verifiers.length, "Invalid threshold");
+        threshold = needed;
+    }
+
+    /// @notice Ask for the verification of data with a hash
+    function submitVerification(bytes32 dataHash) external returns (uint256) {
+        require(dataHash != bytes32(0), "Empty hash");
+        return _submit(dataHash);
+    }
+
+    function _submit(bytes32 dataHash) private returns (uint256 id) {
+        id = requestCount++;
+        requests[id] = Request(dataHash, msg.sender, block.timestamp + MAX_DELAY, Status.Pending, 0, 0);
+        emit VerificationRequested(id, dataHash, block.timestamp + MAX_DELAY);
+    }
+
+    /// @notice Confirm the root of a Merkle tree of requests that are right
+    /// @dev Its leaves are keccak256(bytes.concat(keccak256(abi.encode(requestId, dataHash)))),
+    /// and pairs are sorted, as in the libraries of OpenZeppelin
+    function confirmRoot(bytes32 root) external onlyMember {
+        confirmedRoots[root] = _confirmedBy(confirmedRoots[root], msg.sender);
+        rootConfirmations[root]++;
+        emit RootConfirmed(root, msg.sender, rootConfirmations[root]);
+    }
+
+    /// @notice Complete a request that is in a confirmed tree. Anybody may, with the proof
+    function completeVerification(uint256 requestId, bytes32 root, bytes32[] calldata proof) public {
+        require(getStatus(requestId) == Status.Pending, "Not pending");
+        require(rootConfirmations[root] >= threshold, "Root not confirmed");
+        bytes32 leaf = keccak256(
+            bytes.concat(keccak256(abi.encode(requestId, requests[requestId].dataHash)))
+        );
+        require(MerkleProof.verifyCalldata(proof, root, leaf), "Not in the tree");
+        requests[requestId].status = Status.Verified;
+        emit VerificationCompleted(requestId, Status.Verified);
+    }
+
+    /// @notice Complete several requests of one tree
+    function completeVerifications(uint256[] calldata requestIds, bytes32 root, bytes32[][] calldata proofs) external {
+        require(requestIds.length == proofs.length, "Invalid lengths");
+        for (uint256 i = 0; i < requestIds.length; i++) {
+            completeVerification(requestIds[i], root, proofs[i]);
+        }
+    }
+
+    /// @notice Store a result on the way
+    function recordIntermediate(uint256 requestId, bytes32 resultHash) external onlyMember {
+        require(getStatus(requestId) == Status.Pending, "Not pending");
+        intermediate[requestId].push(resultHash);
+        emit IntermediateResult(requestId, msg.sender, resultHash);
+    }
+
+    function getIntermediate(uint256 requestId) external view returns (bytes32[] memory) {
+        return intermediate[requestId];
+    }
+
+    /// @notice What is known about a request now
+    function getStatus(uint256 requestId) public view returns (Status) {
+        require(requestId < requestCount, "Unknown request");
+        Request storage request = requests[requestId];
+        if (request.status != Status.Pending) return request.status;
+        if (block.timestamp > request.deadline) {
+            return Status.Expired;
+        }
+        return Status.Pending;
+    }
+}

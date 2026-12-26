@@ -1,0 +1,148 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+
+/// @dev A user operation as the entry points of ERC-4337 take it from v0.7 on
+struct PackedUserOperation {
+    address sender;
+    uint256 nonce;
+    bytes initCode;
+    bytes callData;
+    bytes32 accountGasLimits;
+    uint256 preVerificationGas;
+    bytes32 gasFees;
+    bytes paymasterAndData;
+    bytes signature;
+}
+
+interface IEntryPoint {
+    function balanceOf(address account) external view returns (uint256);
+
+    function depositTo(address account) external payable;
+
+    function withdrawTo(address payable withdrawAddress, uint256 withdrawAmount) external;
+
+    function addStake(uint32 unstakeDelaySec) external payable;
+
+    function unlockStake() external;
+
+    function withdrawStake(address payable withdrawAddress) external;
+}
+
+/// @title Payer
+/// @notice An ERC-4337 paymaster that pays the gas of accounts from what was deposited for them
+contract Payer {
+    /// @notice The entry point, v0.7 or later
+    IEntryPoint public immutable entryPoint;
+    address public immutable owner;
+    /// @notice Wei that an account can still use for gas
+    mapping(address => uint256) public deposits;
+    /// @notice The sum of `deposits`, with what running operations have reserved
+    uint256 public totalDeposits;
+
+    event Deposited(address indexed account, uint256 amount);
+    event Withdrawn(address indexed account, uint256 amount);
+    event GasPaid(address indexed account, uint256 cost);
+
+    /// @notice The least `paymasterPostOpGasLimit` that an operation needs
+    uint256 public constant POST_OP_GAS = 45000;
+
+    modifier onlyOwner() {
+        require(msg.sender == owner, "Only owner");
+        _;
+    }
+
+    modifier onlyEntryPoint() {
+        require(msg.sender == address(entryPoint), "Only the entry point");
+        _;
+    }
+
+    constructor(address entryPoint_) {
+        require(entryPoint_.code.length > 0, "Entry point has no code");
+        entryPoint = IEntryPoint(entryPoint_);
+        owner = msg.sender;
+    }
+
+    /// @notice Add to what this contract can pay at the entry point
+    /// @dev For no account in particular: see `depositFor`
+    function deposit() external payable {
+        entryPoint.depositTo{value: msg.value}(address(this));
+    }
+
+    function getDeposit() external view returns (uint256) {
+        return entryPoint.balanceOf(address(this));
+    }
+
+    /// @notice The owner takes what belongs to no account
+    function withdrawTo(address payable to, uint256 amount) external onlyOwner {
+        require(entryPoint.balanceOf(address(this)) >= totalDeposits + amount, "Deposits of accounts");
+        entryPoint.withdrawTo(to, amount);
+    }
+
+    /// @notice Pay in for the gas of an account
+    function depositFor(address account) external payable {
+        require(account != address(0), "Account required");
+        deposits[account] += msg.value;
+        totalDeposits += msg.value;
+        entryPoint.depositTo{value: msg.value}(address(this));
+        emit Deposited(account, msg.value);
+    }
+
+    /// @notice An account takes back what it has not used
+    function withdraw(address payable to, uint256 amount) external {
+        require(deposits[msg.sender] >= amount, "Insufficient balance");
+        deposits[msg.sender] -= amount;
+        totalDeposits -= amount;
+        entryPoint.withdrawTo(to, amount);
+        emit Withdrawn(msg.sender, amount);
+    }
+
+    /// @notice Stake at the entry point, which bundlers may ask a paymaster for
+    function addStake(uint32 unstakeDelaySec) external payable onlyOwner {
+        entryPoint.addStake{value: msg.value}(unstakeDelaySec);
+    }
+
+    function unlockStake() external onlyOwner {
+        entryPoint.unlockStake();
+    }
+
+    function withdrawStake(address payable to) external onlyOwner {
+        entryPoint.withdrawStake(to);
+    }
+
+    /// @notice Called by the entry point: reserves the most an operation can cost
+    function validatePaymasterUserOp(PackedUserOperation calldata userOp, bytes32, uint256 maxCost)
+        external
+        onlyEntryPoint
+        returns (bytes memory context, uint256 validationData)
+    {
+        require(deposits[userOp.sender] >= maxCost, "Insufficient deposit");
+        deposits[userOp.sender] -= maxCost;
+        return (abi.encode(userOp.sender, maxCost, _extraGas(userOp)), 0);
+    }
+
+    /// @notice Called by the entry point: gives back what was not needed
+    function postOp(uint8, bytes calldata context, uint256 actualGasCost, uint256 actualUserOpFeePerGas)
+        external
+        onlyEntryPoint
+    {
+        (address account, uint256 reserved, uint256 extraGas) = abi.decode(context, (address, uint256, uint256));
+        uint256 cost = actualGasCost + extraGas * actualUserOpFeePerGas;
+        if (cost > reserved) {
+            cost = reserved;
+        }
+        deposits[account] += reserved - cost;
+        totalDeposits -= cost;
+        emit GasPaid(account, cost);
+    }
+
+    /// @dev Gas that the entry point charges without having told `postOp`: that of `postOp`
+    /// itself and the tenth of the unused gas of the call. This is the most it can be, so that
+    /// an account pays a little too much rather than this contract.
+    function _extraGas(PackedUserOperation calldata userOp) private pure returns (uint256) {
+        uint256 postOpGas = uint128(bytes16(userOp.paymasterAndData[36:52]));
+        require(postOpGas >= POST_OP_GAS, "Too little gas for postOp");
+        uint256 callGas = uint128(uint256(userOp.accountGasLimits));
+        return postOpGas + callGas / 10;
+    }
+}

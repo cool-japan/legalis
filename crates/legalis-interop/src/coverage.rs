@@ -161,7 +161,8 @@ impl FormatCoverage {
         let unsupported = vec![
             "State machines".to_string(),
             "Temporal obligations".to_string(),
-            "Asset transfer semantics".to_string(),
+            "Asset transfer semantics (assets and transfers are read and reported, not kept)"
+                .to_string(),
             "Event handling".to_string(),
         ];
 
@@ -350,66 +351,95 @@ impl FormatCoverage {
 
     fn analyze_bpmn() -> (Vec<String>, Vec<String>, HashMap<String, String>) {
         let supported = vec![
-            "Process models".to_string(),
-            "Tasks and activities".to_string(),
-            "Basic control flow".to_string(),
+            "Activities of processes and sub-processes".to_string(),
+            "Conditions of sequence flows, exclusive, inclusive and parallel gateways, default flows".to_string(),
         ];
         let unsupported = vec![
-            "Complex gateways".to_string(),
-            "Event sub-processes".to_string(),
             "Data objects".to_string(),
+            "Exceptions".to_string(),
+            "Validity dates and discretion".to_string(),
         ];
-        let partial = HashMap::new();
+        let partial = HashMap::from([
+            (
+                "Events".to_string(),
+                "Intermediate and boundary events are conditions in words".to_string(),
+            ),
+            ("Loops".to_string(), "Read once, with a warning".to_string()),
+        ]);
         (supported, unsupported, partial)
     }
 
     fn analyze_dmn() -> (Vec<String>, Vec<String>, HashMap<String, String>) {
         let supported = vec![
-            "Decision tables".to_string(),
-            "Input/output mapping".to_string(),
-            "Basic decision logic".to_string(),
+            "Decision tables with their rules and hit policies UNIQUE, ANY and FIRST".to_string(),
+            "FEEL comparisons, ranges, lists, null, matches, and/or/not, linear sums".to_string(),
+            "Exceptions, as negated inputs".to_string(),
         ];
         let unsupported = vec![
-            "Complex expressions".to_string(),
+            "Literal expressions and other FEEL functions (kept as text)".to_string(),
+            "Business knowledge models".to_string(),
             "Decision services".to_string(),
         ];
-        let partial = HashMap::new();
+        let partial = HashMap::from([
+            (
+                "Hit policies PRIORITY, COLLECT, RULE ORDER and OUTPUT ORDER".to_string(),
+                "The rules are imported; what the policy adds is named in the report".to_string(),
+            ),
+            (
+                "Validity dates and discretion".to_string(),
+                "Exported in extension elements, which other tools ignore".to_string(),
+            ),
+        ]);
         (supported, unsupported, partial)
     }
 
     fn analyze_cmmn() -> (Vec<String>, Vec<String>, HashMap<String, String>) {
         let supported = vec![
-            "Case models".to_string(),
-            "Milestones".to_string(),
-            "Basic tasks".to_string(),
+            "Tasks, milestones and stages of case plans".to_string(),
+            "Entry criteria: sentries with if-parts and on-parts".to_string(),
         ];
-        let unsupported = vec!["Sentries".to_string(), "Discretionary items".to_string()];
+        let unsupported = vec![
+            "Exit criteria (named in the report)".to_string(),
+            "Discretionary items".to_string(),
+            "Exceptions".to_string(),
+        ];
         let partial = HashMap::new();
         (supported, unsupported, partial)
     }
 
     fn analyze_ruleml() -> (Vec<String>, Vec<String>, HashMap<String, String>) {
         let supported = vec![
-            "Rules".to_string(),
-            "Facts".to_string(),
-            "Basic logic".to_string(),
+            "Implies rules with atoms, And, Or and Neg".to_string(),
+            "Comparisons of a variable with a constant".to_string(),
         ];
         let unsupported = vec![
-            "Complex queries".to_string(),
-            "Negation as failure".to_string(),
+            "Queries and facts outside rules".to_string(),
+            "Negation as failure (kept as text)".to_string(),
+            "Exceptions".to_string(),
         ];
-        let partial = HashMap::new();
+        let partial = HashMap::from([(
+            "Deontic modality".to_string(),
+            "RuleML has none; an effect type of its own is kept when this library wrote it"
+                .to_string(),
+        )]);
         (supported, unsupported, partial)
     }
 
     fn analyze_sbvr() -> (Vec<String>, Vec<String>, HashMap<String, String>) {
         let supported = vec![
-            "Business vocabulary".to_string(),
-            "Business rules".to_string(),
-            "Concepts and terms".to_string(),
+            "Obligation, prohibition and permission rule statements".to_string(),
+            "if, only if and unless clauses".to_string(),
         ];
-        let unsupported = vec!["Complex semantics".to_string(), "Fact models".to_string()];
-        let partial = HashMap::new();
+        let unsupported = vec![
+            "Vocabulary and fact types".to_string(),
+            "Exceptions".to_string(),
+        ];
+        let partial = HashMap::from([
+            (
+                "Conditions".to_string(),
+                "Only fixed phrases and the expressions this library writes are understood; other text is kept".to_string(),
+            ),
+        ]);
         (supported, unsupported, partial)
     }
 
@@ -518,21 +548,23 @@ impl FormatCoverage {
             "Compliance rules".to_string(),
             "Threshold values".to_string(),
         ];
-        let unsupported = vec!["Complex formulas".to_string()];
+        let unsupported = vec![
+            "Complex formulas".to_string(),
+            "Conditions other than age and income comparisons (written as text)".to_string(),
+        ];
         let partial = HashMap::new();
         (supported, unsupported, partial)
     }
 
-    #[allow(dead_code)]
     fn analyze_xbrl() -> (Vec<String>, Vec<String>, HashMap<String, String>) {
         let supported = vec![
-            "Financial facts".to_string(),
-            "Contexts and periods".to_string(),
-            "Basic taxonomy".to_string(),
+            "XBRL 2.1 instances: contexts, units, item facts".to_string(),
+            "Explicit dimensions in segments and scenarios".to_string(),
         ];
         let unsupported = vec![
-            "Complex dimensions".to_string(),
-            "Custom taxonomies".to_string(),
+            "Taxonomies and validation against them".to_string(),
+            "Tuples, typed dimensions and the period forever (refused)".to_string(),
+            "Conditions of statutes".to_string(),
         ];
         let partial = HashMap::new();
         (supported, unsupported, partial)
@@ -543,9 +575,12 @@ impl FormatCoverage {
         let supported = vec![
             "Regulatory provisions".to_string(),
             "Obligations and prohibitions".to_string(),
-            "Authority metadata".to_string(),
+            "Authority metadata; no value is filled in".to_string(),
         ];
-        let unsupported = vec!["Complex regulatory networks".to_string()];
+        let unsupported = vec![
+            "Complex regulatory networks".to_string(),
+            "Typed conditions (written and read as text)".to_string(),
+        ];
         let partial = HashMap::new();
         (supported, unsupported, partial)
     }
@@ -553,11 +588,16 @@ impl FormatCoverage {
     #[allow(dead_code)]
     fn analyze_mifid2() -> (Vec<String>, Vec<String>, HashMap<String, String>) {
         let supported = vec![
-            "Transaction reports".to_string(),
-            "Best execution reports".to_string(),
-            "Entity identification".to_string(),
+            "Transaction reports and best execution reports in a JSON form of this library"
+                .to_string(),
+            "Checked Legal Entity Identifiers; no value is filled in".to_string(),
+            "Writing auth.016.001.01 transaction reports for legal entities".to_string(),
         ];
-        let unsupported = vec!["Complex instrument details".to_string()];
+        let unsupported = vec![
+            "Reading ISO 20022 auth.016 messages; natural persons and header in writing them"
+                .to_string(),
+            "Conditions of statutes".to_string(),
+        ];
         let partial = HashMap::new();
         (supported, unsupported, partial)
     }
@@ -567,9 +607,13 @@ impl FormatCoverage {
         let supported = vec![
             "Capital requirements".to_string(),
             "Liquidity requirements".to_string(),
-            "Ratio calculations".to_string(),
+            "Checked Legal Entity Identifiers; no value is filled in".to_string(),
         ];
-        let unsupported = vec!["Advanced risk metrics".to_string()];
+        let unsupported = vec![
+            "Advanced risk metrics".to_string(),
+            "Calculating ratios".to_string(),
+            "Conditions of statutes".to_string(),
+        ];
         let partial = HashMap::new();
         (supported, unsupported, partial)
     }
@@ -583,6 +627,7 @@ impl FormatCoverage {
             "Responsible parties".to_string(),
         ];
         let unsupported = vec![
+            "SAP systems: the JSON form is defined by Legalis, not by SAP".to_string(),
             "SAP-specific workflow integration".to_string(),
             "Advanced approval processes".to_string(),
         ];
@@ -616,6 +661,7 @@ impl FormatCoverage {
         ];
         let unsupported = vec![
             "Form field data".to_string(),
+            "Calling the DocuSign service".to_string(),
             "Embedded signing workflows".to_string(),
         ];
         let partial = HashMap::new();
@@ -625,14 +671,15 @@ impl FormatCoverage {
     fn analyze_msword_legal() -> (Vec<String>, Vec<String>, HashMap<String, String>) {
         let supported = vec![
             "Document sections and clauses".to_string(),
-            "Clause library management".to_string(),
-            "Field definitions".to_string(),
-            "Conditional logic".to_string(),
-            "Document metadata".to_string(),
+            "Clause libraries".to_string(),
+            "Conditions of clauses".to_string(),
+            "Content controls of .docx files, with their custom XML".to_string(),
         ];
         let unsupported = vec![
-            "Complex Word formatting".to_string(),
-            "Macro integration".to_string(),
+            "Text outside of clauses (named in the report)".to_string(),
+            "Fields and document properties other than the jurisdiction".to_string(),
+            "Word 97-2003 files and files with a password".to_string(),
+            "Formatting, comments, footnotes and macros".to_string(),
         ];
         let partial = HashMap::new();
         (supported, unsupported, partial)
@@ -640,15 +687,15 @@ impl FormatCoverage {
 
     fn analyze_pdf_legal() -> (Vec<String>, Vec<String>, HashMap<String, String>) {
         let supported = vec![
-            "PDF annotations and comments".to_string(),
-            "Form fields and signatures".to_string(),
-            "Legal categories and classifications".to_string(),
-            "Document metadata".to_string(),
-            "Legal stamps and watermarks".to_string(),
+            "Annotations and their comments, read from and written to PDF files".to_string(),
+            "Form fields".to_string(),
+            "Legal categories".to_string(),
+            "Conditions".to_string(),
         ];
         let unsupported = vec![
-            "Advanced PDF features".to_string(),
-            "Digital signature validation".to_string(),
+            "Text of the pages".to_string(),
+            "Encrypted files".to_string(),
+            "Validation of digital signatures".to_string(),
         ];
         let partial = HashMap::new();
         (supported, unsupported, partial)
@@ -657,14 +704,12 @@ impl FormatCoverage {
     #[allow(dead_code)]
     fn analyze_solidity() -> (Vec<String>, Vec<String>, HashMap<String, String>) {
         let supported = vec![
-            "Contract functions and modifiers".to_string(),
-            "State variables and events".to_string(),
-            "Access control patterns".to_string(),
-            "NatSpec documentation".to_string(),
-            "Function visibility and mutability".to_string(),
+            "Contract functions with parameters, return values and modifiers".to_string(),
+            "Visibility, mutability and require guards".to_string(),
         ];
         let unsupported = vec![
-            "Complex inheritance patterns".to_string(),
+            "State variables, events and NatSpec documentation".to_string(),
+            "Function bodies beyond require".to_string(),
             "Assembly blocks".to_string(),
         ];
         let partial = HashMap::new();
@@ -674,12 +719,13 @@ impl FormatCoverage {
     #[allow(dead_code)]
     fn analyze_vyper() -> (Vec<String>, Vec<String>, HashMap<String, String>) {
         let supported = vec![
-            "Contract functions and decorators".to_string(),
-            "State variables and events".to_string(),
-            "Access control via decorators".to_string(),
-            "Function visibility".to_string(),
+            "Functions with parameters, return type and decorators".to_string(),
+            "assert guards".to_string(),
         ];
-        let unsupported = vec!["Complex state transitions".to_string()];
+        let unsupported = vec![
+            "Events and state variables as statutes".to_string(),
+            "Function bodies beyond assert".to_string(),
+        ];
         let partial = HashMap::new();
         (supported, unsupported, partial)
     }
@@ -687,12 +733,14 @@ impl FormatCoverage {
     #[allow(dead_code)]
     fn analyze_cadence() -> (Vec<String>, Vec<String>, HashMap<String, String>) {
         let supported = vec![
-            "Contract functions and resources".to_string(),
-            "Resource ownership semantics".to_string(),
-            "Access control (pub, access(all), etc.)".to_string(),
-            "Pre/post conditions".to_string(),
+            "Functions with parameters and return type".to_string(),
+            "Resources".to_string(),
+            "Access control, pre blocks and assert guards".to_string(),
         ];
-        let unsupported = vec!["Capability-based security patterns".to_string()];
+        let unsupported = vec![
+            "Post conditions".to_string(),
+            "Capability-based security patterns".to_string(),
+        ];
         let partial = HashMap::new();
         (supported, unsupported, partial)
     }
@@ -700,12 +748,13 @@ impl FormatCoverage {
     #[allow(dead_code)]
     fn analyze_move() -> (Vec<String>, Vec<String>, HashMap<String, String>) {
         let supported = vec![
-            "Module functions and structs".to_string(),
-            "Resource types with abilities".to_string(),
-            "Entry functions".to_string(),
-            "Acquires clauses".to_string(),
+            "Public and entry functions with parameters and return type".to_string(),
+            "Resource structs, acquires clauses and assert guards".to_string(),
         ];
-        let unsupported = vec!["Generic type parameters".to_string()];
+        let unsupported = vec![
+            "Private functions (named in the report)".to_string(),
+            "Generic type parameters".to_string(),
+        ];
         let partial = HashMap::new();
         (supported, unsupported, partial)
     }
@@ -780,21 +829,30 @@ impl FormatCoverage {
 
     fn analyze_preservation_archive() -> (Vec<String>, Vec<String>, HashMap<String, String>) {
         let supported = vec![
-            "Lossless structured provenance (full roundtrip)".to_string(),
+            "Whole statutes (conditions, exceptions, discretion and validity dates as data)"
+                .to_string(),
             "Redundant quantum-aware fixity checksums".to_string(),
             "Post-quantum hash-based signatures (Lamport/Merkle)".to_string(),
+            "Post-quantum signatures of the whole archive (ML-DSA, SLH-DSA, hybrid with Ed25519)"
+                .to_string(),
+            "Encryption to a recipient (ML-KEM, hybrid with X25519)".to_string(),
             "Cryptographic agility (algorithm registry + versioned envelope)".to_string(),
             "Migration history metadata".to_string(),
             "BagIt-like container projection".to_string(),
         ];
-        let unsupported = vec![
-            "Lattice signatures (ML-DSA) — deferred".to_string(),
-            "Lattice KEM (ML-KEM) — deferred".to_string(),
-        ];
+        let unsupported =
+            vec!["Evidence of the time of archiving (dates are claims of the signer)".to_string()];
         let mut partial = HashMap::new();
         partial.insert(
             "Signing".to_string(),
-            "Requires a caller-supplied seed; archives are unsigned by default".to_string(),
+            "Requires a key of the caller; archives are unsigned by default, and the default \
+             importer has no trusted keys (use VerifyingArchiveImporter)"
+                .to_string(),
+        );
+        partial.insert(
+            "Archives of 0.1.6".to_string(),
+            "Read without exceptions, discretion and validity dates, which they do not hold"
+                .to_string(),
         );
         (supported, unsupported, partial)
     }

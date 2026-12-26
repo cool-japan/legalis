@@ -11,7 +11,9 @@
 //! This module provides bidirectional conversion between Solidity contracts
 //! and legalis_core::Statute format.
 
-use crate::{ConversionReport, FormatExporter, FormatImporter, InteropResult, LegalFormat};
+use crate::contract_source::{self, Names, Syntax, UniqueIds, declarations};
+use crate::{ConversionReport, FormatExporter, FormatImporter, InteropResult, LegalFormat, loss};
+use legalis_core::text::comment_text;
 use legalis_core::{Condition, Effect, EffectType, Statute};
 use serde::{Deserialize, Serialize};
 
@@ -53,7 +55,8 @@ pub struct SolidityFunction {
     pub returns: Vec<SolidityParameter>,
     /// NatSpec documentation
     pub documentation: Option<String>,
-    /// Function body (simplified)
+    /// The statements of the body. The importer of sources leaves it empty
+    /// and keeps only the `require` conditions, as preconditions.
     pub body: Option<String>,
 }
 
@@ -116,6 +119,16 @@ pub struct SolidityEventParameter {
     pub indexed: bool,
 }
 
+/// What the source says about a function beside [`SolidityFunction`].
+struct Detail {
+    /// The contract around it.
+    owner: Option<String>,
+    /// The conditions its body requires.
+    requires: Vec<String>,
+    /// The id of the statute that it was written from.
+    id: Option<String>,
+}
+
 /// Solidity importer
 pub struct SolidityImporter;
 
@@ -131,14 +144,14 @@ impl SolidityImporter {
             return Ok(contract);
         }
 
-        // Simple Solidity source code parser
+        // Declarations and `require` conditions of a source
         self.parse_solidity_source(source)
     }
 
     fn parse_solidity_source(&self, source: &str) -> InteropResult<SolidityContract> {
         let mut contract = SolidityContract {
-            name: "Contract".to_string(),
-            solidity_version: "^0.8.0".to_string(),
+            name: String::new(),
+            solidity_version: String::new(),
             license: None,
             documentation: None,
             functions: Vec::new(),
@@ -164,84 +177,73 @@ impl SolidityImporter {
         }
 
         // Extract contract name
-        for line in source.lines() {
-            let trimmed = line.trim();
-            if trimmed.starts_with("contract ") || trimmed.starts_with("abstract contract ") {
-                let name_start = trimmed
-                    .find("contract ")
-                    .expect("invariant: starts_with('contract ') checked above")
-                    + "contract ".len();
-                if let Some(name_end) =
-                    trimmed[name_start..].find(|c: char| c.is_whitespace() || c == '{')
-                {
-                    contract.name = trimmed[name_start..name_start + name_end].to_string();
-                    break;
-                }
-            }
+        if let Some(name) = source.lines().find_map(|line| {
+            let line = line.trim();
+            line.strip_prefix("abstract ")
+                .unwrap_or(line)
+                .strip_prefix("contract ")?
+                .split(|c: char| c.is_whitespace() || c == '{')
+                .next()
+        }) {
+            contract.name = name.to_string();
         }
 
-        // Extract functions (simplified)
-        for line in source.lines() {
-            let trimmed = line.trim();
-            if trimmed.starts_with("function ")
-                && !trimmed.contains(';')
-                && let Some(func) = self.parse_function_signature(trimmed)
-            {
-                contract.functions.push(func);
+        for declaration in declarations(source, Syntax::Solidity) {
+            let mut visibility = "public".to_string();
+            let mut mutability = None;
+            let mut modifiers = Vec::new();
+            for word in &declaration.header {
+                match word.as_str() {
+                    "public" | "external" | "internal" | "private" => visibility = word.clone(),
+                    "pure" | "view" | "payable" => mutability = Some(word.clone()),
+                    "virtual" => {}
+                    other if other.starts_with("override") => {}
+                    _ => modifiers.push(word.clone()),
+                }
             }
+            let named = |(name, param_type): &(String, String)| SolidityParameter {
+                name: name.clone(),
+                param_type: param_type.clone(),
+            };
+            let returns = declaration.returns.as_deref().map(|text| {
+                declarations(&format!("function r({text})"), Syntax::Solidity)
+                    .first()
+                    .map(|r| r.parameters.iter().map(named).collect())
+                    .unwrap_or_default()
+            });
+            contract.functions.push(SolidityFunction {
+                name: declaration.name,
+                visibility,
+                mutability,
+                modifiers,
+                parameters: declaration.parameters.iter().map(named).collect(),
+                returns: returns.unwrap_or_default(),
+                documentation: None,
+                body: None,
+            });
         }
 
         Ok(contract)
     }
 
-    fn parse_function_signature(&self, line: &str) -> Option<SolidityFunction> {
-        let name_start = line.find("function ")? + "function ".len();
-        let name_end = line[name_start..].find('(')?;
-        let name = line[name_start..name_start + name_end].to_string();
-
-        let mut visibility = "public".to_string();
-        let mut mutability = None;
-        let modifiers = Vec::new();
-
-        // Extract visibility
-        for vis in &["public", "external", "internal", "private"] {
-            if line.contains(vis) {
-                visibility = vis.to_string();
-                break;
-            }
-        }
-
-        // Extract mutability
-        for mut_type in &["pure", "view", "payable"] {
-            if line.contains(mut_type) {
-                mutability = Some(mut_type.to_string());
-                break;
-            }
-        }
-
-        Some(SolidityFunction {
-            name,
-            visibility,
-            mutability,
-            modifiers,
-            parameters: Vec::new(),
-            returns: Vec::new(),
-            documentation: None,
-            body: None,
-        })
-    }
-
-    fn convert_to_statutes(&self, contract: &SolidityContract) -> Vec<Statute> {
-        let mut statutes = Vec::new();
+    /// `details` holds for each function, in order, what
+    /// [`SolidityContract`] has no field for.
+    fn convert_to_statutes(&self, contract: &SolidityContract, details: &[Detail]) -> Vec<Statute> {
+        let mut statutes: Vec<Statute> = Vec::new();
+        let mut ids = UniqueIds::default();
 
         // Convert each function to a statute
-        for function in &contract.functions {
-            let statute_id = format!(
-                "{}_{}",
-                contract.name.to_lowercase(),
-                function.name.to_lowercase()
-            );
-            let title = format!("{} - {}", contract.name, function.name);
+        for (n, function) in contract.functions.iter().enumerate() {
+            let detail = details.get(n);
+            let name = detail
+                .and_then(|d| d.owner.as_ref())
+                .unwrap_or(&contract.name);
+            // Overloads share a name.
+            let statute_id = match detail.and_then(|d| d.id.as_deref()) {
+                Some(id) => ids.join(&[id]),
+                None => ids.join(&[&name.to_lowercase(), &function.name.to_lowercase()]),
+            };
+            let title = format!("{name} - {}", function.name);
 
             let effect_type = match function.mutability.as_deref() {
                 Some("view") | Some("pure") => EffectType::Custom,
@@ -268,11 +270,35 @@ impl SolidityImporter {
                 });
             }
 
+            for required in detail.into_iter().flat_map(|d| &d.requires) {
+                statute = statute.with_precondition(Condition::Custom {
+                    description: format!("Requires: {required}"),
+                });
+            }
+            let list = |parameters: &[SolidityParameter]| {
+                let all: Vec<String> = parameters
+                    .iter()
+                    .map(|p| format!("{} {}", p.param_type, p.name).trim().to_string())
+                    .collect();
+                all.join(", ")
+            };
+            for (key, parameters) in [
+                ("parameters", &function.parameters),
+                ("returns", &function.returns),
+            ] {
+                if !parameters.is_empty() {
+                    statute
+                        .effect
+                        .parameters
+                        .insert(key.to_string(), list(parameters));
+                }
+            }
+
             // Add contract metadata
             statute
                 .effect
                 .parameters
-                .insert("contract".to_string(), contract.name.clone());
+                .insert("contract".to_string(), name.clone());
             statute
                 .effect
                 .parameters
@@ -304,10 +330,36 @@ impl FormatImporter for SolidityImporter {
 
     fn import(&self, source: &str) -> InteropResult<(Vec<Statute>, ConversionReport)> {
         let contract = self.parse_solidity(source)?;
-        let statutes = self.convert_to_statutes(&contract);
-
         let mut report = ConversionReport::new(LegalFormat::Solidity, LegalFormat::Legalis);
+        let details = if serde_json::from_str::<serde::de::IgnoredAny>(source).is_err() {
+            let read = contract_source::read(source, Syntax::Solidity);
+            read.report_unreadable(&mut report);
+            let lines: Vec<usize> = read.functions.iter().map(|d| d.line).collect();
+            let ids = contract_source::stated_ids(source, &lines);
+            let functions = read.functions.into_iter().zip(ids);
+            functions
+                .map(|(d, id)| Detail {
+                    owner: d.owner,
+                    requires: d.requires,
+                    id,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let statutes = self.convert_to_statutes(&contract, &details);
+
+        if statutes.is_empty() {
+            crate::check_marks(self, source)?;
+        }
         report.statutes_converted = statutes.len();
+
+        if !statutes.is_empty() {
+            report.add_warning(
+                "Of the bodies of functions and modifiers only `require` is imported; \
+                 `assert`, `revert` and other statements are not",
+            );
+        }
 
         if contract.modifiers.is_empty() {
             report.add_warning("Contract has no modifiers - access control may be incomplete");
@@ -334,71 +386,122 @@ impl SolidityExporter {
         Self
     }
 
-    fn convert_to_solidity(&self, statutes: &[Statute]) -> SolidityContract {
-        let contract_name = statutes
-            .first()
-            .and_then(|s| s.effect.parameters.get("contract"))
-            .cloned()
-            .unwrap_or_else(|| "LegalisContract".to_string());
-
-        let license = statutes
-            .first()
-            .and_then(|s| s.effect.parameters.get("license"))
-            .cloned();
+    fn convert_to_solidity(
+        &self,
+        statutes: &[Statute],
+        report: &mut ConversionReport,
+    ) -> SolidityContract {
+        let first = |key: &str| {
+            let parameters = statutes.first().map(|s| &s.effect.parameters);
+            parameters.and_then(|p| p.get(key))
+        };
+        let contract_name = first("contract").filter(|name| !name.is_empty());
+        let contract_name = contract_name.map_or("LegalisContract", String::as_str);
+        contract_source::report_other_values(statutes, "contract", report);
+        let contract_name = Names::new(Syntax::Solidity).name(contract_name, report);
+        let mut names = Names::new(Syntax::Solidity);
 
         let mut functions = Vec::new();
 
         for statute in statutes {
-            let function_name = statute
-                .effect
-                .parameters
-                .get("function")
-                .cloned()
-                .unwrap_or_else(|| statute.id.clone());
+            let parameters = &statute.effect.parameters;
+            let stated = parameters.get("function").filter(|name| !name.is_empty());
+            let name = stated.unwrap_or(&statute.id);
+            // These have no `function` before them.
+            let special =
+                matches!(name.as_str(), "constructor" | "receive" | "fallback") && stated.is_some();
+            let name = if special { names.reserve(name) } else { None }
+                .unwrap_or_else(|| names.name(name, report));
+            let special =
+                special && matches!(name.as_str(), "constructor" | "receive" | "fallback");
 
             let mutability = match statute.effect.effect_type {
-                EffectType::Custom => Some("view".to_string()),
+                EffectType::Custom if !special => Some("view".to_string()),
                 EffectType::MonetaryTransfer => Some("payable".to_string()),
+                _ if name == "receive" => Some("payable".to_string()),
                 _ => None,
             };
 
-            let modifiers: Vec<String> = statute
-                .preconditions
-                .iter()
-                .filter_map(|cond| {
-                    if let Condition::Custom { description, .. } = cond {
-                        if description.starts_with("Requires: ") {
-                            Some(
-                                description
-                                    .strip_prefix("Requires: ")
-                                    .expect("invariant: starts_with checked before strip_prefix")
-                                    .to_string(),
-                            )
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
+            let mut visibility = None;
+            let mut modifiers = Vec::new();
+            let mut body = String::new();
+            for condition in &statute.preconditions {
+                let Condition::Custom { description } = condition else {
+                    continue;
+                };
+                if let Some(stated) = description.strip_prefix("Visibility: ") {
+                    let known = matches!(stated, "public" | "external" | "internal" | "private");
+                    // One that is not known is lost, and the report says so.
+                    visibility = Some(if known { stated } else { "private" });
+                } else if let Some(required) = description.strip_prefix("Requires: ") {
+                    // Text that is neither is not written: the report names
+                    // the condition as lost.
+                    if let Some(modifier) = contract_source::call(required, Syntax::Solidity) {
+                        modifiers.push(modifier);
+                    } else if let Some(expression) =
+                        contract_source::expression(required, Syntax::Solidity)
+                    {
+                        body.push_str(&format!("        require({expression});\n"));
                     }
-                })
-                .collect();
+                }
+            }
+            let visibility = match (special, name.as_str()) {
+                // A constructor has no visibility, the others only this one.
+                (true, "constructor") => String::new(),
+                (true, _) => "external".to_string(),
+                _ => visibility
+                    .unwrap_or_else(|| {
+                        // The importer leaves out `public`.
+                        if stated.is_none() {
+                            report.add_warning(format!(
+                                "statute '{}' states no visibility; its function is public",
+                                statute.id
+                            ));
+                        }
+                        "public"
+                    })
+                    .to_string(),
+            };
 
+            let list = |key: &str| {
+                let written = contract_source::parameter_list(
+                    parameters.get(key).map_or("", String::as_str),
+                    Syntax::Solidity,
+                );
+                let parts = written.unwrap_or_default();
+                // The type may contain spaces, the name does not.
+                let parts = parts.split(", ").filter(|p| !p.is_empty()).map(|part| {
+                    let (param_type, name) = match part.rsplit_once(' ') {
+                        Some((kind, name)) if !matches!(name, "memory" | "payable") => (kind, name),
+                        _ => (part, ""),
+                    };
+                    SolidityParameter {
+                        name: name.to_string(),
+                        param_type: param_type.to_string(),
+                    }
+                });
+                parts.collect::<Vec<_>>()
+            };
             functions.push(SolidityFunction {
-                name: function_name,
-                visibility: "public".to_string(),
+                visibility,
                 mutability,
                 modifiers,
-                parameters: Vec::new(),
-                returns: Vec::new(),
+                parameters: if special && name != "constructor" {
+                    Vec::new()
+                } else {
+                    list("parameters")
+                },
+                returns: if special { Vec::new() } else { list("returns") },
                 documentation: Some(statute.effect.description.clone()),
-                body: None,
+                body: (!body.is_empty()).then_some(body),
+                name,
             });
         }
 
         SolidityContract {
             name: contract_name,
             solidity_version: "^0.8.0".to_string(),
-            license,
+            license: first("license").cloned(),
             documentation: Some("Generated from Legalis statutes".to_string()),
             functions,
             modifiers: Vec::new(),
@@ -407,12 +510,16 @@ impl SolidityExporter {
         }
     }
 
-    fn generate_solidity_source(&self, contract: &SolidityContract) -> String {
+    /// `ids` are the ids of the statutes of the functions.
+    fn generate_solidity_source(&self, contract: &SolidityContract, ids: &[&str]) -> String {
         let mut output = String::new();
 
         // SPDX license
         if let Some(license) = &contract.license {
-            output.push_str(&format!("// SPDX-License-Identifier: {}\n", license));
+            output.push_str(&format!(
+                "// SPDX-License-Identifier: {}\n",
+                comment_text(license)
+            ));
         }
 
         // Pragma
@@ -423,26 +530,45 @@ impl SolidityExporter {
 
         // Contract documentation
         if let Some(doc) = &contract.documentation {
-            output.push_str(&format!("/// @title {}\n", doc));
+            output.push_str(&format!("/// @title {}\n", comment_text(doc)));
         }
 
         // Contract declaration
         output.push_str(&format!("contract {} {{\n", contract.name));
 
         // Functions
-        for func in &contract.functions {
+        for (n, func) in contract.functions.iter().enumerate() {
             output.push('\n');
 
             // Function documentation
             if let Some(doc) = &func.documentation {
-                output.push_str(&format!("    /// @notice {}\n", doc));
+                output.push_str(&format!("    /// @notice {}\n", comment_text(doc)));
+            }
+            if let Some(id) = ids.get(n) {
+                output.push_str(&format!("    /// {}\n", contract_source::id_comment(id)));
             }
 
             // Function signature
-            output.push_str(&format!("    function {}()", func.name));
+            let list = |parameters: &[SolidityParameter]| {
+                let parts = parameters.iter();
+                let parts =
+                    parts.map(|p| format!("{} {}", p.param_type, p.name).trim().to_string());
+                parts.collect::<Vec<_>>().join(", ")
+            };
+            let keyword = match func.name.as_str() {
+                "constructor" | "receive" | "fallback" => "",
+                _ => "function ",
+            };
+            output.push_str(&format!(
+                "    {keyword}{}({})",
+                func.name,
+                list(&func.parameters)
+            ));
 
             // Visibility
-            output.push_str(&format!(" {}", func.visibility));
+            if !func.visibility.is_empty() {
+                output.push_str(&format!(" {}", func.visibility));
+            }
 
             // Mutability
             if let Some(mutability) = &func.mutability {
@@ -453,8 +579,12 @@ impl SolidityExporter {
             for modifier in &func.modifiers {
                 output.push_str(&format!(" {}", modifier));
             }
+            if !func.returns.is_empty() {
+                output.push_str(&format!(" returns ({})", list(&func.returns)));
+            }
 
             output.push_str(" {\n");
+            output.push_str(func.body.as_deref().unwrap_or_default());
             output.push_str("        // Implementation\n");
             output.push_str("    }\n");
         }
@@ -462,6 +592,18 @@ impl SolidityExporter {
         output.push_str("}\n");
 
         output
+    }
+
+    /// The source, and what of the statutes had to be changed for it.
+    fn render(&self, statutes: &[Statute]) -> InteropResult<(String, ConversionReport)> {
+        let mut report = ConversionReport::new(LegalFormat::Legalis, LegalFormat::Solidity);
+        report.statutes_converted = statutes.len();
+        if statutes.is_empty() {
+            report.add_warning("No statutes to convert");
+        }
+        let contract = self.convert_to_solidity(statutes, &mut report);
+        let ids: Vec<&str> = statutes.iter().map(|s| s.id.as_str()).collect();
+        Ok((self.generate_solidity_source(&contract, &ids), report))
     }
 }
 
@@ -477,21 +619,11 @@ impl FormatExporter for SolidityExporter {
     }
 
     fn export(&self, statutes: &[Statute]) -> InteropResult<(String, ConversionReport)> {
-        let contract = self.convert_to_solidity(statutes);
-        let output = self.generate_solidity_source(&contract);
-
-        let mut report = ConversionReport::new(LegalFormat::Legalis, LegalFormat::Solidity);
-        report.statutes_converted = statutes.len();
-
-        if statutes.is_empty() {
-            report.add_warning("No statutes to convert");
-        }
-
-        Ok((output, report))
+        loss::with_report(statutes, LegalFormat::Solidity, |s| self.render(s))
     }
 
-    fn can_represent(&self, _statute: &Statute) -> Vec<String> {
-        Vec::new()
+    fn can_represent(&self, statute: &Statute) -> Vec<String> {
+        loss::unrepresented(statute, LegalFormat::Solidity, |s| self.render(s))
     }
 }
 

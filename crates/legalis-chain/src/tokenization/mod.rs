@@ -1,6 +1,6 @@
 //! Real-world asset (RWA) tokenization generators.
 //!
-//! This module extends [`ContractGenerator`] with production-grade generators for
+//! This module extends [`ContractGenerator`] with generators for
 //! tokenizing real-world assets into smart contracts:
 //!
 //! * **Real estate** — security-token style fractional ownership of a property with
@@ -224,7 +224,8 @@ impl RevenueDistributionFrequency {
 /// summing to exactly [`BASIS_POINTS_DENOMINATOR`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OwnershipAllocation {
-    /// Holder identifier (address, legal-entity id, or label).
+    /// Holder identifier (address, legal-entity id, or label). A contract
+    /// needs an address.
     pub holder: String,
     /// Share of the asset expressed in basis points (1 == 0.01%).
     pub basis_points: u32,
@@ -242,7 +243,7 @@ pub struct RevenueDistribution {
 /// Real-estate tokenization configuration.
 #[derive(Debug, Clone)]
 pub struct RealEstateToken {
-    /// Token name (e.g. `"123 Main Street Holdings"`).
+    /// Name of the contract and the token, an identifier (e.g. `"MainStreet123"`).
     pub name: String,
     /// Token symbol (e.g. `"MAIN"`).
     pub symbol: String,
@@ -269,7 +270,7 @@ pub struct RealEstateToken {
 /// Commodity tokenization configuration.
 #[derive(Debug, Clone)]
 pub struct CommodityToken {
-    /// Token name (e.g. `"Vaulted Gold"`).
+    /// Name of the contract and the token, an identifier (e.g. `"VaultedGold"`).
     pub name: String,
     /// Token symbol (e.g. `"VGLD"`).
     pub symbol: String,
@@ -283,7 +284,8 @@ pub struct CommodityToken {
     pub custodian: String,
     /// Redemption policy offered to holders.
     pub redemption: RedemptionPolicy,
-    /// Whether a Chainlink proof-of-reserves oracle gates minting.
+    /// Whether a Chainlink proof-of-reserves oracle gates minting. The contract
+    /// takes its address and the greatest age of an attestation in seconds.
     pub proof_of_reserves: bool,
     /// Governing jurisdiction for compliance hooks.
     pub jurisdiction: Jurisdiction,
@@ -292,7 +294,7 @@ pub struct CommodityToken {
 /// Intellectual-property NFT configuration.
 #[derive(Debug, Clone)]
 pub struct IpNft {
-    /// Collection name.
+    /// Name of the contract and the collection, an identifier.
     pub name: String,
     /// Collection symbol.
     pub symbol: String,
@@ -317,7 +319,7 @@ pub struct IpNft {
 /// Revenue-sharing contract configuration.
 #[derive(Debug, Clone)]
 pub struct RevenueShareContract {
-    /// Contract name.
+    /// Contract name, an identifier.
     pub name: String,
     /// ERC-20 token whose balance is distributed; `None` distributes the native coin.
     pub payment_token: Option<String>,
@@ -334,7 +336,7 @@ pub struct RevenueShareContract {
 /// Fractionalized-ownership (NFT vault) configuration.
 #[derive(Debug, Clone)]
 pub struct FractionalOwnership {
-    /// Fraction token name.
+    /// Name of the contract and the fraction token, an identifier.
     pub name: String,
     /// Fraction token symbol.
     pub symbol: String,
@@ -344,9 +346,11 @@ pub struct FractionalOwnership {
     pub underlying_token_id: u64,
     /// Total number of fungible fractions to mint.
     pub total_fractions: u64,
-    /// Reserve (buyout) price in the smallest payment unit.
+    /// Reserve (buyout) price in the smallest payment unit. The curator can
+    /// change it only while it holds every fraction.
     pub reserve_price: u64,
-    /// Curator address entitled to a fee on buyout.
+    /// Address of the curator: owner of the vault, first holder of the
+    /// fractions, and paid the fee on buyout.
     pub curator: String,
     /// Curator fee in basis points (must be <= 10000).
     pub curator_fee_basis_points: u16,
@@ -395,7 +399,7 @@ pub fn validate_ownership_allocations(allocations: &[OwnershipAllocation]) -> Ch
         if allocation.basis_points == 0 {
             return Err(ChainError::GenerationError(format!(
                 "ownership allocation for '{}' must be greater than zero",
-                allocation.holder
+                crate::ident::comment(&allocation.holder)
             )));
         }
         total = total.checked_add(allocation.basis_points).ok_or_else(|| {
@@ -412,7 +416,7 @@ pub fn validate_ownership_allocations(allocations: &[OwnershipAllocation]) -> Ch
             if allocation.holder == other.holder {
                 return Err(ChainError::GenerationError(format!(
                     "duplicate holder in allocations: '{}'",
-                    allocation.holder
+                    crate::ident::comment(&allocation.holder)
                 )));
             }
         }
@@ -520,7 +524,7 @@ impl ContractGenerator {
     ///
     /// let generator = ContractGenerator::new(TargetPlatform::Solidity);
     /// let config = RealEstateToken {
-    ///     name: "123 Main Street".to_string(),
+    ///     name: "MainStreet123".to_string(),
     ///     symbol: "MAIN".to_string(),
     ///     property_type: PropertyType::Residential,
     ///     property_identifier: "TITLE-0001".to_string(),
@@ -539,7 +543,8 @@ impl ContractGenerator {
     /// # Errors
     ///
     /// Returns [`ChainError::GenerationError`] if the target platform is not
-    /// EVM-compatible, or if `total_shares` is zero.
+    /// EVM-compatible, if `total_shares` is zero, if the name is no identifier
+    /// or the dividend token no address.
     pub fn generate_real_estate_token(
         &self,
         config: &RealEstateToken,
@@ -562,7 +567,8 @@ impl ContractGenerator {
     /// # Errors
     ///
     /// Returns [`ChainError::GenerationError`] if the target platform is not
-    /// EVM-compatible, or if `backing_units_per_token` is zero.
+    /// EVM-compatible, if `backing_units_per_token` is zero or the name is no
+    /// identifier.
     pub fn generate_commodity_token(
         &self,
         config: &CommodityToken,
@@ -585,7 +591,8 @@ impl ContractGenerator {
     /// # Errors
     ///
     /// Returns [`ChainError::GenerationError`] if the target platform is not
-    /// EVM-compatible, or if `royalty_basis_points` exceeds 100%.
+    /// EVM-compatible, if `royalty_basis_points` exceeds 100%, if the name is
+    /// no identifier or the receiver no address.
     pub fn generate_ip_nft(&self, config: &IpNft) -> ChainResult<GeneratedContract> {
         if is_evm_target(self.platform) {
             self.generate_solidity_ip_nft(config)
@@ -605,8 +612,9 @@ impl ContractGenerator {
     /// # Errors
     ///
     /// Returns [`ChainError::GenerationError`] if the target platform is not
-    /// EVM-compatible, or if the allocations are invalid (see
-    /// [`validate_ownership_allocations`]).
+    /// EVM-compatible, if the allocations are invalid (see
+    /// [`validate_ownership_allocations`]), if the name is no identifier or a
+    /// holder or the payment token no address.
     pub fn generate_revenue_share(
         &self,
         config: &RevenueShareContract,
@@ -629,8 +637,10 @@ impl ContractGenerator {
     /// # Errors
     ///
     /// Returns [`ChainError::GenerationError`] if the target platform is not
-    /// EVM-compatible, or if `total_fractions` is zero, or if
-    /// `curator_fee_basis_points` exceeds 100%.
+    /// EVM-compatible, if `total_fractions` is zero, if
+    /// `curator_fee_basis_points` exceeds 100%, if the reserve price of a buyout
+    /// is zero, if the name is no identifier or the collection or the curator no
+    /// address.
     pub fn generate_fractional_ownership(
         &self,
         config: &FractionalOwnership,

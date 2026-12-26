@@ -128,10 +128,21 @@ impl InheritanceHierarchy {
     /// detected.
     pub fn linearize(&self, name: &str) -> ChainResult<Vec<String>> {
         let mut stack: Vec<String> = Vec::new();
-        self.linearize_inner(name, &mut stack)
+        self.linearize_inner(name, &mut stack, &mut BTreeMap::new())
     }
 
-    fn linearize_inner(&self, name: &str, stack: &mut Vec<String>) -> ChainResult<Vec<String>> {
+    /// `known` holds what is computed already: without it, a ladder of
+    /// diamonds would take twice as long with every level. The depth is at most
+    /// [`MAX_INHERITANCE_NODES`].
+    fn linearize_inner(
+        &self,
+        name: &str,
+        stack: &mut Vec<String>,
+        known: &mut BTreeMap<String, Vec<String>>,
+    ) -> ChainResult<Vec<String>> {
+        if let Some(order) = known.get(name) {
+            return Ok(order.clone());
+        }
         if stack.iter().any(|entry| entry == name) {
             return Err(ChainError::GenerationError(format!(
                 "inheritance cycle detected at '{name}'"
@@ -145,7 +156,7 @@ impl InheritanceHierarchy {
         // give the most-derived-first MRO that override resolution expects.
         let mut sequences: Vec<Vec<String>> = Vec::with_capacity(parents.len() + 1);
         for parent in parents.iter().rev() {
-            sequences.push(self.linearize_inner(parent, stack)?);
+            sequences.push(self.linearize_inner(parent, stack, known)?);
         }
         let reversed_parents: Vec<String> = parents.iter().rev().cloned().collect();
         if !reversed_parents.is_empty() {
@@ -158,6 +169,7 @@ impl InheritanceHierarchy {
         result.extend(merged);
 
         stack.pop();
+        known.insert(name.to_string(), result.clone());
         Ok(result)
     }
 
@@ -183,12 +195,13 @@ impl InheritanceHierarchy {
         // A direct parent is redundant if it appears in the linearization of
         // another direct parent (i.e. it is transitively inherited already).
         let mut redundant: Vec<String> = Vec::new();
+        let mut known = BTreeMap::new();
         for parent in &parents {
             for other in &parents {
                 if parent == other {
                     continue;
                 }
-                let other_mro = self.linearize(other)?;
+                let other_mro = self.linearize_inner(other, &mut Vec::new(), &mut known)?;
                 if other_mro.iter().any(|entry| entry == parent) {
                     redundant.push(parent.clone());
                     break;
@@ -199,7 +212,7 @@ impl InheritanceHierarchy {
         // The MRO lists ancestors most-derived-first; reversing yields the
         // most-base-first order Solidity wants. Keep only the (non-redundant)
         // direct parents, preserving that global ordering.
-        let mro = self.linearize(name)?;
+        let mro = self.linearize_inner(name, &mut Vec::new(), &mut known)?;
         let mut ordered: Vec<String> = Vec::with_capacity(parents.len());
         for ancestor in mro.iter().rev() {
             if ancestor == name {

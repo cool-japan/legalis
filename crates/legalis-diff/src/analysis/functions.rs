@@ -2,8 +2,11 @@
 //!
 //! 🤖 Generated with [SplitRS](https://github.com/cool-japan/splitrs)
 
+use crate::fields::{MetadataField, metadata_decides_applicability, metadata_field, same_reach};
+use crate::semantic::{EligibilityChange, compare_eligibility, compare_requirement, direction_of};
 use crate::{Change, ChangeTarget, ChangeType, StatuteDiff};
 use legalis_core::{ComparisonOp, Condition, Statute};
+use std::collections::HashMap;
 
 use super::types::{
     AffectedStatute, BackwardCompatibilityScore, ChangeAnalysis, ChangeCompatibility,
@@ -36,7 +39,7 @@ pub fn analyze_single_change(change: &Change) -> ChangeAnalysis {
             explanation: "Effect changes alter the outcome and are breaking".to_string(),
         },
         ChangeTarget::DiscretionLogic => analyze_discretion_change(change),
-        target if crate::exceptions::is_exception(target) => {
+        target if metadata_field(target) == Some(MetadataField::Exception) => {
             let (compatibility, explanation) = match change.change_type {
                 ChangeType::Added => (
                     ChangeCompatibility::ForwardCompatible,
@@ -61,6 +64,18 @@ pub fn analyze_single_change(change: &Change) -> ChangeAnalysis {
                 relaxes_conditions: change.change_type == ChangeType::Removed,
                 tightens_conditions: change.change_type == ChangeType::Added,
                 explanation: explanation.to_string(),
+            }
+        }
+        target
+            if metadata_decides_applicability(target)
+                && change.change_type != ChangeType::Reordered =>
+        {
+            ChangeAnalysis {
+                change: change.clone(),
+                compatibility: ChangeCompatibility::Breaking,
+                relaxes_conditions: false,
+                tightens_conditions: false,
+                explanation: "Changes when, where or to whom the statute applies".to_string(),
             }
         }
         ChangeTarget::Metadata { .. } => ChangeAnalysis {
@@ -89,12 +104,18 @@ fn analyze_precondition_change(change: &Change) -> ChangeAnalysis {
             explanation: "Removing preconditions makes eligibility broader (relaxes)".to_string(),
         },
         ChangeType::Modified => {
-            let (relaxes, tightens, compat) =
-                if let (Some(old), Some(new)) = (&change.old_value, &change.new_value) {
-                    detect_condition_direction_change(old, new)
-                } else {
+            let (relaxes, tightens, compat) = match direction_of(change) {
+                EligibilityChange::Unchanged => (false, false, ChangeCompatibility::NonBreaking),
+                EligibilityChange::Broadened { .. } => {
+                    (true, false, ChangeCompatibility::BackwardCompatible)
+                }
+                EligibilityChange::Narrowed { .. } => {
+                    (false, true, ChangeCompatibility::ForwardCompatible)
+                }
+                EligibilityChange::Shifted { .. } | EligibilityChange::Undecided { .. } => {
                     (false, false, ChangeCompatibility::Breaking)
-                };
+                }
+            };
             ChangeAnalysis {
                 change: change.clone(),
                 compatibility: compat,
@@ -151,113 +172,33 @@ fn analyze_discretion_change(change: &Change) -> ChangeAnalysis {
         },
     }
 }
-/// Attempts to detect whether a condition modification relaxes or tightens.
-/// This is a heuristic based on string patterns.
-fn detect_condition_direction_change(old: &str, new: &str) -> (bool, bool, ChangeCompatibility) {
-    if let (Some(old_num), Some(new_num)) = (extract_number(old), extract_number(new)) {
-        if old.contains("Age") && old.contains("Greater") {
-            if new_num < old_num {
-                return (true, false, ChangeCompatibility::BackwardCompatible);
-            } else if new_num > old_num {
-                return (false, true, ChangeCompatibility::ForwardCompatible);
-            }
-        } else if old.contains("Income") && old.contains("Less") {
-            if new_num > old_num {
-                return (true, false, ChangeCompatibility::BackwardCompatible);
-            } else if new_num < old_num {
-                return (false, true, ChangeCompatibility::ForwardCompatible);
-            }
-        }
-    }
-    if old.contains("GreaterOrEqual") && new.contains("Greater\"")
-        || old.contains("LessOrEqual") && new.contains("Less\"")
-    {
-        return (false, true, ChangeCompatibility::ForwardCompatible);
-    }
-    if old.contains("Greater\"") && new.contains("GreaterOrEqual")
-        || old.contains("Less\"") && new.contains("LessOrEqual")
-    {
-        return (true, false, ChangeCompatibility::BackwardCompatible);
-    }
-    (false, false, ChangeCompatibility::Breaking)
-}
-fn extract_number(s: &str) -> Option<i64> {
-    s.split_whitespace().find_map(|word| {
-        word.trim_matches(|c: char| !c.is_numeric())
-            .parse::<i64>()
-            .ok()
-    })
-}
-/// Analyzes condition relaxation/tightening between two conditions.
+/// Analyzes condition relaxation/tightening between two conditions, by whom
+/// they cover ([`compare_requirement`](crate::semantic::compare_requirement)).
+///
+/// `Different` means that somebody is let in while somebody else is shut out,
+/// or that the question was not decided. Two regions count as the same when
+/// their ids are equal.
 pub fn compare_conditions(old: &Condition, new: &Condition) -> ConditionComparison {
-    match (old, new) {
-        (
-            Condition::Age {
-                operator: old_op,
-                value: old_val,
-            },
-            Condition::Age {
-                operator: new_op,
-                value: new_val,
-            },
-        ) => compare_numeric_condition(*old_op, *old_val as i64, *new_op, *new_val as i64, true),
-        (
-            Condition::Income {
-                operator: old_op,
-                value: old_val,
-            },
-            Condition::Income {
-                operator: new_op,
-                value: new_val,
-            },
-        ) => compare_numeric_condition(*old_op, *old_val as i64, *new_op, *new_val as i64, false),
-        (
-            Condition::Geographic {
-                region_id: old_id, ..
-            },
-            Condition::Geographic {
-                region_id: new_id, ..
-            },
-        ) => {
-            if old_id == new_id {
-                ConditionComparison::Equivalent
-            } else {
-                ConditionComparison::Different
-            }
-        }
-        _ => ConditionComparison::Different,
-    }
-}
-fn compare_numeric_condition(
-    old_op: ComparisonOp,
-    old_val: i64,
-    new_op: ComparisonOp,
-    new_val: i64,
-    is_lower_bound: bool,
-) -> ConditionComparison {
-    if old_op == new_op && old_val == new_val {
+    if old == new {
         return ConditionComparison::Equivalent;
     }
-    if old_op == new_op {
-        match (old_op, is_lower_bound) {
-            (ComparisonOp::GreaterOrEqual, true) | (ComparisonOp::GreaterThan, true) => {
-                if new_val < old_val {
-                    ConditionComparison::Relaxed
-                } else {
-                    ConditionComparison::Tightened
-                }
-            }
-            (ComparisonOp::LessOrEqual, false) | (ComparisonOp::LessThan, false) => {
-                if new_val > old_val {
-                    ConditionComparison::Relaxed
-                } else {
-                    ConditionComparison::Tightened
-                }
-            }
-            _ => ConditionComparison::Different,
-        }
-    } else {
-        ConditionComparison::Different
+    if let (
+        Condition::Geographic {
+            region_id: old_id, ..
+        },
+        Condition::Geographic {
+            region_id: new_id, ..
+        },
+    ) = (old, new)
+        && old_id == new_id
+    {
+        return ConditionComparison::Equivalent;
+    }
+    match compare_requirement(old, new) {
+        EligibilityChange::Unchanged => ConditionComparison::Equivalent,
+        EligibilityChange::Broadened { .. } => ConditionComparison::Relaxed,
+        EligibilityChange::Narrowed { .. } => ConditionComparison::Tightened,
+        _ => ConditionComparison::Different,
     }
 }
 /// Identifies breaking changes in a diff.
@@ -316,72 +257,54 @@ pub fn detect_equivalent_conditions(old: &Condition, new: &Condition) -> Equival
     if old == new {
         return EquivalenceResult::Equivalent;
     }
+    let equivalent = match (old, new) {
+        (
+            Condition::Age {
+                operator: old_op,
+                value: old_val,
+            },
+            Condition::Age {
+                operator: new_op,
+                value: new_val,
+            },
+        ) => same_bound((*old_op, *old_val), (*new_op, *new_val), |v| {
+            v.checked_add(1)
+        }),
+        (
+            Condition::Income {
+                operator: old_op,
+                value: old_val,
+            },
+            Condition::Income {
+                operator: new_op,
+                value: new_val,
+            },
+        ) => same_bound((*old_op, *old_val), (*new_op, *new_val), |v| {
+            v.checked_add(1)
+        }),
+        _ => false,
+    };
+    if equivalent {
+        EquivalenceResult::Equivalent
+    } else {
+        EquivalenceResult::NotEquivalent
+    }
+}
+/// Whether two bounds on a whole number are the same one, such as "at least
+/// 18" and "over 17". `next` has no answer at the end of the number range.
+fn same_bound<T: Copy + PartialEq>(
+    old: (ComparisonOp, T),
+    new: (ComparisonOp, T),
+    next: impl Fn(T) -> Option<T>,
+) -> bool {
+    use ComparisonOp::{GreaterOrEqual, GreaterThan, LessOrEqual, LessThan};
     match (old, new) {
-        (
-            Condition::Age {
-                operator: old_op,
-                value: old_val,
-            },
-            Condition::Age {
-                operator: new_op,
-                value: new_val,
-            },
-        ) => {
-            if (*old_op == ComparisonOp::GreaterOrEqual && *new_op == ComparisonOp::GreaterThan)
-                && *new_val == old_val - 1
-            {
-                return EquivalenceResult::Equivalent;
-            }
-            if (*old_op == ComparisonOp::GreaterThan && *new_op == ComparisonOp::GreaterOrEqual)
-                && *old_val == new_val - 1
-            {
-                return EquivalenceResult::Equivalent;
-            }
-            if (*old_op == ComparisonOp::LessOrEqual && *new_op == ComparisonOp::LessThan)
-                && *new_val == old_val + 1
-            {
-                return EquivalenceResult::Equivalent;
-            }
-            if (*old_op == ComparisonOp::LessThan && *new_op == ComparisonOp::LessOrEqual)
-                && *old_val == new_val + 1
-            {
-                return EquivalenceResult::Equivalent;
-            }
-            EquivalenceResult::NotEquivalent
+        ((GreaterOrEqual, from), (GreaterThan, over))
+        | ((GreaterThan, over), (GreaterOrEqual, from)) => next(over) == Some(from),
+        ((LessOrEqual, to), (LessThan, under)) | ((LessThan, under), (LessOrEqual, to)) => {
+            next(to) == Some(under)
         }
-        (
-            Condition::Income {
-                operator: old_op,
-                value: old_val,
-            },
-            Condition::Income {
-                operator: new_op,
-                value: new_val,
-            },
-        ) => {
-            if (*old_op == ComparisonOp::GreaterOrEqual && *new_op == ComparisonOp::GreaterThan)
-                && *new_val == old_val - 1
-            {
-                return EquivalenceResult::Equivalent;
-            }
-            if (*old_op == ComparisonOp::GreaterThan && *new_op == ComparisonOp::GreaterOrEqual)
-                && *old_val == new_val - 1
-            {
-                return EquivalenceResult::Equivalent;
-            }
-            if (*old_op == ComparisonOp::LessOrEqual && *new_op == ComparisonOp::LessThan)
-                && *new_val == old_val + 1
-            {
-                return EquivalenceResult::Equivalent;
-            }
-            if (*old_op == ComparisonOp::LessThan && *new_op == ComparisonOp::LessOrEqual)
-                && *old_val == new_val + 1
-            {
-                return EquivalenceResult::Equivalent;
-            }
-            EquivalenceResult::NotEquivalent
-        }
-        _ => EquivalenceResult::NotEquivalent,
+        _ => false,
     }
 }
 /// Detects logically equivalent precondition lists.
@@ -419,7 +342,7 @@ pub fn detect_equivalent_statutes(old: &Statute, new: &Statute) -> EquivalenceRe
     if old.discretion_logic != new.discretion_logic {
         return EquivalenceResult::NotEquivalent;
     }
-    if old.exceptions != new.exceptions {
+    if old.exceptions != new.exceptions || !same_reach(old, new) {
         return EquivalenceResult::NotEquivalent;
     }
     detect_equivalent_preconditions(&old.preconditions, &new.preconditions)
@@ -436,7 +359,7 @@ pub fn filter_equivalent_changes(diff: &StatuteDiff) -> Vec<Change> {
 fn is_cosmetic_change(change: &Change) -> bool {
     match &change.target {
         ChangeTarget::Title => true,
-        target @ ChangeTarget::Metadata { .. } => !crate::exceptions::is_exception(target),
+        target @ ChangeTarget::Metadata { .. } => !metadata_decides_applicability(target),
         ChangeTarget::Precondition { .. } => false,
         ChangeTarget::Effect => false,
         ChangeTarget::DiscretionLogic => false,
@@ -444,9 +367,11 @@ fn is_cosmetic_change(change: &Change) -> bool {
 }
 /// Analyzes how the scope of effect application changes.
 ///
-/// This considers both precondition changes and effect magnitude changes.
+/// This considers both whom the statute applies to
+/// ([`compare_eligibility`](crate::semantic::compare_eligibility)) and effect
+/// magnitude changes.
 pub fn analyze_effect_scope_change(old: &Statute, new: &Statute) -> EffectScopeChange {
-    let precond_scope = analyze_precondition_scope(&old.preconditions, &new.preconditions);
+    let precond_scope = analyze_covered_persons(old, new);
     let effect_magnitude = analyze_effect_magnitude(&old.effect, &new.effect);
     match (precond_scope, effect_magnitude) {
         (EffectScopeChange::Expanded, EffectScopeChange::Expanded) => EffectScopeChange::Expanded,
@@ -455,27 +380,36 @@ pub fn analyze_effect_scope_change(old: &Statute, new: &Statute) -> EffectScopeC
         _ => EffectScopeChange::Changed,
     }
 }
-fn analyze_precondition_scope(old: &[Condition], new: &[Condition]) -> EffectScopeChange {
-    if old.len() < new.len() {
-        return EffectScopeChange::Narrowed;
-    } else if old.len() > new.len() {
-        return EffectScopeChange::Expanded;
+/// How the group of persons the statute applies to changes.
+fn analyze_covered_persons(old: &Statute, new: &Statute) -> EffectScopeChange {
+    match compare_eligibility(old, new) {
+        EligibilityChange::Unchanged => return EffectScopeChange::Unchanged,
+        EligibilityChange::Broadened { .. } => return EffectScopeChange::Expanded,
+        EligibilityChange::Narrowed { .. } => return EffectScopeChange::Narrowed,
+        EligibilityChange::Shifted { .. } => return EffectScopeChange::Changed,
+        EligibilityChange::Undecided { .. } => {}
     }
-    let mut relaxations = 0;
-    let mut tightenings = 0;
-    for (old_cond, new_cond) in old.iter().zip(new.iter()) {
-        match compare_conditions(old_cond, new_cond) {
-            ConditionComparison::Relaxed => relaxations += 1,
-            ConditionComparison::Tightened => tightenings += 1,
-            _ => {}
-        }
+    if !same_reach(old, new) {
+        return EffectScopeChange::Changed;
     }
-    if relaxations > tightenings {
-        EffectScopeChange::Expanded
-    } else if tightenings > relaxations {
-        EffectScopeChange::Narrowed
-    } else {
-        EffectScopeChange::Unchanged
+    // What the conditions say is not known. Still, one more demand cannot let
+    // anybody in, and one less cannot keep anybody out.
+    let demands = |statute: &Statute| -> Vec<(bool, Condition)> {
+        let exceptions = statute.exceptions.iter().map(|e| (false, &e.condition));
+        let preconditions = statute.preconditions.iter().map(|c| (true, c));
+        preconditions
+            .chain(exceptions)
+            .map(|(holds, condition)| (holds, condition.clone()))
+            .collect()
+    };
+    let (before, after) = (demands(old), demands(new));
+    let gone = before.iter().any(|demand| !after.contains(demand));
+    let come = after.iter().any(|demand| !before.contains(demand));
+    match (gone, come) {
+        (false, false) => EffectScopeChange::Unchanged,
+        (true, false) => EffectScopeChange::Expanded,
+        (false, true) => EffectScopeChange::Narrowed,
+        (true, true) => EffectScopeChange::Changed,
     }
 }
 fn analyze_effect_magnitude(
@@ -694,7 +628,7 @@ pub fn calculate_impact_score(diff: &crate::StatuteDiff) -> ImpactScore {
             crate::ChangeTarget::Title => {
                 process = process.saturating_add(5);
             }
-            target if crate::exceptions::is_exception(target) => {
+            target if metadata_decides_applicability(target) => {
                 eligibility = eligibility.saturating_add(30);
                 population = population.saturating_add(20);
             }
@@ -801,6 +735,9 @@ pub fn analyze_stakeholder_impact(diff: &crate::StatuteDiff) -> StakeholderAnaly
 }
 /// Analyzes regulatory compliance impact.
 ///
+/// A diff does not say by when somebody has to comply, so no deadline is given;
+/// [`analyze_regulatory_compliance_with_deadlines`] takes those that apply.
+///
 /// # Examples
 ///
 /// ```
@@ -836,7 +773,7 @@ pub fn analyze_regulatory_compliance(diff: &crate::StatuteDiff) -> RegulatoryCom
                 "Notify affected parties".to_string(),
                 "Review and update procedures".to_string(),
             ],
-            deadline_days: Some(90),
+            deadline_days: None,
         });
     }
     if diff.impact.affects_eligibility {
@@ -848,7 +785,7 @@ pub fn analyze_regulatory_compliance(diff: &crate::StatuteDiff) -> RegulatoryCom
                 "Review data collection requirements".to_string(),
                 "Update privacy policies".to_string(),
             ],
-            deadline_days: Some(60),
+            deadline_days: None,
         });
     }
     let summary = format!(
@@ -860,6 +797,35 @@ pub fn analyze_regulatory_compliance(diff: &crate::StatuteDiff) -> RegulatoryCom
         impacts,
         summary,
     }
+}
+/// [`analyze_regulatory_compliance`] with the deadlines (in days) that apply to
+/// each area. An area that is not in `deadlines` has none.
+///
+/// # Examples
+///
+/// ```
+/// use legalis_core::{Effect, Statute};
+/// use legalis_diff::analysis::{ComplianceArea, analyze_regulatory_compliance_with_deadlines};
+/// use std::collections::HashMap;
+///
+/// let old = Statute::new("law", "Old", Effect::grant("Benefit"));
+/// let new = Statute::new("law", "New", Effect::grant("Benefit"));
+/// let changes = legalis_diff::diff(&old, &new)?;
+/// let deadlines = HashMap::from([(ComplianceArea::Administrative, 30)]);
+/// let found = analyze_regulatory_compliance_with_deadlines(&changes, &deadlines);
+/// assert_eq!(found.impacts[0].deadline_days, Some(30));
+/// # Ok::<(), legalis_diff::DiffError>(())
+/// ```
+#[must_use]
+pub fn analyze_regulatory_compliance_with_deadlines(
+    diff: &crate::StatuteDiff,
+    deadlines: &HashMap<ComplianceArea, u32>,
+) -> RegulatoryComplianceAnalysis {
+    let mut analysis = analyze_regulatory_compliance(diff);
+    for impact in &mut analysis.impacts {
+        impact.deadline_days = deadlines.get(&impact.area).copied();
+    }
+    analysis
 }
 /// Calculates backward compatibility score.
 ///

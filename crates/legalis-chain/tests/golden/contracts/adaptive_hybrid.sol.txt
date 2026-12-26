@@ -1,0 +1,242 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+/// @dev The interface of a Chainlink price feed
+interface AggregatorV3Interface {
+    function decimals() external view returns (uint8);
+
+    function latestRoundData() external view returns (
+        uint80 roundId,
+        int256 answer,
+        uint256 startedAt,
+        uint256 updatedAt,
+        uint80 answeredInRound
+    );
+}
+
+/// @dev Reads a price feed and refuses a price that is not positive or too old. The contract
+/// trusts the feed. On a rollup, add a check of the feed that reports outages of the sequencer.
+abstract contract PriceFeedReader {
+    AggregatorV3Interface public immutable priceFeed;
+    /// @notice Age in seconds from which a price is refused
+    uint256 public immutable maxPriceAge;
+    uint256 private immutable _priceScale;
+
+    constructor(address feed, uint256 maxAge) {
+        require(feed.code.length > 0, "Price feed required");
+        require(maxAge > 0, "Invalid price age");
+        uint8 feedDecimals = AggregatorV3Interface(feed).decimals();
+        require(feedDecimals <= 18, "Unsupported decimals");
+        priceFeed = AggregatorV3Interface(feed);
+        maxPriceAge = maxAge;
+        _priceScale = 10 ** (18 - feedDecimals);
+    }
+
+    /// @notice The price with 18 decimals
+    function latestPrice() public view returns (uint256) {
+        (, int256 answer, , uint256 updatedAt, ) = priceFeed.latestRoundData();
+        require(answer > 0 && answer <= int256(uint256(type(uint96).max)), "Invalid price");
+        require(
+            updatedAt <= block.timestamp && block.timestamp - updatedAt <= maxPriceAge,
+            "Stale price"
+        );
+        uint256 price = uint256(answer) * _priceScale;
+        require(price <= type(uint96).max, "Invalid price");
+        return price;
+    }
+}
+
+/// @dev Accepts EIP-712 statements of registered signers
+abstract contract AttestedStatements {
+    address public immutable signerAdmin;
+    mapping(address => bool) public isSigner;
+    /// @notice The nonce of the next statement about a subject
+    mapping(bytes32 => uint256) public nonces;
+    bytes32 private immutable _nameHash;
+
+    event SignerSet(address indexed signer, bool accepted);
+
+    constructor(string memory name, address firstSigner) {
+        require(firstSigner != address(0), "Signer required");
+        signerAdmin = msg.sender;
+        _nameHash = keccak256(bytes(name));
+        isSigner[firstSigner] = true;
+        emit SignerSet(firstSigner, true);
+    }
+
+    /// @notice Register or remove a signer
+    function setSigner(address signer, bool accepted) external {
+        require(msg.sender == signerAdmin, "Not authorized");
+        require(signer != address(0), "Signer required");
+        isSigner[signer] = accepted;
+        emit SignerSet(signer, accepted);
+    }
+
+    /// @notice The EIP-712 domain separator
+    function domainSeparator() public view returns (bytes32) {
+        return keccak256(abi.encode(
+            keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"),
+            _nameHash,
+            keccak256("1"),
+            block.chainid,
+            address(this)
+        ));
+    }
+
+    /// @dev Whether a registered signer signed the statement
+    function _isAttested(bytes32 structHash, uint256 deadline, bytes calldata signature)
+        internal view returns (bool)
+    {
+        if (block.timestamp > deadline || signature.length != 65) return false;
+        bytes32 r = bytes32(signature[0:32]);
+        bytes32 s = bytes32(signature[32:64]);
+        uint8 v = uint8(signature[64]);
+        // Of the two signatures (r, s) and (r, -s) only the lower one is accepted.
+        if (uint256(s) > 0x7fffffffffffffffffffffffffffffff5d576e7357a4501ddfe92f46681b20a0) return false;
+        bytes32 digest = keccak256(abi.encodePacked("\x19\x01", domainSeparator(), structHash));
+        address signer = ecrecover(digest, v, r, s);
+        return signer != address(0) && isSigner[signer];
+    }
+
+    /// @dev Requires the statement and uses up the nonce it was signed with
+    function _requireAttested(
+        bytes32 subject,
+        bytes32 structHash,
+        uint256 deadline,
+        bytes calldata signature
+    ) internal {
+        require(_isAttested(structHash, deadline, signature), "Statement not attested");
+        nonces[subject] += 1;
+    }
+}
+
+/// @title AdaptivePayments
+/// @notice A parameter that adapts itself: the mean of what the price, the usage
+/// and, where there is a new one, the prediction suggest
+/// @dev Between two adaptations pass at least UPDATE_FREQUENCY blocks
+contract AdaptivePayments is PriceFeedReader, AttestedStatements {
+    string public parameterName = "payments";
+    uint256 public constant INITIAL_VALUE = 500;
+    uint256 public constant MIN_VALUE = 100;
+    uint256 public constant MAX_VALUE = 900;
+    uint256 public constant UPDATE_FREQUENCY = 10;
+
+    uint256 public currentValue = INITIAL_VALUE;
+    uint256 public lastUpdateBlock = block.number;
+
+    struct ParameterHistory {
+        uint256 value;
+        uint256 blockNumber;
+        uint256 timestamp;
+    }
+
+    ParameterHistory[] public history;
+
+    /// @notice The price when the contract was deployed; it stands for the initial value
+    uint256 public immutable referencePrice;
+
+    /// @notice Who reports the usage
+    address public immutable meter;
+    /// @notice Usage in UPDATE_FREQUENCY blocks at which the value stays as it is
+    uint256 public immutable targetUsage;
+    /// @notice Usage since the last adaptation
+    uint256 public usage;
+
+    /// @notice The model, which runs off-chain; a registered signer signs its predictions
+    string public modelId = "payments";
+    uint256 public prediction;
+    bool public predictionPending;
+
+    /// @notice Type of the statement a signer signs
+    bytes32 public constant PREDICTION_TYPEHASH = keccak256(
+        "Prediction(string modelId,uint256 value,uint256 nonce,uint256 deadline)"
+    );
+
+    event PredictionSubmitted(uint256 value);
+
+    event ParameterUpdated(uint256 oldValue, uint256 newValue, uint256 blockNumber);
+
+    constructor(address feed, uint256 maxAge, address usageMeter, uint256 target, address firstSigner) 
+        PriceFeedReader(feed, maxAge)
+        AttestedStatements("AdaptivePayments", firstSigner)
+    {
+        referencePrice = latestPrice();
+        require(usageMeter != address(0), "Meter required");
+        require(target > 0 && target <= type(uint64).max, "Invalid target");
+        meter = usageMeter;
+        targetUsage = target;
+        history.push(ParameterHistory(INITIAL_VALUE, block.number, block.timestamp));
+    }
+
+    /// @notice Adapt the parameter; anyone can call this when it is due
+    function adaptParameter() external {
+        require(canUpdate(), "Too soon");
+        uint256 newValue = calculateAdaptation();
+        lastUpdateBlock = block.number;
+        usage = 0;
+        predictionPending = false;
+        if (newValue != currentValue) {
+            emit ParameterUpdated(currentValue, newValue, block.number);
+            currentValue = newValue;
+            history.push(ParameterHistory(newValue, block.number, block.timestamp));
+        }
+    }
+
+    /// @notice The value that an adaptation would give now, within the limits
+    function calculateAdaptation() public view returns (uint256 value) {
+        value = INITIAL_VALUE * latestPrice() / referencePrice + _usageValue();
+        value = predictionPending ? (value + _predictedValue()) / 3 : value / 2;
+        if (value < MIN_VALUE) return MIN_VALUE;
+        if (value > MAX_VALUE) return MAX_VALUE;
+    }
+
+    /// @notice Report usage
+    function recordUsage(uint256 units) external {
+        require(msg.sender == meter, "Not authorized");
+        usage += units;
+    }
+
+    /// @dev The rule for the base fee in EIP-1559: the value changes by an eighth of its relative
+    /// distance to the target, and usage above twice the target counts as twice the target
+    function _usageValue() private view returns (uint256) {
+        uint256 blocks = block.number - lastUpdateBlock;
+        if (blocks < UPDATE_FREQUENCY) blocks = UPDATE_FREQUENCY;
+        uint256 target = targetUsage * blocks / UPDATE_FREQUENCY;
+        uint256 used = usage < 2 * target ? usage : 2 * target;
+        if (used > target) {
+            uint256 up = currentValue * (used - target) / target / 8;
+            return currentValue + (up > 0 ? up : 1);
+        }
+        return currentValue - currentValue * (target - used) / target / 8;
+    }
+
+    /// @notice Hand in a signed prediction of the best value; the next adaptation uses it
+    function submitPrediction(uint256 value, uint256 deadline, bytes calldata signature) external {
+        require(value >= MIN_VALUE && value <= MAX_VALUE, "Out of range");
+        bytes32 subject = keccak256(abi.encode(PREDICTION_TYPEHASH));
+        bytes32 statement = keccak256(abi.encode(
+            PREDICTION_TYPEHASH, keccak256(bytes(modelId)), value, nonces[subject], deadline
+        ));
+        _requireAttested(subject, statement, deadline, signature);
+
+        prediction = value;
+        predictionPending = true;
+        emit PredictionSubmitted(value);
+    }
+
+    /// @dev Exponential smoothing with the factor 1/4: a quarter of the way, at least 1
+    function _predictedValue() private view returns (uint256) {
+        if (prediction > currentValue) return currentValue + (prediction - currentValue + 3) / 4;
+        return currentValue - (currentValue - prediction + 3) / 4;
+    }
+
+    /// @notice Get parameter history
+    function getHistory() external view returns (ParameterHistory[] memory) {
+        return history;
+    }
+
+    /// @notice Whether an adaptation is due
+    function canUpdate() public view returns (bool) {
+        return block.number >= lastUpdateBlock + UPDATE_FREQUENCY;
+    }
+}

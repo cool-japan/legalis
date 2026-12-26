@@ -1,0 +1,286 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+/// @dev Carries out intents
+interface IIntentSolver {
+    /// @notice Bring about the outcome of an intent, with the ether that comes along
+    /// @param intentId The name of the intent at the contract that calls
+    /// @param instructions What the owner of the intent and the solver agreed on
+    function solve(bytes32 intentId, bytes calldata instructions) external payable;
+}
+
+/// @title MevProtectedIntentPlain
+/// @notice The deposit is returned
+/// @dev An intent: a solver brings the outcome about, and is paid when it is there.
+/// Solvers bid for it; the order of the bids does not count
+/// Wishes for the solver, not checked here: network default, protection against reordering, other chains allowed
+contract MevProtectedIntentPlain {
+    enum IntentStatus { Pending, Completed, Cancelled }
+
+    struct Intent {
+        string id;
+        string outcome;
+        uint256 deadline;
+        IntentStatus status;
+        address solver;
+        uint256 solverFee;
+    }
+
+    Intent public intent;
+    address public immutable owner;
+    /// @notice The name of the intent for solvers
+    bytes32 public immutable intentId;
+    /// @notice Most that a solver is paid, in basis points of the ether it is given
+    uint256 public constant MAX_FEE_BPS = 1000;
+    bool private entered;
+
+    event IntentCreated(string id, string outcome, uint256 deadline);
+    event IntentCompleted(string id, address indexed solver, uint256 fee, uint256 timestamp);
+    event IntentCancelled(string id);
+
+    modifier onlyOwner() {
+        require(msg.sender == owner, "Not authorized");
+        _;
+    }
+
+    modifier nonReentrant() {
+        require(!entered, "Reentrant call");
+        entered = true;
+        _;
+        entered = false;
+    }
+
+    /// @notice State the intent. The ether for it comes along or later
+    constructor() payable {
+        owner = msg.sender;
+        intentId = keccak256(abi.encode(block.chainid, address(this), "plain"));
+        intent = Intent({
+            id: "plain",
+            outcome: "The deposit is returned",
+            deadline: 4000000000,
+            status: IntentStatus.Pending,
+            solver: address(0),
+            solverFee: 0
+        });
+        emit IntentCreated(intent.id, intent.outcome, intent.deadline);
+    }
+
+    receive() external payable {}
+
+    /// @notice Whether all preconditions hold now
+    function checkPreconditions() public view returns (bool) {
+        return true;
+    }
+
+    /// @notice Whether all postconditions hold now
+    function checkPostconditions() public view returns (bool) {
+        if (!(0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed.balance >= 1000)) return false;
+        return true;
+    }
+
+    struct Bid {
+        address bidder;
+        address solver;
+        uint256 fee;
+        bytes instructions;
+        bool spent;
+    }
+
+    /// @notice Blocks in which bids are taken; their order in them does not count
+    uint256 public constant AUCTION_BLOCKS = 50;
+    /// @notice Blocks after the auction before bidders can have it closed
+    uint256 public constant SETTLEMENT_BLOCKS = 7200;
+    uint256 public constant MAX_BIDS = 32;
+    /// @notice Gas that a solver gets
+    uint256 public constant SOLVER_GAS = 1000000;
+    /// @dev What surrounds the call of the solver
+    uint256 private constant EXECUTION_GAS = SOLVER_GAS + SOLVER_GAS / 32 + 600_000;
+
+    uint256 public auctionCount;
+    /// @notice Last block of the current auction, 0 without one
+    uint256 public auctionEnd;
+    uint256 public auctionValue;
+    /// @notice What a bidder deposits, and loses when its solver fails
+    uint256 public bond;
+    Bid[] public bids;
+    /// @notice Ether that accounts can withdraw
+    mapping(address => uint256) public refunds;
+    uint256 private owed;
+
+    event AuctionStarted(uint256 indexed auction, uint256 value, uint256 bond, uint256 lastBlock);
+    event BidMade(uint256 indexed auction, address indexed bidder, address solver, uint256 fee);
+    event BidFailed(uint256 indexed auction, address indexed bidder);
+    event AuctionClosed(uint256 indexed auction);
+
+    /// @notice Let solvers bid for the execution
+    /// @param value Wei that the solver is given
+    /// @param newBond Wei that each bidder deposits
+    function startAuction(uint256 value, uint256 newBond) external onlyOwner {
+        require(intent.status == IntentStatus.Pending, "Intent not pending");
+        require(auctionEnd == 0, "Auction running");
+        require(newBond > 0, "Bond required");
+        auctionCount++;
+        auctionEnd = block.number + AUCTION_BLOCKS;
+        auctionValue = value;
+        bond = newBond;
+        emit AuctionStarted(auctionCount, value, newBond, auctionEnd);
+    }
+
+    /// @notice Offer to have the outcome brought about for `fee` wei
+    /// @dev When there are too many bids, a lower one replaces the highest
+    function submitBid(address solver, uint256 fee, bytes calldata instructions) external payable {
+        require(auctionEnd != 0 && block.number <= auctionEnd, "No auction");
+        require(msg.value == bond, "Wrong bond");
+        require(fee <= auctionValue * MAX_FEE_BPS / 10_000, "Fee too high");
+        require(solver.code.length > 0, "Solver has no code");
+        require(instructions.length <= 4096, "Instructions too long");
+        uint256 highest = 0;
+        for (uint256 i = 0; i < bids.length; i++) {
+            require(bids[i].bidder != msg.sender, "One bid each");
+            if (_before(highest, i)) {
+                highest = i;
+            }
+        }
+        owed += bond;
+        Bid memory entry = Bid(msg.sender, solver, fee, instructions, false);
+        if (bids.length < MAX_BIDS) {
+            bids.push(entry);
+        } else {
+            require(fee < bids[highest].fee, "Not a better bid");
+            refunds[bids[highest].bidder] += bond;
+            bids[highest] = entry;
+        }
+        emit BidMade(auctionCount, msg.sender, solver, fee);
+    }
+
+    /// @notice Execute the lowest bid. Anybody may, once the auction is over
+    /// @dev When its solver fails, its bond goes to the owner, and the next call tries the
+    /// next bid
+    function settleAuction() external nonReentrant {
+        require(auctionEnd != 0 && block.number > auctionEnd, "Auction not over");
+        uint256 best = _best();
+        if (best == bids.length) {
+            _closeAuction();
+            return;
+        }
+        // What is not the fault of the solver must not cost its bond.
+        _requireReady(auctionValue, bids[best].fee);
+        require(gasleft() > EXECUTION_GAS + EXECUTION_GAS / 32 + 100_000, "More gas needed");
+        bids[best].spent = true;
+        address bidder = bids[best].bidder;
+        try this.executeBid{gas: EXECUTION_GAS}(best) {
+            refunds[bidder] += bond;
+            _closeAuction();
+        } catch {
+            refunds[owner] += bond;
+            emit BidFailed(auctionCount, bidder);
+        }
+    }
+
+    /// @dev The call that `settleAuction` can catch
+    function executeBid(uint256 index) external {
+        require(msg.sender == address(this), "Internal only");
+        Bid memory chosen = bids[index];
+        _execute(chosen.solver, auctionValue, chosen.fee, chosen.instructions);
+    }
+
+    /// @notice Give the bonds back when the auction was not settled in time
+    function closeAuction() external nonReentrant {
+        require(
+            auctionEnd != 0 && block.number > auctionEnd + SETTLEMENT_BLOCKS,
+            "Can still be settled"
+        );
+        _closeAuction();
+    }
+
+    /// @notice Withdraw a bond that was given back
+    function claimRefund() external nonReentrant {
+        uint256 amount = refunds[msg.sender];
+        require(amount > 0, "Nothing to claim");
+        refunds[msg.sender] = 0;
+        owed -= amount;
+        _send(msg.sender, amount);
+    }
+
+    function bidCount() external view returns (uint256) {
+        return bids.length;
+    }
+
+    /// @dev Whether bid `a` is served before bid `b`: the lower fee, and between equal ones a
+    /// lot that does not depend on who came first
+    function _before(uint256 a, uint256 b) private view returns (bool) {
+        if (bids[a].fee != bids[b].fee) {
+            return bids[a].fee < bids[b].fee;
+        }
+        return keccak256(abi.encode(auctionCount, bids[a].bidder))
+            < keccak256(abi.encode(auctionCount, bids[b].bidder));
+    }
+
+    function _best() private view returns (uint256 best) {
+        best = bids.length;
+        for (uint256 i = 0; i < bids.length; i++) {
+            if (!bids[i].spent && (best == bids.length || _before(i, best))) {
+                best = i;
+            }
+        }
+    }
+
+    function _closeAuction() private {
+        for (uint256 i = 0; i < bids.length; i++) {
+            if (!bids[i].spent) {
+                refunds[bids[i].bidder] += bond;
+            }
+        }
+        delete bids;
+        auctionEnd = 0;
+        emit AuctionClosed(auctionCount);
+    }
+
+    /// @notice Give up the intent, and take back the ether
+    function cancelIntent() external onlyOwner nonReentrant {
+        require(intent.status == IntentStatus.Pending, "Cannot cancel");
+        require(auctionEnd == 0, "Auction running");
+        intent.status = IntentStatus.Cancelled;
+        emit IntentCancelled(intent.id);
+        _send(owner, _available());
+    }
+
+    /// @notice Take the ether that is left when the intent is completed or cancelled
+    function withdraw() external onlyOwner nonReentrant {
+        require(intent.status != IntentStatus.Pending, "Intent pending");
+        _send(owner, _available());
+    }
+
+    function _available() private view returns (uint256) {
+        return address(this).balance - owed;
+    }
+
+    function _requireReady(uint256 value, uint256 fee) private view {
+        require(intent.status == IntentStatus.Pending, "Intent not pending");
+        require(block.timestamp <= intent.deadline, "Intent expired");
+        require(fee <= value * MAX_FEE_BPS / 10_000, "Fee too high");
+        require(_available() >= value + fee, "Not enough ether");
+        require(checkPreconditions(), "Preconditions not met");
+        // Nobody is paid for what is there already.
+        require(!checkPostconditions(), "Outcome already there");
+    }
+
+    function _execute(address solver, uint256 value, uint256 fee, bytes memory instructions) private {
+        _requireReady(value, fee);
+        require(solver.code.length > 0, "Solver has no code");
+        intent.status = IntentStatus.Completed;
+        intent.solver = solver;
+        intent.solverFee = fee;
+        IIntentSolver(solver).solve{value: value, gas: SOLVER_GAS}(intentId, instructions);
+        _send(solver, fee);
+        require(checkPostconditions(), "Postconditions not met");
+        emit IntentCompleted(intent.id, solver, fee, block.timestamp);
+    }
+
+    function _send(address to, uint256 amount) private {
+        if (amount > 0) {
+            (bool sent, ) = to.call{value: amount}("");
+            require(sent, "Transfer failed");
+        }
+    }
+}

@@ -1,9 +1,14 @@
 //! Image-to-RDF extraction for legal documents.
 //!
-//! This module provides functionality for extracting structured information
-//! from images (diagrams, charts, scanned documents) and converting to RDF.
+//! This module converts what was recognised in an image (text, tables,
+//! signatures) to RDF. The recognition itself is done by an
+//! [`ElementExtractor`]: a [`tesseract::TesseractExtractor`] for text, which
+//! needs the program Tesseract, or one of yours, such as an OCR service.
 
-use crate::{RdfValue, Triple};
+pub mod tesseract;
+
+use crate::iri::{encode_segment, legalis_iri};
+use crate::{LodError, LodResult, RdfValue, Triple};
 use std::collections::HashMap;
 
 /// Represents an image with metadata.
@@ -76,7 +81,7 @@ impl ElementType {
             ElementType::Logo => "legalis:LogoElement".to_string(),
             ElementType::Image => "legalis:ImageElement".to_string(),
             ElementType::FormField => "legalis:FormFieldElement".to_string(),
-            ElementType::Custom(s) => format!("legalis:{}", s.replace(' ', "")),
+            ElementType::Custom(s) => legalis_iri(&s.replace(' ', "")),
         }
     }
 }
@@ -132,8 +137,24 @@ impl BoundingBox {
         let intersection = (x_right - x_left) * (y_bottom - y_top);
         let union = self.area() + other.area() - intersection;
 
-        intersection / union
+        if union > 0.0 {
+            intersection / union
+        } else {
+            0.0
+        }
     }
+}
+
+/// Recognises the elements of an image.
+pub trait ElementExtractor: Send + Sync {
+    /// The elements of the image, each with the confidence of the
+    /// recognition.
+    ///
+    /// # Errors
+    ///
+    /// When the image cannot be read or its elements cannot be recognised; an
+    /// error of [`LodError::is_not_configured`] when the backend is missing.
+    fn extract(&self, image: &ImageDocument) -> LodResult<Vec<VisualElement>>;
 }
 
 /// Image-to-RDF converter.
@@ -164,7 +185,7 @@ impl ImageToRdfConverter {
         let mut triples = Vec::new();
 
         // Image document metadata
-        let image_uri = format!("{}image/{}", self.base_uri, image.id);
+        let image_uri = format!("{}image/{}", self.base_uri, encode_segment(&image.id));
 
         triples.push(Triple {
             subject: image_uri.clone(),
@@ -208,13 +229,22 @@ impl ImageToRdfConverter {
             });
         }
 
+        if let Some(ref created) = image.created {
+            triples.push(Triple {
+                subject: image_uri.clone(),
+                predicate: "dcterms:created".to_string(),
+                object: RdfValue::string(created),
+            });
+        }
+
         // Visual elements
         for (idx, element) in elements.iter().enumerate() {
             if element.confidence < self.confidence_threshold {
                 continue;
             }
 
-            let element_uri = format!("{}element/{}/{}", self.base_uri, image.id, idx);
+            let image_id = encode_segment(&image.id);
+            let element_uri = format!("{}element/{image_id}/{idx}", self.base_uri);
 
             // Element type
             triples.push(Triple {
@@ -287,10 +317,12 @@ impl ImageToRdfConverter {
             });
 
             // Additional properties
-            for (key, value) in &element.properties {
+            let mut properties: Vec<_> = element.properties.iter().collect();
+            properties.sort();
+            for (key, value) in properties {
                 triples.push(Triple {
                     subject: element_uri.clone(),
-                    predicate: format!("legalis:{}", key),
+                    predicate: legalis_iri(key),
                     object: RdfValue::string(value),
                 });
             }
@@ -311,14 +343,53 @@ impl ImageToRdfConverter {
         triples
     }
 
-    /// Extracts visual elements from an image (placeholder for actual CV/OCR).
-    pub fn extract_elements(&self, _image: &ImageDocument) -> Vec<VisualElement> {
-        // In a real implementation, this would:
-        // 1. Use OCR for text extraction
-        // 2. Use object detection for visual elements
-        // 3. Use layout analysis for structure
-        // For now, return placeholder elements
-        Vec::new()
+    /// Lets a backend recognise the elements of an image and returns those
+    /// that reach the confidence threshold.
+    ///
+    /// # Errors
+    ///
+    /// The error of the backend, or [`LodError::SerializationError`] when it
+    /// returns a confidence outside of 0 to 1 or a box that is none.
+    pub fn extract_with(
+        &self,
+        extractor: &dyn ElementExtractor,
+        image: &ImageDocument,
+    ) -> LodResult<Vec<VisualElement>> {
+        let mut elements = extractor.extract(image)?;
+        for element in &elements {
+            let b = &element.bbox;
+            let box_holds = [b.x, b.y, b.width, b.height].iter().all(|v| v.is_finite())
+                && b.width >= 0.0
+                && b.height >= 0.0;
+            if !box_holds || !(0.0..=1.0).contains(&element.confidence) {
+                return Err(LodError::SerializationError(format!(
+                    "the extractor returned an impossible element: {element:?}"
+                )));
+            }
+        }
+        elements.retain(|element| element.confidence >= self.confidence_threshold);
+        Ok(elements)
+    }
+
+    /// Always an error: which extractor to use has to be said.
+    ///
+    /// # Errors
+    ///
+    /// An error of [`LodError::is_not_configured`].
+    pub fn try_extract_elements(&self, image: &ImageDocument) -> LodResult<Vec<VisualElement>> {
+        Err(LodError::not_configured(format!(
+            "an ElementExtractor for the image {}; use `extract_with`",
+            image.id
+        )))
+    }
+
+    /// Always empty, which does not mean that the image is.
+    #[deprecated(
+        since = "0.1.7",
+        note = "nothing is extracted without a backend; use `extract_with`"
+    )]
+    pub fn extract_elements(&self, image: &ImageDocument) -> Vec<VisualElement> {
+        self.try_extract_elements(image).unwrap_or_default()
     }
 }
 
@@ -616,12 +687,63 @@ mod tests {
     }
 
     #[test]
-    fn test_extract_elements_placeholder() {
+    fn nothing_is_extracted_without_a_backend() {
+        let converter = ImageToRdfConverter::new("http://example.org/");
+        let error = converter
+            .try_extract_elements(&create_test_image())
+            .unwrap_err();
+        assert!(error.is_not_configured());
+    }
+
+    struct Fixed(Result<f64, ()>);
+
+    impl ElementExtractor for Fixed {
+        fn extract(&self, image: &ImageDocument) -> LodResult<Vec<VisualElement>> {
+            assert_eq!(image.id, "test-img-001");
+            let confidence = self
+                .0
+                .map_err(|()| LodError::not_configured("an OCR service"))?;
+            let unsure = VisualElement {
+                confidence: 0.1,
+                ..create_test_element()
+            };
+            let sure = VisualElement {
+                confidence,
+                ..create_test_element()
+            };
+            Ok(vec![unsure, sure])
+        }
+    }
+
+    #[test]
+    fn a_backend_is_asked_and_checked() {
         let converter = ImageToRdfConverter::new("http://example.org/");
         let image = create_test_image();
-        let elements = converter.extract_elements(&image);
+        let elements = converter.extract_with(&Fixed(Ok(0.8)), &image).unwrap();
+        assert_eq!(elements.len(), 1);
+        assert_eq!(elements[0].confidence, 0.8);
+        assert!(converter.extract_with(&Fixed(Ok(1.5)), &image).is_err());
+        assert!(
+            converter
+                .extract_with(&Fixed(Ok(f64::NAN)), &image)
+                .is_err()
+        );
+        let error = converter.extract_with(&Fixed(Err(())), &image).unwrap_err();
+        assert!(error.is_not_configured());
+    }
 
-        // Placeholder returns empty
-        assert!(elements.is_empty());
+    #[test]
+    fn hostile_names_stay_inside_of_their_iri() {
+        let converter = ImageToRdfConverter::new("http://example.org/");
+        let mut image = create_test_image();
+        image.id = "a> <b/c".to_string();
+        let mut element = create_test_element();
+        element.element_type = ElementType::Custom("X> <y".to_string());
+        element.properties.insert("k> <v".into(), "w".into());
+        let triples = converter.convert(&image, &[element]);
+        let namespaces = crate::Namespaces::default();
+        let text = crate::rdf_io::write(crate::RdfFormat::NTriples, &triples, &namespaces).unwrap();
+        let read = crate::rdf_io::parse(crate::RdfFormat::NTriples, &text, None).unwrap();
+        assert_eq!(read.len(), triples.len());
     }
 }

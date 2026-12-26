@@ -1,0 +1,141 @@
+use cosmwasm_std::{
+    entry_point, from_json, to_json_binary, Addr, Binary, Deps, DepsMut, Env,
+    MessageInfo, Response, StdError, StdResult, Storage,
+};
+use serde::{Deserialize, Serialize};
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct State {
+    pub owner: Addr,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct InstantiateMsg {}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecuteMsg {
+    ApplyEffect { beneficiary: String },
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum QueryMsg {
+    CheckEligibility {
+        /// age in completed years
+        age: u64,
+        /// value of the attribute "class"
+        attr_class: String,
+        /// duration in completed years
+        duration_years: u64,
+        /// whether the entity has the attribute "class"
+        has_class: bool,
+        /// whether the entity has the attribute "disability card"
+        has_disability_card_1ae62388: bool,
+        /// income in whole units of currency
+        income: u64,
+        /// attribute "assets" as a whole number
+        num_assets: u64,
+        /// attribute "debts" as a whole number
+        num_debts: u64,
+    },
+    /// Whether the owner has applied the effect
+    Eligible { beneficiary: String },
+}
+
+fn load_state(storage: &dyn Storage) -> StdResult<State> {
+    let stored = storage
+        .get(b"state")
+        .ok_or_else(|| StdError::msg("No state"))?;
+    from_json(stored)
+}
+
+fn record_key(beneficiary: &Addr) -> Vec<u8> {
+    [b"record/".as_slice(), beneficiary.as_bytes()].concat()
+}
+
+/// Means Test
+#[entry_point]
+pub fn instantiate(
+    deps: DepsMut,
+    _env: Env,
+    info: MessageInfo,
+    _msg: InstantiateMsg,
+) -> StdResult<Response> {
+    let state = State {
+        owner: info.sender.clone(),
+    };
+    deps.storage.set(b"state", &to_json_binary(&state)?);
+    Ok(Response::new()
+        .add_attribute("method", "instantiate")
+        .add_attribute("owner", info.sender))
+}
+
+#[entry_point]
+pub fn execute(
+    deps: DepsMut,
+    _env: Env,
+    info: MessageInfo,
+    msg: ExecuteMsg,
+) -> StdResult<Response> {
+    let state = load_state(deps.storage)?;
+    if info.sender != state.owner {
+        return Err(StdError::msg("Unauthorized"));
+    }
+    match msg {
+        // Grant: Relief
+        ExecuteMsg::ApplyEffect { beneficiary } => {
+            let beneficiary = deps.api.addr_validate(&beneficiary)?;
+            let key = record_key(&beneficiary);
+            if !info.funds.is_empty() {
+                return Err(StdError::msg("No payment expected"));
+            }
+            deps.storage.set(&key, &to_json_binary(&true)?);
+            Ok(Response::new()
+                .add_attribute("method", "apply_effect")
+                .add_attribute("beneficiary", beneficiary))
+        }
+    }
+}
+
+#[entry_point]
+pub fn query(
+    deps: Deps,
+    env: Env,
+    msg: QueryMsg,
+) -> StdResult<Binary> {
+    match msg {
+        QueryMsg::CheckEligibility { age, attr_class, duration_years, has_class, has_disability_card_1ae62388, income, num_assets, num_debts } => {
+            let current_time: u64 = env.block.time.seconds();
+            if !((if age >= 65 { 5_u64 } else { 0_u64 }) + (if has_disability_card_1ae62388 { 3_u64 } else { 0_u64 }) + (if income <= 10000 { 2_u64 } else { 0_u64 }) >= 5) {
+                return Err(cosmwasm_std::StdError::msg("Score requirement not met"));
+            }
+            if !(2_u128 * u128::from(num_assets) < u128::from(num_debts) + 3000_u128) {
+                return Err(cosmwasm_std::StdError::msg("Numeric requirement not met"));
+            }
+            if !(income != 2000) {
+                return Err(cosmwasm_std::StdError::msg("Income requirement not met"));
+            }
+            if !(duration_years == 3) {
+                return Err(cosmwasm_std::StdError::msg("Numeric requirement not met"));
+            }
+            if !(num_assets <= 1525) {
+                return Err(cosmwasm_std::StdError::msg("Numeric requirement not met"));
+            }
+            if !(current_time <= 1962255844) {
+                return Err(cosmwasm_std::StdError::msg("Not in the required period"));
+            }
+            if !(current_time >= 1704067200) {
+                return Err(cosmwasm_std::StdError::msg("Not in the required period"));
+            }
+            if !(!has_class || (attr_class != "excluded")) {
+                return Err(cosmwasm_std::StdError::msg("OR condition not met"));
+            }
+            to_json_binary(&true)
+        }
+        QueryMsg::Eligible { beneficiary } => {
+            let beneficiary = deps.api.addr_validate(&beneficiary)?;
+            to_json_binary(&deps.storage.get(&record_key(&beneficiary)).is_some())
+        }
+    }
+}

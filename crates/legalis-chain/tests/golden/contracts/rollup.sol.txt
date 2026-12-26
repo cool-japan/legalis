@@ -1,0 +1,110 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+/// @dev Written by verifiers::groth16_verifier
+interface IGroth16Verifier {
+    function verifyProof(
+        uint256[2] calldata a,
+        uint256[2][2] calldata b,
+        uint256[2] calldata c,
+        uint256[] calldata publicInputs
+    ) external view returns (bool);
+}
+
+/// @title Sample Rollup Helper
+/// @notice Keeps the state root of a rollup; every step needs a proof
+contract SampleRollupHelper {
+    IGroth16Verifier public immutable verifier;
+    bytes32 public stateRoot;
+    uint256 public batchCount;
+
+    event BatchAccepted(uint256 indexed batch, bytes32 stateRoot);
+
+    constructor(address verifierAddress, bytes32 genesisRoot) {
+        require(verifierAddress.code.length > 0, "Verifier required");
+        verifier = IGroth16Verifier(verifierAddress);
+        stateRoot = genesisRoot;
+    }
+
+    /// @notice Whether the proof shows that the batch leads from the current root to the new one
+    /// @dev Public inputs: upper and lower halves of the current root, of the new root and of
+    /// keccak256(batchData)
+    function verifyBatch(bytes32 newStateRoot, bytes calldata batchData, bytes calldata proof)
+        public view returns (bool)
+    {
+        uint256[] memory inputs = new uint256[](6);
+        inputs[0] = uint256(stateRoot) >> 128;
+        inputs[1] = uint256(uint128(uint256(stateRoot)));
+        inputs[2] = uint256(newStateRoot) >> 128;
+        inputs[3] = uint256(uint128(uint256(newStateRoot)));
+        inputs[4] = uint256(keccak256(batchData)) >> 128;
+        inputs[5] = uint256(uint128(uint256(keccak256(batchData))));
+        return _verify(verifier, proof, inputs);
+    }
+
+    /// @notice Move on to the new state root
+    function submitBatch(bytes32 newStateRoot, bytes calldata batchData, bytes calldata proof)
+        external
+    {
+        require(verifyBatch(newStateRoot, batchData, proof), "Invalid proof");
+        stateRoot = newStateRoot;
+        batchCount += 1;
+        emit BatchAccepted(batchCount, newStateRoot);
+    }
+
+    /// @notice Replace every run of up to 255 zero bytes by a zero byte and its length
+    function compressData(bytes calldata data) external pure returns (bytes memory out) {
+        out = new bytes(2 * data.length);
+        uint256 length;
+        uint256 i;
+        while (i < data.length) {
+            bytes1 current = data[i++];
+            out[length++] = current;
+            if (current == 0) {
+                uint256 run = 1;
+                while (i < data.length && data[i] == 0 && run < 255) {
+                    run++;
+                    i++;
+                }
+                out[length++] = bytes1(uint8(run));
+            }
+        }
+        assembly {
+            mstore(out, length)
+        }
+    }
+
+    /// @notice Undo compressData
+    function decompressData(bytes calldata data) external pure returns (bytes memory out) {
+        uint256 length;
+        for (uint256 i = 0; i < data.length; i++) {
+            if (data[i] == 0) {
+                i++;
+                require(i < data.length && data[i] != 0, "Invalid data");
+                length += uint8(data[i]);
+            } else {
+                length++;
+            }
+        }
+        out = new bytes(length);
+        uint256 position;
+        for (uint256 i = 0; i < data.length; i++) {
+            if (data[i] == 0) {
+                i++;
+                position += uint8(data[i]);
+            } else {
+                out[position++] = data[i];
+            }
+        }
+    }
+
+    /// @dev The proof is abi.encode(uint256[2] a, uint256[2][2] b, uint256[2] c)
+    function _verify(IGroth16Verifier target, bytes calldata proof, uint256[] memory publicInputs)
+        internal view returns (bool)
+    {
+        if (proof.length != 256) return false;
+        (uint256[2] memory a, uint256[2][2] memory b, uint256[2] memory c) =
+            abi.decode(proof, (uint256[2], uint256[2][2], uint256[2]));
+        return target.verifyProof(a, b, c, publicInputs);
+    }
+}

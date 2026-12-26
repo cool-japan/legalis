@@ -1,0 +1,134 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+import {AccessControl} from "@openzeppelin/contracts/access/AccessControl.sol";
+
+/// @title KycAmlCompliance
+/// @notice What the officers of an institution have found out about its customers
+/// @dev The contract checks no identity and no list itself: it records what an officer states,
+/// and others can ask for it. Everything in it is public; put no personal data into a reason.
+contract KycAmlCompliance is AccessControl {
+    bytes32 public constant KYC_OFFICER_ROLE = keccak256("KYC_OFFICER");
+    bytes32 public constant COMPLIANCE_OFFICER_ROLE = keccak256("COMPLIANCE_OFFICER");
+
+    enum VerificationStatus { Unverified, Pending, Verified, Rejected }
+    enum RiskLevel { Low, Medium, High, Prohibited }
+
+    struct KycRecord {
+        VerificationStatus status;
+        uint8 verificationLevel;
+        bool addressVerified;
+        bool sourceOfFundsVerified;
+        bool pepScreened;
+        bool sanctionsScreened;
+        RiskLevel riskLevel;
+        uint256 verificationDate;
+        uint256 expiryDate;
+    }
+
+    mapping(address => KycRecord) public kycRecords;
+
+    uint8 public constant MAX_VERIFICATION_LEVEL = 5;
+    uint8 public constant REQUIRED_VERIFICATION_LEVEL = 2;
+    bool public constant addressVerificationRequired = true;
+    bool public constant sourceOfFundsRequired = true;
+    bool public constant pepScreeningRequired = true;
+    bool public constant sanctionsScreeningRequired = true;
+
+    event KycSubmitted(address indexed user);
+    event KycApproved(address indexed user, uint8 verificationLevel);
+    event KycRejected(address indexed user, string reason);
+
+    constructor() {
+        _grantRole(DEFAULT_ADMIN_ROLE, msg.sender);
+        _grantRole(KYC_OFFICER_ROLE, msg.sender);
+        _grantRole(COMPLIANCE_OFFICER_ROLE, msg.sender);
+    }
+
+    /// @notice Asks for a verification. The documents go to the institution, not here
+    function submitKyc() external {
+        KycRecord storage record = kycRecords[msg.sender];
+        require(record.riskLevel != RiskLevel.Prohibited, "Prohibited");
+        require(!isKycVerified(msg.sender), "Already verified");
+        require(record.status != VerificationStatus.Pending, "Already submitted");
+        record.status = VerificationStatus.Pending;
+        emit KycSubmitted(msg.sender);
+    }
+
+    /// @notice Records that a user who has asked for it is verified, for a year
+    function approveKyc(
+        address user,
+        uint8 verificationLevel,
+        bool addressVerified,
+        bool sourceOfFundsVerified,
+        bool pepCleared,
+        bool sanctionsCleared,
+        RiskLevel riskLevel
+    ) external onlyRole(KYC_OFFICER_ROLE) {
+        require(kycRecords[user].status == VerificationStatus.Pending, "Nothing submitted");
+        // Only a compliance officer takes a prohibition back, with setRiskLevel.
+        require(kycRecords[user].riskLevel != RiskLevel.Prohibited, "Prohibited");
+        require(verificationLevel >= REQUIRED_VERIFICATION_LEVEL, "Insufficient verification level");
+        require(verificationLevel <= MAX_VERIFICATION_LEVEL, "Invalid verification level");
+        require(riskLevel != RiskLevel.Prohibited, "Prohibited");
+        require(addressVerified || !addressVerificationRequired, "Address verification required");
+        require(
+            sourceOfFundsVerified || !sourceOfFundsRequired,
+            "Source of funds verification required"
+        );
+        require(pepCleared || !pepScreeningRequired, "PEP screening required");
+        require(sanctionsCleared || !sanctionsScreeningRequired, "Sanctions screening required");
+
+        kycRecords[user] = KycRecord({
+            status: VerificationStatus.Verified,
+            verificationLevel: verificationLevel,
+            addressVerified: addressVerified,
+            sourceOfFundsVerified: sourceOfFundsVerified,
+            pepScreened: pepCleared,
+            sanctionsScreened: sanctionsCleared,
+            riskLevel: riskLevel,
+            verificationDate: block.timestamp,
+            expiryDate: block.timestamp + 365 days
+        });
+        emit KycApproved(user, verificationLevel);
+    }
+
+    /// @notice Refuses a user, or takes a verification back
+    function rejectKyc(address user, string calldata reason) external onlyRole(KYC_OFFICER_ROLE) {
+        kycRecords[user].status = VerificationStatus.Rejected;
+        emit KycRejected(user, reason);
+    }
+
+    /// @notice Changes the risk of a user. A prohibited one is not verified
+    function setRiskLevel(address user, RiskLevel riskLevel)
+        external
+        onlyRole(COMPLIANCE_OFFICER_ROLE)
+    {
+        kycRecords[user].riskLevel = riskLevel;
+    }
+
+    /// @notice Check if user is KYC verified
+    function isKycVerified(address user) public view returns (bool) {
+        KycRecord storage record = kycRecords[user];
+        return record.status == VerificationStatus.Verified &&
+            record.riskLevel != RiskLevel.Prohibited &&
+            record.expiryDate > block.timestamp &&
+            record.verificationLevel >= REQUIRED_VERIFICATION_LEVEL;
+    }
+
+    /// @notice Get KYC status
+    function getKycStatus(address user) external view returns (
+        VerificationStatus status,
+        uint8 verificationLevel,
+        RiskLevel riskLevel,
+        bool expired
+    ) {
+        KycRecord storage record = kycRecords[user];
+        return (
+            record.status,
+            record.verificationLevel,
+            record.riskLevel,
+            record.expiryDate <= block.timestamp
+        );
+    }
+}

@@ -1,0 +1,77 @@
+{
+  "schema": "legalis.neural-document/v1",
+  "model_hint": "pagerank-over-hashing-embedder",
+  "dimension": 256,
+  "similarity_threshold": 0.05,
+  "nodes": [
+    {
+      "id": "adult-rights",
+      "title": "Adult Rights",
+      "salience": 0.36123899601561715,
+      "activation": 0.5829433510357701,
+      "provenance": {
+        "id": "adult-rights",
+        "title": "Adult Rights",
+        "version": 1,
+        "effect_type": "grant",
+        "effect_description": "Right to sign",
+        "conditions": [
+          "age >= 18"
+        ]
+      }
+    },
+    {
+      "id": "tax-duty",
+      "title": "Tax Duty",
+      "salience": 0.25379438693326317,
+      "activation": 0.27798728851356763,
+      "provenance": {
+        "id": "tax-duty",
+        "title": "Tax Duty",
+        "version": 1,
+        "effect_type": "obligation",
+        "effect_description": "Pay the tax",
+        "conditions": [
+          "income > 50000",
+          "has resident"
+        ]
+      }
+    },
+    {
+      "id": "ban",
+      "title": "Ban",
+      "salience": 0.3849666170511197,
+      "activation": 0.650127433925608,
+      "provenance": {
+        "id": "ban",
+        "title": "Ban",
+        "version": 1,
+        "effect_type": "prohibition",
+        "effect_description": "Sell alcohol",
+        "conditions": [
+          "age < 20"
+        ]
+      }
+    }
+  ],
+  "edges": [
+    {
+      "source": "adult-rights",
+      "target": "tax-duty",
+      "relation": "semantic_similarity",
+      "weight": 0.14351923763751984
+    },
+    {
+      "source": "adult-rights",
+      "target": "ban",
+      "relation": "semantic_similarity",
+      "weight": 0.33890336751937866
+    },
+    {
+      "source": "tax-duty",
+      "target": "ban",
+      "relation": "semantic_similarity",
+      "weight": 0.17743566632270813
+    }
+  ]
+}

@@ -1,0 +1,16 @@
+#!/bin/bash
+# Noir circuit script: writes a verifier contract
+# The package in Nargo.toml is aid; bb is the Barretenberg version that belongs to nargo
+set -euo pipefail
+
+echo "Compiling aid circuit..."
+
+# Compile the Noir circuit
+nargo compile
+
+# Generate the verifier contract
+bb write_vk -b ./target/aid.json -o ./target --verifier_target evm
+bb write_solidity_verifier -k ./target/vk -o ./target/Verifier.sol
+
+echo "Circuit compiled and verifier generated: target/Verifier.sol"
+echo "Deploy the verifier contract to your target chain"

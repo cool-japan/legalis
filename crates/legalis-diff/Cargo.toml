@@ -12,7 +12,9 @@ homepage.workspace = true
 documentation = "https://docs.rs/legalis-diff"
 
 [dependencies]
-legalis-core.workspace = true
+# `transport-tls`: the nodes of `distributed` speak TLS to each other. It adds
+# no dependency beyond legalis-net.
+legalis-core = { workspace = true, features = ["transport-tls"] }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -21,13 +23,91 @@ rayon.workspace = true
 rhai = { workspace = true, features = ["serde", "sync"] }
 lru.workspace = true
 uuid.workspace = true
-sha2.workspace = true
-hex.workspace = true
 quick-xml.workspace = true
+# Binary encoding of `machine_readable` (Pure Rust).
+prost.workspace = true
+# Citations and definitions in statute text (`legal_domain`).
+regex.workspace = true
+# Every hash, MAC, signature, AEAD envelope and encoding of this crate (see
+# `hashing` and `crypto_contexts`).
+legalis-crypto.workspace = true
+# Every network client of this crate (Ethereum, time-stamp authorities,
+# OpenTimestamps, IPFS, object storage, Redis, memcached, OpenID Connect,
+# SAML, webhooks).
+legalis-net = { workspace = true, features = ["llm"] }
+# Runtime of `runtime::block_on_scoped`, which lets the synchronous API of
+# this crate drive the async clients of legalis-net.
+tokio.workspace = true
+# SIMD vectors of `simd` (Pure Rust: core::arch intrinsics behind a safe API,
+# plain arrays on targets without SIMD).
+wide.workspace = true
+# `event-server`: HTTP routes, server-sent events and WebSocket (Pure Rust).
+axum = { workspace = true, optional = true, features = ["ws"] }
+futures = { workspace = true, optional = true }
+# `cloud-storage`: compression of stored diffs (Pure Rust Zstandard).
+oxiarc-zstd = { workspace = true, optional = true }
+# `git`: the object database, references and configuration of Git.
+gix = { workspace = true, optional = true, features = ["sha1"] }
+# `docx`: the ZIP package of a Word document (Pure Rust).
+oxiarc-archive = { workspace = true, optional = true }
+oxiarc-core = { workspace = true, optional = true }
+# `pdf`: pages, units and glyph metrics (Pure Rust).
+fop-render = { workspace = true, optional = true }
+fop-types = { workspace = true, optional = true }
+ttf-parser = { workspace = true, optional = true }
+
+# `integration::TriggerExecutor`: ending a command together with the processes
+# it started.
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true
 
 [dev-dependencies]
 criterion.workspace = true
 proptest.workspace = true
+tempfile.workspace = true
+legalis-crypto = { workspace = true, features = ["test-util"] }
+legalis-net = { workspace = true, features = ["test-util"] }
+# The client side of the tests of `realtime::EventServer`.
+tokio-rustls.workspace = true
+
+[features]
+# The integrations that public modules of 0.1.6 name. None of the
+# legalis-net features behind them adds a dependency except `saml` (an XML
+# pull parser and DEFLATE, both Pure Rust); `cloud-storage` adds a Zstandard
+# codec, `git` adds gitoxide, `docx` a ZIP writer and `event-server` axum.
+default = [
+    "cloud-storage",
+    "redis-cache",
+    "event-server",
+    "saml",
+    "git",
+    "docx",
+]
+# `cloud`: object storage on S3, Azure Blob Storage and Google Cloud Storage.
+cloud-storage = [
+    "dep:oxiarc-zstd",
+    "legalis-net/blob-s3",
+    "legalis-net/blob-azure",
+    "legalis-net/blob-gcs",
+]
+# `vcs_integration`: Git repositories on disk (gitoxide, Pure Rust).
+git = ["dep:gix"]
+# `export::generate_docx`: Word documents with tracked changes.
+docx = ["dep:oxiarc-archive", "dep:oxiarc-core"]
+# `export::generate_pdf`, through fop-render (adds image codecs, so off by
+# default).
+pdf = ["dep:fop-render", "dep:fop-types", "dep:ttf-parser"]
+# `advanced_cache`: Redis (memcached needs no feature).
+redis-cache = ["legalis-net/redis"]
+# `realtime::EventServer`: server-sent events and WebSocket over HTTPS.
+event-server = ["dep:axum", "dep:futures", "legalis-net/tls-server"]
+# `governance::sso`: SAML 2.0 (OpenID Connect needs no feature).
+saml = ["legalis-net/saml"]
+# `blockchain::anchoring`: OpenTimestamps (Bitcoin). RFC 3161 time stamps and
+# Ethereum need no feature.
+opentimestamps = ["legalis-net/opentimestamps"]
+# `blockchain::content_address`: storing and pinning diffs on IPFS.
+ipfs = ["legalis-net/ipfs"]
 
 [[bench]]
 name = "diff_performance"

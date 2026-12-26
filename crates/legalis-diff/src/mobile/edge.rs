@@ -6,8 +6,8 @@
 //! emitted changes, truncates oversized values to bound memory, exits early when
 //! the budget is exhausted (flagging the result `truncated`), and short-circuits
 //! byte-identical statutes via a content fingerprint (`used_fast_path`). For the
-//! very lowest latency, [`EdgeDiffer::quick_severity`] returns only a severity
-//! estimate without materialising a change list.
+//! lowest memory use, [`EdgeDiffer::quick_severity`] returns only the severity of
+//! the full diff without keeping a change list.
 //!
 //! [`EdgeScheduler`] places an [`EdgeJob`] on the best available [`EdgeNode`]
 //! using a deterministic score derived from each node's capacity, current load
@@ -30,11 +30,12 @@
 //! assert!(!result.truncated);
 //! ```
 
-use crate::exceptions::{exception_changes, severity};
+use crate::fields::{rate_change, visit_changes};
 use crate::mobile::{DeviceClass, DeviceProfile, NetworkQuality, statute_fingerprint};
-use crate::{Change, ChangeTarget, ChangeType, ImpactAssessment, Severity, StatuteDiff};
+use crate::{ImpactAssessment, Severity, StatuteDiff};
 use legalis_core::Statute;
 use serde::{Deserialize, Serialize};
+use std::ops::ControlFlow;
 use std::time::{Duration, Instant};
 
 /// Bounds on a single edge diff computation.
@@ -237,95 +238,31 @@ impl EdgeDiffer {
 
         let mut changes = Vec::new();
         let mut impact = ImpactAssessment::default();
-        let mut truncated = false;
-        let max_changes = self.config.max_changes;
         let max_len = self.config.max_value_len;
 
-        // Title.
-        budget.consume(1);
-        if old.title != new.title {
-            if Self::has_room(changes.len(), max_changes, &budget) {
-                changes.push(Change {
-                    change_type: ChangeType::Modified,
-                    target: ChangeTarget::Title,
-                    description: "Title was modified".to_string(),
-                    old_value: Some(clip_value(old.title.clone(), max_len)),
-                    new_value: Some(clip_value(new.title.clone(), max_len)),
-                });
-                impact.severity = impact.severity.max(Severity::Minor);
-            } else {
-                truncated = true;
-            }
-        }
-
-        // Preconditions.
-        if !truncated {
-            truncated = self.diff_preconditions(old, new, &mut changes, &mut impact, &mut budget);
-        }
-
-        // Exceptions.
-        if !truncated {
-            for mut change in exception_changes(&old.exceptions, &new.exceptions) {
+        // One unit per compared element, whether it changed or not. The
+        // alignment of the lists is not divisible, so a budget that is too
+        // small for the comparison itself reports a truncated, empty diff.
+        budget.consume(
+            (old.preconditions.len().max(new.preconditions.len())
+                + old.exceptions.len().max(new.exceptions.len())) as u64,
+        );
+        let flow = if budget.is_exhausted() {
+            ControlFlow::Break(())
+        } else {
+            visit_changes(old, new, None, &mut |mut change| {
                 budget.consume(1);
-                if !Self::has_room(changes.len(), max_changes, &budget) {
-                    truncated = true;
-                    break;
+                if !Self::has_room(changes.len(), self.config.max_changes, &budget) {
+                    return ControlFlow::Break(());
                 }
                 change.old_value = change.old_value.map(|v| clip_value(v, max_len));
                 change.new_value = change.new_value.map(|v| clip_value(v, max_len));
-                impact.affects_eligibility = true;
-                impact.severity = impact.severity.max(severity(std::slice::from_ref(&change)));
+                rate_change(&change, &mut impact);
                 changes.push(change);
-            }
-        }
-
-        // Effect.
-        if !truncated {
-            budget.consume(1);
-            if old.effect != new.effect {
-                if Self::has_room(changes.len(), max_changes, &budget) {
-                    changes.push(Change {
-                        change_type: ChangeType::Modified,
-                        target: ChangeTarget::Effect,
-                        description: "Effect was modified".to_string(),
-                        old_value: Some(clip_value(format!("{:?}", old.effect), max_len)),
-                        new_value: Some(clip_value(format!("{:?}", new.effect), max_len)),
-                    });
-                    impact.affects_outcome = true;
-                    impact.severity = impact.severity.max(Severity::Major);
-                } else {
-                    truncated = true;
-                }
-            }
-        }
-
-        // Discretion logic.
-        if !truncated {
-            budget.consume(1);
-            if old.discretion_logic != new.discretion_logic {
-                if Self::has_room(changes.len(), max_changes, &budget) {
-                    let (ct, ov, nv) = match (&old.discretion_logic, &new.discretion_logic) {
-                        (None, Some(l)) => (ChangeType::Added, None, Some(l.clone())),
-                        (Some(l), None) => (ChangeType::Removed, Some(l.clone()), None),
-                        (Some(a), Some(b)) => {
-                            (ChangeType::Modified, Some(a.clone()), Some(b.clone()))
-                        }
-                        (None, None) => (ChangeType::Modified, None, None),
-                    };
-                    changes.push(Change {
-                        change_type: ct,
-                        target: ChangeTarget::DiscretionLogic,
-                        description: "Discretion logic changed".to_string(),
-                        old_value: ov.map(|v| clip_value(v, max_len)),
-                        new_value: nv.map(|v| clip_value(v, max_len)),
-                    });
-                    impact.discretion_changed = true;
-                    impact.severity = impact.severity.max(Severity::Moderate);
-                } else {
-                    truncated = true;
-                }
-            }
-        }
+                ControlFlow::Continue(())
+            })
+        };
+        let truncated = flow.is_break();
 
         if truncated {
             impact
@@ -336,7 +273,7 @@ impl EdgeDiffer {
         EdgeDiffResult {
             diff: StatuteDiff {
                 statute_id: old.id.clone(),
-                version_info: None,
+                version_info: crate::version_info(old, new),
                 changes,
                 impact,
             },
@@ -347,101 +284,17 @@ impl EdgeDiffer {
         }
     }
 
-    /// Returns a cheap severity estimate without building a change list — the
-    /// lowest-latency mode, useful for triage on very constrained devices.
+    /// The severity that [`crate::diff`] gives, without keeping a change list:
+    /// each change is rated and dropped. Every field is still compared, so the
+    /// time grows with the size of the statutes. The budget does not apply.
     pub fn quick_severity(&self, old: &Statute, new: &Statute) -> Severity {
-        let mut worst = Severity::None;
-        if old.title != new.title {
-            worst = worst.max(Severity::Minor);
-        }
-        if old.preconditions.len() != new.preconditions.len() {
-            worst = worst.max(Severity::Major);
-        } else {
-            for (a, b) in old.preconditions.iter().zip(new.preconditions.iter()) {
-                if a != b {
-                    worst = worst.max(Severity::Moderate);
-                }
-            }
-        }
-        if old.effect != new.effect {
-            worst = worst.max(Severity::Major);
-        }
-        if old.discretion_logic != new.discretion_logic {
-            worst = worst.max(Severity::Moderate);
-        }
-        let exceptions = exception_changes(&old.exceptions, &new.exceptions);
-        if !exceptions.is_empty() {
-            worst = worst.max(severity(&exceptions));
-        }
-        worst
-    }
-
-    /// Diffs preconditions under budget; returns `true` if truncated.
-    fn diff_preconditions(
-        &self,
-        old: &Statute,
-        new: &Statute,
-        changes: &mut Vec<Change>,
-        impact: &mut ImpactAssessment,
-        budget: &mut EdgeBudget,
-    ) -> bool {
-        let max_changes = self.config.max_changes;
-        let max_len = self.config.max_value_len;
-        let (old_len, new_len) = (old.preconditions.len(), new.preconditions.len());
-
-        if new_len > old_len {
-            for (i, cond) in new.preconditions.iter().enumerate().skip(old_len) {
-                budget.consume(1);
-                if !Self::has_room(changes.len(), max_changes, budget) {
-                    return true;
-                }
-                changes.push(Change {
-                    change_type: ChangeType::Added,
-                    target: ChangeTarget::Precondition { index: i },
-                    description: format!("New precondition added at position {}", i + 1),
-                    old_value: None,
-                    new_value: Some(clip_value(format!("{:?}", cond), max_len)),
-                });
-            }
-            impact.affects_eligibility = true;
-            impact.severity = impact.severity.max(Severity::Major);
-        } else if old_len > new_len {
-            for (i, cond) in old.preconditions.iter().enumerate().skip(new_len) {
-                budget.consume(1);
-                if !Self::has_room(changes.len(), max_changes, budget) {
-                    return true;
-                }
-                changes.push(Change {
-                    change_type: ChangeType::Removed,
-                    target: ChangeTarget::Precondition { index: i },
-                    description: format!("Precondition removed from position {}", i + 1),
-                    old_value: Some(clip_value(format!("{:?}", cond), max_len)),
-                    new_value: None,
-                });
-            }
-            impact.affects_eligibility = true;
-            impact.severity = impact.severity.max(Severity::Major);
-        }
-
-        for i in 0..old_len.min(new_len) {
-            budget.consume(1);
-            if old.preconditions[i] != new.preconditions[i] {
-                if !Self::has_room(changes.len(), max_changes, budget) {
-                    return true;
-                }
-                changes.push(Change {
-                    change_type: ChangeType::Modified,
-                    target: ChangeTarget::Precondition { index: i },
-                    description: format!("Precondition {} was modified", i + 1),
-                    old_value: Some(clip_value(format!("{:?}", old.preconditions[i]), max_len)),
-                    new_value: Some(clip_value(format!("{:?}", new.preconditions[i]), max_len)),
-                });
-                impact.affects_eligibility = true;
-                impact.severity = impact.severity.max(Severity::Moderate);
-            }
-        }
-
-        false
+        let mut impact = ImpactAssessment::default();
+        let _: ControlFlow<()> = visit_changes(old, new, None, &mut |change| {
+            rate_change(&change, &mut impact);
+            impact.notes.clear();
+            ControlFlow::Continue(())
+        });
+        impact.severity
     }
 
     fn has_room(current: usize, max_changes: usize, budget: &EdgeBudget) -> bool {
@@ -726,6 +579,20 @@ mod tests {
         new.effect = Effect::new(EffectType::Revoke, "Revoked");
         assert_eq!(differ.quick_severity(&old, &new), Severity::Major);
         assert_eq!(differ.quick_severity(&old, &old), Severity::None);
+
+        let edits: [fn(&mut Statute); 5] = [
+            |s| s.title = "Other".into(),
+            |s| s.version += 1,
+            |s| s.jurisdiction = Some("JP".into()),
+            |s| s.discretion_logic = Some("may".into()),
+            |s| s.applies_to.push("person".into()),
+        ];
+        for edit in edits {
+            let mut new = old.clone();
+            edit(&mut new);
+            let full = crate::diff(&old, &new).expect("same id").impact.severity;
+            assert_eq!(differ.quick_severity(&old, &new), full);
+        }
     }
 
     #[test]

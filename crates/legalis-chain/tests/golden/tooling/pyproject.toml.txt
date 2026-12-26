@@ -1,0 +1,11 @@
+# Vyper coverage configuration: pyproject.toml, for `ape test --coverage`
+# A provider that traces calls gives the most, such as ape-foundry
+[tool.pytest.ini_options]
+testpaths = ['tests']
+python_files = 'test_*.py'
+
+[tool.ape.test.coverage.reports]
+terminal = true
+# .build/coverage.xml and .build/htmlcov
+xml = true
+html = true

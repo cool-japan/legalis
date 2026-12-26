@@ -8,7 +8,27 @@
 
 use crate::{RdfValue, Triple};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+
+const RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
+const RDFS: &str = "http://www.w3.org/2000/01/rdf-schema#";
+const OWL: &str = "http://www.w3.org/2002/07/owl#";
+const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
+
+/// The full IRI of a name, which may have a standard prefix.
+fn full(name: &str) -> String {
+    crate::rdf_io::standard_iri(name).unwrap_or_else(|| name.to_string())
+}
+
+/// The local name of a full IRI in one of some namespaces.
+fn local<'a>(iri: &'a str, namespaces: &[&str]) -> Option<&'a str> {
+    namespaces.iter().find_map(|ns| iri.strip_prefix(ns))
+}
+
+/// Whether a full IRI is part of the RDF, RDFS, OWL or XSD vocabulary.
+fn is_vocabulary(iri: &str) -> bool {
+    local(iri, &[RDF, RDFS, OWL, XSD]).is_some()
+}
 
 /// Structural metrics about an ontology.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -25,9 +45,11 @@ pub struct StructuralMetrics {
     pub datatype_property_count: usize,
     /// Number of individuals
     pub individual_count: usize,
-    /// Maximum depth of class hierarchy
+    /// Maximum depth of class hierarchy: the most steps from a class down to
+    /// one below it. Classes that are subclasses of each other are on the same
+    /// level.
     pub max_hierarchy_depth: usize,
-    /// Average number of children per class
+    /// Average number of children of the classes that have any
     pub avg_children_per_class: f64,
     /// Number of root classes (no superclass)
     pub root_class_count: usize,
@@ -66,7 +88,8 @@ pub struct RichnessMetrics {
     pub property_class_ratio: f64,
     /// Ratio of individuals to classes
     pub individual_class_ratio: f64,
-    /// Average number of properties per class
+    /// Average number of properties per class, those that name it as their
+    /// `rdfs:domain`
     pub avg_properties_per_class: f64,
     /// Percentage of classes with documentation
     pub documented_class_percentage: f64,
@@ -74,7 +97,8 @@ pub struct RichnessMetrics {
     pub documented_property_percentage: f64,
     /// Number of different axiom types used
     pub axiom_type_diversity: usize,
-    /// Average number of restrictions per class
+    /// Average number of restrictions per class: each `owl:Restriction` that
+    /// it is a subclass of or equivalent to
     pub avg_restrictions_per_class: f64,
 }
 
@@ -100,15 +124,19 @@ impl RichnessMetrics {
 }
 
 /// Cohesion metrics measuring how well-connected the ontology is.
+///
+/// Subjects and the resources they refer to are connected, in both
+/// directions; the terms of RDF, RDFS, OWL and XSD connect nothing.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CohesionMetrics {
     /// Number of connected components
     pub connected_components: usize,
     /// Size of largest connected component
     pub largest_component_size: usize,
-    /// Average path length between classes
+    /// Average path length between the classes that are connected. For more
+    /// than 1000 classes it is the average for paths from 1000 of them.
     pub avg_path_length: f64,
-    /// Graph density
+    /// Graph density: the share of the possible directed links that exist
     pub density: f64,
 }
 
@@ -277,13 +305,14 @@ impl OntologyAnalyzer {
         let mut assessment = QualityAssessment::new();
 
         // Compute structural metrics
-        assessment.structural = self.compute_structural_metrics();
+        let schema = self.schema();
+        assessment.structural = self.compute_structural_metrics(&schema);
 
         // Compute richness metrics
-        assessment.richness = self.compute_richness_metrics(&assessment.structural);
+        assessment.richness = self.compute_richness_metrics(&schema, &assessment.structural);
 
         // Compute cohesion metrics
-        assessment.cohesion = self.compute_cohesion_metrics();
+        assessment.cohesion = self.compute_cohesion_metrics(&schema);
 
         // Find quality issues
         assessment.issues = self.find_quality_issues(&assessment.structural, &assessment.richness);
@@ -297,243 +326,185 @@ impl OntologyAnalyzer {
         assessment
     }
 
+    /// The kinds of the subjects and the class hierarchy.
+    fn schema(&self) -> Schema {
+        let mut schema = Schema::default();
+        let mut links = Vec::new();
+        for triple in &self.triples {
+            let subject = full(&triple.subject);
+            let Some(object) = resource(&triple.object) else {
+                continue;
+            };
+            let predicate = full(&triple.predicate);
+            match local(&predicate, &[RDF, RDFS, OWL]) {
+                Some("type") => match local(&object, &[RDFS, OWL, RDF]) {
+                    Some("Class") => {
+                        schema.classes.insert(subject);
+                    }
+                    Some("ObjectProperty") => {
+                        schema.object_properties.insert(subject);
+                    }
+                    Some("DatatypeProperty") => {
+                        schema.datatype_properties.insert(subject);
+                    }
+                    Some("Restriction") => {
+                        schema.restrictions.insert(subject);
+                    }
+                    Some("NamedIndividual") => {
+                        schema.individuals.insert(subject);
+                    }
+                    // Annotation properties, ontologies, axioms and the like
+                    Some(_) => {}
+                    None => {
+                        schema.individuals.insert(subject);
+                    }
+                },
+                Some("domain") => {
+                    schema.domains.insert((object, subject));
+                }
+                Some(relation @ ("subClassOf" | "equivalentClass")) => {
+                    links.push((subject, object, relation == "subClassOf"));
+                }
+                _ => {}
+            }
+        }
+        for (class, other, below) in links {
+            if schema.restrictions.contains(&other) {
+                schema.restricted.insert((class, other));
+            } else if below && class != other && !is_vocabulary(&other) && !other.starts_with("_:")
+            {
+                schema.children.entry(other).or_default().insert(class);
+            }
+        }
+        schema
+    }
+
     /// Computes structural metrics.
-    fn compute_structural_metrics(&self) -> StructuralMetrics {
+    fn compute_structural_metrics(&self, schema: &Schema) -> StructuralMetrics {
         let mut metrics = StructuralMetrics::new();
         metrics.triple_count = self.triples.len();
-
-        let mut classes = HashSet::new();
-        let mut object_properties = HashSet::new();
-        let mut datatype_properties = HashSet::new();
-        let mut individuals = HashSet::new();
-        let mut subclass_relations: HashMap<String, Vec<String>> = HashMap::new();
-
-        for triple in &self.triples {
-            // Count classes
-            if triple.predicate == "rdf:type"
-                && let RdfValue::Uri(ref type_uri) = triple.object
-            {
-                if type_uri.contains("Class") {
-                    classes.insert(triple.subject.clone());
-                } else if type_uri.contains("ObjectProperty") {
-                    object_properties.insert(triple.subject.clone());
-                } else if type_uri.contains("DatatypeProperty") {
-                    datatype_properties.insert(triple.subject.clone());
-                } else {
-                    individuals.insert(triple.subject.clone());
-                }
-            }
-
-            // Track subclass relations
-            if triple.predicate == "rdfs:subClassOf"
-                && let RdfValue::Uri(ref superclass) = triple.object
-            {
-                subclass_relations
-                    .entry(superclass.clone())
-                    .or_default()
-                    .push(triple.subject.clone());
-            }
-        }
-
-        metrics.class_count = classes.len();
-        metrics.object_property_count = object_properties.len();
-        metrics.datatype_property_count = datatype_properties.len();
+        metrics.class_count = schema.classes.len();
+        metrics.object_property_count = schema.object_properties.len();
+        metrics.datatype_property_count = schema.datatype_properties.len();
         metrics.property_count = metrics.object_property_count + metrics.datatype_property_count;
-        metrics.individual_count = individuals.len();
+        metrics.individual_count = schema.individuals.len();
 
-        // Compute hierarchy metrics
-        let (max_depth, root_count, leaf_count) =
-            self.compute_hierarchy_metrics(&classes, &subclass_relations);
-        metrics.max_hierarchy_depth = max_depth;
-        metrics.root_class_count = root_count;
-        metrics.leaf_class_count = leaf_count;
-
-        // Average children per class
-        if !subclass_relations.is_empty() {
-            let total_children: usize = subclass_relations.values().map(|v| v.len()).sum();
-            metrics.avg_children_per_class =
-                total_children as f64 / subclass_relations.len() as f64;
+        let below: HashSet<&String> = schema.children.values().flatten().collect();
+        metrics.root_class_count = schema.classes.iter().filter(|c| !below.contains(c)).count();
+        metrics.leaf_class_count = schema
+            .classes
+            .iter()
+            .filter(|c| !schema.children.contains_key(*c))
+            .count();
+        metrics.max_hierarchy_depth = hierarchy_depth(&schema.children);
+        if !schema.children.is_empty() {
+            let total: usize = schema.children.values().map(HashSet::len).sum();
+            metrics.avg_children_per_class = total as f64 / schema.children.len() as f64;
         }
-
         metrics
     }
 
-    /// Computes hierarchy depth metrics.
-    fn compute_hierarchy_metrics(
+    /// Computes richness metrics.
+    fn compute_richness_metrics(
         &self,
-        classes: &HashSet<String>,
-        subclass_relations: &HashMap<String, Vec<String>>,
-    ) -> (usize, usize, usize) {
-        // Find root classes (not a subclass of anything)
-        let all_subclasses: HashSet<_> =
-            subclass_relations.values().flat_map(|v| v.iter()).collect();
-
-        let root_classes: Vec<_> = classes
+        schema: &Schema,
+        structural: &StructuralMetrics,
+    ) -> RichnessMetrics {
+        let mut metrics = RichnessMetrics::new();
+        let documented: HashSet<String> = self
+            .triples
             .iter()
-            .filter(|c| !all_subclasses.contains(c))
+            .filter(|t| {
+                matches!(
+                    local(&full(&t.predicate), &[RDFS]),
+                    Some("label" | "comment")
+                )
+            })
+            .map(|t| full(&t.subject))
             .collect();
 
-        // Count leaf classes (no subclasses)
-        let leaf_count = classes
-            .iter()
-            .filter(|c| !subclass_relations.contains_key(*c))
-            .count();
-
-        // Compute max depth using BFS
-        let max_depth = root_classes
-            .iter()
-            .map(|root| self.compute_depth(root, subclass_relations, 0))
-            .max()
-            .unwrap_or(0);
-
-        (max_depth, root_classes.len(), leaf_count)
-    }
-
-    /// Recursively computes depth from a class.
-    #[allow(clippy::only_used_in_recursion)]
-    fn compute_depth(
-        &self,
-        class: &str,
-        subclass_relations: &HashMap<String, Vec<String>>,
-        current_depth: usize,
-    ) -> usize {
-        if let Some(children) = subclass_relations.get(class) {
-            children
-                .iter()
-                .map(|child| self.compute_depth(child, subclass_relations, current_depth + 1))
-                .max()
-                .unwrap_or(current_depth)
-        } else {
-            current_depth
-        }
-    }
-
-    /// Computes richness metrics.
-    fn compute_richness_metrics(&self, structural: &StructuralMetrics) -> RichnessMetrics {
-        let mut metrics = RichnessMetrics::new();
-
         if structural.class_count > 0 {
-            metrics.property_class_ratio =
-                structural.property_count as f64 / structural.class_count as f64;
-            metrics.individual_class_ratio =
-                structural.individual_count as f64 / structural.class_count as f64;
-        }
-
-        // Count documented entities
-        let mut classes_with_labels = HashSet::new();
-        let mut properties_with_labels = HashSet::new();
-
-        for triple in &self.triples {
-            if triple.predicate == "rdfs:label" || triple.predicate == "rdfs:comment" {
-                // Check if subject is a class or property
-                if self.is_class(&triple.subject) {
-                    classes_with_labels.insert(&triple.subject);
-                } else if self.is_property(&triple.subject) {
-                    properties_with_labels.insert(&triple.subject);
-                }
-            }
-        }
-
-        let documented_classes = classes_with_labels.len();
-        let documented_properties = properties_with_labels.len();
-
-        if structural.class_count > 0 {
+            let per_class = |count: usize| count as f64 / structural.class_count as f64;
+            let of_classes = |pairs: &HashSet<(String, String)>| {
+                let known = pairs.iter().filter(|(c, _)| schema.classes.contains(c));
+                per_class(known.count())
+            };
+            metrics.property_class_ratio = per_class(structural.property_count);
+            metrics.individual_class_ratio = per_class(structural.individual_count);
+            metrics.avg_properties_per_class = of_classes(&schema.domains);
+            metrics.avg_restrictions_per_class = of_classes(&schema.restricted);
             metrics.documented_class_percentage =
-                (documented_classes as f64 / structural.class_count as f64) * 100.0;
+                per_class(schema.classes.intersection(&documented).count()) * 100.0;
         }
-
         if structural.property_count > 0 {
-            metrics.documented_property_percentage =
-                (documented_properties as f64 / structural.property_count as f64) * 100.0;
+            let documented_in =
+                |properties: &HashSet<String>| properties.intersection(&documented).count();
+            metrics.documented_property_percentage = (documented_in(&schema.object_properties)
+                + documented_in(&schema.datatype_properties))
+                as f64
+                / structural.property_count as f64
+                * 100.0;
         }
 
-        // Count axiom type diversity
-        let axiom_types: HashSet<_> = self.triples.iter().map(|t| &t.predicate).collect();
+        let axiom_types: HashSet<_> = self.triples.iter().map(|t| full(&t.predicate)).collect();
         metrics.axiom_type_diversity = axiom_types.len();
-
         metrics
     }
 
     /// Computes cohesion metrics.
-    fn compute_cohesion_metrics(&self) -> CohesionMetrics {
+    fn compute_cohesion_metrics(&self, schema: &Schema) -> CohesionMetrics {
         let mut metrics = CohesionMetrics::new();
-
-        // Build adjacency graph
-        let mut graph: HashMap<String, HashSet<String>> = HashMap::new();
+        let mut graph = Graph::default();
+        let mut links = HashSet::new();
         for triple in &self.triples {
-            if let RdfValue::Uri(ref target) = triple.object {
-                graph
-                    .entry(triple.subject.clone())
-                    .or_default()
-                    .insert(target.clone());
-            }
-        }
-
-        // Compute connected components
-        let components = self.find_connected_components(&graph);
-        metrics.connected_components = components.len();
-
-        if let Some(largest) = components.iter().max_by_key(|c| c.len()) {
-            metrics.largest_component_size = largest.len();
-        }
-
-        // Compute density
-        let node_count = graph.len();
-        if node_count > 1 {
-            let edge_count: usize = graph.values().map(|neighbors| neighbors.len()).sum();
-            let max_edges = node_count * (node_count - 1);
-            metrics.density = edge_count as f64 / max_edges as f64;
-        }
-
-        metrics
-    }
-
-    /// Finds connected components in a graph.
-    fn find_connected_components(
-        &self,
-        graph: &HashMap<String, HashSet<String>>,
-    ) -> Vec<HashSet<String>> {
-        let mut visited = HashSet::new();
-        let mut components = Vec::new();
-
-        for node in graph.keys() {
-            if !visited.contains(node) {
-                let component = self.explore_component(node, graph, &mut visited);
-                components.push(component);
-            }
-        }
-
-        components
-    }
-
-    /// Explores a connected component using DFS.
-    fn explore_component(
-        &self,
-        start: &str,
-        graph: &HashMap<String, HashSet<String>>,
-        visited: &mut HashSet<String>,
-    ) -> HashSet<String> {
-        let mut component = HashSet::new();
-        let mut stack = vec![start.to_string()];
-
-        while let Some(node) = stack.pop() {
-            if visited.contains(&node) {
-                continue;
-            }
-
-            visited.insert(node.clone());
-            component.insert(node.clone());
-
-            if let Some(neighbors) = graph.get(&node) {
-                for neighbor in neighbors {
-                    if !visited.contains(neighbor) {
-                        stack.push(neighbor.clone());
-                    }
+            let subject = graph.node(&full(&triple.subject));
+            if let Some(object) = resource(&triple.object).filter(|o| !is_vocabulary(o)) {
+                let object = graph.node(&object);
+                if subject != object && links.insert((subject, object)) {
+                    graph.neighbours[subject].push(object);
+                    graph.neighbours[object].push(subject);
                 }
             }
         }
 
-        component
+        let nodes = graph.neighbours.len();
+        let mut visited = vec![false; nodes];
+        for start in 0..nodes {
+            if !visited[start] {
+                let distances = graph.distances(start);
+                for (node, _) in &distances {
+                    visited[*node] = true;
+                }
+                metrics.connected_components += 1;
+                metrics.largest_component_size =
+                    metrics.largest_component_size.max(distances.len());
+            }
+        }
+        if nodes > 1 {
+            metrics.density = links.len() as f64 / (nodes as f64 * (nodes - 1) as f64);
+        }
+
+        let mut classes: Vec<usize> = schema
+            .classes
+            .iter()
+            .filter_map(|class| graph.numbers.get(class).copied())
+            .collect();
+        classes.sort_unstable();
+        let is_class: HashSet<usize> = classes.iter().copied().collect();
+        let (mut length, mut paths) = (0usize, 0usize);
+        let step = classes.len().div_ceil(MAX_PATH_SOURCES).max(1);
+        for &class in classes.iter().step_by(step) {
+            for (node, distance) in graph.distances(class) {
+                if node != class && is_class.contains(&node) {
+                    length += distance;
+                    paths += 1;
+                }
+            }
+        }
+        if paths > 0 {
+            metrics.avg_path_length = length as f64 / paths as f64;
+        }
+        metrics
     }
 
     /// Finds quality issues.
@@ -612,24 +583,134 @@ impl OntologyAnalyzer {
 
         score.max(0.0)
     }
+}
 
-    /// Checks if a URI represents a class.
-    fn is_class(&self, uri: &str) -> bool {
-        self.triples.iter().any(|t| {
-            t.subject == uri
-                && t.predicate == "rdf:type"
-                && matches!(&t.object, RdfValue::Uri(u) if u.contains("Class"))
-        })
+/// Most classes from which paths are measured.
+const MAX_PATH_SOURCES: usize = 1000;
+
+/// What the triples say about classes and properties, by full IRI.
+#[derive(Default)]
+struct Schema {
+    classes: HashSet<String>,
+    object_properties: HashSet<String>,
+    datatype_properties: HashSet<String>,
+    individuals: HashSet<String>,
+    restrictions: HashSet<String>,
+    /// Pairs of a class and a property with this domain.
+    domains: HashSet<(String, String)>,
+    /// Pairs of a class and a restriction that applies to it.
+    restricted: HashSet<(String, String)>,
+    /// The direct subclasses of the classes that have any.
+    children: HashMap<String, HashSet<String>>,
+}
+
+/// The name of a resource, that of a blank node with `_:`.
+fn resource(value: &RdfValue) -> Option<String> {
+    match value {
+        RdfValue::Uri(iri) => Some(full(iri)),
+        RdfValue::BlankNode(label) => Some(format!("_:{label}")),
+        RdfValue::Literal(..) | RdfValue::TypedLiteral(..) => None,
+    }
+}
+
+/// A graph whose nodes are numbered.
+#[derive(Default)]
+struct Graph {
+    numbers: HashMap<String, usize>,
+    neighbours: Vec<Vec<usize>>,
+}
+
+impl Graph {
+    fn node(&mut self, name: &str) -> usize {
+        if let Some(&number) = self.numbers.get(name) {
+            return number;
+        }
+        let number = self.neighbours.len();
+        self.numbers.insert(name.to_string(), number);
+        self.neighbours.push(Vec::new());
+        number
     }
 
-    /// Checks if a URI represents a property.
-    fn is_property(&self, uri: &str) -> bool {
-        self.triples.iter().any(|t| {
-            t.subject == uri
-                && t.predicate == "rdf:type"
-                && matches!(&t.object, RdfValue::Uri(u) if u.contains("Property"))
-        })
+    /// The nodes that can be reached and their distances, nearest first.
+    fn distances(&self, start: usize) -> Vec<(usize, usize)> {
+        let mut visited = HashSet::from([start]);
+        let mut found = Vec::new();
+        let mut pending = VecDeque::from([(start, 0)]);
+        while let Some((node, distance)) = pending.pop_front() {
+            found.push((node, distance));
+            for &next in &self.neighbours[node] {
+                if visited.insert(next) {
+                    pending.push_back((next, distance + 1));
+                }
+            }
+        }
+        found
     }
+}
+
+/// The most steps down from a class. Nothing here is recursive, and every
+/// link is followed a fixed number of times, however the classes are linked.
+fn hierarchy_depth(children: &HashMap<String, HashSet<String>>) -> usize {
+    let (mut down, mut up) = (Graph::default(), Graph::default());
+    for (parent, classes) in children {
+        for child in classes {
+            let (above, below) = (down.node(parent), down.node(child));
+            down.neighbours[above].push(below);
+            // The same names in the same order have the same numbers.
+            up.node(parent);
+            up.node(child);
+            up.neighbours[below].push(above);
+        }
+    }
+
+    // Kosaraju: the classes in the order in which a search leaves them ...
+    let nodes = down.neighbours.len();
+    let mut entered = vec![false; nodes];
+    let mut left = Vec::with_capacity(nodes);
+    for start in 0..nodes {
+        if std::mem::replace(&mut entered[start], true) {
+            continue;
+        }
+        let mut path = vec![(start, 0)];
+        while let Some((node, next)) = path.last_mut() {
+            if let Some(&child) = down.neighbours[*node].get(*next) {
+                *next += 1;
+                if !std::mem::replace(&mut entered[child], true) {
+                    path.push((child, 0));
+                }
+            } else {
+                left.push(*node);
+                path.pop();
+            }
+        }
+    }
+    // ... and in reverse, the groups of classes below each other, those above
+    // before those below. The level of a group follows from the groups above.
+    let mut group = vec![None; nodes];
+    let mut levels: Vec<usize> = Vec::new();
+    for &start in left.iter().rev() {
+        if group[start].is_some() {
+            continue;
+        }
+        let own = levels.len();
+        group[start] = Some(own);
+        let mut level = 0;
+        let mut pending = vec![start];
+        while let Some(node) = pending.pop() {
+            for &above in &up.neighbours[node] {
+                match group[above] {
+                    None => {
+                        group[above] = Some(own);
+                        pending.push(above);
+                    }
+                    Some(other) if other != own => level = level.max(levels[other] + 1),
+                    Some(_) => {}
+                }
+            }
+        }
+        levels.push(level);
+    }
+    levels.into_iter().max().unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -659,11 +740,108 @@ mod tests {
     #[test]
     fn test_structural_metrics() {
         let analyzer = OntologyAnalyzer::new(sample_triples());
-        let metrics = analyzer.compute_structural_metrics();
+        let metrics = analyzer.compute_structural_metrics(&analyzer.schema());
 
         assert_eq!(metrics.triple_count, 3);
         assert_eq!(metrics.class_count, 2);
         assert_eq!(metrics.datatype_property_count, 1);
+    }
+
+    fn assess(triples: &[(&str, &str, &str)]) -> QualityAssessment {
+        let triples = triples.iter().map(|(s, p, o)| Triple {
+            subject: (*s).to_string(),
+            predicate: (*p).to_string(),
+            object: match o.strip_prefix("_:") {
+                Some(label) => RdfValue::BlankNode(label.to_string()),
+                None => RdfValue::Uri((*o).to_string()),
+            },
+        });
+        OntologyAnalyzer::new(triples.collect()).assess_quality()
+    }
+
+    #[test]
+    fn the_metrics_of_a_small_ontology() {
+        let q = assess(&[
+            ("ex:A", "rdf:type", "owl:Class"),
+            // Full IRIs and prefixed names are the same.
+            (
+                "ex:B",
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "http://www.w3.org/2002/07/owl#Class",
+            ),
+            ("ex:C", "rdf:type", "rdfs:Class"),
+            ("ex:A", "rdfs:subClassOf", "owl:Thing"),
+            ("ex:B", "rdfs:subClassOf", "ex:A"),
+            ("ex:B", "rdfs:subClassOf", "_:r"),
+            ("ex:C", "rdfs:subClassOf", "ex:B"),
+            ("_:r", "rdf:type", "owl:Restriction"),
+            ("_:r", "owl:onProperty", "ex:p"),
+            ("ex:p", "rdf:type", "owl:ObjectProperty"),
+            ("ex:p", "rdfs:domain", "ex:A"),
+            ("ex:p", "rdfs:domain", "ex:B"),
+            ("ex:note", "rdf:type", "owl:AnnotationProperty"),
+            ("ex:i", "rdf:type", "ex:MyClass"),
+        ]);
+        let s = &q.structural;
+        assert_eq!(
+            (s.class_count, s.property_count, s.individual_count),
+            (3, 1, 1)
+        );
+        assert_eq!(
+            (
+                s.root_class_count,
+                s.leaf_class_count,
+                s.max_hierarchy_depth
+            ),
+            (1, 1, 2)
+        );
+        assert_eq!(s.avg_children_per_class, 1.0);
+        assert_eq!(q.richness.avg_properties_per_class, 2.0 / 3.0);
+        assert_eq!(q.richness.avg_restrictions_per_class, 1.0 / 3.0);
+        // {A, B, C, r, p}, {note}, {i, MyClass}
+        assert_eq!(
+            (
+                q.cohesion.connected_components,
+                q.cohesion.largest_component_size
+            ),
+            (3, 5)
+        );
+        // A-B 1, B-C 1, A-C 2
+        assert_eq!(q.cohesion.avg_path_length, 4.0 / 3.0);
+        assert_eq!(q.cohesion.density, 7.0 / 56.0);
+    }
+
+    #[test]
+    fn depth_ends_in_any_hierarchy() {
+        let depth = |links: Vec<(String, String)>| {
+            let mut children: HashMap<String, HashSet<String>> = HashMap::new();
+            for (child, parent) in links {
+                children.entry(parent).or_default().insert(child);
+            }
+            hierarchy_depth(&children)
+        };
+        let link = |child: String, parent: String| (child, parent);
+        // A root above a cycle of three, with one class below.
+        let cycle = ["a r", "b a", "c b", "a c", "d c"]
+            .iter()
+            .filter_map(|pair| pair.split_once(' '))
+            .map(|(child, parent)| link(child.to_string(), parent.to_string()))
+            .collect();
+        assert_eq!(depth(cycle), 2);
+        // 2^60 paths through stacked diamonds.
+        let diamonds = (0..60).flat_map(|i| {
+            [("l", i), ("r", i)].into_iter().flat_map(move |(side, i)| {
+                [
+                    link(format!("{side}{i}"), format!("n{i}")),
+                    link(format!("n{}", i + 1), format!("{side}{i}")),
+                ]
+            })
+        });
+        assert_eq!(depth(diamonds.collect()), 120);
+        // Too deep for recursion.
+        let chain = (0..100_000).map(|i| link(format!("{}", i + 1), format!("{i}")));
+        assert_eq!(depth(chain.collect()), 100_000);
+        assert_eq!(depth(Vec::new()), 0);
     }
 
     #[test]

@@ -1,0 +1,69 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+/// @title Offsets
+/// @notice Impacts on nature and the areas that make up for them, at 3:2
+/// @dev The admin enters the offsets, and the contract trusts him with them
+contract Offsets {
+    struct Impact {
+        address developer;
+        /// @dev In square metres
+        uint256 area;
+        uint256 offsetRequired;
+        uint256 offsetAchieved;
+    }
+
+    struct Offset {
+        uint256 impactId;
+        uint256 area;
+        bool counted;
+    }
+
+    address public immutable admin;
+    mapping(uint256 => Impact) public impacts;
+    uint256 public impactCount;
+    mapping(uint256 => Offset) public offsets;
+    uint256 public offsetCount;
+
+    event ImpactRegistered(uint256 indexed impactId, address indexed developer, uint256 area, uint256 offsetRequired);
+    event OffsetRecorded(uint256 indexed offsetId, uint256 indexed impactId, uint256 area);
+    event OffsetAchieved(uint256 indexed offsetId, uint256 indexed impactId, uint256 area);
+
+    constructor() {
+        admin = msg.sender;
+    }
+
+    /// @notice Register an impact of the caller on nature
+    function registerImpact(uint256 area) external returns (uint256 impactId) {
+        require(area > 0 && area <= type(uint128).max, "Invalid area");
+        impactId = impactCount++;
+        // Rounded up
+        uint256 offsetRequired = (area * 3 + 2 - 1) / 2;
+        impacts[impactId] = Impact(msg.sender, area, offsetRequired, 0);
+        emit ImpactRegistered(impactId, msg.sender, area, offsetRequired);
+    }
+
+    /// @notice Record an area that makes up for an impact
+    function recordOffset(uint256 impactId, uint256 area) external returns (uint256 offsetId) {
+        require(impactId < impactCount, "No such impact");
+        require(msg.sender == admin, "Not authorized");
+        require(area > 0 && area <= type(uint128).max, "Invalid area");
+        offsetId = offsetCount++;
+        offsets[offsetId] = Offset(impactId, area, false);
+        emit OffsetRecorded(offsetId, impactId, area);
+        _count(offsetId);
+    }
+
+    /// @notice Whether the areas that count make up for an impact
+    function isOffsetComplete(uint256 impactId) external view returns (bool) {
+        require(impactId < impactCount, "No such impact");
+        return impacts[impactId].offsetAchieved >= impacts[impactId].offsetRequired;
+    }
+
+    function _count(uint256 offsetId) private {
+        Offset storage offset = offsets[offsetId];
+        offset.counted = true;
+        impacts[offset.impactId].offsetAchieved += offset.area;
+        emit OffsetAchieved(offsetId, offset.impactId, offset.area);
+    }
+}

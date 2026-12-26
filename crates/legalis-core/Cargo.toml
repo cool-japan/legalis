@@ -65,7 +65,7 @@ oracle-tests = ["oracle", "legalis-net/test-util", "dep:tokio"]
 # `llm_backends`: an OpenAI-compatible chat-completions back end for
 # `llm_interpretation::LlmBackend` and `finetuned_llm` through legalis-net
 # (blocking calls run on the back end's own Tokio runtime).
-llm-http = ["net", "dep:tokio"]
+llm-http = ["net", "legalis-net/llm", "dep:tokio"]
 # Test-only: runs the LLM back-end tests against legalis-net's in-process
 # mock HTTP server. Not for use by dependents.
 llm-http-tests = ["llm-http", "legalis-net/test-util"]
@@ -98,6 +98,10 @@ wasm-encoder.workspace = true
 # SIMD vectors of `simd_eval` (Pure Rust: core::arch intrinsics behind a
 # safe API, plain arrays on targets without SIMD).
 wide.workspace = true
+
+# `subprocess`: ending a program together with the processes it started.
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

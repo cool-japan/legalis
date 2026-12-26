@@ -1,0 +1,50 @@
+;; Housing Support Act
+;; Contract: housing_support
+
+;; Define contract owner
+(define-data-var owner principal tx-sender)
+
+;; Define error codes
+(define-constant ERR-NOT-AUTHORIZED (err u100))
+(define-constant ERR-INVALID-PARAM (err u101))
+(define-constant ERR-NO-CLOCK (err u102))
+
+;; Check eligibility based on conditions. Inputs (a text is its UTF-8 bytes):
+;;   age: age in completed years
+;;   income: income in whole units of currency
+;;   rel_employment: whether the entity has any relationship employment
+;;   residency_months: completed months of residence
+;;   in_country_JP: whether the entity is in the country "JP"
+;;   has_status: whether the entity has the attribute "status"
+;;   attr_status: value of the attribute "status"
+;;   pct_ownership: percentage of "ownership"
+(define-read-only (check-eligibility (age uint) (income uint) (rel_employment bool) (residency_months uint) (in_country_JP bool) (has_status bool) (attr_status (buff 1024)) (pct_ownership uint))
+  (let ((current_time (unwrap! (get-stacks-block-info? time (- stacks-block-height u1)) ERR-NO-CLOCK)))
+    (asserts! (>= current_time u1711929600) ERR-INVALID-PARAM)
+    (asserts! (< current_time u2027462400) ERR-INVALID-PARAM)
+    (asserts! (>= age u18) ERR-INVALID-PARAM)
+    (asserts! (or (< income u30000) (and (< income u45000) (not rel_employment))) ERR-INVALID-PARAM)
+    (asserts! (>= residency_months u24) ERR-INVALID-PARAM)
+    (asserts! in_country_JP ERR-INVALID-PARAM)
+    (asserts! has_status ERR-INVALID-PARAM)
+    (asserts! (or (is-eq attr_status 0x74656e616e74) (is-eq attr_status 0x686f6d656c657373)) ERR-INVALID-PARAM)
+    (asserts! (<= pct_ownership u50) ERR-INVALID-PARAM)
+    (ok true)
+  )
+)
+
+;; To whom the owner has applied the effect
+(define-map eligible principal bool)
+
+(define-read-only (is-eligible (applicant principal))
+  (default-to false (map-get? eligible applicant))
+)
+
+;; Apply effect (only owner). Grant: Support
+(define-public (apply-effect (applicant principal))
+  (begin
+    (asserts! (is-eq contract-caller (var-get owner)) ERR-NOT-AUTHORIZED)
+    (map-set eligible applicant true)
+    (ok true)
+  )
+)

@@ -1,0 +1,92 @@
+;; FunC contract for TON
+;; Housing Allowance Act
+
+#include "imports/stdlib.fc";
+
+;; Initial data: the owner (MsgAddress) and an empty dictionary (a 0 bit)
+global slice owner;
+global cell record;  ;; one entry per beneficiary
+
+;; What one application of the effect pays, in nanotons
+const int PAYMENT = 1500000000;
+;; For the fees of both messages; the rest goes back to the owner
+const int FEES = 50000000;
+;; Kept for the storage of the contract
+const int RESERVE = 20000000;
+
+int same_address(slice a, slice b) asm "SDEQ";
+(slice, int) find(cell dict, int key_len, slice key) asm(key dict key_len) "DICTGET" "NULLSWAPIFNOT";
+
+() load_data() impure {
+    var ds = get_data().begin_parse();
+    owner = ds~load_msg_addr();
+    record = ds~load_dict();
+}
+
+() save_data() impure {
+    set_data(begin_cell()
+        .store_slice(owner)
+        .store_dict(record)
+        .end_cell());
+}
+
+;; Whether the statute applies to the stated facts. Inputs (a yes/no fact is
+;; 0 for no, a text is a slice of its UTF-8 bytes):
+int check_eligibility() method_id {
+    return -1;  ;; true in FunC
+}
+
+;; Only the owner. MonetaryTransfer: Housing allowance (amount = 1.50, currency = TON)
+() apply_effect(slice sender, int balance, int msg_value, slice beneficiary) impure {
+    load_data();
+    throw_unless(100, same_address(sender, owner));  ;; Only owner
+    throw_unless(106, beneficiary.slice_bits() == 267);  ;; an account, addr_std without anycast
+    throw_unless(105, msg_value >= PAYMENT + FEES);  ;; the owner sends the money
+    int total = PAYMENT;
+    (slice entry, int found) = find(record, 267, beneficiary);
+    if (found) {
+        total += entry~load_coins();
+    }
+    record~dict_set_builder(267, beneficiary, begin_cell().store_coins(total));
+    save_data();
+    raw_reserve(max(balance - msg_value, RESERVE), 0);
+    ;; Does not bounce: the money also reaches an account without a contract
+    send_raw_message(begin_cell()
+        .store_uint(0x10, 6)
+        .store_slice(beneficiary)
+        .store_coins(PAYMENT)
+        .store_uint(0, 107)
+        .end_cell(), 1);
+    send_raw_message(begin_cell()
+        .store_uint(0x10, 6)
+        .store_slice(sender)
+        .store_coins(0)
+        .store_uint(0, 107)
+        .end_cell(), 128 + 2);
+}
+
+() recv_internal(int my_balance, int msg_value, cell in_msg_full, slice in_msg_body) impure {
+    slice cs = in_msg_full.begin_parse();
+    int flags = cs~load_uint(4);
+    if (flags & 1) {  ;; a bounced message
+        return ();
+    }
+    if (in_msg_body.slice_bits() < 32) {  ;; a plain transfer, for the storage fees
+        return ();
+    }
+    int op = in_msg_body~load_uint(32);
+    if (op == 0) {  ;; a transfer with a comment
+        return ();
+    }
+    throw_unless(0xffff, op == 1);
+    slice beneficiary = in_msg_body~load_msg_addr();
+    in_msg_body.end_parse();
+    apply_effect(cs~load_msg_addr(), my_balance, msg_value, beneficiary);
+}
+
+;; Total paid to a beneficiary, in nanotons
+int paid(slice beneficiary) method_id {
+    load_data();
+    (slice entry, int found) = find(record, 267, beneficiary);
+    return found ? entry~load_coins() : 0;
+}

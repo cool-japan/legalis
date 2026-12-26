@@ -1,0 +1,17 @@
+{
+  "job_id": "job1",
+  "processed_files": [
+    "out016/src/a.l4",
+    "out016/src/b.l4"
+  ],
+  "total_files": 2,
+  "progress": 1.0,
+  "start_time": {
+    "secs_since_epoch": 1798182726,
+    "nanos_since_epoch": 935780000
+  },
+  "last_checkpoint": {
+    "secs_since_epoch": 1798182726,
+    "nanos_since_epoch": 939643000
+  }
+}

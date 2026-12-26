@@ -282,6 +282,62 @@ STATUTE diff-test: "New Version" {
 }
 
 #[test]
+fn test_diff_of_json_files_can_fail_on_a_severity() {
+    let temp_dir = TempDir::new().unwrap();
+    let parser = legalis_dsl::LegalDslParser::new();
+    let file = |name: &str, age: u32| {
+        let text = format!("STATUTE s: \"S\" {{ WHEN AGE >= {age} THEN GRANT \"g\" }}");
+        let statute = parser.parse_statute(&text).unwrap();
+        create_test_statute(&temp_dir, name, &serde_json::to_string(&statute).unwrap())
+    };
+    let old = file("old.statute.json", 18);
+    let new = file("new.statute.json", 21);
+    let diff = |new: &std::path::Path, fail_on: Option<&str>| {
+        let (_env, mut cmd) = common::legalis_cmd();
+        cmd.arg("diff").arg("--old").arg(&old).arg("--new").arg(new);
+        if let Some(severity) = fail_on {
+            cmd.arg("--fail-on").arg(severity);
+        }
+        cmd.assert()
+    };
+    diff(&new, None).success();
+    diff(&new, Some("minor"))
+        .failure()
+        .code(1)
+        .stdout(predicate::str::contains("Severity:"))
+        .stderr(predicate::str::contains("severity"));
+    diff(&new, Some("breaking")).success();
+    diff(&old, Some("minor")).success();
+}
+
+/// What the import of a conversion loses is reported when the format was
+/// detected, too.
+#[test]
+fn test_convert_reports_the_losses_of_both_halves() {
+    let temp_dir = TempDir::new().unwrap();
+    let source = create_test_statute(
+        &temp_dir,
+        "clause.l4",
+        "RULE Sale WHEN the moon is full THEN Buyer MUST pay the price\n",
+    );
+    let report = |from: Option<&str>| {
+        let (_env, mut cmd) = common::legalis_cmd();
+        cmd.arg("convert").arg("--input").arg(&source);
+        if let Some(from) = from {
+            cmd.arg("--from").arg(from);
+        }
+        cmd.arg("--to").arg("catala");
+        let output = cmd.assert().success().get_output().stdout.clone();
+        let text = String::from_utf8(output).unwrap();
+        let start = text.find("--- Conversion Report ---").unwrap();
+        text[start..].to_string()
+    };
+    let named = report(Some("l4"));
+    assert!(named.contains("Unsupported features:"), "{named}");
+    assert_eq!(named, report(None));
+}
+
+#[test]
 fn test_complexity_command() {
     let temp_dir = TempDir::new().unwrap();
     let statute_file = create_test_statute(&temp_dir, "test.leg", complex_statute_dsl());

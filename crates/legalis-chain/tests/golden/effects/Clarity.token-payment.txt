@@ -1,0 +1,70 @@
+;; Housing Allowance Act
+;; Contract: token_payment
+
+;; Define contract owner
+(define-data-var owner principal tx-sender)
+
+;; Define error codes
+(define-constant ERR-NOT-AUTHORIZED (err u100))
+(define-constant ERR-INVALID-PARAM (err u101))
+
+;; Check eligibility based on conditions. Inputs (a text is its UTF-8 bytes):
+;;   age: age in completed years
+;;   income: income in whole units of currency
+(define-read-only (check-eligibility (age uint) (income uint))
+  (begin
+    (ok true)
+  )
+)
+
+(define-constant ERR-WRONG-TOKEN (err u103))
+(define-constant ERR-TOKEN-ALREADY-SET (err u104))
+(define-constant ERR-TOKEN-DECIMALS (err u105))
+(define-constant ERR-PAYMENT-FAILED (err u106))
+
+;; The functions of a SIP-010 token that a payment uses
+(define-trait payment-token
+  (
+    (transfer (uint principal principal (optional (buff 34))) (response bool uint))
+    (get-balance (principal) (response uint uint))
+    (get-decimals () (response uint uint))
+  )
+)
+
+;; The token the owner chose for the currency of the statute
+(define-data-var token-contract (optional principal) none)
+
+;; Set the token, once. The owner answers for its value.
+(define-public (set-payment-token (token <payment-token>))
+  (begin
+    (asserts! (is-eq contract-caller (var-get owner)) ERR-NOT-AUTHORIZED)
+    (asserts! (is-none (var-get token-contract)) ERR-TOKEN-ALREADY-SET)
+    (ok (var-set token-contract (some (contract-of token))))
+  )
+)
+
+;; Total paid to each beneficiary, in the smallest units
+(define-map paid principal uint)
+
+(define-read-only (get-paid (applicant principal))
+  (default-to u0 (map-get? paid applicant))
+)
+
+;; Apply effect (only owner). MonetaryTransfer: Housing allowance (amount = 1050.50, currency = JPY)
+(define-public (apply-effect (applicant principal) (token <payment-token>))
+  (begin
+    (asserts! (is-eq contract-caller (var-get owner)) ERR-NOT-AUTHORIZED)
+    (asserts! (is-eq (some (contract-of token)) (var-get token-contract)) ERR-WRONG-TOKEN)
+    (let (
+        (units (* u10505 (pow u10 (try! (contract-call? token get-decimals)))))
+        (amount (/ units u10))
+        (balance (try! (contract-call? token get-balance applicant)))
+      )
+      (asserts! (is-eq (* amount u10) units) ERR-TOKEN-DECIMALS)
+      (map-set paid applicant (+ (get-paid applicant) amount))
+      (asserts! (try! (contract-call? token transfer amount tx-sender applicant none)) ERR-PAYMENT-FAILED)
+      (asserts! (is-eq (try! (contract-call? token get-balance applicant)) (+ balance amount)) ERR-PAYMENT-FAILED)
+    )
+    (ok true)
+  )
+)

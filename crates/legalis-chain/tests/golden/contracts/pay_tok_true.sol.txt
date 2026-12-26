@@ -1,0 +1,171 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
+
+/// @dev A user operation as the entry points of ERC-4337 take it from v0.7 on
+struct PackedUserOperation {
+    address sender;
+    uint256 nonce;
+    bytes initCode;
+    bytes callData;
+    bytes32 accountGasLimits;
+    uint256 preVerificationGas;
+    bytes32 gasFees;
+    bytes paymasterAndData;
+    bytes signature;
+}
+
+interface IEntryPoint {
+    function balanceOf(address account) external view returns (uint256);
+
+    function depositTo(address account) external payable;
+
+    function withdrawTo(address payable withdrawAddress, uint256 withdrawAmount) external;
+
+    function addStake(uint32 unstakeDelaySec) external payable;
+
+    function unlockStake() external;
+
+    function withdrawStake(address payable withdrawAddress) external;
+}
+
+/// @title Payer
+/// @notice An ERC-4337 paymaster that pays the gas of accounts for tokens
+/// @dev After the 52 bytes of address and gas limits, `paymasterAndData` holds
+/// abi.encodePacked(address token, uint256 maxTokens). The account needs to have given this
+/// contract an allowance. The most that an operation can cost is taken before it runs, and the
+/// rest given back after it. Bundlers ask a paymaster that does this for a stake.
+contract Payer {
+    using SafeERC20 for IERC20;
+
+    /// @notice The entry point, v0.7 or later
+    IEntryPoint public immutable entryPoint;
+    address public immutable owner;
+    /// @notice Wei that the deployment puts into the deposit of this contract, at least
+    uint256 public constant INITIAL_DEPOSIT = 1000;
+    /// @notice Smallest units of a token for one ether of gas; 0 if the token is not taken
+    /// @dev The owner has to keep the prices up to date
+    mapping(address => uint256) public tokensPerEther;
+
+    event TokenPriceSet(address indexed token, uint256 tokensPerEther);
+    event GasPaid(address indexed account, address indexed token, uint256 tokens);
+
+    /// @notice The least `paymasterPostOpGasLimit` that an operation needs
+    uint256 public constant POST_OP_GAS = 100000;
+
+    modifier onlyOwner() {
+        require(msg.sender == owner, "Only owner");
+        _;
+    }
+
+    modifier onlyEntryPoint() {
+        require(msg.sender == address(entryPoint), "Only the entry point");
+        _;
+    }
+
+    constructor(address entryPoint_, uint256[] memory tokensPerEther_) payable {
+        require(entryPoint_.code.length > 0, "Entry point has no code");
+        entryPoint = IEntryPoint(entryPoint_);
+        owner = msg.sender;
+        require(tokensPerEther_.length == 2, "One price for each token");
+        _setTokenPrice(0x0000000000000000000000000000000000001001, tokensPerEther_[0]);
+        _setTokenPrice(0x0000000000000000000000000000000000001002, tokensPerEther_[1]);
+        require(msg.value >= INITIAL_DEPOSIT, "Initial deposit required");
+        IEntryPoint(entryPoint_).depositTo{value: msg.value}(address(this));
+    }
+
+    /// @notice Add to what this contract can pay at the entry point
+    function deposit() external payable {
+        entryPoint.depositTo{value: msg.value}(address(this));
+    }
+
+    function getDeposit() external view returns (uint256) {
+        return entryPoint.balanceOf(address(this));
+    }
+
+    function withdrawTo(address payable to, uint256 amount) external onlyOwner {
+        entryPoint.withdrawTo(to, amount);
+    }
+
+    /// @notice Stake at the entry point, which bundlers may ask a paymaster for
+    function addStake(uint32 unstakeDelaySec) external payable onlyOwner {
+        entryPoint.addStake{value: msg.value}(unstakeDelaySec);
+    }
+
+    function unlockStake() external onlyOwner {
+        entryPoint.unlockStake();
+    }
+
+    function withdrawStake(address payable to) external onlyOwner {
+        entryPoint.withdrawStake(to);
+    }
+
+    /// @notice Set the price of ether in a token; 0 to take the token no more
+    function setTokenPrice(address token, uint256 tokensPerEther_) external onlyOwner {
+        _setTokenPrice(token, tokensPerEther_);
+    }
+
+    /// @notice Take tokens that operations have paid
+    /// @dev Of a running operation the tokens are here too, but only within the call of the
+    /// entry point
+    function withdrawTokens(IERC20 token, address to, uint256 amount) external onlyOwner {
+        token.safeTransfer(to, amount);
+    }
+
+    function _setTokenPrice(address token, uint256 tokensPerEther_) private {
+        require(token.code.length > 0, "Token has no code");
+        tokensPerEther[token] = tokensPerEther_;
+        emit TokenPriceSet(token, tokensPerEther_);
+    }
+
+    /// @dev Rounded up
+    function _inTokens(uint256 cost, uint256 price) private pure returns (uint256) {
+        return (cost * price + 1 ether - 1) / 1 ether;
+    }
+
+    /// @notice Called by the entry point: takes the most that the operation can cost
+    function validatePaymasterUserOp(PackedUserOperation calldata userOp, bytes32, uint256 maxCost)
+        external
+        onlyEntryPoint
+        returns (bytes memory context, uint256 validationData)
+    {
+        require(userOp.paymasterAndData.length == 52 + 20 + 32, "Wrong length of paymasterAndData");
+        IERC20 token = IERC20(address(bytes20(userOp.paymasterAndData[52:72])));
+        uint256 price = tokensPerEther[address(token)];
+        require(price != 0, "Token not allowed");
+        uint256 taken = _inTokens(maxCost, price);
+        require(taken <= uint256(bytes32(userOp.paymasterAndData[72:104])), "More tokens than allowed");
+        uint256 before = token.balanceOf(address(this));
+        token.safeTransferFrom(userOp.sender, address(this), taken);
+        require(token.balanceOf(address(this)) >= before + taken, "Tokens missing");
+        return (abi.encode(userOp.sender, token, price, taken, _extraGas(userOp)), 0);
+    }
+
+    /// @notice Called by the entry point: gives back what was not needed
+    function postOp(uint8, bytes calldata context, uint256 actualGasCost, uint256 actualUserOpFeePerGas)
+        external
+        onlyEntryPoint
+    {
+        (address account, IERC20 token, uint256 price, uint256 taken, uint256 extraGas) =
+            abi.decode(context, (address, IERC20, uint256, uint256, uint256));
+        uint256 due = _inTokens(actualGasCost + extraGas * actualUserOpFeePerGas, price);
+        if (due < taken) {
+            token.safeTransfer(account, taken - due);
+        } else {
+            due = taken;
+        }
+        emit GasPaid(account, address(token), due);
+    }
+
+    /// @dev Gas that the entry point charges without having told `postOp`: that of `postOp`
+    /// itself and the tenth of the unused gas of the call. This is the most it can be, so that
+    /// an account pays a little too much rather than this contract.
+    function _extraGas(PackedUserOperation calldata userOp) private pure returns (uint256) {
+        uint256 postOpGas = uint128(bytes16(userOp.paymasterAndData[36:52]));
+        require(postOpGas >= POST_OP_GAS, "Too little gas for postOp");
+        uint256 callGas = uint128(uint256(userOp.accountGasLimits));
+        return postOpGas + callGas / 10;
+    }
+}

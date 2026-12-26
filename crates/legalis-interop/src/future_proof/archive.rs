@@ -4,12 +4,21 @@
 //! reader needs to trust and migrate it:
 //!
 //! - a **manifest** of descriptive metadata (title, agent, dates, counts);
-//! - the **payload** as lossless [`StructuredStatute`] provenance records;
+//! - the **payload** as [`StructuredStatute`] records that hold the statutes
+//!   whole (see [versions](#versions));
 //! - redundant **fixity** checksums under several quantum-aware algorithms;
 //! - a **migration history** recording every format conversion applied;
-//! - an optional post-quantum **hash-based signature**; and
-//! - a versioned **crypto envelope** describing the protecting algorithms so the
-//!   scheme can be upgraded in place.
+//! - an optional post-quantum **hash-based signature** of the payload; and
+//! - a versioned **crypto envelope** describing the protecting algorithms, so
+//!   that weak ones are found and replaced ([`PreservationArchive::reprotected`]).
+//!
+//! Checksums show that the payload was damaged, not that somebody changed it:
+//! whoever changes it can compute them again. The same holds for a signature
+//! that is checked with the key in the archive. Who made an archive is known
+//! only from a key that the reader trusts already:
+//! [`PreservationArchive::verify_signature_with`] for the signature in the
+//! archive, and [`SignedArchive`] for
+//! archives that are signed as a whole, manifest and history included.
 //!
 //! The container serialises to a single self-describing JSON document (the
 //! canonical form used by the [`crate::FormatImporter`] / [`crate::FormatExporter`]
@@ -17,39 +26,169 @@
 //! [BagIt](https://datatracker.ietf.org/doc/html/rfc8493) file set
 //! (`bagit.txt`, `bag-info.txt`, `manifest-<alg>.txt`, `data/`).
 //!
+//! # Versions
+//!
+//! Archives are written with the schema [`SCHEMA`]. Every record of theirs has
+//! [`StructuredStatute::exact`], so that exceptions, discretion, validity dates
+//! and compound conditions come back as they were. Checksums and signatures are
+//! over the payload as compact JSON with the members of every object sorted by
+//! their names, as in RFC 8785 (JCS); the one difference is that integers
+//! above 2^53 are written in full, where JCS has no form for them. A statute
+//! that JSON cannot hold (a number that is not finite, conditions nested deeper
+//! than [`legalis_core::MAX_CONDITION_DEPTH`]) is an error.
+//!
+//! Archives of 0.1.6, [`SCHEMA_V1`], are read and verified as before. Their
+//! records have no exceptions, discretion or validity dates, and compound
+//! conditions as text. A document whose schema and records do not belong
+//! together is refused.
+//!
 //! [`ArchivalStrategy`] presets and [`ArchivalPlan`] provide the
 //! "format archival strategies" layer: a policy object (which digests, whether
 //! to sign, retention) plus a dry-run plan with quantum-resistance warnings.
 
 use super::agility::{AlgorithmRegistry, CryptoEnvelope, CryptoSuite, SignatureScheme};
-use super::checksum::{Checksum, ChecksumAlgorithm, compute_set, verify_set};
+use super::checksum::{Checksum, ChecksumAlgorithm, MAX_ROUNDS, compute_set, verify_set};
 use super::hash_sig::{MerklePublicKey, MerkleSignature, MerkleSigner, merkle_verify};
-use super::{now_rfc3339, sha256, tagged_hash};
-use crate::formats_nextgen::{StructuredStatute, build_structured};
+use super::signed::{SIGNED_SCHEMA, SignedArchive};
+use super::{constant_time_eq, now_rfc3339, sha256, tagged_hash};
+use crate::formats_nextgen::StructuredStatute;
 use crate::{
     ConversionReport, FormatExporter, FormatImporter, InteropError, InteropResult, LegalFormat,
 };
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Duration, Utc};
 use legalis_core::Statute;
+use legalis_crypto::canonical::canonicalize_value;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
-/// Schema identifier for the preservation archive format.
-pub const SCHEMA: &str = "legalis.preservation-archive/v1";
+/// Schema identifier of the archives that are written.
+pub const SCHEMA: &str = "legalis.preservation-archive/v2";
+
+/// Schema identifier of the archives of 0.1.6, which are read.
+pub const SCHEMA_V1: &str = "legalis.preservation-archive/v1";
 
 /// BagIt version produced by [`PreservationArchive::to_bagit_files`].
 pub const BAGIT_VERSION: &str = "1.0";
 
+/// Most checksums of an archive.
+const MAX_CHECKSUMS: usize = 32;
+
+/// Refuses more work than the checksums of an archive are worth.
+fn check_effort<'a>(
+    algorithms: impl ExactSizeIterator<Item = &'a ChecksumAlgorithm>,
+) -> InteropResult<()> {
+    let count = algorithms.len();
+    let rounds: u64 = algorithms.map(|a| u64::from(a.rounds())).sum();
+    if count > MAX_CHECKSUMS || rounds > u64::from(MAX_ROUNDS) {
+        return Err(InteropError::ValidationError(format!(
+            "{count} checksums with {rounds} rounds are more than an archive may have \
+             ({MAX_CHECKSUMS} with {MAX_ROUNDS})"
+        )));
+    }
+    Ok(())
+}
+
 /// Name of the software agent recorded in archives.
 const SOURCE_SOFTWARE: &str = "legalis-interop";
 
+fn not_canonical(error: impl std::fmt::Display) -> InteropError {
+    InteropError::SerializationError(format!("failed to canonicalise payload: {error}"))
+}
+
 /// Serialises the structured payload to deterministic, canonical bytes (the
-/// bytes fixity and signatures are computed over).
+/// bytes fixity and signatures are computed over). The records themselves
+/// decide on the form, since the schema is not signed with them.
 fn payload_bytes(payload: &[StructuredStatute]) -> InteropResult<Vec<u8>> {
-    serde_json::to_vec(payload).map_err(|error| {
-        InteropError::SerializationError(format!("failed to canonicalise payload: {error}"))
-    })
+    if payload.iter().all(|record| record.exact.is_none()) {
+        return serde_json::to_vec(payload).map_err(not_canonical);
+    }
+    let mut text = String::new();
+    write_canonical(
+        &mut text,
+        &serde_json::to_value(payload).map_err(not_canonical)?,
+    )?;
+    Ok(text.into_bytes())
+}
+
+/// RFC 8785, except that every integer is written in full.
+fn write_canonical(out: &mut String, value: &Value) -> InteropResult<()> {
+    match value {
+        Value::Array(items) => {
+            out.push('[');
+            for (n, item) in items.iter().enumerate() {
+                if n > 0 {
+                    out.push(',');
+                }
+                write_canonical(out, item)?;
+            }
+            out.push(']');
+        }
+        Value::Object(members) => {
+            let mut members: Vec<_> = members.iter().collect();
+            members.sort_by(|(a, _), (b, _)| a.encode_utf16().cmp(b.encode_utf16()));
+            out.push('{');
+            for (n, (name, member)) in members.into_iter().enumerate() {
+                if n > 0 {
+                    out.push(',');
+                }
+                out.push_str(
+                    &canonicalize_value(&Value::from(name.as_str())).map_err(not_canonical)?,
+                );
+                out.push(':');
+                write_canonical(out, member)?;
+            }
+            out.push('}');
+        }
+        Value::Number(number) if !number.is_f64() => out.push_str(&number.to_string()),
+        leaf => out.push_str(&canonicalize_value(leaf).map_err(not_canonical)?),
+    }
+    Ok(())
+}
+
+/// Parses JSON as deep as it goes. The recursion is bounded all the same:
+/// legalis-core refuses conditions beyond its limit, and nothing else in an
+/// archive is nested.
+fn from_deep_json<'a, T: Deserialize<'a>>(source: &'a str) -> serde_json::Result<T> {
+    let mut reader = serde_json::Deserializer::from_str(source);
+    reader.disable_recursion_limit();
+    let value = T::deserialize(&mut reader)?;
+    reader.end()?;
+    Ok(value)
+}
+
+/// The records of `statutes` and their canonical bytes.
+fn whole_payload(statutes: &[Statute]) -> InteropResult<(Vec<StructuredStatute>, String)> {
+    let payload: Vec<_> = statutes
+        .iter()
+        .map(StructuredStatute::from_statute_exactly)
+        .collect();
+    let lost = |why: String| {
+        InteropError::SerializationError(format!("JSON cannot hold the statutes: {why}"))
+    };
+    let text = String::from_utf8(payload_bytes(&payload)?).map_err(not_canonical)?;
+    // An archive that cannot be read again is none.
+    let read: Vec<StructuredStatute> = from_deep_json(&text).map_err(|e| lost(e.to_string()))?;
+    if read != payload {
+        return Err(lost("a value comes back as another one".to_string()));
+    }
+    Ok((payload, text))
+}
+
+/// The report on an archive of `statutes`, which holds them whole.
+pub(super) fn whole_report(statutes: &[Statute]) -> ConversionReport {
+    let mut report = ConversionReport::new(LegalFormat::Legalis, LegalFormat::PreservationArchive);
+    report.statutes_converted = statutes.len();
+    report
+}
+
+/// Why an archive cannot hold `statute`; empty when it can.
+pub(super) fn unrepresented(statute: &Statute) -> Vec<String> {
+    match whole_payload(std::slice::from_ref(statute)) {
+        Ok(_) => Vec::new(),
+        Err(error) => vec![format!("the statute cannot be exported: {error}")],
+    }
 }
 
 /// Descriptive metadata for the archive (maps to BagIt `bag-info.txt`).
@@ -112,7 +251,8 @@ impl MigrationRecord {
 pub struct ArchiveSignature {
     /// Signature scheme identifier.
     pub scheme: String,
-    /// Public key needed to verify the signature.
+    /// Public key that belongs to the signature. It says nothing about who
+    /// signed: compare it with a key you trust.
     pub public_key: MerklePublicKey,
     /// The hash-based signature value.
     pub signature: MerkleSignature,
@@ -130,16 +270,16 @@ pub struct FixityReport {
 }
 
 impl FixityReport {
-    /// Whether every checksum verified.
+    /// Whether every checksum verified, and there was at least one.
     pub fn is_valid(&self) -> bool {
-        self.failures.is_empty()
+        self.checked > 0 && self.failures.is_empty()
     }
 }
 
 /// A self-describing, BagIt-like long-term preservation container.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PreservationArchive {
-    /// Schema identifier ([`SCHEMA`]).
+    /// Schema identifier ([`SCHEMA`] or [`SCHEMA_V1`]).
     pub schema: String,
     /// BagIt version of the projected file set.
     pub bagit_version: String,
@@ -147,7 +287,7 @@ pub struct PreservationArchive {
     pub manifest: ArchiveManifest,
     /// Versioned crypto envelope describing protecting algorithms.
     pub crypto: CryptoEnvelope,
-    /// Lossless statute provenance.
+    /// The statutes.
     pub payload: Vec<StructuredStatute>,
     /// Redundant fixity checksums over the canonical payload.
     pub fixity: Vec<Checksum>,
@@ -161,17 +301,25 @@ pub struct PreservationArchive {
 
 impl PreservationArchive {
     /// Builds an unsigned archive from a statute corpus and a strategy.
+    ///
+    /// The envelope names no signature scheme until the archive is signed.
+    ///
+    /// # Errors
+    ///
+    /// [`InteropError::ValidationError`] for a strategy with more than 32
+    /// checksums or [`MAX_ROUNDS`] rounds;
+    /// [`InteropError::SerializationError`] for a statute that JSON cannot
+    /// hold (see [versions](self#versions)).
     pub fn build(statutes: &[Statute], strategy: &ArchivalStrategy) -> InteropResult<Self> {
-        let payload = build_structured(statutes);
-        let canonical = payload_bytes(&payload)?;
+        let (payload, canonical) = whole_payload(statutes)?;
+        let canonical = canonical.into_bytes();
         let algorithms = strategy.effective_algorithms();
+        check_effort(algorithms.iter())?;
         let fixity = compute_set(&algorithms, &canonical);
         let suite = CryptoSuite {
             name: strategy.profile.clone(),
             digest: strategy.strongest_digest().family_id().to_string(),
-            signature: strategy
-                .signature_scheme
-                .map(|s| s.canonical_id().to_string()),
+            signature: None,
         };
         let manifest = ArchiveManifest {
             title: format!("Legalis preservation archive ({} statutes)", statutes.len()),
@@ -209,7 +357,14 @@ impl PreservationArchive {
     }
 
     /// Re-verifies all fixity checksums against the current payload.
+    ///
+    /// # Errors
+    ///
+    /// [`InteropError::ValidationError`] when the archive has more than 32
+    /// checksums or [`MAX_ROUNDS`] rounds; none is computed then.
     pub fn verify_fixity(&self) -> InteropResult<FixityReport> {
+        let algorithms: Vec<_> = self.fixity.iter().map(|c| c.algorithm).collect();
+        check_effort(algorithms.iter())?;
         let canonical = self.canonical_payload_bytes()?;
         let failures = verify_set(&self.fixity, &canonical);
         Ok(FixityReport {
@@ -223,22 +378,69 @@ impl PreservationArchive {
         self.migrations.push(record);
     }
 
+    /// The same content, protected by the algorithms of `strategy`: new
+    /// checksums, a new envelope, and no signature (the old one covers the
+    /// payload still, but not by an algorithm of the new envelope; sign the
+    /// result). The history gets no entry, since the format is the same; the
+    /// notes of the envelope say what was replaced.
+    ///
+    /// # Errors
+    ///
+    /// [`InteropError::ValidationError`] when the checksums of this archive
+    /// do not verify: new ones would hide the damage.
+    pub fn reprotected(&self, strategy: &ArchivalStrategy) -> InteropResult<Self> {
+        let report = self.verify_fixity()?;
+        if !report.is_valid() {
+            return Err(InteropError::ValidationError(format!(
+                "the payload does not match its checksums ({}); restore it first",
+                shown_failures(&report)
+            )));
+        }
+        let algorithms = strategy.effective_algorithms();
+        check_effort(algorithms.iter())?;
+        let ids = |algorithms: &mut dyn Iterator<Item = ChecksumAlgorithm>| {
+            let ids: Vec<_> = algorithms.map(|a| a.canonical_id()).collect();
+            ids.join(", ")
+        };
+        let mut note = format!(
+            "checksums replaced: {} -> {}",
+            ids(&mut self.fixity.iter().map(|c| c.algorithm)),
+            ids(&mut algorithms.iter().copied()),
+        );
+        if let Some(signature) = &self.signature {
+            note.push_str(&format!("; signature '{}' removed", signature.scheme));
+        }
+        let mut next = self.clone();
+        next.fixity = compute_set(&algorithms, &self.canonical_payload_bytes()?);
+        next.signature = None;
+        next.manifest.profile = strategy.profile.clone();
+        next.crypto.envelope_version = self.crypto.envelope_version.saturating_add(1);
+        next.crypto.suite = strategy.profile.clone();
+        next.crypto.digest_algorithm = strategy.strongest_digest().family_id().to_string();
+        next.crypto.signature_scheme = None;
+        next.crypto.created_at = now_rfc3339();
+        next.crypto.notes.push(note);
+        Ok(next)
+    }
+
     /// Signs the archive's canonical payload with the given Merkle signer/leaf.
     ///
-    /// Only the implemented hash-based scheme is accepted; planned lattice
-    /// schemes return [`InteropError::UnsupportedFeature`].
+    /// The signature covers the payload only, not the manifest and the
+    /// history. [`SignedArchive::sign`] covers everything and is the way to
+    /// sign with the standardized schemes.
+    ///
+    /// # Errors
+    ///
+    /// [`InteropError::UnsupportedFeature`] for another scheme than
+    /// [`SignatureScheme::HashMerkleLamportSha256`]: `signer` holds a key of
+    /// that one. Errors of [`MerkleSigner::sign`].
     pub fn sign(
         &mut self,
         signer: &mut MerkleSigner,
         leaf_index: u32,
         scheme: SignatureScheme,
     ) -> InteropResult<()> {
-        if !scheme.is_implemented() {
-            return Err(InteropError::UnsupportedFeature(format!(
-                "signature scheme '{}' is planned/deferred; use 'hash-merkle-lamport-sha256'",
-                scheme.canonical_id()
-            )));
-        }
+        only_merkle(scheme)?;
         let canonical = self.canonical_payload_bytes()?;
         let signature = signer.sign(leaf_index, &canonical)?;
         let signed_digest = Checksum::compute(ChecksumAlgorithm::Sha512, &canonical);
@@ -252,9 +454,45 @@ impl PreservationArchive {
         Ok(())
     }
 
-    /// Verifies the embedded signature (errors if the archive is unsigned or the
-    /// scheme is not implemented).
-    pub fn verify_signature(&self) -> InteropResult<bool> {
+    /// Whether the holder of `trusted` signed the payload. Take the key from
+    /// where you trust it, not from the archive.
+    ///
+    /// The signature covers the payload, not the manifest, the history and
+    /// the envelope.
+    ///
+    /// # Errors
+    ///
+    /// [`InteropError::ValidationError`] when the archive is not signed,
+    /// [`InteropError::UnsupportedFeature`] for a scheme that is not
+    /// [`SignatureScheme::HashMerkleLamportSha256`].
+    pub fn verify_signature_with(&self, trusted: &MerklePublicKey) -> InteropResult<bool> {
+        let signature = self.merkle_signature()?;
+        let (Ok(named), Ok(root)) = (signature.public_key.root_bytes(), trusted.root_bytes())
+        else {
+            return Ok(false);
+        };
+        if signature.public_key.height != trusted.height || !constant_time_eq(&named, &root) {
+            return Ok(false);
+        }
+        let canonical = self.canonical_payload_bytes()?;
+        Ok(signature.signed_digest.verify(&canonical)
+            && merkle_verify(&canonical, &signature.signature, trusted))
+    }
+
+    /// Whether the signature belongs to the payload and to the key in the
+    /// archive. That finds damage. It does not say who signed: anybody can
+    /// change the payload and sign it again with a key of their own. Use
+    /// [`Self::verify_signature_with`] for that.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::verify_signature_with`].
+    pub fn verify_signature_consistency(&self) -> InteropResult<bool> {
+        self.verify_signature_with(&self.merkle_signature()?.public_key)
+    }
+
+    /// The signature, when it is of the scheme that archives contain.
+    fn merkle_signature(&self) -> InteropResult<&ArchiveSignature> {
         let signature = self
             .signature
             .as_ref()
@@ -265,20 +503,31 @@ impl PreservationArchive {
                 signature.scheme
             ))
         })?;
-        if !scheme.is_implemented() {
-            return Err(InteropError::UnsupportedFeature(format!(
-                "signature scheme '{}' is deferred and cannot be verified",
-                signature.scheme
-            )));
-        }
-        let canonical = self.canonical_payload_bytes()?;
-        if !signature.signed_digest.verify(&canonical) {
+        only_merkle(scheme)?;
+        Ok(signature)
+    }
+
+    /// Cannot verify a signature, because it is given no trusted key: in
+    /// 0.1.6 it answered `true` for every archive that somebody had changed
+    /// and signed again.
+    ///
+    /// # Errors
+    ///
+    /// [`InteropError::ValidationError`] when the signature is consistent,
+    /// since who made it is not known; otherwise as
+    /// [`Self::verify_signature_with`]. `Ok(false)` when it is not.
+    #[deprecated(
+        since = "0.1.7",
+        note = "use verify_signature_with and a trusted key, or verify_signature_consistency"
+    )]
+    pub fn verify_signature(&self) -> InteropResult<bool> {
+        if !self.verify_signature_consistency()? {
             return Ok(false);
         }
-        Ok(merkle_verify(
-            &canonical,
-            &signature.signature,
-            &signature.public_key,
+        Err(InteropError::ValidationError(
+            "the signature is consistent, but who made it is not known: \
+             verify it with a trusted key (verify_signature_with)"
+                .to_string(),
         ))
     }
 
@@ -287,9 +536,18 @@ impl PreservationArchive {
         self.signature.is_some()
     }
 
-    /// Whether all protecting algorithms are quantum-resistant per `registry`.
+    /// Whether all protecting algorithms are quantum-resistant per `registry`:
+    /// those that the envelope names and those that are used. `false` as well
+    /// when the envelope names a digest or a signature that the archive does
+    /// not have.
     pub fn is_quantum_resistant(&self, registry: &AlgorithmRegistry) -> bool {
+        let used = self.signature.as_ref().map(|s| s.scheme.as_str());
         self.crypto.is_quantum_resistant(registry)
+            && self.crypto.signature_scheme.as_deref() == used
+            && self
+                .fixity
+                .iter()
+                .any(|c| c.algorithm.family_id() == self.crypto.digest_algorithm)
             && self
                 .fixity
                 .iter()
@@ -303,11 +561,38 @@ impl PreservationArchive {
         })
     }
 
-    /// Parses from JSON.
+    /// Parses from JSON. Nothing is verified.
+    ///
+    /// # Errors
+    ///
+    /// [`InteropError::ParseError`] for text that is no archive, for an
+    /// unknown schema, and for records that are not of the schema.
     pub fn from_json(source: &str) -> InteropResult<Self> {
-        serde_json::from_str(source).map_err(|error| {
+        let archive: Self = from_deep_json(source).map_err(|error| {
             InteropError::ParseError(format!("failed to parse archive JSON: {error}"))
-        })
+        })?;
+        let whole = match archive.schema.as_str() {
+            SCHEMA => true,
+            SCHEMA_V1 => false,
+            other => {
+                return Err(InteropError::ParseError(format!(
+                    "unknown archive schema '{}'",
+                    crate::condition_expr::excerpt(other)
+                )));
+            }
+        };
+        let is_of_schema = |record: &StructuredStatute| match &record.exact {
+            Some(_) => whole && record.conditions.is_empty(),
+            None => !whole,
+        };
+        if let Some(record) = archive.payload.iter().find(|r| !is_of_schema(r)) {
+            return Err(InteropError::ParseError(format!(
+                "the record of statute '{}' is not one of the schema '{}'",
+                crate::condition_expr::excerpt(&record.id),
+                archive.schema
+            )));
+        }
+        Ok(archive)
     }
 
     /// Projects the archive to a classic BagIt file set (path -> contents).
@@ -339,33 +624,143 @@ impl PreservationArchive {
                 self.manifest.profile,
             ),
         );
-        files.insert("data/statutes.json".to_string(), data_file);
+        files.insert(PAYLOAD_FILE.to_string(), data_file);
         for checksum in &self.fixity {
             files.insert(
                 format!("manifest-{}.txt", checksum.algorithm_id()),
-                format!("{}  data/statutes.json\n", checksum.digest),
+                format!("{}  {PAYLOAD_FILE}\n", checksum.digest),
             );
         }
-        // Full lossless container, retained as a tag file for round-tripping.
+        // The whole container, retained as a tag file for round-tripping.
         files.insert("legalis-archive.json".to_string(), self.to_json()?);
         let mut tagmanifest = String::new();
-        for name in ["bag-info.txt", "bagit.txt", "legalis-archive.json"] {
+        for name in TAG_FILES {
             if let Some(content) = files.get(name) {
                 let digest = Checksum::compute(ChecksumAlgorithm::Sha512, content.as_bytes());
                 tagmanifest.push_str(&format!("{}  {}\n", digest.digest, name));
             }
         }
-        files.insert("tagmanifest-sha-512.txt".to_string(), tagmanifest);
+        files.insert(TAG_MANIFEST.to_string(), tagmanifest);
         Ok(files)
     }
 
     /// Reconstructs an archive from a BagIt file set produced by
-    /// [`PreservationArchive::to_bagit_files`].
+    /// [`PreservationArchive::to_bagit_files`], after checking that the set is
+    /// complete and unchanged (RFC 8493, section 3): the files of the tag
+    /// manifest, a payload manifest for every checksum of the archive, and
+    /// the payload file. Checksums find damage, not a forger.
+    ///
+    /// # Errors
+    ///
+    /// [`InteropError::ParseError`] when a file is missing or malformed,
+    /// [`InteropError::ValidationError`] when one does not match its checksum
+    /// or the archive.
     pub fn from_bagit_files(files: &BTreeMap<String, String>) -> InteropResult<Self> {
-        let container = files.get("legalis-archive.json").ok_or_else(|| {
-            InteropError::ParseError("BagIt set is missing 'legalis-archive.json'".to_string())
-        })?;
-        Self::from_json(container)
+        let file = |name: &str| {
+            files
+                .get(name)
+                .map(String::as_str)
+                .ok_or_else(|| InteropError::ParseError(format!("BagIt set is missing '{name}'")))
+        };
+        let changed = |name: &str| {
+            InteropError::ValidationError(format!("'{name}' does not match its checksum"))
+        };
+        let tagged = manifest_entries(file(TAG_MANIFEST)?)?;
+        for name in TAG_FILES {
+            let digest = tagged.get(name).ok_or_else(|| {
+                InteropError::ValidationError(format!("'{TAG_MANIFEST}' does not list '{name}'"))
+            })?;
+            let checksum = Checksum {
+                algorithm: ChecksumAlgorithm::Sha512,
+                digest: digest.to_lowercase(),
+            };
+            if !checksum.verify(file(name)?.as_bytes()) {
+                return Err(changed(name));
+            }
+        }
+        if let Some(name) = tagged.keys().find(|name| !TAG_FILES.contains(*name)) {
+            return Err(InteropError::ValidationError(format!(
+                "'{TAG_MANIFEST}' lists '{name}', which is no file of this format"
+            )));
+        }
+        let archive = Self::from_json(file("legalis-archive.json")?)?;
+        let payload = file(PAYLOAD_FILE)?;
+        if archive.canonical_payload_bytes()? != payload.as_bytes() {
+            return Err(InteropError::ValidationError(format!(
+                "'{PAYLOAD_FILE}' is not the payload of 'legalis-archive.json'"
+            )));
+        }
+        let report = archive.verify_fixity()?;
+        if !report.is_valid() {
+            return Err(InteropError::ValidationError(format!(
+                "'{PAYLOAD_FILE}' does not match its checksums ({})",
+                shown_failures(&report)
+            )));
+        }
+        for checksum in &archive.fixity {
+            let name = format!("manifest-{}.txt", checksum.algorithm_id());
+            let entries = manifest_entries(file(&name)?)?;
+            let digest = entries.get(PAYLOAD_FILE).map(|d| d.to_lowercase());
+            if entries.len() != 1 || digest.as_deref() != Some(checksum.digest.as_str()) {
+                return Err(InteropError::ValidationError(format!(
+                    "'{name}' does not list the checksum of '{PAYLOAD_FILE}'"
+                )));
+            }
+        }
+        // A payload file that no manifest lists makes a bag invalid.
+        let unlisted = |name: &&String| name.starts_with("data/") && *name != PAYLOAD_FILE;
+        if let Some(name) = files.keys().find(unlisted) {
+            return Err(InteropError::ValidationError(format!(
+                "no manifest lists '{name}'"
+            )));
+        }
+        Ok(archive)
+    }
+}
+
+const PAYLOAD_FILE: &str = "data/statutes.json";
+const TAG_MANIFEST: &str = "tagmanifest-sha-512.txt";
+const TAG_FILES: [&str; 3] = ["bag-info.txt", "bagit.txt", "legalis-archive.json"];
+
+/// The files of a BagIt manifest and their checksums.
+fn manifest_entries(text: &str) -> InteropResult<BTreeMap<&str, &str>> {
+    let mut entries = BTreeMap::new();
+    for line in text.lines().filter(|line| !line.trim().is_empty()) {
+        let entry = line.split_once(char::is_whitespace);
+        let (digest, name) = entry
+            .map(|(digest, name)| (digest, name.trim()))
+            .filter(|(digest, name)| !digest.is_empty() && !name.is_empty())
+            .ok_or_else(|| {
+                InteropError::ParseError("a line of a BagIt manifest has no file name".to_string())
+            })?;
+        if entries.insert(name, digest).is_some() {
+            return Err(InteropError::ParseError(format!(
+                "a BagIt manifest lists '{name}' twice"
+            )));
+        }
+    }
+    Ok(entries)
+}
+
+/// What is wrong with the checksums of a report that is not valid.
+fn shown_failures(report: &FixityReport) -> String {
+    if report.checked == 0 {
+        "there are none".to_string()
+    } else {
+        report.failures.join(", ")
+    }
+}
+
+/// The signature in an archive is of one scheme; the others sign the whole.
+fn only_merkle(scheme: SignatureScheme) -> InteropResult<()> {
+    match scheme {
+        SignatureScheme::HashMerkleLamportSha256 => Ok(()),
+        SignatureScheme::MlDsa65 | SignatureScheme::SlhDsaSha2128s => {
+            Err(InteropError::UnsupportedFeature(format!(
+                "'{}' signs an archive as a whole: use SignedArchive or SignedArchiveExporter",
+                scheme.canonical_id()
+            )))
+        }
     }
 }
 
@@ -377,7 +772,10 @@ pub struct ArchivalStrategy {
     pub profile: String,
     /// Fixity checksum algorithms to compute (redundant by design).
     pub checksum_algorithms: Vec<ChecksumAlgorithm>,
-    /// Signature scheme to apply, if signing is desired.
+    /// Signature scheme to apply, if signing is desired:
+    /// [`PreservationArchiveExporter`] applies the hash-based one,
+    /// [`SignedArchiveExporter`](super::signed::SignedArchiveExporter) the
+    /// others.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signature_scheme: Option<SignatureScheme>,
     /// Merkle tree height to use when signing.
@@ -455,9 +853,23 @@ impl ArchivalStrategy {
 
     /// Produces a dry-run [`ArchivalPlan`] for a corpus, including
     /// quantum-resistance warnings, without building the archive.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::plan_at`].
     pub fn plan(&self, statutes: &[Statute]) -> InteropResult<ArchivalPlan> {
-        let payload = build_structured(statutes);
-        let estimated_payload_bytes = payload_bytes(&payload)?.len();
+        self.plan_at(statutes, Utc::now())
+    }
+
+    /// [`Self::plan`] for an archive that is made at `now`.
+    ///
+    /// # Errors
+    ///
+    /// [`InteropError::ValidationError`] when the retention period puts the
+    /// next review beyond the calendar; [`InteropError::SerializationError`]
+    /// as [`PreservationArchive::build`].
+    pub fn plan_at(&self, statutes: &[Statute], now: DateTime<Utc>) -> InteropResult<ArchivalPlan> {
+        let estimated_payload_bytes = whole_payload(statutes)?.1.len();
         let registry = AlgorithmRegistry::with_defaults();
         let algorithms = self.effective_algorithms();
 
@@ -471,20 +883,14 @@ impl ArchivalStrategy {
             }
         }
         let mut signing_quantum_safe = true;
-        if let Some(scheme) = self.signature_scheme {
-            if !scheme.is_implemented() {
-                warnings.push(format!(
-                    "signature scheme '{}' is deferred and cannot be applied yet",
-                    scheme.canonical_id()
-                ));
-            }
-            if !registry.is_quantum_resistant(scheme.canonical_id()) {
-                signing_quantum_safe = false;
-                warnings.push(format!(
-                    "signature scheme '{}' is not quantum-resistant",
-                    scheme.canonical_id()
-                ));
-            }
+        if let Some(scheme) = self.signature_scheme
+            && !registry.is_quantum_resistant(scheme.canonical_id())
+        {
+            signing_quantum_safe = false;
+            warnings.push(format!(
+                "signature scheme '{}' is not quantum-resistant",
+                scheme.canonical_id()
+            ));
         }
         if !self.normalize_to_canonical {
             warnings.push(
@@ -498,7 +904,14 @@ impl ArchivalStrategy {
             .all(ChecksumAlgorithm::is_quantum_resistant)
             && signing_quantum_safe;
         let review_interval_years = i64::from((self.retention_years / 3).max(1));
-        let recommended_review = (Utc::now() + Duration::days(review_interval_years * 365))
+        let recommended_review = Duration::try_days(review_interval_years * 365)
+            .and_then(|interval| now.checked_add_signed(interval))
+            .ok_or_else(|| {
+                InteropError::ValidationError(format!(
+                    "no calendar has the review date of an archive kept for {} years",
+                    self.retention_years
+                ))
+            })?
             .date_naive()
             .format("%Y-%m-%d")
             .to_string();
@@ -547,7 +960,13 @@ pub struct ArchivalPlan {
     pub warnings: Vec<String>,
 }
 
-/// Importer for the preservation archive format.
+/// Importer for the preservation archive format, signed as a whole
+/// ([`SignedArchive`]) or not.
+///
+/// It has no trusted keys, so that it cannot say who made an archive: the
+/// report of a signed one has a warning. Use
+/// [`VerifyingArchiveImporter`](super::signed::VerifyingArchiveImporter) to
+/// read only archives from signers you trust.
 #[derive(Debug, Default)]
 pub struct PreservationArchiveImporter;
 
@@ -564,20 +983,32 @@ impl FormatImporter for PreservationArchiveImporter {
     }
 
     fn import(&self, source: &str) -> InteropResult<(Vec<Statute>, ConversionReport)> {
-        let archive = PreservationArchive::from_json(source)?;
         let mut report =
             ConversionReport::new(LegalFormat::PreservationArchive, LegalFormat::Legalis);
+        let archive = if has_schema(source, SIGNED_SCHEMA) {
+            let signed = SignedArchive::from_json(source)?;
+            report.add_warning(format!(
+                "the signature by key {} was not verified: this importer has no trusted keys",
+                signed.key_id()?
+            ));
+            signed.unverified_archive()?
+        } else {
+            PreservationArchive::from_json(source)?
+        };
 
         let fixity = archive.verify_fixity()?;
         if !fixity.is_valid() {
             report.add_warning(format!(
                 "fixity verification failed for: {}",
-                fixity.failures.join(", ")
+                shown_failures(&fixity)
             ));
         }
         if archive.is_signed() {
-            match archive.verify_signature() {
-                Ok(true) => {}
+            match archive.verify_signature_consistency() {
+                Ok(true) => report.add_warning(
+                    "archive signature matches the key in the archive, but whose key that is \
+                     was not verified: this importer has no trusted keys",
+                ),
                 Ok(false) => report.add_warning("archive signature is INVALID"),
                 Err(error) => {
                     report.add_warning(format!("archive signature could not be verified: {error}"))
@@ -591,16 +1022,30 @@ impl FormatImporter for PreservationArchiveImporter {
     }
 
     fn validate(&self, source: &str) -> bool {
-        serde_json::from_str::<serde_json::Value>(source)
-            .ok()
-            .and_then(|value| {
-                value
-                    .get("schema")
-                    .and_then(|schema| schema.as_str())
-                    .map(|schema| schema == SCHEMA)
-            })
-            .unwrap_or(false)
+        [SCHEMA, SCHEMA_V1, SIGNED_SCHEMA]
+            .iter()
+            .any(|schema| has_schema(source, schema))
     }
+}
+
+/// Whether `source` is an archive, signed or not, whose records hold the
+/// conditions as text.
+pub(crate) fn has_text_conditions(source: &str) -> bool {
+    let archive = if has_schema(source, SIGNED_SCHEMA) {
+        SignedArchive::from_json(source).and_then(|signed| signed.unverified_archive())
+    } else {
+        PreservationArchive::from_json(source)
+    };
+    archive.is_ok_and(|archive| archive.schema == SCHEMA_V1)
+}
+
+/// Whether `source` is JSON with this schema identifier.
+pub(super) fn has_schema(source: &str, schema: &str) -> bool {
+    #[derive(Deserialize)]
+    struct Tagged {
+        schema: String,
+    }
+    serde_json::from_str::<Tagged>(source).is_ok_and(|tagged| tagged.schema == schema)
 }
 
 /// Exporter for the preservation archive format.
@@ -686,27 +1131,28 @@ impl FormatExporter for PreservationArchiveExporter {
         LegalFormat::PreservationArchive
     }
 
+    /// The archive as JSON. It holds the statutes whole.
+    ///
+    /// # Errors
+    ///
+    /// [`InteropError::UnsupportedFeature`] when there is a signer and the
+    /// strategy asks for a scheme that
+    /// [`SignedArchiveExporter`](super::signed::SignedArchiveExporter)
+    /// applies, or when the leaf signed another payload already. Errors of
+    /// [`PreservationArchive::build`].
     fn export(&self, statutes: &[Statute]) -> InteropResult<(String, ConversionReport)> {
         let mut archive = PreservationArchive::build(statutes, &self.strategy)?;
-        let mut report =
-            ConversionReport::new(LegalFormat::Legalis, LegalFormat::PreservationArchive);
-        report.statutes_converted = statutes.len();
+        let mut report = whole_report(statutes);
 
         if let Some(seed) = self.signer_seed {
             let scheme = self
                 .strategy
                 .signature_scheme
                 .unwrap_or(SignatureScheme::HashMerkleLamportSha256);
-            if scheme.is_implemented() {
-                let mut signer = MerkleSigner::from_seed(seed, self.strategy.merkle_height)?;
-                self.reserve_leaf(&seed, &archive.canonical_payload_bytes()?)?;
-                archive.sign(&mut signer, self.leaf_index, scheme)?;
-            } else {
-                report.add_warning(format!(
-                    "signature scheme '{}' is deferred; archive left unsigned",
-                    scheme.canonical_id()
-                ));
-            }
+            only_merkle(scheme)?;
+            let mut signer = MerkleSigner::from_seed(seed, self.strategy.merkle_height)?;
+            self.reserve_leaf(&seed, &archive.canonical_payload_bytes()?)?;
+            archive.sign(&mut signer, self.leaf_index, scheme)?;
         } else if self.strategy.signature_scheme.is_some() {
             report.add_warning(
                 "strategy requests signing but no signer seed was provided; archive left unsigned",
@@ -717,8 +1163,8 @@ impl FormatExporter for PreservationArchiveExporter {
         Ok((json, report))
     }
 
-    fn can_represent(&self, _statute: &Statute) -> Vec<String> {
-        Vec::new()
+    fn can_represent(&self, statute: &Statute) -> Vec<String> {
+        unrepresented(statute)
     }
 }
 
@@ -795,7 +1241,11 @@ mod tests {
             .sign(&mut signer, 0, SignatureScheme::HashMerkleLamportSha256)
             .expect("sign");
         assert!(archive.is_signed());
-        assert!(archive.verify_signature().expect("verify"));
+        assert!(
+            archive
+                .verify_signature_with(&signer.public_key())
+                .expect("verify")
+        );
         assert_eq!(
             archive.crypto.signature_scheme.as_deref(),
             Some("hash-merkle-lamport-sha256")
@@ -803,11 +1253,16 @@ mod tests {
 
         // Tampering invalidates the signature.
         archive.payload[0].effect_description = "altered".to_string();
-        assert!(!archive.verify_signature().expect("verify"));
+        assert!(
+            !archive
+                .verify_signature_with(&signer.public_key())
+                .expect("verify")
+        );
+        assert!(!archive.verify_signature_consistency().expect("verify"));
     }
 
     #[test]
-    fn test_deferred_scheme_is_rejected() {
+    fn a_merkle_signer_makes_no_other_signature() {
         let mut archive =
             PreservationArchive::build(&statutes(), &ArchivalStrategy::standard()).expect("build");
         let mut signer = MerkleSigner::from_seed(seed_from_bytes(b"k"), 2).expect("signer");
@@ -827,7 +1282,10 @@ mod tests {
         let json = archive.to_json().expect("to_json");
         let back = PreservationArchive::from_json(&json).expect("from_json");
         assert_eq!(archive, back);
-        assert!(back.verify_signature().expect("verify"));
+        assert!(
+            back.verify_signature_with(&signer.public_key())
+                .expect("verify")
+        );
         assert!(back.verify_fixity().expect("fixity").is_valid());
     }
 
@@ -899,11 +1357,18 @@ mod tests {
         assert!(plan.warnings.is_empty());
         assert_eq!(plan.recommended_review.len(), 10);
 
-        // A strategy requesting a deferred scheme produces a warning.
-        let mut deferred = ArchivalStrategy::standard();
-        deferred.signature_scheme = Some(SignatureScheme::MlDsa65);
-        let plan = deferred.plan(&statutes()).expect("plan");
-        assert!(plan.warnings.iter().any(|w| w.contains("deferred")));
+        let mut lattice = ArchivalStrategy::standard();
+        lattice.signature_scheme = Some(SignatureScheme::MlDsa65);
+        let plan = lattice.plan(&statutes()).expect("plan");
+        assert!(plan.quantum_resistant && plan.warnings.is_empty());
+        // The exporter with a Merkle seed does not label its signature so.
+        let exporter = PreservationArchiveExporter::new()
+            .with_strategy(lattice)
+            .with_signer([1; 32], 0);
+        assert!(matches!(
+            exporter.export(&statutes()),
+            Err(InteropError::UnsupportedFeature(_))
+        ));
     }
 
     #[test]
@@ -939,11 +1404,16 @@ mod tests {
         let (json, _) = exporter.export(&statutes()).expect("export");
         let archive = PreservationArchive::from_json(&json).expect("parse");
         assert!(archive.is_signed());
-        assert!(archive.verify_signature().expect("verify"));
+        let key = MerkleSigner::from_seed(seed_from_bytes(b"exporter-seed"), 6)
+            .expect("signer")
+            .public_key();
+        assert!(archive.verify_signature_with(&key).expect("verify"));
 
+        // The signer is not known to this importer, and it says so.
         let importer = PreservationArchiveImporter::new();
         let (_, report) = importer.import(&json).expect("import");
-        assert!(report.warnings.is_empty());
+        assert_eq!(report.warnings.len(), 1);
+        assert!(report.warnings[0].contains("no trusted keys"));
     }
 
     #[test]

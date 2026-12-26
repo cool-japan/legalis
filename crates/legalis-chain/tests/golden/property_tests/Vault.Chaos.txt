@@ -1,0 +1,116 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+import {Test} from "forge-std/Test.sol";
+import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
+import {Vault} from "../src/Vault.sol";
+
+// Random sequences of calls for Vault, derived from its source.
+// Run with: forge test --match-contract VaultChaosTest
+
+address constant OWNER = address(0xA11CE);
+address constant STRANGER = address(0xBAD);
+
+/// A stranger that makes its call once more while it is paid
+contract VaultReentrant {
+    address private immutable target;
+    bytes private again;
+
+    constructor(address contractUnderTest) {
+        target = contractUnderTest;
+    }
+
+    function arm(bytes memory data) external {
+        again = data;
+    }
+
+    receive() external payable {
+        bytes memory data = again;
+        if (data.length == 0) return;
+        delete again;
+        (bool accepted, ) = target.call(data);
+        accepted;
+    }
+}
+
+/// Calls that Foundry puts together at random
+contract VaultChaos is Test {
+    Vault internal immutable target;
+    VaultReentrant internal immutable reentrant;
+    /// The first promise that a call has broken
+    string public broken;
+    /// All the ether that the strangers had at the start
+    uint256 public startCapital;
+
+    constructor(Vault contractUnderTest) {
+        target = contractUnderTest;
+        reentrant = new VaultReentrant(address(contractUnderTest));
+        for (uint256 i = 0; i < 4; i++) vm.deal(stranger(i), 1000 ether);
+        startCapital = capital();
+    }
+
+    /// Four strangers, one of them a contract that calls back
+    function stranger(uint256 seed) public view returns (address) {
+        return seed % 4 == 0 ? address(reentrant) : address(uint160(0xC0000 + seed % 4));
+    }
+
+    function beneficiary(uint256 seed) public pure returns (address) {
+        return address(uint160(0xBE0000 + seed % 4));
+    }
+
+    /// All the ether that the strangers have now
+    function capital() public view returns (uint256 sum) {
+        for (uint256 i = 0; i < 4; i++) sum += stranger(i).balance;
+    }
+
+    /// An address for a parameter: a stranger more often than not
+    function _account(uint256 seed) private view returns (address) {
+        return seed % 3 == 0 ? beneficiary(seed / 3) : stranger(seed / 3);
+    }
+
+    function _note(string memory found) private {
+        if (bytes(broken).length == 0) broken = found;
+    }
+
+    /// Time and blocks go on, by seconds or by years
+    function passTime(uint256 seconds_, uint256 blocks) public {
+        vm.warp(block.timestamp + (seconds_ % 2 == 0 ? seconds_ % 1 hours : seconds_ % 1000 days));
+        vm.roll(block.number + blocks % 100000);
+    }
+
+    function stranger_setValue(uint256 seed, uint256 a0) public {
+        address caller = stranger(seed);
+        bytes memory data = abi.encodeWithSignature("setValue(uint256)", a0);
+        if (caller == address(reentrant)) reentrant.arm(data);
+        vm.prank(caller);
+        (bool accepted, ) = address(target).call(data);
+        if (accepted) _note("a stranger may call setValue(uint256)");
+    }
+}
+
+contract VaultChaosTest is Test {
+    VaultChaos internal chaos;
+    Vault internal target;
+    address internal owner;
+
+    function setUp() public {
+        vm.startPrank(OWNER);
+        target = Vault(payable(address(new ERC1967Proxy(address(new Vault()), abi.encodeWithSignature("initialize(address)", OWNER)))));
+        vm.stopPrank();
+        owner = target.owner();
+        chaos = new VaultChaos(target);
+        vm.deal(address(target), 100 ether);
+        targetContract(address(chaos));
+    }
+
+    /// No stranger did what only the owner may do, and the rule stayed the same
+    function invariant_noPromiseIsBroken() public view {
+        assertEq(chaos.broken(), "");
+    }
+
+    /// The strangers never have more ether than they started with. This also fails for a
+    /// contract that pays strangers on purpose.
+    function invariant_strangersGainNothing() public view {
+        assertLe(chaos.capital(), chaos.startCapital(), "strangers got ether of the contract");
+    }
+}

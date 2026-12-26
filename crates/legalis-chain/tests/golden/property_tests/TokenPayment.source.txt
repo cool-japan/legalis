@@ -1,0 +1,88 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+
+/// @title Housing Allowance Act
+/// @notice Auto-generated from Legalis-RS
+/// @dev Gas-optimized smart contract with comprehensive event logging
+contract TokenPayment {
+    /// @notice Emitted when eligibility is checked
+    /// @param entity The address being checked
+    /// @param result Whether the entity is eligible
+    event EligibilityChecked(address indexed entity, bool result);
+
+    /// @notice Emitted when an effect is applied
+    /// @param beneficiary The address receiving the effect
+    /// @param effectType The type of effect applied
+    event EffectApplied(address indexed beneficiary, string effectType);
+
+    /// @dev Using immutable for gas optimization
+    address public immutable owner;
+    /// @dev Mapping for O(1) eligibility lookup
+    mapping(address => bool) public eligible;
+
+    /// @notice Initialize the contract
+    constructor() {
+        owner = msg.sender;
+    }
+
+    /// @notice Check if an entity meets the preconditions
+    /// @dev Reverts unless every condition of the statute holds for the stated facts
+    function checkEligibility() public returns (bool) {
+        emit EligibilityChecked(msg.sender, true);
+        return true;
+    }
+
+    /// @notice Apply the legal effect
+    /// @dev Only owner can call; the state changes before any external call.
+    /// Effect: MonetaryTransfer: Housing allowance (amount = 1050.50, currency = JPY)
+    function applyEffect(address beneficiary) public {
+        require(msg.sender == owner, "Only owner can apply effects");
+        require(beneficiary != address(0), "Invalid beneficiary");
+
+        _pay(beneficiary);
+        emit EffectApplied(beneficiary, "MonetaryTransfer");
+    }
+
+    /// @notice The ERC-20 token the owner chose for the currency of the statute
+    address public paymentToken;
+
+    /// @notice Total paid to each beneficiary, in base units of the token
+    mapping(address => uint256) public paid;
+
+    /// @notice Set the token of the payments, once
+    /// @dev The owner answers for the token being worth the currency of the statute
+    function setPaymentToken(address token) public {
+        require(msg.sender == owner, "Only owner can set the token");
+        require(paymentToken == address(0), "Token already set");
+        require(token.code.length > 0, "Not a token");
+        paymentToken = token;
+    }
+
+    /// @notice What one application of the effect pays, in base units of the token
+    /// @dev The owner has to approve this contract for it
+    function paymentAmount() public view returns (uint256) {
+        uint256 units = 10505 * 10 ** _ask(abi.encodeWithSignature("decimals()"));
+        require(units % 10 == 0, "Token has too few decimals");
+        return units / 10;
+    }
+
+    function _ask(bytes memory question) private view returns (uint256) {
+        require(paymentToken != address(0), "Payment token not set");
+        (bool success, bytes memory answer) = paymentToken.staticcall(question);
+        require(success && answer.length >= 32, "Not a token");
+        return abi.decode(answer, (uint256));
+    }
+
+    function _pay(address beneficiary) private {
+        uint256 amount = paymentAmount();
+        bytes memory balanceOf = abi.encodeWithSignature("balanceOf(address)", beneficiary);
+        uint256 balance = _ask(balanceOf);
+        paid[beneficiary] += amount;
+        (bool success, bytes memory answer) = paymentToken.call(
+            abi.encodeWithSignature("transferFrom(address,address,uint256)", owner, beneficiary, amount)
+        );
+        // Some tokens return nothing, others false instead of reverting.
+        require(success && (answer.length == 0 || abi.decode(answer, (bool))), "Payment failed");
+        require(_ask(balanceOf) == balance + amount, "Payment not received in full");
+    }
+}

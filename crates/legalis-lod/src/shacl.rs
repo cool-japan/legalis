@@ -4,7 +4,23 @@
 //! legal statute RDF data. SHACL is a W3C recommendation for describing
 //! and validating RDF graphs.
 
+use crate::statute_rdf::EFFECT_TYPE_NAMES;
 use crate::{Namespaces, RdfValue, Triple};
+
+/// The properties by which the exporters of this crate link two nodes, see
+/// [`crate::knowledge_graph::RelationType`].
+const RELATIONSHIP_PREDICATES: &[&str] = &[
+    "legalis:hasPrecondition",
+    "legalis:hasEffect",
+    "legalis:references",
+    "legalis:amends",
+    "legalis:replaces",
+    "legalis:supersedes",
+    "legalis:implements",
+    "legalis:leftOperand",
+    "legalis:rightOperand",
+    "legalis:operand",
+];
 
 /// SHACL shape generator.
 #[derive(Debug)]
@@ -324,16 +340,20 @@ impl ShaclShapeGenerator {
             ),
         });
 
-        // Subject must be an IRI
-        let subj_prop = format!("{}/subject", shape_uri);
+        // The nodes at both ends of a relationship must be IRIs. The type and
+        // the constraint are about the nodes themselves, so they stand at the
+        // node shape and not at a property shape, which needs a path.
+        for predicate in RELATIONSHIP_PREDICATES {
+            for target in ["sh:targetSubjectsOf", "sh:targetObjectsOf"] {
+                triples.push(Triple {
+                    subject: shape_uri.clone(),
+                    predicate: target.to_string(),
+                    object: RdfValue::Uri((*predicate).to_string()),
+                });
+            }
+        }
         triples.push(Triple {
             subject: shape_uri,
-            predicate: "sh:property".to_string(),
-            object: RdfValue::Uri(subj_prop.clone()),
-        });
-
-        triples.push(Triple {
-            subject: subj_prop,
             predicate: "sh:nodeKind".to_string(),
             object: RdfValue::Uri("sh:IRI".to_string()),
         });
@@ -528,45 +548,27 @@ impl ShaclShapeGenerator {
         triples.push(Triple {
             subject: type_prop,
             predicate: "sh:in".to_string(),
-            object: RdfValue::BlankNode("effectTypes".to_string()),
+            object: RdfValue::BlankNode("effectTypes1".to_string()),
         });
 
-        // List of valid effect types
-        triples.push(Triple {
-            subject: "_:effectTypes".to_string(),
-            predicate: "rdf:first".to_string(),
-            object: RdfValue::Uri("legalis:GrantEffect".to_string()),
-        });
-
-        triples.push(Triple {
-            subject: "_:effectTypes".to_string(),
-            predicate: "rdf:rest".to_string(),
-            object: RdfValue::BlankNode("effectTypes2".to_string()),
-        });
-
-        triples.push(Triple {
-            subject: "_:effectTypes2".to_string(),
-            predicate: "rdf:first".to_string(),
-            object: RdfValue::Uri("legalis:RevokeEffect".to_string()),
-        });
-
-        triples.push(Triple {
-            subject: "_:effectTypes2".to_string(),
-            predicate: "rdf:rest".to_string(),
-            object: RdfValue::BlankNode("effectTypes3".to_string()),
-        });
-
-        triples.push(Triple {
-            subject: "_:effectTypes3".to_string(),
-            predicate: "rdf:first".to_string(),
-            object: RdfValue::Uri("legalis:MonetaryTransferEffect".to_string()),
-        });
-
-        triples.push(Triple {
-            subject: "_:effectTypes3".to_string(),
-            predicate: "rdf:rest".to_string(),
-            object: RdfValue::Uri("rdf:nil".to_string()),
-        });
+        // List of valid effect types: every type the exporter writes
+        let node = |i: usize| format!("effectTypes{}", i + 1);
+        for (i, name) in EFFECT_TYPE_NAMES.iter().enumerate() {
+            triples.push(Triple {
+                subject: format!("_:{}", node(i)),
+                predicate: "rdf:first".to_string(),
+                object: RdfValue::Uri(format!("legalis:{name}")),
+            });
+            triples.push(Triple {
+                subject: format!("_:{}", node(i)),
+                predicate: "rdf:rest".to_string(),
+                object: if i + 1 < EFFECT_TYPE_NAMES.len() {
+                    RdfValue::BlankNode(node(i + 1))
+                } else {
+                    RdfValue::Uri("rdf:nil".to_string())
+                },
+            });
+        }
 
         // Description property (required)
         let desc_prop = format!("{}/description", shape_uri);
@@ -770,71 +772,27 @@ impl ShaclShapeGenerator {
     }
 
     /// Exports SHACL shapes as Turtle.
+    ///
+    /// Characters of the base that no IRI can hold are percent-encoded;
+    /// [`Self::try_export_shapes_turtle`] refuses such a base instead.
     pub fn export_shapes_turtle(&self) -> String {
-        let shapes = self.generate_statute_shapes();
-        let mut output = String::new();
-
-        // Prefixes
-        for (prefix, uri) in Namespaces::standard_prefixes() {
-            output.push_str(&format!("@prefix {}: <{}> .\n", prefix, uri));
-        }
-        output.push_str("@prefix sh: <http://www.w3.org/ns/shacl#> .\n");
-        output.push_str(&format!("@base <{}> .\n", self.namespaces.base));
-        output.push('\n');
-
-        // Group triples by subject
-        let mut by_subject: std::collections::HashMap<&str, Vec<&Triple>> =
-            std::collections::HashMap::new();
-        for triple in &shapes {
-            by_subject.entry(&triple.subject).or_default().push(triple);
-        }
-
-        for (subject, subject_triples) in by_subject {
-            output.push_str(&format!("<{}>\n", subject));
-            for (i, triple) in subject_triples.iter().enumerate() {
-                let sep = if i == 0 { "    " } else { " ;\n    " };
-                output.push_str(sep);
-                output.push_str(&triple.predicate);
-                output.push(' ');
-                output.push_str(&value_to_turtle(&triple.object));
-            }
-            output.push_str(" .\n\n");
-        }
-
-        output
+        self.try_export_shapes_turtle()
+            .unwrap_or_else(|_| crate::rdf_io::sanitized_turtle(&self.generate_statute_shapes()))
     }
-}
 
-/// Helper function to convert RdfValue to Turtle representation.
-fn value_to_turtle(value: &RdfValue) -> String {
-    match value {
-        RdfValue::Uri(uri) => {
-            if uri.contains(':') && !uri.starts_with("http://") && !uri.starts_with("https://") {
-                uri.clone()
-            } else {
-                format!("<{}>", uri)
-            }
-        }
-        RdfValue::Literal(s, None) => format!("\"{}\"", escape_string(s)),
-        RdfValue::Literal(s, Some(lang)) => format!("\"{}\"@{}", escape_string(s), lang),
-        RdfValue::TypedLiteral(s, dtype) => {
-            if dtype == "xsd:integer" || dtype == "xsd:boolean" {
-                s.clone()
-            } else {
-                format!("\"{}\"^^{}", escape_string(s), dtype)
-            }
-        }
-        RdfValue::BlankNode(id) => format!("_:{}", id),
+    /// Exports SHACL shapes as Turtle.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::LodError::InvalidUri`] when the base or a custom prefix is
+    /// not an IRI.
+    pub fn try_export_shapes_turtle(&self) -> crate::LodResult<String> {
+        crate::rdf_io::write(
+            crate::RdfFormat::Turtle,
+            &self.generate_statute_shapes(),
+            &self.namespaces,
+        )
     }
-}
-
-/// Escapes a string for Turtle.
-fn escape_string(s: &str) -> String {
-    s.replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('\n', "\\n")
-        .replace('\r', "\\r")
-        .replace('\t', "\\t")
 }
 
 #[cfg(test)]
@@ -878,6 +836,53 @@ mod tests {
                 .any(|t| matches!(&t.object, RdfValue::Uri(u) if u == "legalis:Effect"))
         );
         assert!(shapes.iter().any(|t| t.predicate == "sh:in"));
+    }
+
+    #[test]
+    fn the_effect_types_are_a_closed_list() {
+        let shapes = ShaclShapeGenerator::new().create_effect_shape();
+        let object = |subject: &str, predicate: &str| {
+            let mut found = shapes
+                .iter()
+                .filter(|t| t.subject.ends_with(subject) && t.predicate == predicate);
+            let object = found.next().map(|t| t.object.clone());
+            assert!(found.next().is_none());
+            object
+        };
+        let mut names = Vec::new();
+        let mut next = shapes
+            .iter()
+            .find(|t| t.predicate == "sh:in")
+            .map(|t| t.object.clone());
+        while let Some(RdfValue::BlankNode(label)) = &next {
+            let node = format!("_:{label}");
+            names.extend(object(&node, "rdf:first"));
+            next = object(&node, "rdf:rest");
+        }
+        assert_eq!(next, Some(RdfValue::Uri("rdf:nil".to_string())));
+        let expected = EFFECT_TYPE_NAMES
+            .iter()
+            .map(|name| RdfValue::Uri(format!("legalis:{name}")));
+        assert_eq!(names, expected.collect::<Vec<_>>());
+        assert_eq!(names.len(), 7);
+    }
+
+    #[test]
+    fn the_relationship_shape_covers_every_relation() {
+        use crate::knowledge_graph::RelationType::*;
+        let relations = [
+            HasCondition,
+            HasEffect,
+            References,
+            Amends,
+            Replaces,
+            Supersedes,
+            Implements,
+            HasLeftOperand,
+            HasRightOperand,
+            HasOperand,
+        ];
+        assert_eq!(relations.map(|r| r.uri()), RELATIONSHIP_PREDICATES);
     }
 
     #[test]

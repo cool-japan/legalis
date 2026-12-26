@@ -1,16 +1,58 @@
 //! Format Validation - Comprehensive validation for legal document formats.
 //!
-//! This module provides:
-//! - Schema validation for XML and JSON formats
-//! - Semantic validation rules for legal content
-//! - Cross-format consistency checking
-//! - Custom validation plugins
-//! - Detailed validation report generation
+//! [`FormatValidator::validate`] checks a document in three steps:
+//!
+//! 1. **Structure** ([`SchemaValidator`]): XML has to be well-formed (XML 1.0
+//!    with namespaces, checked by a conforming parser) and to have a document
+//!    element of the format; JSON has to be one JSON object. A build without
+//!    the feature `schema` has a simpler parser, which does not look at
+//!    namespaces and document type declarations.
+//! 2. **Schema**: the document has to be valid against the schema that was
+//!    registered for the format with [`FormatValidator::register_schema`]. The
+//!    crate contains no schemas. Without one the report has the note `SCH003`,
+//!    which says that only the structure was checked.
+//! 3. **Meaning** ([`SemanticValidator`]): the importer of the format has to
+//!    read the document, and the statutes in it are examined, among others
+//!    for conditions that can never hold together and for statutes that
+//!    contradict each other.
+//!
+//! What was not checked, or could not be decided, is in the report with a code
+//! of its own, and never passed over in silence. The codes:
+//!
+//! | Code | Severity | Meaning |
+//! |------|----------|---------|
+//! | `XML001`, `XML002` | error | no XML; not well-formed |
+//! | `XML003`, `XML004` | error, warning | document element, or its namespace, of another vocabulary |
+//! | `JSON001`, `JSON002` | error | no JSON; not an object |
+//! | `SCH001`, `SCH002` | error | not valid against the registered schema; the schema cannot be used |
+//! | `SCH003` | info | no schema registered |
+//! | `FMT001` | error, warning | no mark of the format: nothing was read, or statutes were read all the same |
+//! | `FMT002` | error | the importer refuses the document |
+//! | `FMT003` | warning | there is no importer: the meaning was not checked |
+//! | `FMT004` | warning | no statute in the document |
+//! | `FMT005` | warning | a note of the importer |
+//! | `SEM001`-`SEM005` | | id, title, description, number of preconditions |
+//! | `SEM006` | error, warning | an invalid field or condition; an unusual id |
+//! | `SEM007` | error | the statute can never apply |
+//! | `SEM008` | info | whether it can apply was not decided |
+//! | `SEM009` | warning | two statutes contradict each other in some case |
+//! | `SEM010` | info | whether they do was not decided |
+//! | `SEM011` | warning | a condition that is written in a confusing way |
+//! | `CONS001`-`CONS003` | | statutes that are missing or added |
+//! | `CONS004`, `CONS005` | error, warning | a statute says something else; another title or origin |
+//!
+//! The module also has custom rules and plugins, a comparison of two versions
+//! of the same statutes ([`ConsistencyChecker`]), and statistics.
 
-use crate::LegalFormat;
+use crate::comparison::{self, Aspect};
+use crate::schema::{JsonSchemaValidator, Schema, SchemaType, XmlSchemaValidator};
+use crate::{InteropResult, LegalFormat};
 use legalis_core::Statute;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
+
+mod semantics;
+mod structure;
 
 /// Validation severity level
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -167,70 +209,17 @@ pub trait ValidationRule: Send + Sync {
     fn validate(&self, source: &str, format: LegalFormat) -> Vec<ValidationIssue>;
 }
 
-/// Schema validator for XML/JSON formats
+/// Checks the structure of a document: well-formed XML with a document element
+/// of the format, or a JSON object (for Clause.io also an array). The other formats are texts of their own
+/// grammar, which their importers check ([`SemanticValidator`]).
+///
+/// It has no schemas; see [`FormatValidator::register_schema`].
 pub struct SchemaValidator;
 
 impl SchemaValidator {
     /// Creates a new schema validator
     pub fn new(_format: LegalFormat) -> Self {
         Self
-    }
-
-    /// Validates XML structure
-    fn validate_xml(&self, source: &str) -> Vec<ValidationIssue> {
-        let mut issues = Vec::new();
-
-        // Check basic XML well-formedness
-        if !source.trim().starts_with('<') {
-            issues.push(ValidationIssue::new(
-                ValidationSeverity::Error,
-                "XML001",
-                "Document does not start with XML tag",
-            ));
-        }
-
-        // Check for balanced tags
-        let open_tags = source.matches('<').count();
-        let close_tags = source.matches('>').count();
-        if open_tags != close_tags {
-            issues.push(
-                ValidationIssue::new(
-                    ValidationSeverity::Error,
-                    "XML002",
-                    format!(
-                        "Unbalanced tags: {} opening, {} closing",
-                        open_tags, close_tags
-                    ),
-                )
-                .with_suggestion("Check that all tags are properly closed"),
-            );
-        }
-
-        issues
-    }
-
-    /// Validates JSON structure
-    fn validate_json(&self, source: &str) -> Vec<ValidationIssue> {
-        let mut issues = Vec::new();
-
-        // Try to parse as JSON
-        match serde_json::from_str::<serde_json::Value>(source) {
-            Ok(_) => {
-                // Valid JSON
-            }
-            Err(e) => {
-                issues.push(
-                    ValidationIssue::new(
-                        ValidationSeverity::Error,
-                        "JSON001",
-                        format!("Invalid JSON: {}", e),
-                    )
-                    .with_suggestion("Check JSON syntax"),
-                );
-            }
-        }
-
-        issues
     }
 }
 
@@ -240,30 +229,11 @@ impl ValidationRule for SchemaValidator {
     }
 
     fn validate(&self, source: &str, format: LegalFormat) -> Vec<ValidationIssue> {
-        match format {
-            LegalFormat::AkomaNtoso
-            | LegalFormat::LegalRuleML
-            | LegalFormat::LegalDocML
-            | LegalFormat::LKIF
-            | LegalFormat::LegalCite
-            | LegalFormat::MetaLex
-            | LegalFormat::Mpeg21Rel
-            | LegalFormat::Formex
-            | LegalFormat::Niem
-            | LegalFormat::RegML => self.validate_xml(source),
-
-            LegalFormat::CommonForm
-            | LegalFormat::ClauseIo
-            | LegalFormat::FinReg
-            | LegalFormat::MiFID2
-            | LegalFormat::Basel3 => self.validate_json(source),
-
-            _ => Vec::new(), // No schema validation for text-based formats
-        }
+        structure::check(source, format)
     }
 }
 
-/// Semantic validation rule
+/// Imports a document and examines the statutes in it.
 pub struct SemanticValidator;
 
 impl SemanticValidator {
@@ -272,73 +242,10 @@ impl SemanticValidator {
         Self
     }
 
-    /// Validates statute semantics
-    fn validate_statute(&self, statute: &Statute) -> Vec<ValidationIssue> {
-        let mut issues = Vec::new();
-
-        // Check ID is not empty
-        if statute.id.is_empty() {
-            issues.push(ValidationIssue::new(
-                ValidationSeverity::Error,
-                "SEM001",
-                "Statute ID cannot be empty",
-            ));
-        }
-
-        // Check title is not empty
-        if statute.title.is_empty() {
-            issues.push(
-                ValidationIssue::new(
-                    ValidationSeverity::Warning,
-                    "SEM002",
-                    format!("Statute '{}' has empty title", statute.id),
-                )
-                .with_suggestion("Add a descriptive title"),
-            );
-        }
-
-        // Check for excessively long titles
-        if statute.title.len() > 200 {
-            issues.push(
-                ValidationIssue::new(
-                    ValidationSeverity::Warning,
-                    "SEM003",
-                    format!(
-                        "Statute '{}' has very long title ({} chars)",
-                        statute.id,
-                        statute.title.len()
-                    ),
-                )
-                .with_suggestion("Consider shortening the title"),
-            );
-        }
-
-        // Check effect description
-        if statute.effect.description.is_empty() {
-            issues.push(ValidationIssue::new(
-                ValidationSeverity::Warning,
-                "SEM004",
-                format!("Statute '{}' has empty effect description", statute.id),
-            ));
-        }
-
-        // Check for reasonable number of preconditions
-        if statute.preconditions.len() > 20 {
-            issues.push(
-                ValidationIssue::new(
-                    ValidationSeverity::Info,
-                    "SEM005",
-                    format!(
-                        "Statute '{}' has many preconditions ({})",
-                        statute.id,
-                        statute.preconditions.len()
-                    ),
-                )
-                .with_suggestion("Consider simplifying or splitting the statute"),
-            );
-        }
-
-        issues
+    /// Examines statutes that are read already: each for itself, and whether
+    /// they contradict each other.
+    pub fn validate_statutes(&self, statutes: &[Statute]) -> Vec<ValidationIssue> {
+        semantics::check_statutes(statutes)
     }
 }
 
@@ -353,9 +260,8 @@ impl ValidationRule for SemanticValidator {
         "SemanticValidator"
     }
 
-    fn validate(&self, _source: &str, _format: LegalFormat) -> Vec<ValidationIssue> {
-        // Semantic validation is done on parsed statutes, not source text
-        Vec::new()
+    fn validate(&self, source: &str, format: LegalFormat) -> Vec<ValidationIssue> {
+        semantics::check_source(source, format)
     }
 }
 
@@ -372,7 +278,9 @@ impl ConsistencyChecker {
         }
     }
 
-    /// Checks consistency between reference and target statutes
+    /// Checks consistency between reference and target statutes: that the
+    /// same ids are there, and that the statutes with the same id say the
+    /// same. Conditions are compared by what they say, not by their order.
     pub fn check_consistency(&self, target: &[Statute]) -> Vec<ValidationIssue> {
         let mut issues = Vec::new();
 
@@ -387,6 +295,26 @@ impl ConsistencyChecker {
                     target.len()
                 ),
             ));
+        }
+
+        // The same id twice: the first belongs to the first.
+        let mut waiting: HashMap<&str, VecDeque<&Statute>> = HashMap::new();
+        for statute in target {
+            waiting.entry(&statute.id).or_default().push_back(statute);
+        }
+        for before in &self.reference_statutes {
+            let after = waiting.get_mut(before.id.as_str());
+            let Some(after) = after.and_then(VecDeque::pop_front) else {
+                continue;
+            };
+            for difference in comparison::compare(before, after).differences {
+                let (severity, code) = match difference.aspect {
+                    Aspect::Semantic => (ValidationSeverity::Error, "CONS004"),
+                    Aspect::Metadata | Aspect::Naming => (ValidationSeverity::Warning, "CONS005"),
+                };
+                let message = format!("Statute '{}': {difference}", before.id);
+                issues.push(ValidationIssue::new(severity, code, message));
+            }
         }
 
         // Check IDs match
@@ -431,10 +359,26 @@ pub trait ValidationPlugin: Send + Sync {
     ) -> Vec<ValidationIssue>;
 }
 
-/// Format validator with plugin support
+/// Format validator with schemas, rules and plugins. See the
+/// [module documentation](self) for what it checks.
+///
+/// ```
+/// use legalis_interop::LegalFormat;
+/// use legalis_interop::format_validation::FormatValidator;
+///
+/// let validator = FormatValidator::new();
+/// let rule = "RULE \"aid\" WHEN AGE >= 65 THEN Person MAY claim aid";
+/// assert!(validator.validate(rule, LegalFormat::L4).is_valid());
+/// // Nobody is 65 and under 18.
+/// let rule = "RULE \"aid\" WHEN AGE >= 65 AND AGE < 18 THEN Person MAY claim aid";
+/// assert!(!validator.validate(rule, LegalFormat::L4).is_valid());
+/// ```
 pub struct FormatValidator {
     rules: Vec<Box<dyn ValidationRule>>,
     plugins: Vec<Box<dyn ValidationPlugin>>,
+    xml_schemas: XmlSchemaValidator,
+    json_schemas: JsonSchemaValidator,
+    with_schema: HashSet<(LegalFormat, bool)>,
 }
 
 impl FormatValidator {
@@ -443,6 +387,74 @@ impl FormatValidator {
         Self {
             rules: vec![Box::new(SemanticValidator::new())],
             plugins: Vec::new(),
+            xml_schemas: XmlSchemaValidator::new(),
+            json_schemas: JsonSchemaValidator::new(),
+            with_schema: HashSet::new(),
+        }
+    }
+
+    /// Documents of `format` have to be valid against `schema`: XML against
+    /// XML Schema or RELAX NG, JSON against JSON Schema. A format that has
+    /// both forms can have a schema for each. Needs the feature `schema`;
+    /// without it, every document has the error `SCH002`.
+    pub fn register_schema(&mut self, format: LegalFormat, schema: Schema) {
+        let is_json = schema.schema_type == SchemaType::JsonSchema;
+        self.with_schema.insert((format, is_json));
+        if is_json {
+            self.json_schemas.register_schema(format, schema);
+        } else {
+            self.xml_schemas.register_schema(format, schema);
+        }
+    }
+
+    /// Gives a schema document that registered schemas refer to, under the
+    /// location they use. Nothing is fetched.
+    pub fn add_schema_document(&mut self, location: impl Into<String>, content: impl Into<String>) {
+        let content = content.into();
+        if structure::looks_like_xml(&content) {
+            self.xml_schemas.add_schema_document(location, content);
+        } else {
+            self.json_schemas.add_schema_document(location, content);
+        }
+    }
+
+    /// The second step: the registered schema, or a note that there is none.
+    fn check_schema(&self, source: &str, format: LegalFormat) -> Vec<ValidationIssue> {
+        use crate::schema::ValidationResult;
+        let is_json = match structure::syntax_of(source, format) {
+            structure::Syntax::Xml(_) => false,
+            structure::Syntax::Json => true,
+            structure::Syntax::Text => return Vec::new(),
+        };
+        if !self.with_schema.contains(&(format, is_json)) {
+            return vec![ValidationIssue::new(
+                ValidationSeverity::Info,
+                "SCH003",
+                format!("No schema is registered for {format:?}: only the structure was checked"),
+            )];
+        }
+        let result: InteropResult<ValidationResult> = if is_json {
+            self.json_schemas.validate(format, source)
+        } else {
+            self.xml_schemas.validate(format, source)
+        };
+        let error = |code, message| ValidationIssue::new(ValidationSeverity::Error, code, message);
+        match result {
+            Ok(result) => {
+                let mut issues: Vec<_> = result
+                    .errors
+                    .into_iter()
+                    .map(|message| error("SCH001", message))
+                    .collect();
+                if !result.valid && issues.is_empty() {
+                    issues.push(error("SCH001", "The document is not valid".to_string()));
+                }
+                issues
+            }
+            Err(e) => vec![error(
+                "SCH002",
+                format!("Not checked against the schema: {e}"),
+            )],
         }
     }
 
@@ -460,10 +472,14 @@ impl FormatValidator {
     pub fn validate(&self, source: &str, format: LegalFormat) -> ValidationReport {
         let mut report = ValidationReport::new(format);
 
-        // Add schema validator for this format
-        let schema_validator = SchemaValidator::new(format);
-        for issue in schema_validator.validate(source, format) {
+        for issue in SchemaValidator::new(format).validate(source, format) {
             report.add_issue(issue);
+        }
+        // What has no structure is not valid against any schema.
+        if report.is_valid() {
+            for issue in self.check_schema(source, format) {
+                report.add_issue(issue);
+            }
         }
 
         // Run validation rules
@@ -476,7 +492,8 @@ impl FormatValidator {
         report
     }
 
-    /// Validates source text and parsed statutes
+    /// Validates source text and parsed statutes. What is wrong with both the
+    /// statutes in the source and the given ones is reported once.
     pub fn validate_with_statutes(
         &self,
         source: &str,
@@ -485,10 +502,13 @@ impl FormatValidator {
     ) -> ValidationReport {
         let mut report = self.validate(source, format);
 
-        // Validate each statute semantically
-        let semantic_validator = SemanticValidator::new();
-        for statute in statutes {
-            for issue in semantic_validator.validate_statute(statute) {
+        let known: HashSet<(String, String)> = report
+            .issues
+            .iter()
+            .map(|issue| (issue.code.clone(), issue.message.clone()))
+            .collect();
+        for issue in SemanticValidator::new().validate_statutes(statutes) {
+            if !known.contains(&(issue.code.clone(), issue.message.clone())) {
                 report.add_issue(issue);
             }
         }
@@ -619,6 +639,9 @@ impl Default for FormatStats {
 }
 
 #[cfg(test)]
+mod checks_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use legalis_core::{Effect, EffectType};
@@ -682,55 +705,6 @@ mod tests {
     }
 
     #[test]
-    fn test_schema_validator_xml() {
-        let validator = SchemaValidator::new(LegalFormat::AkomaNtoso);
-        let issues = validator.validate_xml("<test>content</test>");
-        assert_eq!(issues.len(), 0); // Valid XML
-    }
-
-    #[test]
-    fn test_schema_validator_xml_invalid() {
-        let validator = SchemaValidator::new(LegalFormat::AkomaNtoso);
-        let issues = validator.validate_xml("not xml");
-        assert!(!issues.is_empty());
-    }
-
-    #[test]
-    fn test_schema_validator_json() {
-        let validator = SchemaValidator::new(LegalFormat::CommonForm);
-        let issues = validator.validate_json(r#"{"key": "value"}"#);
-        assert_eq!(issues.len(), 0); // Valid JSON
-    }
-
-    #[test]
-    fn test_schema_validator_json_invalid() {
-        let validator = SchemaValidator::new(LegalFormat::CommonForm);
-        let issues = validator.validate_json("{invalid json}");
-        assert!(!issues.is_empty());
-    }
-
-    #[test]
-    fn test_semantic_validator() {
-        let validator = SemanticValidator::new();
-        let statute = Statute::new("", "Title", Effect::new(EffectType::Grant, "test"));
-        let issues = validator.validate_statute(&statute);
-
-        // Should have error for empty ID
-        assert!(issues.iter().any(|i| i.code == "SEM001"));
-    }
-
-    #[test]
-    fn test_semantic_validator_long_title() {
-        let validator = SemanticValidator::new();
-        let long_title = "A".repeat(250);
-        let statute = Statute::new("test", &long_title, Effect::new(EffectType::Grant, "test"));
-        let issues = validator.validate_statute(&statute);
-
-        // Should have warning for long title
-        assert!(issues.iter().any(|i| i.code == "SEM003"));
-    }
-
-    #[test]
     fn test_consistency_checker() {
         let reference = vec![Statute::new(
             "s1",
@@ -766,30 +740,6 @@ mod tests {
     fn test_format_validator_new() {
         let validator = FormatValidator::new();
         assert!(!validator.rules.is_empty());
-    }
-
-    #[test]
-    fn test_format_validator_validate_xml() {
-        let validator = FormatValidator::new();
-        let report = validator.validate("<test>content</test>", LegalFormat::AkomaNtoso);
-        assert!(report.passed);
-    }
-
-    #[test]
-    fn test_format_validator_validate_json() {
-        let validator = FormatValidator::new();
-        let report = validator.validate(r#"{"key": "value"}"#, LegalFormat::CommonForm);
-        assert!(report.passed);
-    }
-
-    #[test]
-    fn test_format_validator_with_statutes() {
-        let validator = FormatValidator::new();
-        let statute = Statute::new("test", "Test", Effect::new(EffectType::Grant, "test"));
-        let report =
-            validator.validate_with_statutes("test source", LegalFormat::Catala, &[statute]);
-        // Should pass (valid statute)
-        assert!(report.passed);
     }
 
     #[test]

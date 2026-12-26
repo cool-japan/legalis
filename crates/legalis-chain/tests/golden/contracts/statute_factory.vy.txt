@@ -1,0 +1,42 @@
+# @version ^0.3.4
+# @title StatuteFactory
+# @notice Factory contract for deploying statute contracts
+
+owner: public(address)
+deployed_contracts: public(DynArray[address, 1000])
+# Blueprint (ERC-5202) of each contract type
+blueprints: public(HashMap[String[100], address])
+
+event BlueprintSet:
+    contract_type: String[100]
+    blueprint: indexed(address)
+
+event ContractDeployed:
+    contract_address: indexed(address)
+    contract_type: String[100]
+
+@external
+def __init__():
+    self.owner = msg.sender
+
+@external
+def set_blueprint(contract_type: String[100], blueprint: address):
+    assert msg.sender == self.owner, "Only owner"
+    assert blueprint.is_contract, "Not a contract"
+    self.blueprints[contract_type] = blueprint
+    log BlueprintSet(contract_type, blueprint)
+
+@internal
+def _deploy(contract_type: String[100]) -> address:
+    blueprint: address = self.blueprints[contract_type]
+    assert blueprint != empty(address), "No blueprint"
+    deployed: address = create_from_blueprint(blueprint, code_offset=3)
+    self.deployed_contracts.append(deployed)
+    log ContractDeployed(deployed, contract_type)
+    return deployed
+
+@external
+def deploy_payments() -> address:
+    assert msg.sender == self.owner, "Only owner"
+    return self._deploy("payments")
+

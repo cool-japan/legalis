@@ -12,7 +12,11 @@
 //! This module provides bidirectional conversion between Move modules
 //! and legalis_core::Statute format.
 
-use crate::{ConversionReport, FormatExporter, FormatImporter, InteropResult, LegalFormat};
+use crate::contract_source::{self, Names, Syntax, UniqueIds, declarations, title};
+use crate::{
+    ConversionReport, FormatExporter, FormatImporter, InteropResult, LegalFormat, loss, prose,
+};
+use legalis_core::text::comment_text;
 use legalis_core::{Condition, Effect, EffectType, Statute};
 use serde::{Deserialize, Serialize};
 
@@ -107,14 +111,14 @@ impl MoveImporter {
             return Ok(module);
         }
 
-        // Simple Move source code parser
+        // Declarations and `assert!` conditions of a source
         self.parse_move_source(source)
     }
 
     fn parse_move_source(&self, source: &str) -> InteropResult<MoveModule> {
         let mut module = MoveModule {
-            address: "0x1".to_string(),
-            name: "Module".to_string(),
+            address: String::new(),
+            name: String::new(),
             structs: Vec::new(),
             functions: Vec::new(),
             constants: Vec::new(),
@@ -146,17 +150,33 @@ impl MoveImporter {
             }
         }
 
-        // Extract functions
-        for line in source.lines() {
-            let trimmed = line.trim();
-            if (trimmed.starts_with("public ")
-                || trimmed.starts_with("public(")
-                || trimmed.starts_with("fun "))
-                && trimmed.contains(" fun ")
-                && let Some(func) = self.parse_function_signature(trimmed)
-            {
-                module.functions.push(func);
+        // Extract the functions that are visible outside the module, and
+        // those declared `fun` or `entry fun`.
+        for declaration in declarations(source, Syntax::Fun) {
+            let has = |word: &str| declaration.modifiers.iter().any(|m| m == word);
+            let visibility = visibility_of(&declaration.modifiers);
+            let is_entry = has("entry");
+            let acquires = match declaration.header.iter().position(|w| w == "acquires") {
+                Some(at) => declaration.header.iter().skip(at + 1).cloned().collect(),
+                None => Vec::new(),
+            };
+            // A private function is part of the module only.
+            if visibility == "private" && !is_entry {
+                continue;
             }
+            module.functions.push(MoveFunction {
+                name: declaration.name,
+                visibility: visibility.to_string(),
+                is_entry,
+                parameters: declaration
+                    .parameters
+                    .into_iter()
+                    .map(|(name, param_type)| MoveParameter { name, param_type })
+                    .collect(),
+                return_types: declaration.returns.into_iter().collect(),
+                acquires,
+                documentation: None,
+            });
         }
 
         Ok(module)
@@ -205,60 +225,25 @@ impl MoveImporter {
         })
     }
 
-    fn parse_function_signature(&self, line: &str) -> Option<MoveFunction> {
-        let fun_pos = line.find(" fun ")?;
-        let name_start = fun_pos + " fun ".len();
-        let name_end = line[name_start..].find(['(', '<'])?;
-        let name = line[name_start..name_start + name_end].to_string();
-
-        let visibility = if line.starts_with("public entry ")
-            || line.contains("public(friend) entry ")
-            || line.starts_with("public ")
-        {
-            "public".to_string()
-        } else if line.contains("public(friend)") {
-            "public(friend)".to_string()
-        } else {
-            "private".to_string()
-        };
-
-        let is_entry = line.contains(" entry ") || line.starts_with("public entry ");
-
-        let mut acquires = Vec::new();
-        if line.contains(" acquires ") {
-            let acq_start = line.find(" acquires ")? + " acquires ".len();
-            if let Some(acq_end) = line[acq_start..].find(['{', ';']) {
-                let acquires_str = &line[acq_start..acq_start + acq_end].trim();
-                acquires = acquires_str
-                    .split(',')
-                    .map(|s| s.trim().to_string())
-                    .collect();
-            }
-        }
-
-        Some(MoveFunction {
-            name,
-            visibility,
-            is_entry,
-            parameters: Vec::new(),
-            return_types: Vec::new(),
-            acquires,
-            documentation: None,
-        })
-    }
-
-    fn convert_to_statutes(&self, module: &MoveModule) -> Vec<Statute> {
+    /// `ids` are the ids that the source states for its functions.
+    fn convert_to_statutes(&self, module: &MoveModule, ids: &[Option<String>]) -> Vec<Statute> {
         let mut statutes = Vec::new();
+        let mut unique = UniqueIds::default();
 
         // Convert each function to a statute
-        for function in &module.functions {
-            let statute_id = format!(
-                "{}_{}_{}",
-                module.address.replace("::", "_"),
-                module.name.to_lowercase(),
-                function.name.to_lowercase()
+        for (n, function) in module.functions.iter().enumerate() {
+            let address = module.address.replace("::", "_");
+            let module_name = module.name.to_lowercase();
+            let statute_id = match ids.get(n) {
+                Some(Some(id)) => unique.join(&[id]),
+                _ => unique.join(&[&address, &module_name, &function.name.to_lowercase()]),
+            };
+            let title = title(
+                &[&module.address, &module.name]
+                    .map(String::as_str)
+                    .join("::"),
+                &function.name,
             );
-            let title = format!("{}::{} - {}", module.address, module.name, function.name);
 
             let effect_type = if function.is_entry {
                 EffectType::Grant
@@ -285,6 +270,24 @@ impl MoveImporter {
                 statute = statute.with_precondition(Condition::Custom {
                     description: format!("Acquires: {}", acquire),
                 });
+            }
+
+            if !function.parameters.is_empty() {
+                let parameters: Vec<String> = function
+                    .parameters
+                    .iter()
+                    .map(|p| format!("{}: {}", p.name, p.param_type))
+                    .collect();
+                statute
+                    .effect
+                    .parameters
+                    .insert("parameters".to_string(), parameters.join(", "));
+            }
+            if !function.return_types.is_empty() {
+                statute
+                    .effect
+                    .parameters
+                    .insert("returns".to_string(), function.return_types.join(", "));
             }
 
             // Add module metadata
@@ -317,12 +320,12 @@ impl MoveImporter {
         // Convert each resource struct to a statute
         for struct_def in &module.structs {
             if struct_def.is_resource {
-                let statute_id = format!(
+                let statute_id = unique.join(&[&format!(
                     "{}_{}_{}",
                     module.address.replace("::", "_"),
                     module.name.to_lowercase(),
                     struct_def.name.to_lowercase()
-                );
+                )]);
                 let title = format!(
                     "{}::{} - Resource: {}",
                     module.address, module.name, struct_def.name
@@ -369,6 +372,16 @@ impl Default for MoveImporter {
     }
 }
 
+fn visibility_of(modifiers: &[String]) -> &'static str {
+    if modifiers.iter().any(|m| m == "public(friend)") {
+        "public(friend)"
+    } else if modifiers.iter().any(|m| m == "public") {
+        "public"
+    } else {
+        "private"
+    }
+}
+
 impl FormatImporter for MoveImporter {
     fn format(&self) -> LegalFormat {
         LegalFormat::Move
@@ -376,9 +389,45 @@ impl FormatImporter for MoveImporter {
 
     fn import(&self, source: &str) -> InteropResult<(Vec<Statute>, ConversionReport)> {
         let module = self.parse_move(source)?;
-        let statutes = self.convert_to_statutes(&module);
-
         let mut report = ConversionReport::new(LegalFormat::Move, LegalFormat::Legalis);
+        let is_source = serde_json::from_str::<serde::de::IgnoredAny>(source).is_err();
+        let read = if is_source {
+            contract_source::read(source, Syntax::Fun)
+        } else {
+            contract_source::Declarations::default()
+        };
+        read.report_unreadable(&mut report);
+        let lines: Vec<usize> = read.functions.iter().map(|d| d.line).collect();
+        let mut functions = Vec::new();
+        let mut ids = Vec::new();
+        let stated = contract_source::stated_ids(source, &lines);
+        for (declaration, id) in read.functions.iter().zip(stated) {
+            let public = visibility_of(&declaration.modifiers) != "private";
+            if public || declaration.modifiers.iter().any(|m| m == "entry") {
+                functions.push((declaration.line, Some(ids.len())));
+                ids.push(id);
+            } else {
+                report.add_unsupported(format!("private function: {}", declaration.name));
+                functions.push((declaration.line, None));
+            }
+        }
+        let mut statutes = self.convert_to_statutes(&module, &ids);
+
+        if is_source {
+            prose::add_guards(
+                source,
+                &functions,
+                |line| {
+                    line.strip_prefix("assert!")
+                        .map(|guard| guard.trim_end_matches(';').to_string())
+                },
+                &mut statutes,
+                &mut report,
+            );
+        }
+        if statutes.is_empty() {
+            crate::check_marks(self, source)?;
+        }
         report.statutes_converted = statutes.len();
 
         if module.structs.is_empty() && module.functions.is_empty() {
@@ -407,126 +456,112 @@ impl MoveExporter {
         Self
     }
 
-    fn convert_to_move(&self, statutes: &[Statute]) -> MoveModule {
-        let module_address = statutes
-            .first()
-            .and_then(|s| s.effect.parameters.get("module_address"))
-            .cloned()
-            .unwrap_or_else(|| "0x1".to_string());
-
-        let module_name = statutes
-            .first()
-            .and_then(|s| s.effect.parameters.get("module_name"))
-            .cloned()
-            .unwrap_or_else(|| "LegalisModule".to_string());
+    fn convert_to_move(&self, statutes: &[Statute], report: &mut ConversionReport) -> MoveModule {
+        let first = |key: &str| {
+            let parameters = statutes.first().map(|s| &s.effect.parameters);
+            let value = parameters.and_then(|p| p.get(key));
+            value.filter(|value| !value.is_empty())
+        };
+        contract_source::report_other_values(statutes, "module_address", report);
+        contract_source::report_other_values(statutes, "module_name", report);
+        let module_address = first("module_address").map_or("0x1", String::as_str);
+        let is_address = module_address
+            .strip_prefix("0x")
+            .is_some_and(|hex| !hex.is_empty() && hex.chars().all(|c| c.is_ascii_hexdigit()))
+            || contract_source::is_identifier(module_address, Syntax::Fun);
+        let module_address = if is_address {
+            module_address
+        } else {
+            report.add_unsupported(format!(
+                "'{}' is no module address; 0x1 is written",
+                crate::condition_expr::excerpt(module_address)
+            ));
+            "0x1"
+        };
+        let module_name = Names::new(Syntax::Fun).name(
+            first("module_name").map_or("LegalisModule", String::as_str),
+            report,
+        );
+        let mut names = Names::new(Syntax::Fun);
 
         let mut functions = Vec::new();
         let mut structs = Vec::new();
 
         for statute in statutes {
             // Check if this is a resource statute
-            if statute.effect.parameters.contains_key("struct") {
-                let struct_name = statute
-                    .effect
-                    .parameters
-                    .get("struct")
-                    .cloned()
-                    .unwrap_or_else(|| statute.id.clone());
-
-                let abilities_str = statute
-                    .effect
-                    .parameters
-                    .get("abilities")
-                    .cloned()
-                    .unwrap_or_else(|| "key, store".to_string());
-
-                let abilities: Vec<String> = abilities_str
+            if let Some(struct_name) = statute.effect.parameters.get("struct") {
+                let abilities = statute.effect.parameters.get("abilities");
+                let abilities = abilities.map_or("key, store", String::as_str);
+                let (known, unknown): (Vec<&str>, Vec<&str>) = abilities
                     .split(',')
-                    .map(|s| s.trim().to_string())
-                    .collect();
-
+                    .map(str::trim)
+                    .filter(|ability| !ability.is_empty())
+                    .partition(|a| matches!(*a, "copy" | "drop" | "store" | "key"));
+                for ability in unknown {
+                    report.add_unsupported(format!(
+                        "'{}' is no ability of a struct (statute '{}')",
+                        crate::condition_expr::excerpt(ability),
+                        statute.id
+                    ));
+                }
                 structs.push(MoveStruct {
-                    name: struct_name,
-                    abilities: abilities.clone(),
+                    name: names.name(struct_name, report),
+                    is_resource: known.contains(&"key"),
+                    abilities: known.into_iter().map(str::to_string).collect(),
                     fields: Vec::new(),
-                    is_resource: abilities.contains(&"key".to_string()),
                 });
-            } else {
-                // This is a function statute
-                let function_name = statute
-                    .effect
-                    .parameters
-                    .get("function")
-                    .cloned()
-                    .unwrap_or_else(|| statute.id.clone());
-
-                let visibility = statute
-                    .preconditions
-                    .iter()
-                    .find_map(|cond| {
-                        if let Condition::Custom { description, .. } = cond {
-                            if description.starts_with("Visibility: ") {
-                                Some(
-                                    description
-                                        .strip_prefix("Visibility: ")
-                                        .expect(
-                                            "invariant: starts_with checked before strip_prefix",
-                                        )
-                                        .to_string(),
-                                )
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
-                    })
-                    .unwrap_or_else(|| "public".to_string());
-
-                let acquires: Vec<String> = statute
-                    .preconditions
-                    .iter()
-                    .filter_map(|cond| {
-                        if let Condition::Custom { description, .. } = cond {
-                            if description.starts_with("Acquires: ") {
-                                Some(
-                                    description
-                                        .strip_prefix("Acquires: ")
-                                        .expect(
-                                            "invariant: starts_with checked before strip_prefix",
-                                        )
-                                        .to_string(),
-                                )
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
-                    })
-                    .collect();
-
-                let is_entry = statute
-                    .effect
-                    .parameters
-                    .get("entry")
-                    .map(|v| v == "true")
-                    .unwrap_or(false);
-
-                functions.push(MoveFunction {
-                    name: function_name,
-                    visibility,
-                    is_entry,
-                    parameters: Vec::new(),
-                    return_types: Vec::new(),
-                    acquires,
-                    documentation: Some(statute.effect.description.clone()),
-                });
+                continue;
             }
+            // This is a function statute
+            let stated = statute.effect.parameters.get("function");
+            let stated = stated.filter(|name| !name.is_empty());
+            let function_name = names.name(stated.unwrap_or(&statute.id), report);
+
+            let texts = || {
+                statute.preconditions.iter().filter_map(|cond| match cond {
+                    Condition::Custom { description } => Some(description.as_str()),
+                    _ => None,
+                })
+            };
+            let visibility = match texts().find_map(|text| text.strip_prefix("Visibility: ")) {
+                Some(known @ ("public" | "public(friend)")) => known,
+                Some(_) => "private",
+                None => {
+                    // The importer leaves out `public`.
+                    if stated.is_none() {
+                        report.add_warning(format!(
+                            "statute '{}' states no visibility; its function is public",
+                            statute.id
+                        ));
+                    }
+                    "public"
+                }
+            };
+            // Text that is no name of a struct is not written: the report
+            // names the condition as lost.
+            let acquires = texts()
+                .filter_map(|text| text.strip_prefix("Acquires: "))
+                .filter(|text| {
+                    let mut parts = text.split("::");
+                    parts.all(|part| contract_source::is_identifier(part, Syntax::Fun))
+                })
+                .map(str::to_string)
+                .collect();
+            let entry = statute.effect.parameters.get("entry");
+
+            functions.push(MoveFunction {
+                name: function_name,
+                visibility: visibility.to_string(),
+                is_entry: entry.is_some_and(|v| v == "true"),
+                parameters: Vec::new(),
+                return_types: Vec::new(),
+                acquires,
+                documentation: Some(statute.effect.description.clone()),
+            });
         }
 
         MoveModule {
-            address: module_address,
+            address: module_address.to_string(),
             name: module_name,
             structs,
             functions,
@@ -534,7 +569,8 @@ impl MoveExporter {
         }
     }
 
-    fn generate_move_source(&self, module: &MoveModule) -> String {
+    /// `ids` are the ids of the statutes of the functions.
+    fn generate_move_source(&self, module: &MoveModule, ids: &[&str]) -> String {
         let mut output = String::new();
 
         // Module declaration
@@ -552,12 +588,16 @@ impl MoveExporter {
         }
 
         // Functions
-        for func in &module.functions {
+        for (n, func) in module.functions.iter().enumerate() {
             output.push('\n');
 
             // Function documentation
             if let Some(doc) = &func.documentation {
-                output.push_str(&format!("    /// {}\n", doc));
+                output.push_str(&format!("    /// {}\n", comment_text(doc)));
+            }
+
+            if let Some(id) = ids.get(n) {
+                output.push_str(&format!("    /// {}\n", contract_source::id_comment(id)));
             }
 
             // Function signature
@@ -588,6 +628,22 @@ impl MoveExporter {
 
         output
     }
+
+    /// The source, and what of the statutes had to be changed for it.
+    fn render(&self, statutes: &[Statute]) -> InteropResult<(String, ConversionReport)> {
+        let mut report = ConversionReport::new(LegalFormat::Legalis, LegalFormat::Move);
+        report.statutes_converted = statutes.len();
+        if statutes.is_empty() {
+            report.add_warning("No statutes to convert");
+        }
+        let module = self.convert_to_move(statutes, &mut report);
+        let ids: Vec<&str> = statutes
+            .iter()
+            .filter(|s| !s.effect.parameters.contains_key("struct"))
+            .map(|s| s.id.as_str())
+            .collect();
+        Ok((self.generate_move_source(&module, &ids), report))
+    }
 }
 
 impl Default for MoveExporter {
@@ -602,21 +658,11 @@ impl FormatExporter for MoveExporter {
     }
 
     fn export(&self, statutes: &[Statute]) -> InteropResult<(String, ConversionReport)> {
-        let module = self.convert_to_move(statutes);
-        let output = self.generate_move_source(&module);
-
-        let mut report = ConversionReport::new(LegalFormat::Legalis, LegalFormat::Move);
-        report.statutes_converted = statutes.len();
-
-        if statutes.is_empty() {
-            report.add_warning("No statutes to convert");
-        }
-
-        Ok((output, report))
+        loss::with_report(statutes, LegalFormat::Move, |s| self.render(s))
     }
 
-    fn can_represent(&self, _statute: &Statute) -> Vec<String> {
-        Vec::new()
+    fn can_represent(&self, statute: &Statute) -> Vec<String> {
+        loss::unrepresented(statute, LegalFormat::Move, |s| self.render(s))
     }
 }
 

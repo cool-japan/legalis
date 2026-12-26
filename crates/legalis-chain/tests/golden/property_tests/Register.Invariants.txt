@@ -1,0 +1,24 @@
+# Invariants of Register
+
+Derived from the source of the contract. This list proves nothing: the tools that check
+the properties do.
+
+## INV1
+
+Only the owner can call `rename(string)`
+
+```solidity
+msg.sender == owner
+```
+
+Checked by `Register.spec`, `Register_scribble.sol`, the tests of `generate_property_tests`.
+
+## INV2
+
+Only the owner can call `set(address,uint256)`
+
+```solidity
+msg.sender == owner
+```
+
+Checked by `Register.spec`, `Register_scribble.sol`, the tests of `generate_property_tests`.

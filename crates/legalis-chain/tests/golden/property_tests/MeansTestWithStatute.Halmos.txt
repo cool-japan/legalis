@@ -1,0 +1,78 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+import {Test} from "forge-std/Test.sol";
+import {MeansTest} from "../src/MeansTest.sol";
+
+// Symbolic tests for MeansTest, derived from its source.
+// Run with: halmos --function check_ --contract MeansTestSymbolicTest
+// Where Foundry links tests dynamically, set dynamic_test_linking = false in
+// foundry.toml: Halmos does not know its cheat code deployCode.
+
+address constant OWNER = address(0xA11CE);
+address constant STRANGER = address(0xBAD);
+
+contract MeansTestSymbolicTest is Test {
+    MeansTest internal target;
+    address internal owner;
+
+    function setUp() public {
+        vm.startPrank(OWNER);
+        target = new MeansTest();
+        vm.stopPrank();
+        owner = target.owner();
+    }
+
+    /// Nobody but the owner can call applyEffect(address)
+    function check_onlyOwner_applyEffect(address caller, address a0) public {
+        vm.assume(caller != owner);
+        vm.prank(caller);
+        (bool accepted, bytes memory answer) = address(target).call(
+            abi.encodeWithSignature("applyEffect(address)", a0)
+        );
+        assertFalse(accepted, "only the owner may call applyEffect(address)");
+        assertTrue(_isRefusal(answer, "Only owner can apply effects"), "refused for another reason");
+    }
+
+    /// The owner applies the effect, and the contract records it
+    function check_applyEffect_records(address who) public {
+        vm.assume(who != address(0));
+        vm.prank(owner);
+        target.applyEffect(who);
+        assertTrue(target.eligible(who), "not recorded");
+    }
+
+    /// checkEligibility accepts exactly the facts that meet the rule
+    function check_checkEligibility_followsTheRule(Facts memory f, uint256 time) public {
+        vm.warp(time);
+        bool wanted;
+        try this.expected(f) returns (bool answer) {
+            wanted = answer;
+        } catch {}
+        (bool accepted, bytes memory result) = address(target).call(
+            abi.encodeWithSignature("checkEligibility(uint256,string,uint256,bool,bool,uint256,uint256,uint256)", f.age, f.attr_class, f.duration_years, f.has_class, f.has_disability_card_1ae62388, f.income, f.num_assets, f.num_debts)
+        );
+        accepted = accepted && abi.decode(result, (bool));
+        assertEq(accepted, wanted, "checkEligibility does not follow the rule");
+    }
+
+    struct Facts {
+        uint256 age;
+        string attr_class;
+        uint256 duration_years;
+        bool has_class;
+        bool has_disability_card_1ae62388;
+        uint256 income;
+        uint256 num_assets;
+        uint256 num_debts;
+    }
+
+    /// The rule of the statute
+    function expected(Facts memory f) external view returns (bool) {
+        return (((f.age >= 65) ? uint256(5) : uint256(0)) + ((f.has_disability_card_1ae62388) ? uint256(3) : uint256(0)) + ((f.income <= 10000) ? uint256(2) : uint256(0)) >= 5) && (2 * f.num_assets < f.num_debts + 3000) && (f.income != 2000) && (f.duration_years == 3) && (f.num_assets <= 1525) && (block.timestamp <= 1962255844) && (block.timestamp >= 1704067200) && (!f.has_class || (keccak256(bytes(f.attr_class)) != 0xf73fdb35152ce6e1f5faa0cb05256df9b576f1f2bdb022521bf224a1bcb3a991));
+    }
+
+    function _isRefusal(bytes memory answer, string memory text) private pure returns (bool) {
+        return keccak256(answer) == keccak256(abi.encodeWithSignature("Error(string)", text));
+    }
+}

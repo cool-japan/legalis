@@ -1,0 +1,47 @@
+// Gas usage benchmarks for adult_grant, derived from its source.
+// Needs: npm install --save-dev hardhat@2 @nomicfoundation/hardhat-toolbox@hh2
+//   and for Vyper: npm install --save-dev @nomiclabs/hardhat-vyper@3
+// Run with: npx hardhat test
+const { expect } = require("chai");
+const { ethers } = require("hardhat");
+const { loadFixture } = require("@nomicfoundation/hardhat-network-helpers");
+
+describe("adult_grant Gas Benchmarks", function () {
+  async function deploy() {
+    const [owner, stranger, beneficiary] = await ethers.getSigners();
+    const ContractFactory = await ethers.getContractFactory("adult_grant");
+    const contract = await ContractFactory.deploy();
+    await contract.waitForDeployment();
+    return { ContractFactory, contract, owner, stranger, beneficiary };
+  }
+
+  const results = {};
+
+  after(function () {
+    console.log("Gas Usage Summary:");
+    for (const [name, gas] of Object.entries(results)) console.log(`  ${name}: ${gas}`);
+  });
+
+  it("benchmark: deployment", async function () {
+    const { contract } = await loadFixture(deploy);
+    const receipt = await contract.deploymentTransaction().wait();
+    expect(receipt.status).to.equal(1);
+    results.deployment = receipt.gasUsed;
+  });
+
+  it("benchmark: check_eligibility(uint256,bool)", async function () {
+    const { contract } = await loadFixture(deploy);
+    const facts = [18n, true];
+    expect(await contract["check_eligibility(uint256,bool)"].staticCall(...facts)).to.equal(true);
+    // As a transaction, whether it changes anything or not
+    results["check_eligibility(uint256,bool)"] = await contract["check_eligibility(uint256,bool)"].estimateGas(...facts);
+  });
+
+  it("benchmark: apply_effect(address)", async function () {
+    const { contract, beneficiary } = await loadFixture(deploy);
+    const tx = await contract["apply_effect(address)"](beneficiary);
+    const receipt = await tx.wait();
+    expect(receipt.status).to.equal(1);
+    results["apply_effect(address)"] = receipt.gasUsed;
+  });
+});

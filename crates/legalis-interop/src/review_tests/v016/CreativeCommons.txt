@@ -1,0 +1,1 @@
+<CcRdfDocument><RDF><License about="https://creativecommons.org/licenses/by/4.0/"><permits>Right to sign</permits><requires>Pay the tax</requires><prohibits>Sell alcohol</prohibits></License></RDF></CcRdfDocument>

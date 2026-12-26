@@ -1,0 +1,41 @@
+//! Auto-generated from Legalis-RS
+
+use wasm_bindgen::prelude::*;
+
+/// Housing Support Act
+#[wasm_bindgen]
+pub struct HousingSupport {
+    eligible: std::collections::HashSet<String>,
+}
+
+#[wasm_bindgen]
+impl HousingSupport {
+    #[wasm_bindgen(constructor)]
+    pub fn new() -> Self {
+        Self { eligible: std::collections::HashSet::new() }
+    }
+
+    /// Whether the statute applies to the stated facts:
+    ///
+    /// * age: age in completed years
+    /// * attr_status: value of the attribute "status"
+    /// * has_status: whether the entity has the attribute "status"
+    /// * in_country_JP: whether the entity is in the country "JP"
+    /// * income: income in whole units of currency
+    /// * pct_ownership: percentage of "ownership"
+    /// * rel_employment: whether the entity has any relationship employment
+    /// * residency_months: completed months of residence
+    pub fn check_eligibility(&self, age: u64, attr_status: String, current_time: u64, has_status: bool, in_country_JP: bool, income: u64, pct_ownership: u64, rel_employment: bool, residency_months: u64) -> bool {
+        // current_time: the current time in Unix seconds, UTC
+        if !(current_time >= 1711929600) { return false; }
+        if !(current_time < 2027462400) { return false; }
+        if !(age >= 18) { return false; }
+        if !((income < 30000) || ((income < 45000) && !rel_employment)) { return false; }
+        if !(residency_months >= 24) { return false; }
+        if !(in_country_JP) { return false; }
+        if !(has_status) { return false; }
+        if !((attr_status == "tenant") || (attr_status == "homeless")) { return false; }
+        if !(pct_ownership <= 50) { return false; }
+        true
+    }
+}

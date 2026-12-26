@@ -217,12 +217,12 @@ pub fn export_gdpr_statutes_to_eurlex(statutes: &[Statute]) -> LodResult<String>
     exporter.export_to_turtle(statutes)
 }
 
-/// Helper function to get EUR-Lex URI for a statute
+/// The address of the act that a statute belongs to, the one that
+/// [`EurLexExporter`] writes. It is made from the CELEX number; addresses
+/// below `data.europa.eu/eli` do not contain such numbers.
 pub fn get_eurlex_uri(statute_id: &str) -> Option<String> {
     let mapper = CelexMapper::new();
-    mapper
-        .get_celex(statute_id)
-        .map(|celex| format!("{}{}", eurlex::BASE_URI, celex))
+    mapper.get_celex(statute_id).map(eurlex::celex_uri)
 }
 
 #[cfg(test)]
@@ -284,7 +284,10 @@ mod tests {
     fn test_get_eurlex_uri() {
         let uri = get_eurlex_uri("GDPR_Art6");
         assert!(uri.is_some());
-        assert!(uri.unwrap().contains("data.europa.eu/eli/32016R0679"));
+        assert_eq!(
+            uri.unwrap(),
+            "http://publications.europa.eu/resource/celex/32016R0679"
+        );
     }
 
     #[test]

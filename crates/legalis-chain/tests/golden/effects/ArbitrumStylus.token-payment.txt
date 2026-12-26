@@ -1,0 +1,108 @@
+// Arbitrum Stylus contract (Rust)
+#![no_main]
+#![no_std]
+
+extern crate alloc;
+use alloc::vec::Vec;
+use stylus_sdk::{alloy_primitives::{Address, U256}, prelude::*};
+
+sol_interface! {
+    interface IPaymentToken {
+        function decimals() external view returns (uint8);
+        function balanceOf(address account) external view returns (uint256);
+        function transferFrom(address from, address to, uint256 amount) external returns (bool);
+    }
+}
+
+// Housing Allowance Act
+sol_storage! {
+    #[entrypoint]
+    pub struct TokenPayment {
+        address owner;
+        mapping(address => uint256) record;
+        address payment_token;
+    }
+}
+
+#[public]
+impl TokenPayment {
+    #[constructor]
+    pub fn constructor(&mut self) {
+        // The deployer may be a factory contract; the signer is the owner.
+        self.owner.set(self.vm().tx_origin());
+    }
+
+    /// Whether the statute applies to the stated facts:
+    ///
+    /// * age: age in completed years
+    /// * income: income in whole units of currency
+    pub fn check_eligibility(&self, age: U256, income: U256) -> bool {
+        true
+    }
+
+    /// Only the owner. MonetaryTransfer: Housing allowance (amount = 1050.50, currency = JPY)
+    pub fn apply(&mut self, beneficiary: Address) -> Result<bool, Vec<u8>> {
+        if self.vm().msg_sender() != self.owner.get() {
+            return Err(b"Only owner".to_vec());
+        }
+        if beneficiary == Address::ZERO {
+            return Err(b"Invalid beneficiary".to_vec());
+        }
+        let amount = self.payment_amount()?;
+        let token = IPaymentToken::new(self.payment_token.get());
+        let balance = token.balance_of(self.vm(), Call::new(), beneficiary)?;
+        let total = self
+            .record
+            .get(beneficiary)
+            .checked_add(amount)
+            .ok_or_else(|| b"Overflow".to_vec())?;
+        self.record.setter(beneficiary).set(total);
+        let owner = self.owner.get();
+        let context = Call::new_mutating(self);
+        if !token.transfer_from(self.vm(), context, owner, beneficiary, amount)? {
+            return Err(b"Payment failed".to_vec());
+        }
+        let received = token.balance_of(self.vm(), Call::new(), beneficiary)?;
+        if received.checked_sub(balance) != Some(amount) {
+            return Err(b"Payment not received in full".to_vec());
+        }
+        Ok(true)
+    }
+
+    /// Set the ERC-20 token of the payments, once. The owner answers for the
+    /// token being worth the currency of the statute.
+    pub fn set_payment_token(&mut self, token: Address) -> Result<(), Vec<u8>> {
+        if self.vm().msg_sender() != self.owner.get() {
+            return Err(b"Only owner".to_vec());
+        }
+        if self.payment_token.get() != Address::ZERO {
+            return Err(b"Token already set".to_vec());
+        }
+        self.payment_token.set(token);
+        Ok(())
+    }
+
+    /// What one application of the effect pays, in base units of the token.
+    /// The owner has to approve this contract for it.
+    pub fn payment_amount(&self) -> Result<U256, Vec<u8>> {
+        if self.payment_token.get() == Address::ZERO {
+            return Err(b"Payment token not set".to_vec());
+        }
+        let token = IPaymentToken::new(self.payment_token.get());
+        let decimals = token.decimals(self.vm(), Call::new())?;
+        let units = U256::from(10)
+            .checked_pow(U256::from(decimals))
+            .and_then(|scale| scale.checked_mul(U256::from(10505_u128)))
+            .ok_or_else(|| b"Overflow".to_vec())?;
+        let divisor = U256::from(10_u128);
+        if units % divisor != U256::ZERO {
+            return Err(b"Token has too few decimals".to_vec());
+        }
+        Ok(units / divisor)
+    }
+
+    /// Total paid to a beneficiary, in the smallest units
+    pub fn paid(&self, beneficiary: Address) -> U256 {
+        self.record.get(beneficiary)
+    }
+}

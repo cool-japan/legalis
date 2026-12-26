@@ -1,0 +1,114 @@
+pragma circom 2.0.0;
+
+include "circomlib/circuits/bitify.circom";
+include "circomlib/circuits/comparators.circom";
+
+// Means Test
+// Circuit: MeansTest
+//
+// Inputs (a text is the first 31 bytes of the Keccak-256 digest of its UTF-8 bytes, big-endian):
+//   age: age in completed years
+//   income: income in whole units of currency
+//   has_disability_card_1ae62388: whether the entity has the attribute "disability card"
+//   num_assets: attribute "assets" as a whole number
+//   num_debts: attribute "debts" as a whole number
+//   duration_years: duration in completed years
+//   attr_class: value of the attribute "class"
+//   has_class: whether the entity has the attribute "class"
+
+template StatuteChecker() {
+    // Input signals (private unless named as public below)
+    signal input age;
+    signal input income;
+    signal input has_disability_card_1ae62388;
+    signal input num_assets;
+    signal input num_debts;
+    signal input duration_years;
+    signal input current_time;
+    signal input attr_class;
+    signal input has_class;
+
+    // Output signal (public)
+    signal output eligible;
+
+    // Range checks, then one signal per condition; all must be 1
+    component age_bits = Num2Bits(64);
+    age_bits.in <== age;
+    component income_bits = Num2Bits(64);
+    income_bits.in <== income;
+    has_disability_card_1ae62388 * (has_disability_card_1ae62388 - 1) === 0;
+    component num_assets_bits = Num2Bits(64);
+    num_assets_bits.in <== num_assets;
+    component num_debts_bits = Num2Bits(64);
+    num_debts_bits.in <== num_debts;
+    component duration_years_bits = Num2Bits(64);
+    duration_years_bits.in <== duration_years;
+    component current_time_bits = Num2Bits(64);
+    current_time_bits.in <== current_time;
+    has_class * (has_class - 1) === 0;
+    component s_1 = GreaterEqThan(64);
+    s_1.in[0] <== age;
+    s_1.in[1] <== 65;
+    component s_2 = LessEqThan(64);
+    s_2.in[0] <== income;
+    s_2.in[1] <== 10000;
+    component s_3 = GreaterEqThan(64);
+    s_3.in[0] <== 5 * s_1.out + 3 * has_disability_card_1ae62388 + 2 * s_2.out;
+    s_3.in[1] <== 5;
+    signal condition_1;
+    condition_1 <== s_3.out;
+    component s_4 = LessThan(126);
+    s_4.in[0] <== 2 * num_assets;
+    s_4.in[1] <== num_debts + 3000;
+    signal condition_2;
+    condition_2 <== s_4.out;
+    component s_5 = IsEqual();
+    s_5.in[0] <== income;
+    s_5.in[1] <== 2000;
+    signal condition_3;
+    condition_3 <== (1 - s_5.out);
+    component s_6 = IsEqual();
+    s_6.in[0] <== duration_years;
+    s_6.in[1] <== 3;
+    signal condition_4;
+    condition_4 <== s_6.out;
+    component s_7 = LessEqThan(64);
+    s_7.in[0] <== num_assets;
+    s_7.in[1] <== 1525;
+    signal condition_5;
+    condition_5 <== s_7.out;
+    component s_8 = LessEqThan(64);
+    s_8.in[0] <== current_time;
+    s_8.in[1] <== 1962255844;
+    signal condition_6;
+    condition_6 <== s_8.out;
+    component s_9 = GreaterEqThan(64);
+    s_9.in[0] <== current_time;
+    s_9.in[1] <== 1704067200;
+    signal condition_7;
+    condition_7 <== s_9.out;
+    component s_10 = IsEqual();
+    s_10.in[0] <== attr_class;
+    s_10.in[1] <== 436851944838691352823155721789596822064002791133496773003081103981554742185;
+    signal s_11;
+    s_11 <== (1 - (1 - has_class)) * (1 - (1 - (s_10.out)));
+    signal condition_8;
+    condition_8 <== (1 - s_11);
+    signal s_12;
+    s_12 <== condition_1 * condition_2;
+    signal s_13;
+    s_13 <== s_12 * condition_3;
+    signal s_14;
+    s_14 <== s_13 * condition_4;
+    signal s_15;
+    s_15 <== s_14 * condition_5;
+    signal s_16;
+    s_16 <== s_15 * condition_6;
+    signal s_17;
+    s_17 <== s_16 * condition_7;
+    signal s_18;
+    s_18 <== s_17 * condition_8;
+    eligible <== s_18;
+}
+
+component main {public [current_time]} = StatuteChecker();

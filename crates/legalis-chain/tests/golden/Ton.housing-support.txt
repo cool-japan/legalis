@@ -1,0 +1,87 @@
+;; FunC contract for TON
+;; Housing Support Act
+
+#include "imports/stdlib.fc";
+
+;; Initial data: the owner (MsgAddress) and an empty dictionary (a 0 bit)
+global slice owner;
+global cell record;  ;; one entry per beneficiary
+
+int same_address(slice a, slice b) asm "SDEQ";
+(slice, int) find(cell dict, int key_len, slice key) asm(key dict key_len) "DICTGET" "NULLSWAPIFNOT";
+
+() load_data() impure {
+    var ds = get_data().begin_parse();
+    owner = ds~load_msg_addr();
+    record = ds~load_dict();
+}
+
+() save_data() impure {
+    set_data(begin_cell()
+        .store_slice(owner)
+        .store_dict(record)
+        .end_cell());
+}
+
+;; Whether the statute applies to the stated facts. Inputs (a yes/no fact is
+;; 0 for no, a text is a slice of its UTF-8 bytes):
+;;   age: age in completed years
+;;   attr_status: value of the attribute "status"
+;;   has_status: whether the entity has the attribute "status"
+;;   in_country_JP: whether the entity is in the country "JP"
+;;   income: income in whole units of currency
+;;   pct_ownership: percentage of "ownership"
+;;   rel_employment: whether the entity has any relationship employment
+;;   residency_months: completed months of residence
+int check_eligibility(int age, slice attr_status, int has_status, int in_country_JP, int income, int pct_ownership, int rel_employment, int residency_months) method_id {
+    int current_time = now();
+    throw_if(104, age < 0);
+    throw_if(104, income < 0);
+    throw_if(104, pct_ownership < 0);
+    throw_if(104, residency_months < 0);
+    throw_unless(103, current_time >= 1711929600);  ;; Not in the required period
+    throw_unless(103, current_time < 2027462400);  ;; Not in the required period
+    throw_unless(101, age >= 18);  ;; Age requirement not met
+    throw_unless(103, (income < 30000) | ((income < 45000) & (rel_employment == 0)));  ;; OR condition not met
+    throw_unless(103, residency_months >= 24);  ;; Numeric requirement not met
+    throw_unless(103, in_country_JP != 0);  ;; Required fact not established
+    throw_unless(103, has_status != 0);  ;; Required fact not established
+    throw_unless(103, (string_hash(attr_status) == 0xe9da86d351cf9a7642d8c50195c3f466220911a15c177809bd1161a51e8c5f24) | (string_hash(attr_status) == 0x70d2357016fbd49ab6b47bd084a55eb091b2a486216990801daadb7f926515e0));  ;; Attribute requirement not met
+    throw_unless(103, pct_ownership <= 50);  ;; Numeric requirement not met
+    return -1;  ;; true in FunC
+}
+
+;; Only the owner. Grant: Support
+() apply_effect(slice sender, int balance, int msg_value, slice beneficiary) impure {
+    load_data();
+    throw_unless(100, same_address(sender, owner));  ;; Only owner
+    throw_unless(106, beneficiary.slice_bits() == 267);  ;; an account, addr_std without anycast
+    record~dict_set_builder(267, beneficiary, begin_cell());
+    save_data();
+}
+
+() recv_internal(int my_balance, int msg_value, cell in_msg_full, slice in_msg_body) impure {
+    slice cs = in_msg_full.begin_parse();
+    int flags = cs~load_uint(4);
+    if (flags & 1) {  ;; a bounced message
+        return ();
+    }
+    if (in_msg_body.slice_bits() < 32) {  ;; a plain transfer, for the storage fees
+        return ();
+    }
+    int op = in_msg_body~load_uint(32);
+    if (op == 0) {  ;; a transfer with a comment
+        return ();
+    }
+    throw_unless(0xffff, op == 1);
+    slice beneficiary = in_msg_body~load_msg_addr();
+    in_msg_body.end_parse();
+    apply_effect(cs~load_msg_addr(), my_balance, msg_value, beneficiary);
+}
+
+;; Whether the owner has applied the effect to the beneficiary
+int is_eligible(slice beneficiary) method_id {
+    load_data();
+    (_, int found) = find(record, 267, beneficiary);
+    return found;
+}

@@ -1,0 +1,24 @@
+#!/bin/bash
+# Algorand Teal deployment script
+# Deploys to the network of the node in $ALGORAND_DATA, for the account $CREATOR
+set -euo pipefail
+
+echo "Deploying aid to Algorand..."
+
+# An account can always leave the application
+printf '#pragma version 8\nint 1\n' > aid.clear.teal
+
+# Check that both programs compile
+goal clerk compile aid.teal -o aid.teal.tok
+goal clerk compile aid.clear.teal -o aid.clear.teal.tok
+
+# Deploy the application. Its only global value is the address of the owner
+goal app create --creator "$CREATOR" \
+  --approval-prog aid.teal \
+  --clear-prog aid.clear.teal \
+  --global-byteslices 1 \
+  --global-ints 0 \
+  --local-byteslices 0 \
+  --local-ints 0
+
+echo "Deployment complete!"

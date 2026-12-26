@@ -1,0 +1,65 @@
+contract;
+
+// Housing Allowance Act
+// Contract: TokenPayment
+
+use std::{asset::transfer, auth::msg_sender, call_frames::msg_asset_id, context::msg_amount, hash::Hash};
+
+configurable {
+    /// The only account that can apply the effect: set it for the deployment
+    OWNER: Address = Address::zero(),
+    /// The asset that the owner pays in, and its decimal places. The
+    /// deployer answers for it being worth the currency of the statute.
+    PAYMENT_ASSET: AssetId = AssetId::zero(),
+    PAYMENT_DECIMALS: u32 = 0,
+}
+
+storage {
+    record: StorageMap<Identity, u64> = StorageMap {},
+}
+
+// Inputs (a text is the SHA-256 digest of its UTF-8 bytes):
+//   age: age in completed years
+//   income: income in whole units of currency
+abi Statute {
+    fn check_eligibility(age: u64, income: u64) -> bool;
+
+    #[storage(read, write)]
+    #[payable]
+    fn apply_effect(applicant: Identity) -> bool;
+
+    #[storage(read)]
+    fn paid(applicant: Identity) -> u64;
+}
+
+impl Statute for Contract {
+    fn check_eligibility(age: u64, income: u64) -> bool {
+        true
+    }
+
+    /// MonetaryTransfer: Housing allowance (amount = 1050.50, currency = JPY)
+    #[storage(read, write)]
+    #[payable]
+    fn apply_effect(applicant: Identity) -> bool {
+        require(
+            msg_sender().unwrap() == Identity::Address(OWNER),
+            "Only owner can apply effect",
+        );
+        require(PAYMENT_ASSET != AssetId::zero(), "Payment asset not set");
+        let units: u256 = 0x0000000000000000000000000000000000000000000000000000000000002909u256 * 0x0au256.pow(PAYMENT_DECIMALS);
+        let divisor: u256 = 0x000000000000000000000000000000000000000000000000000000000000000au256;
+        require(units % divisor == 0x00u256, "Asset has too few decimals");
+        let amount: u64 = u64::try_from(units / divisor).unwrap();
+        require(msg_asset_id() == PAYMENT_ASSET, "Wrong asset");
+        require(msg_amount() == amount, "Wrong payment");
+        let total = storage.record.get(applicant).try_read().unwrap_or(0);
+        storage.record.insert(applicant, total + amount);
+        transfer(applicant, PAYMENT_ASSET, amount);
+        true
+    }
+
+    #[storage(read)]
+    fn paid(applicant: Identity) -> u64 {
+        storage.record.get(applicant).try_read().unwrap_or(0)
+    }
+}

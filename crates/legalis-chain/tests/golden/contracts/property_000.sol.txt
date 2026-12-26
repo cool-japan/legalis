@@ -1,0 +1,35 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+import "@openzeppelin/contracts/access/Ownable2Step.sol";
+import "@openzeppelin/contracts/token/ERC721/ERC721.sol";
+
+/// @title Lots
+/// @notice Virtual property (land) as tokens of ERC-721, which its registrar creates
+contract Lots is ERC721, Ownable2Step {
+    mapping(uint256 propertyId => string) private metadataOf;
+    uint256 public propertyCount;
+
+    event PropertyCreated(uint256 indexed propertyId, address indexed owner);
+
+    constructor() ERC721("Lots", "VPROP") Ownable(msg.sender) {}
+
+    /// @notice Create a property (registrar only)
+    /// @param metadata The address of its description
+    function createProperty(address to, string calldata metadata) external onlyOwner returns (uint256 propertyId) {
+        return _create(to, metadata);
+    }
+
+    /// @notice The address of the description of a property
+    function tokenURI(uint256 propertyId) public view override returns (string memory) {
+        _requireOwned(propertyId);
+        return metadataOf[propertyId];
+    }
+
+    function _create(address to, string calldata metadata) private returns (uint256 propertyId) {
+        propertyId = propertyCount++;
+        metadataOf[propertyId] = metadata;
+        _mint(to, propertyId);
+        emit PropertyCreated(propertyId, to);
+    }
+}

@@ -1,0 +1,17 @@
+#!/bin/bash
+# Clarity (Stacks) deployment script
+# Run it in a Clarinet project whose Clarinet.toml lists the contract aid,
+# with the account in settings/
+set -euo pipefail
+
+echo "Deploying aid to Stacks (testnet)..."
+
+clarinet check
+
+# Write the plan for the contracts of the project: deployments/default.testnet-plan.yaml
+clarinet deployments generate --testnet --medium-cost
+
+# Deploy them. Clarinet shows the plan and asks first
+clarinet deployments apply --testnet
+
+echo "Deployment complete!"

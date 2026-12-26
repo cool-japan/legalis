@@ -1,10 +1,14 @@
-//! Streaming support for processing large legal documents.
+//! Reading documents from any reader and writing them to any writer.
 //!
-//! This module provides streaming APIs for importing and converting large legal documents
-//! without loading the entire document into memory at once. This is particularly useful
-//! for processing very large legislative documents or batch converting multiple files.
+//! [`StreamingImporter`] reads a document of a format whose records stand
+//! for themselves (see [`StreamingImporter::is_incremental`]) a chunk at a
+//! time, so that a document can be longer than the memory that is spent on
+//! its text. The statutes are collected; [`StreamingImporter::import_each`]
+//! hands them over as they come. Documents of the other formats have to be
+//! read as a whole.
 
-use crate::{ConversionReport, InteropError, InteropResult, LegalFormat};
+use crate::record_stream::{self, Importer, Limits, Parts};
+use crate::{ConversionReport, InteropResult, LegalConverter, LegalFormat, join_reports};
 use legalis_core::Statute;
 use std::io::{BufRead, BufReader, Read};
 
@@ -14,8 +18,8 @@ const CHUNK_SIZE: usize = 65536;
 /// Streaming importer that processes documents in chunks.
 pub struct StreamingImporter {
     format: LegalFormat,
-    buffer: String,
     chunk_size: usize,
+    peak: usize,
 }
 
 impl StreamingImporter {
@@ -23,19 +27,23 @@ impl StreamingImporter {
     pub fn new(format: LegalFormat) -> Self {
         Self {
             format,
-            buffer: String::with_capacity(CHUNK_SIZE),
             chunk_size: CHUNK_SIZE,
+            peak: 0,
         }
     }
 
-    /// Sets a custom chunk size for reading.
+    /// Sets a custom chunk size, in bytes. A chunk has whole records, so
+    /// that it is longer when a record is.
     pub fn with_chunk_size(mut self, chunk_size: usize) -> Self {
         self.chunk_size = chunk_size;
-        self.buffer = String::with_capacity(chunk_size);
         self
     }
 
-    /// Imports from a reader, processing the document in chunks.
+    /// Imports from a reader, in chunks where [`Self::is_incremental`].
+    ///
+    /// The statutes are those that [`LegalConverter::import`] makes of the
+    /// whole text. A note that is the same for several chunks is once in the
+    /// report.
     ///
     /// # Arguments
     /// * `reader` - Any type that implements Read (File, stdin, network stream, etc.)
@@ -46,23 +54,10 @@ impl StreamingImporter {
         &mut self,
         reader: R,
     ) -> InteropResult<(Vec<Statute>, ConversionReport)> {
-        self.buffer.clear();
-        let mut buf_reader = BufReader::with_capacity(self.chunk_size, reader);
-
-        // Read entire content into buffer
-        // In future, we could implement true streaming parsing per format
-        buf_reader
-            .read_to_string(&mut self.buffer)
-            .map_err(InteropError::IoError)?;
-
-        // Use existing converter to parse
-        let mut converter = crate::LegalConverter::new();
-        converter.import(&self.buffer, self.format)
+        self.import_lines(BufReader::with_capacity(self.chunk_size.max(1), reader))
     }
 
-    /// Imports from a buffered reader line by line.
-    ///
-    /// This is useful for formats that have clear line-based boundaries.
+    /// [`Self::import`] from a reader that is buffered already.
     ///
     /// # Arguments
     /// * `reader` - A buffered reader
@@ -71,23 +66,60 @@ impl StreamingImporter {
     /// A tuple of (statutes, conversion_report)
     pub fn import_lines<R: BufRead>(
         &mut self,
-        mut reader: R,
+        reader: R,
     ) -> InteropResult<(Vec<Statute>, ConversionReport)> {
-        self.buffer.clear();
+        let mut statutes = Vec::new();
+        let report = self.import_each(reader, |statute| {
+            statutes.push(statute);
+            Ok(())
+        })?;
+        Ok((statutes, report))
+    }
 
-        loop {
-            let bytes_read = reader
-                .read_line(&mut self.buffer)
-                .map_err(InteropError::IoError)?;
-
-            if bytes_read == 0 {
-                break; // EOF
+    /// Imports from a buffered reader and hands every statute to `take`.
+    /// Where [`Self::is_incremental`], those of one chunk are in memory at a
+    /// time.
+    ///
+    /// # Errors
+    ///
+    /// Those of the import, after the statutes before the error were handed
+    /// over, and those of `take`.
+    pub fn import_each<R: BufRead>(
+        &mut self,
+        reader: R,
+        mut take: impl FnMut(Statute) -> InteropResult<()>,
+    ) -> InteropResult<ConversionReport> {
+        let mut importer = Importer::new(self.parts(reader), self.format);
+        let mut run = || {
+            while let Some(statutes) = importer.next_statutes()? {
+                statutes.into_iter().try_for_each(&mut take)?;
             }
-        }
+            Ok(())
+        };
+        let result = run();
+        self.peak = importer.peak();
+        result.map(|()| importer.report().clone())
+    }
 
-        // Use existing converter to parse
-        let mut converter = crate::LegalConverter::new();
-        converter.import(&self.buffer, self.format)
+    fn parts<'r, R: BufRead + 'r>(&self, reader: R) -> Box<dyn Parts + 'r> {
+        let limits = Limits {
+            records: usize::MAX,
+            bytes: self.chunk_size,
+        };
+        record_stream::parts(reader, self.format, limits)
+    }
+
+    /// Whether documents of this format are read a chunk at a time. That is
+    /// so for Akoma Ntoso, LegalDocML, LegalRuleML, LKIF, LegalCite,
+    /// MetaLex, MPEG-21 REL, FORMEX, NIEM and L4.
+    pub fn is_incremental(&self) -> bool {
+        record_stream::from_reader(self.format)
+    }
+
+    /// The most text, in bytes, that the last import held at a time, besides
+    /// the buffer of the reader.
+    pub fn peak_buffer(&self) -> usize {
+        self.peak
     }
 
     /// Returns the format this importer handles.
@@ -96,28 +128,25 @@ impl StreamingImporter {
     }
 }
 
-/// Streaming exporter that writes documents in chunks.
+/// Writes documents to any writer.
 pub struct StreamingExporter {
     format: LegalFormat,
-    batch_size: usize,
 }
 
 impl StreamingExporter {
     /// Creates a new streaming exporter for the specified format.
     pub fn new(format: LegalFormat) -> Self {
-        Self {
-            format,
-            batch_size: 100, // Process 100 statutes at a time
-        }
+        Self { format }
     }
 
-    /// Sets the batch size for processing statutes.
-    pub fn with_batch_size(mut self, batch_size: usize) -> Self {
-        self.batch_size = batch_size.max(1); // Ensure at least 1
+    /// Has no effect: all statutes go into one document, which is made as a
+    /// whole. (Before 0.1.7 every batch became a document of its own, and
+    /// the output was one after the other.)
+    pub fn with_batch_size(self, _batch_size: usize) -> Self {
         self
     }
 
-    /// Exports statutes to a writer in batches.
+    /// Exports statutes to a writer, as one document.
     ///
     /// # Arguments
     /// * `statutes` - The statutes to export
@@ -130,41 +159,10 @@ impl StreamingExporter {
         statutes: &[Statute],
         mut writer: W,
     ) -> InteropResult<ConversionReport> {
-        let mut converter = crate::LegalConverter::new();
-        let mut combined_report = ConversionReport::new(crate::LegalFormat::Legalis, self.format);
-
-        // Process in batches to avoid memory issues with very large documents
-        for (batch_idx, chunk) in statutes.chunks(self.batch_size).enumerate() {
-            let (output, report) = converter.export(chunk, self.format)?;
-
-            // Write to output
-            writer
-                .write_all(output.as_bytes())
-                .map_err(InteropError::IoError)?;
-
-            // For formats that support multiple statutes in one document,
-            // we might need to add separators between batches
-            if batch_idx < (statutes.len() / self.batch_size) {
-                match self.format {
-                    LegalFormat::L4 | LegalFormat::Catala | LegalFormat::Stipula => {
-                        writer.write_all(b"\n\n").map_err(InteropError::IoError)?;
-                    }
-                    _ => {}
-                }
-            }
-
-            // Merge reports
-            combined_report
-                .unsupported_features
-                .extend(report.unsupported_features);
-            combined_report.warnings.extend(report.warnings);
-            combined_report.statutes_converted += report.statutes_converted;
-            combined_report.confidence = (combined_report.confidence * report.confidence).max(0.0);
-        }
-
-        writer.flush().map_err(InteropError::IoError)?;
-
-        Ok(combined_report)
+        let (output, report) = LegalConverter::new().export(statutes, self.format)?;
+        writer.write_all(output.as_bytes())?;
+        writer.flush()?;
+        Ok(report)
     }
 
     /// Returns the format this exporter produces.
@@ -173,7 +171,8 @@ impl StreamingExporter {
     }
 }
 
-/// Streaming converter that combines import and export in a memory-efficient way.
+/// Converts from any reader to any writer: a [`StreamingImporter`], then a
+/// [`StreamingExporter`].
 pub struct StreamingConverter {
     source_format: LegalFormat,
     target_format: LegalFormat,
@@ -190,7 +189,7 @@ impl StreamingConverter {
         }
     }
 
-    /// Sets a custom buffer size.
+    /// Sets the chunk size of the import, in bytes.
     pub fn with_buffer_size(mut self, buffer_size: usize) -> Self {
         self.buffer_size = buffer_size;
         self
@@ -209,26 +208,11 @@ impl StreamingConverter {
         reader: R,
         writer: W,
     ) -> InteropResult<ConversionReport> {
-        // Import from reader
         let mut importer =
             StreamingImporter::new(self.source_format).with_chunk_size(self.buffer_size);
-        let (statutes, import_report) = importer.import(reader)?;
-
-        // Export to writer
-        let exporter = StreamingExporter::new(self.target_format);
-        let export_report = exporter.export(&statutes, writer)?;
-
-        // Merge reports
-        let mut combined_report = import_report;
-        combined_report.target_format = Some(self.target_format);
-        combined_report
-            .unsupported_features
-            .extend(export_report.unsupported_features);
-        combined_report.warnings.extend(export_report.warnings);
-        combined_report.confidence =
-            (combined_report.confidence * export_report.confidence).max(0.0);
-
-        Ok(combined_report)
+        let (statutes, imported) = importer.import(reader)?;
+        let exported = StreamingExporter::new(self.target_format).export(&statutes, writer)?;
+        Ok(join_reports(imported, exported))
     }
 }
 

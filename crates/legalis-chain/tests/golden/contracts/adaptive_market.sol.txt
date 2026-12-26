@@ -1,0 +1,110 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+/// @dev The interface of a Chainlink price feed
+interface AggregatorV3Interface {
+    function decimals() external view returns (uint8);
+
+    function latestRoundData() external view returns (
+        uint80 roundId,
+        int256 answer,
+        uint256 startedAt,
+        uint256 updatedAt,
+        uint80 answeredInRound
+    );
+}
+
+/// @dev Reads a price feed and refuses a price that is not positive or too old. The contract
+/// trusts the feed. On a rollup, add a check of the feed that reports outages of the sequencer.
+abstract contract PriceFeedReader {
+    AggregatorV3Interface public immutable priceFeed;
+    /// @notice Age in seconds from which a price is refused
+    uint256 public immutable maxPriceAge;
+    uint256 private immutable _priceScale;
+
+    constructor(address feed, uint256 maxAge) {
+        require(feed.code.length > 0, "Price feed required");
+        require(maxAge > 0, "Invalid price age");
+        uint8 feedDecimals = AggregatorV3Interface(feed).decimals();
+        require(feedDecimals <= 18, "Unsupported decimals");
+        priceFeed = AggregatorV3Interface(feed);
+        maxPriceAge = maxAge;
+        _priceScale = 10 ** (18 - feedDecimals);
+    }
+
+    /// @notice The price with 18 decimals
+    function latestPrice() public view returns (uint256) {
+        (, int256 answer, , uint256 updatedAt, ) = priceFeed.latestRoundData();
+        require(answer > 0 && answer <= int256(uint256(type(uint96).max)), "Invalid price");
+        require(
+            updatedAt <= block.timestamp && block.timestamp - updatedAt <= maxPriceAge,
+            "Stale price"
+        );
+        uint256 price = uint256(answer) * _priceScale;
+        require(price <= type(uint96).max, "Invalid price");
+        return price;
+    }
+}
+
+/// @title AdaptivePayments
+/// @notice A parameter that adapts itself: in proportion to a price
+/// @dev Between two adaptations pass at least UPDATE_FREQUENCY blocks
+contract AdaptivePayments is PriceFeedReader {
+    string public parameterName = "payments";
+    uint256 public constant INITIAL_VALUE = 500;
+    uint256 public constant MIN_VALUE = 100;
+    uint256 public constant MAX_VALUE = 900;
+    uint256 public constant UPDATE_FREQUENCY = 10;
+
+    uint256 public currentValue = INITIAL_VALUE;
+    uint256 public lastUpdateBlock = block.number;
+
+    struct ParameterHistory {
+        uint256 value;
+        uint256 blockNumber;
+        uint256 timestamp;
+    }
+
+    ParameterHistory[] public history;
+
+    /// @notice The price when the contract was deployed; it stands for the initial value
+    uint256 public immutable referencePrice;
+
+    event ParameterUpdated(uint256 oldValue, uint256 newValue, uint256 blockNumber);
+
+    constructor(address feed, uint256 maxAge) 
+        PriceFeedReader(feed, maxAge)
+    {
+        referencePrice = latestPrice();
+        history.push(ParameterHistory(INITIAL_VALUE, block.number, block.timestamp));
+    }
+
+    /// @notice Adapt the parameter; anyone can call this when it is due
+    function adaptParameter() external {
+        require(canUpdate(), "Too soon");
+        uint256 newValue = calculateAdaptation();
+        lastUpdateBlock = block.number;
+        if (newValue != currentValue) {
+            emit ParameterUpdated(currentValue, newValue, block.number);
+            currentValue = newValue;
+            history.push(ParameterHistory(newValue, block.number, block.timestamp));
+        }
+    }
+
+    /// @notice The value that an adaptation would give now, within the limits
+    function calculateAdaptation() public view returns (uint256 value) {
+        value = INITIAL_VALUE * latestPrice() / referencePrice;
+        if (value < MIN_VALUE) return MIN_VALUE;
+        if (value > MAX_VALUE) return MAX_VALUE;
+    }
+
+    /// @notice Get parameter history
+    function getHistory() external view returns (ParameterHistory[] memory) {
+        return history;
+    }
+
+    /// @notice Whether an adaptation is due
+    function canUpdate() public view returns (bool) {
+        return block.number >= lastUpdateBlock + UPDATE_FREQUENCY;
+    }
+}

@@ -1,0 +1,57 @@
+contract;
+
+// Housing Allowance Act
+// Contract: CoinPayment
+
+use std::{asset::transfer, auth::msg_sender, call_frames::msg_asset_id, context::msg_amount, hash::Hash};
+
+configurable {
+    /// The only account that can apply the effect: set it for the deployment
+    OWNER: Address = Address::zero(),
+}
+
+storage {
+    record: StorageMap<Identity, u64> = StorageMap {},
+}
+
+// Inputs (a text is the SHA-256 digest of its UTF-8 bytes):
+//   age: age in completed years
+//   income: income in whole units of currency
+abi Statute {
+    fn check_eligibility(age: u64, income: u64) -> bool;
+
+    #[storage(read, write)]
+    #[payable]
+    fn apply_effect(applicant: Identity) -> bool;
+
+    #[storage(read)]
+    fn paid(applicant: Identity) -> u64;
+}
+
+impl Statute for Contract {
+    fn check_eligibility(age: u64, income: u64) -> bool {
+        true
+    }
+
+    /// MonetaryTransfer: Housing allowance (amount = 1.50, currency = ETH)
+    #[storage(read, write)]
+    #[payable]
+    fn apply_effect(applicant: Identity) -> bool {
+        require(
+            msg_sender().unwrap() == Identity::Address(OWNER),
+            "Only owner can apply effect",
+        );
+        let amount: u64 = 1500000000; // in units of 10^-9 ETH
+        require(msg_asset_id() == AssetId::base(), "Wrong asset");
+        require(msg_amount() == amount, "Wrong payment");
+        let total = storage.record.get(applicant).try_read().unwrap_or(0);
+        storage.record.insert(applicant, total + amount);
+        transfer(applicant, AssetId::base(), amount);
+        true
+    }
+
+    #[storage(read)]
+    fn paid(applicant: Identity) -> u64 {
+        storage.record.get(applicant).try_read().unwrap_or(0)
+    }
+}

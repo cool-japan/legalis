@@ -1,102 +1,5 @@
-//! Lowering of statute exceptions for the contract generators.
-//!
-//! A statute applies when its preconditions hold and none of its exceptions
-//! does, so each exception is one more precondition: its negation. The targets
-//! have in common comparisons on `age` and `income` and their conjunction, and
-//! nothing else, so the negation is pushed down to that form. An exception that
-//! has no such form is refused: a contract generated without it would grant in
-//! the very cases the statute excludes.
-
-use std::borrow::Cow;
-
-use legalis_core::{ComparisonOp, Condition, Statute, StatuteException};
-
-use super::contractgenerator_type::ContractGenerator;
-use super::functions::ChainResult;
-use super::types_19::ChainError;
-
-impl ContractGenerator {
-    /// Returns the statute with its exceptions turned into preconditions.
-    ///
-    /// # Errors
-    ///
-    /// [`ChainError::UnsupportedCondition`] names the first exception that no
-    /// contract can check, or a precondition or exception nested deeper than
-    /// [`legalis_core::MAX_CONDITION_DEPTH`]: the lowering here and the
-    /// generators walk conditions recursively.
-    pub(crate) fn with_exceptions_as_conditions<'a>(
-        &self,
-        statute: &'a Statute,
-    ) -> ChainResult<Cow<'a, Statute>> {
-        check_nesting(statute)?;
-        if statute.exceptions.is_empty() {
-            return Ok(Cow::Borrowed(statute));
-        }
-        let mut lowered = statute.clone();
-        for exception in std::mem::take(&mut lowered.exceptions) {
-            holds(&exception, &exception.condition, false, &mut lowered)?;
-        }
-        Ok(Cow::Owned(lowered))
-    }
-}
-
-fn check_nesting(statute: &Statute) -> ChainResult<()> {
-    let exceptions = statute.exceptions.iter().map(|e| &e.condition);
-    for condition in statute.preconditions.iter().chain(exceptions) {
-        condition.check_nesting().map_err(|e| {
-            ChainError::UnsupportedCondition(format!("statute '{}': {e}", statute.id))
-        })?;
-    }
-    Ok(())
-}
-
-/// Adds preconditions that hold exactly when `condition` evaluates to `wanted`.
-fn holds(
-    exception: &StatuteException,
-    condition: &Condition,
-    wanted: bool,
-    statute: &mut Statute,
-) -> ChainResult<()> {
-    let operator_for = |operator: ComparisonOp| if wanted { operator } else { negate(operator) };
-    match condition {
-        Condition::Age { operator, value } => statute.preconditions.push(Condition::Age {
-            operator: operator_for(*operator),
-            value: *value,
-        }),
-        Condition::Income { operator, value } => statute.preconditions.push(Condition::Income {
-            operator: operator_for(*operator),
-            value: *value,
-        }),
-        Condition::Not(inner) => holds(exception, inner, !wanted, statute)?,
-        // `a AND b` is required, or `a OR b` excluded: a conjunction either way.
-        Condition::And(a, b) if wanted => {
-            holds(exception, a, true, statute)?;
-            holds(exception, b, true, statute)?;
-        }
-        Condition::Or(a, b) if !wanted => {
-            holds(exception, a, false, statute)?;
-            holds(exception, b, false, statute)?;
-        }
-        other => {
-            return Err(ChainError::UnsupportedCondition(format!(
-                "exception '{}' of statute '{}' has no form a contract can check: {other}",
-                exception.id, statute.id
-            )));
-        }
-    }
-    Ok(())
-}
-
-fn negate(operator: ComparisonOp) -> ComparisonOp {
-    match operator {
-        ComparisonOp::Equal => ComparisonOp::NotEqual,
-        ComparisonOp::NotEqual => ComparisonOp::Equal,
-        ComparisonOp::GreaterThan => ComparisonOp::LessOrEqual,
-        ComparisonOp::GreaterOrEqual => ComparisonOp::LessThan,
-        ComparisonOp::LessThan => ComparisonOp::GreaterOrEqual,
-        ComparisonOp::LessOrEqual => ComparisonOp::GreaterThan,
-    }
-}
+//! Tests of statute exceptions, nesting and operators on every target. The
+//! lowering itself is in [`crate::lowering`].
 
 #[cfg(test)]
 mod tests {
@@ -195,14 +98,11 @@ mod tests {
             Condition::Custom {
                 description: "force majeure".to_string(),
             },
-            Condition::HasAttribute {
-                key: "disqualified".to_string(),
+            Condition::Pattern {
+                attribute: "id".to_string(),
+                pattern: "^[A-Z]+$".to_string(),
+                negated: false,
             },
-            // Its negation is a disjunction.
-            Condition::And(
-                Box::new(income(ComparisonOp::GreaterThan, 1)),
-                Box::new(income(ComparisonOp::LessThan, 9)),
-            ),
         ];
         for platform in PLATFORMS {
             for condition in &unsupported {
@@ -213,6 +113,38 @@ mod tests {
                     "{platform:?}: {condition}"
                 );
             }
+        }
+    }
+
+    /// The negation of a conjunction is a disjunction, and an exception on an
+    /// attribute requires its absence.
+    #[test]
+    fn an_exception_may_be_any_checkable_condition() {
+        let both = Condition::And(
+            Box::new(income(ComparisonOp::GreaterThan, 1)),
+            Box::new(income(ComparisonOp::LessThan, 9)),
+        );
+        let either = Condition::Or(
+            Box::new(income(ComparisonOp::LessOrEqual, 1)),
+            Box::new(income(ComparisonOp::GreaterOrEqual, 9)),
+        );
+        let flag = Condition::HasAttribute {
+            key: "disqualified".to_string(),
+        };
+        for platform in PLATFORMS {
+            assert_eq!(
+                source(platform, &excepting(both.clone())),
+                source(platform, &statute().with_precondition(either.clone())),
+                "{platform:?}"
+            );
+            assert_eq!(
+                source(platform, &excepting(flag.clone())),
+                source(
+                    platform,
+                    &statute().with_precondition(Condition::Not(Box::new(flag.clone())))
+                ),
+                "{platform:?}"
+            );
         }
     }
 

@@ -4,7 +4,7 @@
 //! enabling decentralized and verifiable data management.
 
 use crate::ipld::{Cid, IpldStore};
-use crate::{LodError, LodResult, Namespaces, Triple};
+use crate::{LodError, LodResult, Namespaces, Triple, ipld_block};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -109,9 +109,20 @@ impl ContentAddressedStore {
         self.ipld.len()
     }
 
-    /// Verifies the integrity of a CID.
+    /// Whether the store has the node of a CID and every node below it, and
+    /// the data of all of them match their CIDs.
     pub fn verify(&self, cid: &Cid) -> bool {
-        self.ipld.get(cid).is_some()
+        self.check(cid).is_ok()
+    }
+
+    /// [`Self::verify`], saying what is wrong.
+    ///
+    /// # Errors
+    ///
+    /// Names the first node that is missing or does not match, see
+    /// [`IpldStore::check`].
+    pub fn check(&self, cid: &Cid) -> LodResult<()> {
+        self.ipld.check(cid)
     }
 }
 
@@ -153,71 +164,94 @@ impl CaFormat {
 }
 
 /// Exporter for content-addressed RDF.
+///
+/// ```
+/// use legalis_lod::content_addressed::{CaExporter, CaFormat, ContentAddressedStore};
+/// use legalis_lod::{RdfValue, Triple};
+///
+/// let mut store = ContentAddressedStore::new();
+/// let cid = store.put_triples(&[Triple {
+///     subject: "https://example.org/statute/1".to_string(),
+///     predicate: "http://purl.org/dc/terms/title".to_string(),
+///     object: RdfValue::string("Civil Code"),
+/// }])?;
+/// // The graph and its triples, to be given to `ipfs dag import`.
+/// let archive = CaExporter::new(CaFormat::Car).export_bytes(&store, &cid)?;
+/// assert!(archive.len() > 100);
+/// # Ok::<(), legalis_lod::LodError>(())
+/// ```
 pub struct CaExporter {
     /// Format for export
     format: CaFormat,
-    /// Namespaces
-    namespaces: Namespaces,
 }
 
 impl CaExporter {
     /// Creates a new content-addressed exporter.
     pub fn new(format: CaFormat) -> Self {
-        Self {
-            format,
-            namespaces: Namespaces::default(),
-        }
+        Self { format }
     }
 
-    /// Sets the namespaces.
-    pub fn with_namespaces(mut self, namespaces: Namespaces) -> Self {
-        self.namespaces = namespaces;
+    /// Has no effect: a block has the names that were stored, or it would
+    /// have another identifier.
+    #[deprecated(
+        since = "0.1.7",
+        note = "blocks do not depend on namespaces; expand the names before storing the triples"
+    )]
+    pub fn with_namespaces(self, _namespaces: Namespaces) -> Self {
         self
     }
 
-    /// Exports triples to content-addressed format.
+    /// Exports a node as text, which only DAG-JSON is. See
+    /// [`Self::export_bytes`].
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::export_bytes`], and an error for which
+    /// [`LodError::is_unsupported`] is true for the binary formats.
     pub fn export(&self, store: &ContentAddressedStore, cid: &Cid) -> LodResult<String> {
         match self.format {
-            CaFormat::DagJson => self.export_dag_json(store, cid),
-            CaFormat::Car => self.export_car(store, cid),
-            CaFormat::DagCbor => self.export_dag_cbor(store, cid),
+            CaFormat::DagJson => String::from_utf8(self.export_bytes(store, cid)?)
+                .map_err(|e| LodError::SerializationError(e.to_string())),
+            CaFormat::Car | CaFormat::DagCbor => Err(LodError::unsupported(format!(
+                "{:?} is a binary format and no text; use `export_bytes`",
+                self.format
+            ))),
         }
     }
 
-    fn export_dag_json(&self, store: &ContentAddressedStore, cid: &Cid) -> LodResult<String> {
-        let triples = store.get_triples(cid)?;
-
-        let mut doc = serde_json::Map::new();
-        doc.insert("cid".to_string(), serde_json::json!(cid.to_string()));
-        doc.insert("triples".to_string(), serde_json::json!(triples.len()));
-
-        let triple_data: Vec<serde_json::Value> = triples
-            .iter()
-            .map(|t| {
-                serde_json::json!({
-                    "subject": t.subject,
-                    "predicate": t.predicate,
-                    "object": format!("{:?}", t.object),
-                })
-            })
-            .collect();
-
-        doc.insert("data".to_string(), serde_json::json!(triple_data));
-
-        serde_json::to_string_pretty(&doc).map_err(|e| LodError::SerializationError(e.to_string()))
-    }
-
-    fn export_car(&self, _store: &ContentAddressedStore, cid: &Cid) -> LodResult<String> {
-        // Simplified CAR format representation
-        Ok(format!(
-            "# CAR (Content Addressable aRchive)\nVersion: 1\nRoot CID: {}\n",
-            cid
-        ))
-    }
-
-    fn export_dag_cbor(&self, _store: &ContentAddressedStore, cid: &Cid) -> LodResult<String> {
-        // Simplified DAG-CBOR representation
-        Ok(format!("# DAG-CBOR\nCID: {}\n", cid))
+    /// Exports a node:
+    ///
+    /// - [`CaFormat::DagJson`]: the block with this identifier, as `ipfs dag
+    ///   get` shows it. A graph has links to its triples, not the triples.
+    /// - [`CaFormat::DagCbor`]: the same node, with the same links, as a
+    ///   DAG-CBOR block. These bytes have an identifier of their own:
+    ///   `Cid::from_bytes(&bytes, "dag-cbor")`.
+    /// - [`CaFormat::Car`]: a CARv1 archive with the node as its root and the
+    ///   blocks of all nodes below it.
+    ///
+    /// Nodes that a release up to 0.1.6 stored keep their identifiers, so
+    /// their blocks are the JSON text of that release. It names other nodes in
+    /// a form that is no link to other IPLD software; store the triples again
+    /// to get links.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`IpldStore::block`] and, for an archive, of
+    /// [`IpldStore::check`]: nothing is exported from data that do not match
+    /// their identifiers.
+    pub fn export_bytes(&self, store: &ContentAddressedStore, cid: &Cid) -> LodResult<Vec<u8>> {
+        match self.format {
+            CaFormat::DagJson => store.ipld.block(cid),
+            CaFormat::DagCbor => {
+                store.ipld.block(cid)?;
+                let node = store
+                    .ipld
+                    .get(cid)
+                    .ok_or_else(|| LodError::InvalidUri(format!("CID not found: {cid}")))?;
+                ipld_block::dag_cbor(&node.data)
+            }
+            CaFormat::Car => ipld_block::car(&cid.to_multiformats()?, &store.ipld.blocks(cid)?),
+        }
     }
 }
 
@@ -391,32 +425,74 @@ mod tests {
         assert_eq!(CaFormat::Car.mime_type(), "application/vnd.ipld.car");
     }
 
-    #[test]
-    fn test_export_dag_json() {
-        let mut store = ContentAddressedStore::new();
-        let triples = sample_triples();
-
-        let cid = store.put_triples(&triples).unwrap();
-
-        let exporter = CaExporter::new(CaFormat::DagJson);
-        let output = exporter.export(&store, &cid).unwrap();
-
-        assert!(output.contains("cid"));
-        assert!(output.contains("triples"));
+    /// The store after every occurrence of a text in its nodes was changed,
+    /// with the identifiers left as they were.
+    fn changed(store: &ContentAddressedStore, from: &str, to: &str) -> ContentAddressedStore {
+        let json = store.ipld.export_json().unwrap();
+        assert!(json.contains(from));
+        ContentAddressedStore {
+            ipld: IpldStore::import_unchecked(&json.replace(from, to)),
+            ..ContentAddressedStore::new()
+        }
     }
 
     #[test]
-    fn test_export_car() {
+    fn a_change_below_the_root_is_found() {
         let mut store = ContentAddressedStore::new();
-        let triples = sample_triples();
+        let cid = store.put_named_graph("g", &sample_triples()).unwrap();
+        assert!(store.verify(&cid));
+        let forged = changed(&store, "object1", "forged");
+        // The named graph itself and its graph are as they were.
+        assert!(forged.ipld.verify(&cid));
+        assert!(!forged.verify(&cid));
+        let error = forged.check(&cid).unwrap_err().to_string();
+        assert!(error.contains("do not match"), "{error}");
+        assert!(
+            CaExporter::new(CaFormat::Car)
+                .export_bytes(&forged, &cid)
+                .is_err()
+        );
 
-        let cid = store.put_triples(&triples).unwrap();
+        // A triple is missing.
+        let mut nodes: HashMap<String, serde_json::Value> =
+            serde_json::from_str(&store.ipld.export_json().unwrap()).unwrap();
+        nodes.retain(|_, node| node["data"]["subject"] != "ex:subject2");
+        assert_eq!(nodes.len(), store.node_count() - 1);
+        let partial = ContentAddressedStore {
+            ipld: IpldStore::import_json(&serde_json::to_string(&nodes).unwrap()).unwrap(),
+            ..ContentAddressedStore::new()
+        };
+        assert!(!partial.verify(&cid));
+        let error = partial.check(&cid).unwrap_err().to_string();
+        assert!(error.contains("not found"), "{error}");
+    }
 
-        let exporter = CaExporter::new(CaFormat::Car);
-        let output = exporter.export(&store, &cid).unwrap();
+    #[test]
+    fn changed_data_are_not_exported() {
+        let mut store = ContentAddressedStore::new();
+        let cid = store.put_named_graph("name", &[]).unwrap();
+        let forged = changed(&store, "\"name\": \"name\"", "\"name\": \"forged\"");
+        for format in [CaFormat::Car, CaFormat::DagJson, CaFormat::DagCbor] {
+            let exporter = CaExporter::new(format);
+            assert!(exporter.export_bytes(&store, &cid).is_ok());
+            assert!(exporter.export_bytes(&forged, &cid).is_err(), "{format:?}");
+            let unknown = Cid::from_bytes(b"unknown", "dag-json");
+            assert!(exporter.export_bytes(&store, &unknown).is_err());
+        }
+    }
 
-        assert!(output.contains("CAR"));
-        assert!(output.contains("Root CID"));
+    #[test]
+    fn only_dag_json_is_text() {
+        let mut store = ContentAddressedStore::new();
+        let cid = store.put_triples(&sample_triples()).unwrap();
+        let json = CaExporter::new(CaFormat::DagJson);
+        let text = json.export(&store, &cid).unwrap();
+        assert_eq!(text.as_bytes(), json.export_bytes(&store, &cid).unwrap());
+        assert!(cid.matches(text.as_bytes()));
+        for format in [CaFormat::Car, CaFormat::DagCbor] {
+            let error = CaExporter::new(format).export(&store, &cid).unwrap_err();
+            assert!(error.is_unsupported(), "{error}");
+        }
     }
 
     #[test]

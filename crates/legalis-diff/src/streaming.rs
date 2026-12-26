@@ -5,19 +5,79 @@
 //! - Memory-efficient diff algorithms
 //! - Incremental diff updates
 
-use crate::{
-    Change, ChangeTarget, ChangeType, DiffError, DiffResult, ImpactAssessment, Severity,
-    StatuteDiff,
-};
-use legalis_core::{Condition, Statute};
-use std::collections::VecDeque;
+use crate::{Change, DiffError, DiffResult, ImpactAssessment, StatuteDiff, VersionInfo};
+use legalis_core::Statute;
+use std::ops::ControlFlow;
+
+mod incremental;
+
+pub use incremental::IncrementalUpdater;
+
+/// What [`StreamingDiffer::stream_changes`] delivered.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct StreamSummary {
+    /// The statute.
+    pub statute_id: String,
+    /// The version numbers, when they differ.
+    pub version_info: Option<VersionInfo>,
+    /// The number of changes delivered.
+    pub changes: usize,
+    /// The assessment of the delivered changes.
+    pub impact: ImpactAssessment,
+    /// Whether the consumer asked to stop before the end.
+    pub stopped: bool,
+}
+
+const MEMORY_PREFIX: &str = "memory limit exceeded: ";
+
+impl DiffError {
+    /// Whether [`MemoryEfficientDiffer::diff`] stopped because the changes
+    /// would take more memory than it was allowed.
+    #[must_use]
+    pub fn is_memory_limit(&self) -> bool {
+        matches!(self, Self::UnsupportedOperation(text) if text.starts_with(MEMORY_PREFIX))
+    }
+}
+
+fn same_id(old: &Statute, new: &Statute) -> DiffResult<()> {
+    if old.id != new.id {
+        return Err(DiffError::IdMismatch(old.id.clone(), new.id.clone()));
+    }
+    Ok(())
+}
+
+/// Calls `sink` with each change as it is found, rating it on the way. Later
+/// fields are not compared after `sink` breaks.
+fn visit(
+    old: &Statute,
+    new: &Statute,
+    impact: &mut ImpactAssessment,
+    sink: &mut dyn FnMut(Change) -> ControlFlow<()>,
+) -> ControlFlow<()> {
+    crate::fields::visit_changes(old, new, None, &mut |change| {
+        crate::fields::rate_change(&change, impact);
+        sink(change)
+    })
+}
+
+/// The bytes that a change occupies, apart from the allocator's overhead.
+fn footprint(change: &Change) -> usize {
+    let key = match &change.target {
+        crate::ChangeTarget::Metadata { key } => key.len(),
+        _ => 0,
+    };
+    std::mem::size_of::<Change>()
+        + key
+        + change.description.len()
+        + change.old_value.as_ref().map_or(0, String::len)
+        + change.new_value.as_ref().map_or(0, String::len)
+}
 
 /// Streaming differ that processes changes incrementally.
 pub struct StreamingDiffer {
-    /// Buffer size for streaming operations
+    /// Most changes held by [`StreamingDiffer::stream_changes`] at a time
     buffer_size: usize,
-    /// Whether to use memory-efficient mode
-    memory_efficient: bool,
 }
 
 impl Default for StreamingDiffer {
@@ -38,21 +98,19 @@ impl StreamingDiffer {
     /// assert!(differ.buffer_size() > 0);
     /// ```
     pub fn new() -> Self {
-        Self {
-            buffer_size: 1024,
-            memory_efficient: false,
-        }
+        Self { buffer_size: 1024 }
     }
 
-    /// Sets the buffer size for streaming operations.
+    /// Sets the most changes that [`StreamingDiffer::stream_changes`] hands
+    /// over at once (at least one).
     pub fn with_buffer_size(mut self, size: usize) -> Self {
         self.buffer_size = size;
         self
     }
 
-    /// Enables memory-efficient mode.
-    pub fn with_memory_efficient(mut self, enabled: bool) -> Self {
-        self.memory_efficient = enabled;
+    /// Has no effect: every method builds one change at a time, and
+    /// [`StreamingDiffer::stream_changes`] is bounded by the buffer size.
+    pub fn with_memory_efficient(self, _enabled: bool) -> Self {
         self
     }
 
@@ -61,9 +119,8 @@ impl StreamingDiffer {
         self.buffer_size
     }
 
-    /// Streams the diff between two statutes, processing changes in chunks.
-    ///
-    /// This is useful for large statutes with many preconditions.
+    /// The diff of two statutes, all changes collected into the result. To
+    /// receive them piece by piece use [`StreamingDiffer::stream_changes`].
     ///
     /// # Examples
     ///
@@ -79,277 +136,77 @@ impl StreamingDiffer {
     /// assert_eq!(diff.statute_id, "law");
     /// ```
     pub fn stream_diff(&self, old: &Statute, new: &Statute) -> DiffResult<StatuteDiff> {
-        if old.id != new.id {
-            return Err(DiffError::IdMismatch(old.id.clone(), new.id.clone()));
-        }
+        same_id(old, new)?;
+        Ok(crate::diff_with(old, new, None))
+    }
 
-        let mut changes = Vec::new();
+    /// Hands the changes to `consume` in batches of at most the buffer size,
+    /// each as soon as it is full, so that no more changes than that are held.
+    /// Returning [`ControlFlow::Break`] ends the comparison.
+    ///
+    /// ```
+    /// use legalis_core::{ComparisonOp, Condition, Effect, EffectType, Statute};
+    /// use legalis_diff::streaming::StreamingDiffer;
+    /// use std::ops::ControlFlow;
+    ///
+    /// let old = Statute::new("law", "Law", Effect::new(EffectType::Grant, "x"));
+    /// let mut new = old.clone();
+    /// for value in 0..5 {
+    ///     new.preconditions.push(Condition::Age { operator: ComparisonOp::GreaterOrEqual, value });
+    /// }
+    /// let mut batches = Vec::new();
+    /// let summary = StreamingDiffer::new()
+    ///     .with_buffer_size(2)
+    ///     .stream_changes(&old, &new, |batch| {
+    ///         batches.push(batch.len());
+    ///         ControlFlow::Continue(())
+    ///     })?;
+    /// assert_eq!(batches, [2, 2, 1]);
+    /// assert_eq!(summary.changes, 5);
+    /// # Ok::<(), legalis_diff::DiffError>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`DiffError::IdMismatch`] for statutes with different ids.
+    pub fn stream_changes(
+        &self,
+        old: &Statute,
+        new: &Statute,
+        mut consume: impl FnMut(&[Change]) -> ControlFlow<()>,
+    ) -> DiffResult<StreamSummary> {
+        same_id(old, new)?;
+        let size = self.buffer_size.max(1);
+        let mut batch = Vec::new();
+        let mut delivered = 0;
         let mut impact = ImpactAssessment::default();
-
-        // Process title change
-        if old.title != new.title {
-            changes.push(Change {
-                change_type: ChangeType::Modified,
-                target: ChangeTarget::Title,
-                description: "Title was modified".to_string(),
-                old_value: Some(old.title.clone()),
-                new_value: Some(new.title.clone()),
-            });
-            impact.severity = impact.severity.max(Severity::Minor);
-        }
-
-        // Stream preconditions in chunks
-        self.stream_preconditions(
-            &old.preconditions,
-            &new.preconditions,
-            &mut changes,
-            &mut impact,
-        );
-
-        // Process exception changes
-        crate::exceptions::diff_exceptions(
-            &old.exceptions,
-            &new.exceptions,
-            &mut changes,
-            &mut impact,
-        );
-
-        // Process effect change
-        if old.effect != new.effect {
-            changes.push(Change {
-                change_type: ChangeType::Modified,
-                target: ChangeTarget::Effect,
-                description: "Effect was modified".to_string(),
-                old_value: Some(format!("{:?}", old.effect)),
-                new_value: Some(format!("{:?}", new.effect)),
-            });
-            impact.affects_outcome = true;
-            impact.severity = impact.severity.max(Severity::Major);
-        }
-
-        // Process discretion logic change
-        match (&old.discretion_logic, &new.discretion_logic) {
-            (None, Some(logic)) => {
-                changes.push(Change {
-                    change_type: ChangeType::Added,
-                    target: ChangeTarget::DiscretionLogic,
-                    description: "Discretion logic was added".to_string(),
-                    old_value: None,
-                    new_value: Some(logic.clone()),
-                });
-                impact.discretion_changed = true;
-                impact.severity = impact.severity.max(Severity::Major);
+        let mut flow = visit(old, new, &mut impact, &mut |change| {
+            batch.push(change);
+            if batch.len() < size {
+                return ControlFlow::Continue(());
             }
-            (Some(old_logic), None) => {
-                changes.push(Change {
-                    change_type: ChangeType::Removed,
-                    target: ChangeTarget::DiscretionLogic,
-                    description: "Discretion logic was removed".to_string(),
-                    old_value: Some(old_logic.clone()),
-                    new_value: None,
-                });
-                impact.discretion_changed = true;
-                impact.severity = impact.severity.max(Severity::Major);
-            }
-            (Some(old_logic), Some(new_logic)) if old_logic != new_logic => {
-                changes.push(Change {
-                    change_type: ChangeType::Modified,
-                    target: ChangeTarget::DiscretionLogic,
-                    description: "Discretion logic was modified".to_string(),
-                    old_value: Some(old_logic.clone()),
-                    new_value: Some(new_logic.clone()),
-                });
-                impact.discretion_changed = true;
-                impact.severity = impact.severity.max(Severity::Moderate);
-            }
-            _ => {}
+            delivered += batch.len();
+            let flow = consume(&batch);
+            batch.clear();
+            flow
+        });
+        if flow.is_continue() && !batch.is_empty() {
+            delivered += batch.len();
+            flow = consume(&batch);
         }
-
-        Ok(StatuteDiff {
+        Ok(StreamSummary {
             statute_id: old.id.clone(),
-            version_info: None,
-            changes,
+            version_info: crate::version_info(old, new),
+            changes: delivered,
             impact,
+            stopped: flow.is_break(),
         })
     }
-
-    /// Streams precondition changes in chunks.
-    fn stream_preconditions(
-        &self,
-        old: &[Condition],
-        new: &[Condition],
-        changes: &mut Vec<Change>,
-        impact: &mut ImpactAssessment,
-    ) {
-        let old_len = old.len();
-        let new_len = new.len();
-
-        // Process in chunks for memory efficiency
-        let chunk_size = if self.memory_efficient {
-            self.buffer_size.min(100)
-        } else {
-            usize::MAX
-        };
-
-        // Check for added conditions
-        if new_len > old_len {
-            for chunk_start in (old_len..new_len).step_by(chunk_size) {
-                let chunk_end = (chunk_start + chunk_size).min(new_len);
-                for (i, cond) in new[chunk_start..chunk_end].iter().enumerate() {
-                    let actual_index = chunk_start + i;
-                    changes.push(Change {
-                        change_type: ChangeType::Added,
-                        target: ChangeTarget::Precondition {
-                            index: actual_index,
-                        },
-                        description: format!(
-                            "New precondition added at position {}",
-                            actual_index + 1
-                        ),
-                        old_value: None,
-                        new_value: Some(format!("{:?}", cond)),
-                    });
-                }
-            }
-            impact.affects_eligibility = true;
-            impact.severity = impact.severity.max(Severity::Major);
-        } else if old_len > new_len {
-            // Check for removed conditions
-            for chunk_start in (new_len..old_len).step_by(chunk_size) {
-                let chunk_end = (chunk_start + chunk_size).min(old_len);
-                for (i, cond) in old[chunk_start..chunk_end].iter().enumerate() {
-                    let actual_index = chunk_start + i;
-                    changes.push(Change {
-                        change_type: ChangeType::Removed,
-                        target: ChangeTarget::Precondition {
-                            index: actual_index,
-                        },
-                        description: format!(
-                            "Precondition removed from position {}",
-                            actual_index + 1
-                        ),
-                        old_value: Some(format!("{:?}", cond)),
-                        new_value: None,
-                    });
-                }
-            }
-            impact.affects_eligibility = true;
-            impact.severity = impact.severity.max(Severity::Major);
-        }
-
-        // Check for modified conditions
-        let min_len = old_len.min(new_len);
-        for chunk_start in (0..min_len).step_by(chunk_size) {
-            let chunk_end = (chunk_start + chunk_size).min(min_len);
-            for i in chunk_start..chunk_end {
-                if old[i] != new[i] {
-                    changes.push(Change {
-                        change_type: ChangeType::Modified,
-                        target: ChangeTarget::Precondition { index: i },
-                        description: format!("Precondition {} was modified", i + 1),
-                        old_value: Some(format!("{:?}", old[i])),
-                        new_value: Some(format!("{:?}", new[i])),
-                    });
-                    impact.affects_eligibility = true;
-                    impact.severity = impact.severity.max(Severity::Moderate);
-                }
-            }
-        }
-    }
 }
 
-/// Incremental differ that can update existing diffs efficiently.
-pub struct IncrementalUpdater {
-    /// Previous diff state
-    previous_diff: Option<StatuteDiff>,
-    /// Change queue for incremental updates
-    change_queue: VecDeque<Change>,
-}
-
-impl Default for IncrementalUpdater {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl IncrementalUpdater {
-    /// Creates a new incremental updater.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use legalis_diff::streaming::IncrementalUpdater;
-    ///
-    /// let updater = IncrementalUpdater::new();
-    /// assert!(!updater.has_previous_diff());
-    /// ```
-    pub fn new() -> Self {
-        Self {
-            previous_diff: None,
-            change_queue: VecDeque::new(),
-        }
-    }
-
-    /// Checks if there is a previous diff stored.
-    pub fn has_previous_diff(&self) -> bool {
-        self.previous_diff.is_some()
-    }
-
-    /// Gets the number of queued changes.
-    pub fn queued_changes(&self) -> usize {
-        self.change_queue.len()
-    }
-
-    /// Updates the diff incrementally based on a new statute version.
-    ///
-    /// This is more efficient than recomputing the entire diff when only
-    /// small changes have been made.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use legalis_core::{Statute, Effect, EffectType};
-    /// use legalis_diff::streaming::IncrementalUpdater;
-    ///
-    /// let mut updater = IncrementalUpdater::new();
-    ///
-    /// let v1 = Statute::new("law", "Version 1", Effect::new(EffectType::Grant, "Benefit"));
-    /// let v2 = Statute::new("law", "Version 2", Effect::new(EffectType::Grant, "Benefit"));
-    ///
-    /// let diff = updater.update(&v1, &v2).unwrap();
-    /// assert_eq!(diff.statute_id, "law");
-    /// ```
-    pub fn update(&mut self, old: &Statute, new: &Statute) -> DiffResult<StatuteDiff> {
-        if old.id != new.id {
-            return Err(DiffError::IdMismatch(old.id.clone(), new.id.clone()));
-        }
-
-        // For now, compute full diff
-        // In a more sophisticated implementation, this would check what changed
-        // since the last diff and only update those parts
-        let differ = StreamingDiffer::new();
-        let new_diff = differ.stream_diff(old, new)?;
-
-        self.previous_diff = Some(new_diff.clone());
-
-        Ok(new_diff)
-    }
-
-    /// Clears the previous diff state.
-    pub fn clear(&mut self) {
-        self.previous_diff = None;
-        self.change_queue.clear();
-    }
-
-    /// Gets a reference to the previous diff, if any.
-    pub fn previous_diff(&self) -> Option<&StatuteDiff> {
-        self.previous_diff.as_ref()
-    }
-}
-
-/// Memory-efficient diff algorithm for very large statutes.
+/// A differ that refuses to build more changes than a memory budget allows.
 pub struct MemoryEfficientDiffer {
-    /// Maximum memory usage in bytes
+    /// Most bytes that the changes of one diff may take
     max_memory: usize,
 }
 
@@ -375,13 +232,15 @@ impl MemoryEfficientDiffer {
         }
     }
 
-    /// Sets the maximum memory usage.
+    /// Sets the most bytes that the changes of one diff may take (their
+    /// structures and texts; the input and the working memory of the
+    /// alignment of the preconditions are not counted). 10 MB by default.
     pub fn with_max_memory(mut self, bytes: usize) -> Self {
         self.max_memory = bytes;
         self
     }
 
-    /// Computes diff with memory constraints.
+    /// Computes the diff, stopping as soon as the changes exceed the limit.
     ///
     /// # Examples
     ///
@@ -395,14 +254,41 @@ impl MemoryEfficientDiffer {
     /// let differ = MemoryEfficientDiffer::new();
     /// let diff = differ.diff(&old, &new).unwrap();
     /// assert_eq!(diff.statute_id, "law");
+    ///
+    /// let tiny = MemoryEfficientDiffer::new().with_max_memory(8);
+    /// assert!(tiny.diff(&old, &new).is_err_and(|e| e.is_memory_limit()));
     /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`DiffError::IdMismatch`], and an error for which
+    /// [`DiffError::is_memory_limit`] holds when the limit is exceeded; no
+    /// partial result is returned.
     pub fn diff(&self, old: &Statute, new: &Statute) -> DiffResult<StatuteDiff> {
-        // Use streaming differ with memory-efficient mode
-        let differ = StreamingDiffer::new()
-            .with_memory_efficient(true)
-            .with_buffer_size(self.max_memory / 1024);
-
-        differ.stream_diff(old, new)
+        same_id(old, new)?;
+        let mut changes = Vec::new();
+        let mut impact = ImpactAssessment::default();
+        let mut used = 0usize;
+        let flow = visit(old, new, &mut impact, &mut |change| {
+            used = used.saturating_add(footprint(&change));
+            if used > self.max_memory {
+                return ControlFlow::Break(());
+            }
+            changes.push(change);
+            ControlFlow::Continue(())
+        });
+        if flow.is_break() {
+            return Err(DiffError::UnsupportedOperation(format!(
+                "{MEMORY_PREFIX}the changes of {:?} need more than {} bytes",
+                old.id, self.max_memory
+            )));
+        }
+        Ok(StatuteDiff {
+            statute_id: old.id.clone(),
+            version_info: crate::version_info(old, new),
+            changes,
+            impact,
+        })
     }
 }
 
@@ -434,7 +320,7 @@ impl MemoryPool {
     pub fn acquire_buffer(&self) -> Vec<Change> {
         self.change_buffers
             .lock()
-            .expect("change_buffers mutex poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .pop()
             .unwrap_or_default()
     }
@@ -442,7 +328,10 @@ impl MemoryPool {
     /// Returns a buffer to the pool for reuse.
     pub fn release_buffer(&self, mut buffer: Vec<Change>) {
         buffer.clear();
-        let mut pool = self.change_buffers.lock().expect("mutex poisoned");
+        let mut pool = self
+            .change_buffers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if pool.len() < self.max_pooled_buffers {
             pool.push(buffer);
         }
@@ -450,7 +339,10 @@ impl MemoryPool {
 
     /// Returns the number of buffers currently in the pool.
     pub fn pool_size(&self) -> usize {
-        self.change_buffers.lock().expect("mutex poisoned").len()
+        self.change_buffers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
     }
 }
 
@@ -485,27 +377,48 @@ impl PooledStreamingDiffer {
         }
     }
 
-    /// Sets the buffer size.
+    /// Sets the room for changes that a buffer is given before a diff.
     #[must_use]
     pub fn with_buffer_size(mut self, size: usize) -> Self {
         self.buffer_size = size;
         self
     }
 
-    /// Performs a diff using pooled memory.
+    /// Computes the diff, collecting the changes in a buffer of the pool that
+    /// is returned to it afterwards, so that its room is reused.
     pub fn diff(&self, old: &Statute, new: &Statute) -> DiffResult<StatuteDiff> {
-        // Acquire buffer from pool
-        let _buffer = self.pool.acquire_buffer();
+        same_id(old, new)?;
+        let mut pooled = Pooled {
+            pool: &self.pool,
+            buffer: self.pool.acquire_buffer(),
+        };
+        pooled.buffer.reserve(self.buffer_size.min(MAX_RESERVE));
+        let mut impact = ImpactAssessment::default();
+        let _ = visit(old, new, &mut impact, &mut |change| {
+            pooled.buffer.push(change);
+            ControlFlow::Continue(())
+        });
+        Ok(StatuteDiff {
+            statute_id: old.id.clone(),
+            version_info: crate::version_info(old, new),
+            changes: pooled.buffer.drain(..).collect(),
+            impact,
+        })
+    }
+}
 
-        // Use standard streaming differ
-        let differ = StreamingDiffer::new()
-            .with_buffer_size(self.buffer_size)
-            .with_memory_efficient(true);
+/// Largest room reserved ahead of a diff.
+const MAX_RESERVE: usize = 4096;
 
-        // Release buffer back to pool (would happen automatically via Drop in real implementation)
-        // self.pool.release_buffer(buffer);
+/// A buffer of a pool that goes back when dropped.
+struct Pooled<'a> {
+    pool: &'a MemoryPool,
+    buffer: Vec<Change>,
+}
 
-        differ.stream_diff(old, new)
+impl Drop for Pooled<'_> {
+    fn drop(&mut self) {
+        self.pool.release_buffer(std::mem::take(&mut self.buffer));
     }
 }
 
@@ -518,6 +431,8 @@ impl Default for PooledStreamingDiffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{ChangeTarget, Severity};
+    use legalis_core::Condition;
     use legalis_core::{ComparisonOp, Effect, EffectType};
 
     fn test_statute() -> Statute {

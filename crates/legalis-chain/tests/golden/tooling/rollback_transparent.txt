@@ -1,0 +1,50 @@
+# Rollback Runbook for Behind
+
+The contract has an initializer and no upgrade function of its own. It can be taken back if it
+runs behind a transparent proxy, through the ProxyAdmin of that proxy. Without a proxy its code
+is final.
+
+Only the code goes back. The storage stays as the new version left it: whatever it wrote, sent or
+emitted remains, and the previous version reads it with its own layout. Before the upgrade, run
+the tests of `generate_rollback_safety_verification` and `generate_storage_upgrade_check`.
+
+## Before the deployment
+
+- Write down the implementation that is in use, `cast implementation "$CONTRACT"`, and the
+  ProxyAdmin, `cast admin "$CONTRACT"`
+- Know who may call the functions below, and that this account can be reached
+- Go through the script on a fork: `anvil --fork-url "$RPC_URL"`
+
+## Script
+
+```bash
+#!/bin/bash
+# Needs cast from Foundry, and an account in its keystore
+set -euo pipefail
+: "${RPC_URL:?}" "${ACCOUNT:?}" "${CONTRACT:?the address that the users call}"
+: "${PREVIOUS:?the address of the previous implementation}"
+: "${PROXY_ADMIN:?the address of the ProxyAdmin}"
+export ETH_RPC_URL="$RPC_URL"
+send() { cast send --account "$ACCOUNT" "$@"; }
+
+if [ "$(cast code "$PREVIOUS")" = "0x" ]; then
+  echo "There is no code at $PREVIOUS" >&2
+  exit 1
+fi
+
+# The contract has no pause(): users can call it while this runs
+
+# Go back to the previous implementation
+send "$PROXY_ADMIN" "upgradeAndCall(address,address,bytes)" "$CONTRACT" "$PREVIOUS" 0x
+now=$(cast implementation "$CONTRACT")
+if [ "$(cast to-check-sum-address "$now")" != "$(cast to-check-sum-address "$PREVIOUS")" ]; then
+  echo "The implementation is $now, not $PREVIOUS" >&2
+  exit 1
+fi
+echo "Back at $PREVIOUS"
+```
+
+## What to look at afterwards
+
+- `cast call "$CONTRACT" "n()"`
+

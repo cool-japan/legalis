@@ -1,0 +1,148 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+struct PackedUserOperation {
+    address sender;
+    uint256 nonce;
+    bytes initCode;
+    bytes callData;
+    bytes32 accountGasLimits;
+    uint256 preVerificationGas;
+    bytes32 gasFees;
+    bytes paymasterAndData;
+    bytes signature;
+}
+
+interface IEntryPoint {
+    function handleOps(PackedUserOperation[] calldata ops, address payable beneficiary) external;
+
+    function getNonce(address sender, uint192 key) external view returns (uint256 nonce);
+
+    function balanceOf(address account) external view returns (uint256);
+
+    function depositTo(address account) external payable;
+
+    function withdrawTo(address payable withdrawAddress, uint256 withdrawAmount) external;
+
+    function addStake(uint32 unstakeDelaySec) external payable;
+
+    function unlockStake() external;
+
+    function withdrawStake(address payable withdrawAddress) external;
+}
+
+/// @title BundlerEntryPoint
+/// @notice Hands user operations of authorized bundlers to the ERC-4337 entry point v0.7
+/// @notice Pays the gas of accounts that have a budget here (an ERC-4337 paymaster)
+/// @dev It does not replace the entry point, which checks and executes the operations
+contract BundlerEntryPoint {
+    /// @notice EntryPoint v0.7
+    IEntryPoint public constant entryPoint = IEntryPoint(0x0000000071727De22E5E9d8BAf0edAc6f37da032);
+    address public immutable owner;
+    mapping(address => bool) public authorizedBundlers;
+
+    event OperationsHandled(address indexed bundler, uint256 count);
+    event BundlerAuthorized(address indexed bundler, bool authorized);
+    /// @notice Gas for `postOp` itself, which the entry point charges but does not report
+    uint256 public constant POST_OP_GAS = 45_000;
+    /// @notice What is left to spend for an account, in wei
+    mapping(address => uint256) public budgets;
+
+    event BudgetSet(address indexed account, uint256 budget);
+    event GasSponsored(address indexed account, uint256 cost);
+
+    modifier onlyOwner() {
+        require(msg.sender == owner, "Only owner");
+        _;
+    }
+
+    constructor() {
+        owner = msg.sender;
+        authorizedBundlers[msg.sender] = true;
+        emit BundlerAuthorized(msg.sender, true);
+    }
+
+    /// @notice Next nonce of an account, for the key 0
+    function getNonce(address account) external view returns (uint256) {
+        return entryPoint.getNonce(account, 0);
+    }
+
+    /// @notice Authorize a bundler, or stop it
+    function setBundlerAuthorization(address bundler, bool authorized) external onlyOwner {
+        authorizedBundlers[bundler] = authorized;
+        emit BundlerAuthorized(bundler, authorized);
+    }
+
+    /// @notice Have the entry point execute a bundle
+    /// @param beneficiary Who gets the gas fees that the accounts pay
+    function handleOps(PackedUserOperation[] calldata ops, address payable beneficiary) external {
+        require(authorizedBundlers[msg.sender], "Unauthorized bundler");
+        require(ops.length > 0, "No operations");
+        entryPoint.handleOps(ops, beneficiary);
+        emit OperationsHandled(msg.sender, ops.length);
+    }
+
+    modifier onlyEntryPoint() {
+        require(msg.sender == address(entryPoint), "Only the entry point");
+        _;
+    }
+
+    /// @notice Set how much gas is paid for an account, in wei
+    function setBudget(address account, uint256 budget) external onlyOwner {
+        budgets[account] = budget;
+        emit BudgetSet(account, budget);
+    }
+
+    /// @notice Add to the deposit that the gas is paid from
+    function deposit() external payable {
+        entryPoint.depositTo{value: msg.value}(address(this));
+    }
+
+    function getDeposit() external view returns (uint256) {
+        return entryPoint.balanceOf(address(this));
+    }
+
+    function withdrawTo(address payable to, uint256 amount) external onlyOwner {
+        entryPoint.withdrawTo(to, amount);
+    }
+
+    /// @notice Stake at the entry point, which bundlers may ask a paymaster for
+    function addStake(uint32 unstakeDelaySec) external payable onlyOwner {
+        entryPoint.addStake{value: msg.value}(unstakeDelaySec);
+    }
+
+    function unlockStake() external onlyOwner {
+        entryPoint.unlockStake();
+    }
+
+    function withdrawStake(address payable to) external onlyOwner {
+        entryPoint.withdrawStake(to);
+    }
+
+    /// @notice Called by the entry point: reserves the most an operation can cost
+    function validatePaymasterUserOp(PackedUserOperation calldata userOp, bytes32, uint256 maxCost)
+        external
+        onlyEntryPoint
+        returns (bytes memory context, uint256 validationData)
+    {
+        uint256 budget = budgets[userOp.sender];
+        require(budget >= maxCost, "Budget exceeded");
+        budgets[userOp.sender] = budget - maxCost;
+        return (abi.encode(userOp.sender, maxCost), 0);
+    }
+
+    /// @notice Called by the entry point: gives back what was not needed
+    /// @dev The operation needs a paymasterPostOpGasLimit of POST_OP_GAS
+    function postOp(uint8, bytes calldata context, uint256 actualGasCost, uint256 actualUserOpFeePerGas)
+        external
+        onlyEntryPoint
+    {
+        uint256 cost = actualGasCost + POST_OP_GAS * actualUserOpFeePerGas;
+        (address account, uint256 reserved) = abi.decode(context, (address, uint256));
+        if (cost > reserved) {
+            cost = reserved;
+        }
+        budgets[account] += reserved - cost;
+        emit GasSponsored(account, cost);
+    }
+}

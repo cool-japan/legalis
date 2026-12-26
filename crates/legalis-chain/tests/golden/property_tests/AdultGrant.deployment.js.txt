@@ -1,0 +1,37 @@
+// Deployment simulation test suite for AdultGrant, derived from its source.
+// Needs: npm install --save-dev hardhat@2 @nomicfoundation/hardhat-toolbox@hh2
+// Run with: npx hardhat test
+const { expect } = require("chai");
+const { ethers } = require("hardhat");
+const { loadFixture } = require("@nomicfoundation/hardhat-network-helpers");
+
+describe("AdultGrant Deployment Simulation", function () {
+  async function deploy() {
+    const [owner, stranger, beneficiary] = await ethers.getSigners();
+    const ContractFactory = await ethers.getContractFactory("AdultGrant");
+    const contract = await ContractFactory.deploy();
+    await contract.waitForDeployment();
+    return { ContractFactory, contract, owner, stranger, beneficiary };
+  }
+
+  it("should deploy code that is not empty", async function () {
+    const { contract } = await loadFixture(deploy);
+    expect(await contract.getDeployedCode()).to.not.equal(null);
+  });
+
+  it("should belong to who deployed it", async function () {
+    const { ContractFactory, contract, owner, stranger } = await loadFixture(deploy);
+    expect(await contract.owner()).to.equal(owner.address);
+    const other = await ContractFactory.connect(stranger).deploy();
+    expect(await other.owner()).to.equal(stranger.address);
+  });
+
+  it("should answer for each of its variables", async function () {
+    const { contract } = await loadFixture(deploy);
+    for (const getter of [
+      "owner()",
+    ]) {
+      expect(typeof (await contract[getter]()), getter).to.not.equal("undefined");
+    }
+  });
+});

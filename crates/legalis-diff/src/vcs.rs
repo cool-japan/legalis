@@ -159,9 +159,24 @@ impl StatuteRepository {
     }
 }
 
-/// Git-specific integration helpers.
+mod hooks;
+
+/// Git hooks that look after the statutes in a repository.
+///
+/// The hooks call the program `legalis-diff-hook` of this crate
+/// (`cargo install legalis-diff`), or the one that the environment variable
+/// `LEGALIS_DIFF_HOOK` names. Without it, the pre-commit hook refuses the
+/// commit.
+///
+/// - The pre-commit hook refuses a commit with a breaking change of a statute,
+///   without a statute that was there, or with a statute file that cannot be
+///   read ([`git::staged_changes`], [`git::StatuteChanges::objections`]).
+/// - The post-commit hook writes a report on the statutes of the commit
+///   ([`git::write_commit_report`]).
 pub mod git {
     use super::*;
+
+    pub use super::hooks::{STATUTE_SUFFIX, StatuteChanges, staged_changes, write_commit_report};
 
     /// Configuration for Git hooks.
     #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -193,93 +208,55 @@ pub mod git {
         }
     }
 
-    /// Generates a Git hook script for pre-commit.
+    /// A script that hands over to the program with these arguments.
+    fn script(hook: &str, arguments: Option<&str>) -> String {
+        let mut script = format!(
+            "#!/bin/sh\n\n# Legalis statute diff {hook} hook\n# Auto-generated - DO NOT EDIT\n\n"
+        );
+        script.push_str(&match arguments {
+            None => "exit 0\n".to_string(),
+            Some(arguments) => format!(
+                "program=${{LEGALIS_DIFF_HOOK:-legalis-diff-hook}}\n\
+                 if ! command -v \"$program\" >/dev/null 2>&1; then\n    \
+                 echo \"legalis: $program is not installed (cargo install legalis-diff)\" >&2\n    \
+                 exit 1\n\
+                 fi\n\
+                 exec \"$program\" {arguments}\n"
+            ),
+        });
+        script
+    }
+
+    /// Generates a Git hook script for pre-commit. It does nothing if the
+    /// configuration does not name this hook.
     pub fn generate_pre_commit_hook(config: &GitHookConfig) -> String {
-        let mut script = String::from("#!/bin/sh\n\n");
-        script.push_str("# Legalis statute diff pre-commit hook\n");
-        script.push_str("# Auto-generated - DO NOT EDIT\n\n");
-
-        if config.pre_commit {
-            script.push_str("echo \"Running statute diff check...\"\n\n");
-            script.push_str("# Get list of changed statute files\n");
-            script.push_str("CHANGED_FILES=$(git diff --cached --name-only --diff-filter=ACM | grep '\\.statute\\.json$')\n\n");
-            script.push_str("if [ -z \"$CHANGED_FILES\" ]; then\n");
-            script.push_str("    echo \"No statute files changed.\"\n");
-            script.push_str("    exit 0\n");
-            script.push_str("fi\n\n");
-            script.push_str("# Run diff for each changed file\n");
-            script.push_str("for file in $CHANGED_FILES; do\n");
-            script.push_str("    echo \"Checking $file...\"\n");
-            script.push_str("    # Add your diff logic here\n");
-            script.push_str("    # legalis-diff \"$file\" || exit 1\n");
-            script.push_str("done\n\n");
-            script.push_str("echo \"Statute diff check completed.\"\n");
-        }
-
-        script.push_str("exit 0\n");
-        script
+        script("pre-commit", config.pre_commit.then_some("pre-commit"))
     }
 
-    /// Generates a Git hook script for post-commit.
+    /// Generates a Git hook script for post-commit. It does nothing if the
+    /// configuration does not name this hook.
     pub fn generate_post_commit_hook(config: &GitHookConfig) -> String {
-        let mut script = String::from("#!/bin/sh\n\n");
-        script.push_str("# Legalis statute diff post-commit hook\n");
-        script.push_str("# Auto-generated - DO NOT EDIT\n\n");
-
-        if config.post_commit {
-            script.push_str("echo \"Generating statute diff reports...\"\n\n");
-
-            let format_flag = match config.report_format {
-                ReportFormat::Json => "--format=json",
-                ReportFormat::Markdown => "--format=markdown",
-                ReportFormat::Html => "--format=html",
-                ReportFormat::Unified => "--format=unified",
-            };
-
-            script.push_str(&format!("# Format: {}\n", format_flag));
-            script.push_str("# Add your report generation logic here\n");
-            script.push_str(&format!(
-                "# legalis-diff-report {} HEAD~1 HEAD\n",
-                format_flag
-            ));
-            script.push_str("\necho \"Statute diff reports generated.\"\n");
-        }
-
-        script.push_str("exit 0\n");
-        script
+        let arguments = match config.report_format {
+            ReportFormat::Json => "post-commit --format=json",
+            ReportFormat::Markdown => "post-commit --format=markdown",
+            ReportFormat::Html => "post-commit --format=html",
+            ReportFormat::Unified => "post-commit --format=unified",
+        };
+        script("post-commit", config.post_commit.then_some(arguments))
     }
 
-    /// Installs Git hooks into a repository.
+    /// Installs the hooks that the configuration names into the repository at
+    /// this path. A hook that this crate installed before is replaced, by one
+    /// that does nothing if the configuration no longer names it.
+    ///
+    /// # Errors
+    ///
+    /// [`VcsError::RepositoryNotFound`] when the path is in no repository.
+    /// [`VcsError::Io`] when there is a hook that this crate did not make, when
+    /// the repository takes its hooks from elsewhere (`core.hooksPath`), or
+    /// when `git` is missing or a file cannot be written.
     pub fn install_hooks<P: AsRef<Path>>(repo_path: P, config: &GitHookConfig) -> VcsResult<()> {
-        let hooks_dir = repo_path.as_ref().join(".git").join("hooks");
-
-        if !hooks_dir.exists() {
-            std::fs::create_dir_all(&hooks_dir)?;
-        }
-
-        // Install pre-commit hook
-        let pre_commit_path = hooks_dir.join("pre-commit");
-        std::fs::write(&pre_commit_path, generate_pre_commit_hook(config))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = std::fs::metadata(&pre_commit_path)?.permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(&pre_commit_path, perms)?;
-        }
-
-        // Install post-commit hook
-        let post_commit_path = hooks_dir.join("post-commit");
-        std::fs::write(&post_commit_path, generate_post_commit_hook(config))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = std::fs::metadata(&post_commit_path)?.permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(&post_commit_path, perms)?;
-        }
-
-        Ok(())
+        super::hooks::install(repo_path.as_ref(), config)
     }
 }
 

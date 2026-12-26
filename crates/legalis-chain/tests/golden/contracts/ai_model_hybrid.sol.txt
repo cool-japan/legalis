@@ -1,0 +1,195 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+/// @dev Written by verifiers::groth16_verifier
+interface IGroth16Verifier {
+    function verifyProof(
+        uint256[2] calldata a,
+        uint256[2][2] calldata b,
+        uint256[2] calldata c,
+        uint256[] calldata publicInputs
+    ) external view returns (bool);
+}
+
+/// @dev Accepts EIP-712 statements of registered signers
+abstract contract AttestedStatements {
+    address public immutable signerAdmin;
+    mapping(address => bool) public isSigner;
+    /// @notice The nonce of the next statement about a subject
+    mapping(bytes32 => uint256) public nonces;
+    bytes32 private immutable _nameHash;
+
+    event SignerSet(address indexed signer, bool accepted);
+
+    constructor(string memory name, address firstSigner) {
+        require(firstSigner != address(0), "Signer required");
+        signerAdmin = msg.sender;
+        _nameHash = keccak256(bytes(name));
+        isSigner[firstSigner] = true;
+        emit SignerSet(firstSigner, true);
+    }
+
+    /// @notice Register or remove a signer
+    function setSigner(address signer, bool accepted) external {
+        require(msg.sender == signerAdmin, "Not authorized");
+        require(signer != address(0), "Signer required");
+        isSigner[signer] = accepted;
+        emit SignerSet(signer, accepted);
+    }
+
+    /// @notice The EIP-712 domain separator
+    function domainSeparator() public view returns (bytes32) {
+        return keccak256(abi.encode(
+            keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"),
+            _nameHash,
+            keccak256("1"),
+            block.chainid,
+            address(this)
+        ));
+    }
+
+    /// @dev Whether a registered signer signed the statement
+    function _isAttested(bytes32 structHash, uint256 deadline, bytes calldata signature)
+        internal view returns (bool)
+    {
+        if (block.timestamp > deadline || signature.length != 65) return false;
+        bytes32 r = bytes32(signature[0:32]);
+        bytes32 s = bytes32(signature[32:64]);
+        uint8 v = uint8(signature[64]);
+        // Of the two signatures (r, s) and (r, -s) only the lower one is accepted.
+        if (uint256(s) > 0x7fffffffffffffffffffffffffffffff5d576e7357a4501ddfe92f46681b20a0) return false;
+        bytes32 digest = keccak256(abi.encodePacked("\x19\x01", domainSeparator(), structHash));
+        address signer = ecrecover(digest, v, r, s);
+        return signer != address(0) && isSigner[signer];
+    }
+
+    /// @dev Requires the statement and uses up the nonce it was signed with
+    function _requireAttested(
+        bytes32 subject,
+        bytes32 structHash,
+        uint256 deadline,
+        bytes calldata signature
+    ) internal {
+        require(_isAttested(structHash, deadline, signature), "Statement not attested");
+        nonces[subject] += 1;
+    }
+}
+
+/// @title AiModelPayments
+/// @notice Accepts outputs of an AI model (RiskAssessment) that runs off-chain
+/// @dev Inference mode: Hybrid
+contract AiModelPayments is AttestedStatements {
+    address public owner;
+    string public modelId;
+    /// @notice Hash of the model; outputs are accepted for this one only
+    bytes32 public modelHash;
+    bool public active;
+
+    event ModelUpdated(string modelId, uint256 timestamp);
+
+    modifier onlyActive() {
+        require(active && modelHash != bytes32(0), "Model not active");
+        _;
+    }
+
+    constructor(address verifierAddress, address firstSigner) AttestedStatements("AiModelPayments", firstSigner) {
+        owner = msg.sender;
+        modelId = "payments";
+        active = true;
+        require(verifierAddress.code.length > 0, "Verifier required");
+        verifier = IGroth16Verifier(verifierAddress);
+    }
+
+    /// @notice Set the hash of the model
+    function updateModel(bytes32 newModelHash) external {
+        require(msg.sender == owner, "Not authorized");
+        modelHash = newModelHash;
+        emit ModelUpdated(modelId, block.timestamp);
+    }
+
+    /// @notice Deactivate the model
+    function deactivate() external {
+        require(msg.sender == owner, "Not authorized");
+        active = false;
+    }
+
+    /// @notice Verifier of the circuit of the model
+    IGroth16Verifier public immutable verifier;
+
+    /// @notice Whether the proof shows that the current model gives the output for the inputs
+    /// @dev Public inputs: upper and lower half of modelHash, the model's inputs, the output
+    function verifyInference(bytes calldata proof, uint256[] calldata modelInputs, uint256 output)
+        public view onlyActive returns (bool)
+    {
+        uint256[] memory inputs = new uint256[](modelInputs.length + 3);
+        inputs[0] = uint256(modelHash) >> 128;
+        inputs[1] = uint256(uint128(uint256(modelHash)));
+        for (uint256 i = 0; i < modelInputs.length; i++) {
+            inputs[i + 2] = modelInputs[i];
+        }
+        inputs[modelInputs.length + 2] = output;
+        return _verify(verifier, proof, inputs);
+    }
+
+    /// @dev The proof is abi.encode(uint256[2] a, uint256[2][2] b, uint256[2] c)
+    function _verify(IGroth16Verifier target, bytes calldata proof, uint256[] memory publicInputs)
+        internal view returns (bool)
+    {
+        if (proof.length != 256) return false;
+        (uint256[2] memory a, uint256[2][2] memory b, uint256[2] memory c) =
+            abi.decode(proof, (uint256[2], uint256[2][2], uint256[2]));
+        return target.verifyProof(a, b, c, publicInputs);
+    }
+
+    struct Request {
+        address requester;
+        bytes32 inputsHash;
+        bool completed;
+        uint256 output;
+    }
+
+    mapping(bytes32 => Request) public requests;
+    uint256 public requestCount;
+
+    /// @notice Type of the statement a signer signs
+    bytes32 public constant INFERENCE_TYPEHASH = keccak256(
+        "Inference(bytes32 requestId,bytes32 modelHash,bytes32 inputsHash,uint256 output,uint256 nonce,uint256 deadline)"
+    );
+
+    event InferenceRequested(bytes32 indexed requestId, uint256[] inputs);
+    event InferenceCompleted(bytes32 indexed requestId, uint256 output);
+
+    /// @notice Ask the signers for an inference
+    function requestInference(uint256[] calldata inputs)
+        external onlyActive returns (bytes32 requestId)
+    {
+        requestId = keccak256(abi.encode(address(this), requestCount++));
+        requests[requestId] = Request(msg.sender, keccak256(abi.encode(inputs)), false, 0);
+        emit InferenceRequested(requestId, inputs);
+    }
+
+    /// @notice Complete a request
+    function hybridInference(
+        bytes32 requestId,
+        uint256[] calldata modelInputs,
+        uint256 output,
+        bytes calldata proof,
+        uint256 deadline,
+        bytes calldata signature
+    ) external onlyActive {
+        Request storage request = requests[requestId];
+        require(request.requester != address(0), "Unknown request");
+        require(!request.completed, "Already completed");
+        require(keccak256(abi.encode(modelInputs)) == request.inputsHash, "Other inputs");
+        require(verifyInference(proof, modelInputs, output), "Invalid proof");
+        bytes32 subject = keccak256(abi.encode(INFERENCE_TYPEHASH, requestId));
+        bytes32 statement = keccak256(abi.encode(
+            INFERENCE_TYPEHASH, requestId, modelHash, request.inputsHash, output, nonces[subject], deadline
+        ));
+        _requireAttested(subject, statement, deadline, signature);
+
+        request.completed = true;
+        request.output = output;
+        emit InferenceCompleted(requestId, output);
+    }
+}

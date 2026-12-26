@@ -1,7 +1,9 @@
 //! Data quality metrics for RDF/LOD data.
 //!
 //! This module provides utilities to measure and report on the quality
-//! of RDF data, including completeness, consistency, accuracy, and timeliness.
+//! of RDF data: completeness, consistency, accuracy and conformity.
+//! [`QualityDimension`] also names dimensions that triples alone do not show,
+//! such as timeliness; a report has no score for those.
 
 use crate::{LodResult, Triple};
 use std::collections::{HashMap, HashSet};
@@ -438,9 +440,7 @@ impl QualityAnalyzer {
     }
 
     fn is_valid_uri(&self, uri: &str) -> bool {
-        // Basic URI validation
-        !uri.is_empty()
-            && (uri.starts_with("http://") || uri.starts_with("https://") || uri.contains(':'))
+        uri.starts_with("_:") || crate::iri::is_absolute(uri)
     }
 }
 

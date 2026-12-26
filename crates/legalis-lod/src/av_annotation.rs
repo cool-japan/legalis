@@ -105,7 +105,9 @@ impl AnnotationType {
             AnnotationType::Argument => "legalis:ArgumentAnnotation".to_string(),
             AnnotationType::Citation => "legalis:CitationAnnotation".to_string(),
             AnnotationType::ProceduralEvent => "legalis:ProceduralEventAnnotation".to_string(),
-            AnnotationType::Custom(s) => format!("legalis:{}Annotation", s.replace(' ', "")),
+            AnnotationType::Custom(s) => {
+                crate::iri::legalis_iri(&format!("{}Annotation", s.replace(' ', "")))
+            }
         }
     }
 }
@@ -142,7 +144,11 @@ impl MediaToRdfConverter {
         let mut triples = Vec::new();
 
         // Media document metadata
-        let media_uri = format!("{}media/{}", self.base_uri, media.id);
+        let media_uri = format!(
+            "{}media/{}",
+            self.base_uri,
+            crate::iri::encode_segment(&media.id)
+        );
 
         triples.push(Triple {
             subject: media_uri.clone(),
@@ -192,7 +198,12 @@ impl MediaToRdfConverter {
                 continue;
             }
 
-            let annotation_uri = format!("{}annotation/{}/{}", self.base_uri, media.id, idx);
+            let annotation_uri = format!(
+                "{}annotation/{}/{}",
+                self.base_uri,
+                crate::iri::encode_segment(&media.id),
+                idx
+            );
 
             // Annotation type
             triples.push(Triple {

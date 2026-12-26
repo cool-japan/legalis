@@ -2,9 +2,9 @@
 
 ## Status Summary
 
-Version: 0.3.10 | Status: Stable | Tests: Passing (799 tests) | Warnings: 0
-
-All v0.1.x through v0.3.10 features complete. RDF serialization (Turtle, N-Triples, RDF/XML, JSON-LD), SPARQL endpoint, ELI/Dublin Core/SKOS ontologies, external integrations (EUR-Lex, legislation.gov.uk, Wikidata, DBpedia), knowledge graph reasoning, graph algorithms, IPLD support, content-addressed storage, DID integration, verifiable credentials, blockchain-anchored provenance, streaming SPARQL processing, continuous query evaluation, real-time graph updates, incremental materialization, pub/sub messaging, AI-enhanced knowledge graphs (automatic relation extraction, knowledge graph completion, entity linking with LLMs, ontology learning from text, embedding-based link prediction with heuristics), multi-modal legal knowledge (image-to-RDF extraction, audio/video annotation, document layout knowledge graphs, multi-modal entity alignment, cross-modal reasoning), geospatial legal data (GeoSPARQL 1.1, jurisdiction geometries, spatial reasoning, map-based exploration, CRS support), temporal knowledge management (RDF-star temporal, time-aware queries, version history, bitemporal modeling, temporal consistency), legal ontology engineering (ontology versioning with change tracking, ontology alignment tools, competency question testing, ontology metrics and quality assessment, crowdsourced ontology evolution), enterprise knowledge infrastructure (enterprise deployment, role-based access control, audit logging, governance workflows, compliance reporting), enhanced link validation (local URI validation with heuristics) all complete.
+The version is that of the workspace (0.1.7). The headings below name roadmap
+steps, not releases. An open box means that the code exists but does less than
+the item says; the note after it says what is missing.
 
 ---
 
@@ -59,7 +59,7 @@ All v0.1.x through v0.3.10 features complete. RDF serialization (Turtle, N-Tripl
 - [x] Add named graph management
 
 ### External Services
-- [x] Integration with EUR-Lex
+- [x] Integration with EUR-Lex (acts are linked by their CELEX number)
 - [x] Integration with legislation.gov.uk
 - [x] Support for Wikidata linking
 - [x] Add DBpedia concept mapping
@@ -67,7 +67,7 @@ All v0.1.x through v0.3.10 features complete. RDF serialization (Turtle, N-Tripl
 ## Validation
 
 - [x] Add SHACL shape generation
-- [x] Implement ShEx validation
+- [x] Implement ShEx schema generation
 - [x] Create RDF validation reports
 - [x] Add ontology consistency checking
 
@@ -99,7 +99,7 @@ All v0.1.x through v0.3.10 features complete. RDF serialization (Turtle, N-Tripl
 - [x] Add Cool URIs for legal resources
 - [x] Add owl:sameAs linking for entity resolution
 - [x] Add rdfs:seeAlso for related resources
-- [x] Add link validation for dead references (stub implementation)
+- [x] Add link validation for dead references (the servers are asked with the feature `link-check`; whether a document has the fragment of a link is not looked at)
 
 ### SPARQL Enhancements (v0.1.3)
 - [x] Add SPARQL endpoint framework
@@ -124,8 +124,9 @@ All v0.1.x through v0.3.10 features complete. RDF serialization (Turtle, N-Tripl
 
 ### Validation & Quality (v0.1.7)
 - [x] Add comprehensive SHACL shape library
-- [x] Add ShEx validation rules
-- [x] Add data quality metrics
+- [x] Add ShEx schema rules
+- [x] Add data quality metrics (completeness, consistency, accuracy and conformity)
+- [ ] Score the timeliness of data - `QualityDimension::Timeliness` is named, but triples alone do not show it
 - [x] Add completeness analysis
 - [x] Add consistency checking
 
@@ -137,10 +138,10 @@ All v0.1.x through v0.3.10 features complete. RDF serialization (Turtle, N-Tripl
 - [x] Add graph partitioning for large datasets
 
 ### Reasoning (v0.1.8)
-- [x] Add OWL 2 RL reasoning
+- [x] Add OWL 2 RL reasoning (all rules of the profile, with contradictions)
 - [x] Add rule-based inference
-- [x] Add temporal reasoning
-- [x] Add legal-specific inference rules
+- [x] Add temporal reasoning (`eli:in_force` from the dates of a statute)
+- [x] Add legal-specific inference rules (jurisdiction from references, containment of places)
 - [x] Add explanation generation for inferences
 
 ### Export & Publishing (v0.1.9)
@@ -148,7 +149,8 @@ All v0.1.x through v0.3.10 features complete. RDF serialization (Turtle, N-Tripl
 - [x] Add DCAT catalog generation
 - [x] Add data.gov integration
 - [x] Add dataset versioning
-- [x] Add change notification (Linked Data Notifications)
+- [x] Add change notification (Linked Data Notifications; delivery and reading with the feature `ldn`)
+- [ ] Add a receiver for Linked Data Notifications - `NotificationInbox` is a list in memory for a server of the caller
 
 ### Advanced SPARQL (v0.2.0)
 - [x] Add SPARQL 1.1 property paths support
@@ -170,9 +172,10 @@ All v0.1.x through v0.3.10 features complete. RDF serialization (Turtle, N-Tripl
 
 ### Semantic Web 3.0 (v0.3.0)
 - [x] Add RDF-star (reification) support
-- [x] Implement SPARQL-star queries
+- [x] Build SPARQL-star queries, and match their triple patterns in memory
+- [ ] Evaluate the filters, order and limits of a SPARQL-star query - `SparqlStarExecutor` takes patterns only
 - [x] Add graph embedding generation
-- [x] Create semantic similarity indexing
+- [x] Create semantic similarity indexing (`HNSWIndex` with several layers, in memory only)
 - [x] Add neural-symbolic reasoning integration
 
 ### Legal Knowledge Fusion (v0.3.1)
@@ -184,30 +187,34 @@ All v0.1.x through v0.3.10 features complete. RDF serialization (Turtle, N-Tripl
 
 ### Decentralized Legal Data (v0.3.2)
 - [x] Add IPLD (InterPlanetary Linked Data) support
-- [x] Implement content-addressed RDF storage
+- [x] Implement content-addressed RDF storage, with DAG-JSON, DAG-CBOR and CAR export (archives are written, not read)
 - [x] Add decentralized identifier (DID) integration
-- [x] Create verifiable credentials for legal data
-- [x] Add blockchain-anchored provenance
+- [x] Create verifiable credentials for legal data (proof format of this crate, X.509 with the feature `x509`)
+- [x] Implement the `eddsa-rdfc-2022` cryptosuite and a challenge for presentations
+- [x] Resolve `did:web` identifiers (feature `did-web`)
+- [ ] Check the `credentialStatus` of a credential - `data_integrity` refuses it unless the caller takes over the check
+- [x] Add blockchain-anchored provenance (Ethereum chains with the feature `ethereum`)
+- [ ] Add a client for Bitcoin (OpenTimestamps); until then the caller reads what it records
 
 ### Real-Time Legal Intelligence (v0.3.3)
-- [x] Add streaming SPARQL processing
-- [x] Implement continuous query evaluation
+- [x] Add streaming SPARQL processing (`streaming_sparql`: every query of the `query` engine over sliding, tumbling and session windows; each evaluation reads the whole window)
+- [x] Implement continuous query evaluation (patterns for single triples)
 - [x] Add real-time graph updates
 - [x] Create incremental materialization
 - [x] Add pub/sub for knowledge changes
 
 ### AI-Enhanced Knowledge Graphs (v0.3.4)
-- [x] Add automatic relation extraction
+- [x] Add automatic relation extraction (regular expressions per sentence, active and passive voice; no grammatical analysis)
 - [x] Implement knowledge graph completion
-- [x] Add entity linking with LLMs
-- [x] Create ontology learning from text
+- [x] Add entity linking with LLMs (the model is supplied through `EntityDisambiguator`)
+- [x] Create ontology learning from text (lexical Hearst patterns; instances are not told apart from subclasses)
 - [x] Add embedding-based link prediction
 
 ### Multi-Modal Legal Knowledge (v0.3.5)
-- [x] Add image-to-RDF extraction
+- [x] Add image-to-RDF conversion (text with the program Tesseract; tables, signatures and seals need an `ElementExtractor` of the caller)
 - [x] Implement audio/video annotation
 - [x] Add document layout to knowledge graph
-- [x] Create multi-modal entity alignment
+- [x] Create multi-modal entity alignment (by the similarity of labels; no image or audio features)
 - [x] Add cross-modal reasoning
 
 ### Geospatial Legal Data (v0.3.6)
@@ -225,24 +232,25 @@ All v0.1.x through v0.3.10 features complete. RDF serialization (Turtle, N-Tripl
 - [x] Add bitemporal knowledge modeling
 
 ### Legal Ontology Engineering (v0.3.8)
-- [x] Add ontology versioning with change tracking
+- [x] Add ontology versioning with change tracking (changes are placed by the times of the snapshots)
 - [x] Implement ontology alignment tools
 - [x] Add competency question testing
 - [x] Create ontology metrics and quality assessment
 - [x] Add crowdsourced ontology evolution
 
 ### Enterprise Knowledge Infrastructure (v0.3.9)
-- [x] Add enterprise knowledge graph deployment
-- [x] Implement role-based access for RDF data
+- [x] Add enterprise knowledge graph deployment (Kubernetes, with the feature `kubernetes`)
+- [x] Add backups that can be restored (`backup`)
+- [x] Implement role-based access for RDF data, with policies that grant and that deny
 - [x] Add audit logging for knowledge access
 - [x] Create knowledge governance workflows
-- [x] Add compliance reporting from knowledge graphs
+- [x] Add compliance reporting from knowledge graphs (`evaluate_triples`: violations and retention periods)
 
 ### Code Quality & Enhancement (v0.3.10)
 - [x] Fix all clippy warnings (9 warnings resolved)
 - [x] Implement Display trait for DID and CID types
-- [x] Enhance neural link predictor with pattern-based heuristics
-- [x] Enhance link validator with local URI validation
+- [x] Neural link prediction with trained TransE embeddings; symmetric predicates are completed by rule
+- [x] Find malformed links without a request
 - [x] Add symmetric predicate detection for link prediction
-- [x] Add co-occurrence statistics for knowledge graph completion
+- [x] Replace the co-occurrence heuristic of knowledge graph completion by ranking with trained embeddings
 - [x] Improve type safety with type aliases for complex types

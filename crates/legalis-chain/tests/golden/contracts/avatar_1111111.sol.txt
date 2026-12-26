@@ -1,0 +1,281 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+/// @dev Accepts EIP-712 statements of registered signers
+abstract contract AttestedStatements {
+    address public immutable signerAdmin;
+    mapping(address => bool) public isSigner;
+    /// @notice The nonce of the next statement about a subject
+    mapping(bytes32 => uint256) public nonces;
+    bytes32 private immutable _nameHash;
+
+    event SignerSet(address indexed signer, bool accepted);
+
+    constructor(string memory name, address firstSigner) {
+        require(firstSigner != address(0), "Signer required");
+        signerAdmin = msg.sender;
+        _nameHash = keccak256(bytes(name));
+        isSigner[firstSigner] = true;
+        emit SignerSet(firstSigner, true);
+    }
+
+    /// @notice Register or remove a signer
+    function setSigner(address signer, bool accepted) external {
+        require(msg.sender == signerAdmin, "Not authorized");
+        require(signer != address(0), "Signer required");
+        isSigner[signer] = accepted;
+        emit SignerSet(signer, accepted);
+    }
+
+    /// @notice The EIP-712 domain separator
+    function domainSeparator() public view returns (bytes32) {
+        return keccak256(abi.encode(
+            keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"),
+            _nameHash,
+            keccak256("1"),
+            block.chainid,
+            address(this)
+        ));
+    }
+
+    /// @dev Whether a registered signer signed the statement
+    function _isAttested(bytes32 structHash, uint256 deadline, bytes calldata signature)
+        internal view returns (bool)
+    {
+        if (block.timestamp > deadline || signature.length != 65) return false;
+        bytes32 r = bytes32(signature[0:32]);
+        bytes32 s = bytes32(signature[32:64]);
+        uint8 v = uint8(signature[64]);
+        // Of the two signatures (r, s) and (r, -s) only the lower one is accepted.
+        if (uint256(s) > 0x7fffffffffffffffffffffffffffffff5d576e7357a4501ddfe92f46681b20a0) return false;
+        bytes32 digest = keccak256(abi.encodePacked("\x19\x01", domainSeparator(), structHash));
+        address signer = ecrecover(digest, v, r, s);
+        return signer != address(0) && isSigner[signer];
+    }
+
+    /// @dev Requires the statement and uses up the nonce it was signed with
+    function _requireAttested(
+        bytes32 subject,
+        bytes32 structHash,
+        uint256 deadline,
+        bytes calldata signature
+    ) internal {
+        require(_isAttested(structHash, deadline, signature), "Statement not attested");
+        nonces[subject] += 1;
+    }
+}
+/// @title Persona
+/// @notice Avatars and the rights in them, one avatar per account
+contract Persona is AttestedStatements {
+    struct Avatar {
+        address owner;
+        uint256 createdAt;
+        /// @dev Salted hash of the data that identify the avatar
+        bytes32 identityHash;
+    }
+
+    address public immutable admin;
+    mapping(uint256 => Avatar) public avatars;
+    mapping(address => uint256) public ownerToAvatar;
+    uint256 public avatarCount;
+    mapping(bytes32 identityHash => uint256) public avatarOfIdentity;
+    /// @notice Until when somebody may use an avatar commercially
+    mapping(uint256 avatarId => mapping(address licensee => uint256)) public licensedUntil;
+    /// @notice Whether an account may get the private data of an avatar from whoever holds them
+    mapping(uint256 avatarId => mapping(address viewer => bool)) private viewers;
+    mapping(uint256 avatarId => address) public offeredTo;
+    /// @notice Hash of the account of an avatar on another platform, as a signer has confirmed it
+    mapping(uint256 avatarId => mapping(bytes32 platform => bytes32)) public platformAccounts;
+    /// @notice Hash of the biometric template that a signer has compared with the owner
+    mapping(uint256 avatarId => bytes32) public biometricTemplates;
+
+    struct ReputationEntry {
+        address rater;
+        int256 change;
+        uint256 score;
+        uint256 timestamp;
+        bytes32 reason;
+    }
+
+    uint256 public constant MAX_REPUTATION = 1000;
+    /// @notice Most points by which one rating changes the score
+    uint256 public constant MAX_REPUTATION_CHANGE = 10;
+    /// @notice Seconds between two ratings of an avatar by the same rater
+    uint256 public constant RATING_INTERVAL = 1 days;
+    mapping(address => bool) public isRater;
+    mapping(uint256 avatarId => uint256) public reputationScores;
+    mapping(uint256 avatarId => ReputationEntry[]) private reputationHistory;
+    mapping(uint256 avatarId => mapping(address rater => uint256)) public lastRated;
+
+    event RaterSet(address indexed rater, bool allowed);
+    event ReputationUpdated(
+        uint256 indexed avatarId, address indexed rater, int256 change, uint256 newScore, bytes32 reason
+    );
+
+    event AvatarCreated(uint256 indexed avatarId, address indexed owner);
+    event IdentityChanged(uint256 indexed avatarId, bytes32 identityHash);
+    event LicenceSet(uint256 indexed avatarId, address indexed licensee, uint256 until);
+    event ViewerSet(uint256 indexed avatarId, address indexed viewer, bool allowed);
+    event AvatarTransferred(uint256 indexed avatarId, address indexed from, address indexed to);
+    event PlatformLinked(uint256 indexed avatarId, bytes32 indexed platform, bytes32 account);
+    event BiometricBound(uint256 indexed avatarId, bytes32 template);
+
+    /// @notice Type of the statement a signer signs
+    bytes32 public constant PLATFORM_ACCOUNT_TYPEHASH = keccak256(
+        "PlatformAccount(uint256 avatarId,bytes32 platform,address owner,bytes32 account,uint256 nonce,uint256 deadline)"
+    );
+    /// @notice Type of the statement a signer signs
+    bytes32 public constant BIOMETRIC_MATCH_TYPEHASH = keccak256(
+        "BiometricMatch(uint256 avatarId,address owner,bytes32 template,uint256 nonce,uint256 deadline)"
+    );
+
+    modifier onlyAvatarOwner(uint256 avatarId) {
+        require(avatars[avatarId].owner == msg.sender, "Not owner");
+        _;
+    }
+
+    constructor(address firstSigner) AttestedStatements("Persona", firstSigner) {
+        admin = msg.sender;
+    }
+
+    /// @notice Create the avatar of the caller
+    /// @param identityHash Salted hash of the data that identify it; no other avatar can have it
+    function createAvatar(bytes32 identityHash) external returns (uint256 avatarId) {
+        require(ownerToAvatar[msg.sender] == 0, "Avatar already exists");
+        avatarId = ++avatarCount;
+        avatars[avatarId] = Avatar(msg.sender, block.timestamp, bytes32(0));
+        _setIdentity(avatarId, identityHash);
+        ownerToAvatar[msg.sender] = avatarId;
+        emit AvatarCreated(avatarId, msg.sender);
+    }
+
+    /// @notice Change the identity of an avatar of the caller
+    function setIdentity(uint256 avatarId, bytes32 identityHash) external onlyAvatarOwner(avatarId) {
+        _setIdentity(avatarId, identityHash);
+    }
+
+    function _setIdentity(uint256 avatarId, bytes32 identityHash) private {
+        require(identityHash != bytes32(0), "Identity required");
+        require(avatarOfIdentity[identityHash] == 0, "Identity already in use");
+        avatarOfIdentity[avatars[avatarId].identityHash] = 0;
+        avatarOfIdentity[identityHash] = avatarId;
+        avatars[avatarId].identityHash = identityHash;
+        emit IdentityChanged(avatarId, identityHash);
+    }
+
+    /// @notice Let somebody use an avatar of the caller commercially, or no longer with 0
+    function grantCommercialRights(uint256 avatarId, address licensee, uint256 until)
+        external
+        onlyAvatarOwner(avatarId)
+    {
+        require(licensee != address(0), "Invalid licensee");
+        licensedUntil[avatarId][licensee] = until;
+        emit LicenceSet(avatarId, licensee, until);
+    }
+
+    function mayUseCommercially(uint256 avatarId, address user) external view returns (bool) {
+        require(avatars[avatarId].owner != address(0), "Avatar does not exist");
+        return user == avatars[avatarId].owner || block.timestamp < licensedUntil[avatarId][user];
+    }
+
+    /// @notice Let somebody see the private data of an avatar of the caller, or no longer
+    /// @dev They stay off the chain; whoever holds them asks `mayView`
+    function setViewer(uint256 avatarId, address viewer, bool allowed) external onlyAvatarOwner(avatarId) {
+        viewers[avatarId][viewer] = allowed;
+        emit ViewerSet(avatarId, viewer, allowed);
+    }
+
+    function mayView(uint256 avatarId, address viewer) external view returns (bool) {
+        require(avatars[avatarId].owner != address(0), "Avatar does not exist");
+        return viewer == avatars[avatarId].owner || viewers[avatarId][viewer];
+    }
+
+    /// @notice Offer an avatar of the caller to an account without one, which has to accept it
+    function offerAvatar(uint256 avatarId, address to) external onlyAvatarOwner(avatarId) {
+        offeredTo[avatarId] = to;
+    }
+
+    /// @notice Take over an avatar with its history
+    function acceptAvatar(uint256 avatarId) external {
+        require(avatarId != 0 && offeredTo[avatarId] == msg.sender, "Not offered");
+        require(ownerToAvatar[msg.sender] == 0, "Avatar already exists");
+        address from = avatars[avatarId].owner;
+        delete offeredTo[avatarId];
+        delete ownerToAvatar[from];
+        // It was that of the owner before
+        delete biometricTemplates[avatarId];
+        avatars[avatarId].owner = msg.sender;
+        ownerToAvatar[msg.sender] = avatarId;
+        emit AvatarTransferred(avatarId, from, msg.sender);
+    }
+
+    /// @notice Link the account of an avatar on another platform, with the statement of a signer
+    /// @param platform Hash of the name of the platform
+    /// @param account Hash of the name of the account there
+    function linkPlatform(
+        uint256 avatarId,
+        bytes32 platform,
+        bytes32 account,
+        uint256 deadline,
+        bytes calldata signature
+    ) external onlyAvatarOwner(avatarId) {
+        bytes32 subject = keccak256(abi.encode(PLATFORM_ACCOUNT_TYPEHASH, avatarId, platform));
+        bytes32 statement = keccak256(abi.encode(
+            PLATFORM_ACCOUNT_TYPEHASH, avatarId, platform, msg.sender, account, nonces[subject], deadline
+        ));
+        _requireAttested(subject, statement, deadline, signature);
+        platformAccounts[avatarId][platform] = account;
+        emit PlatformLinked(avatarId, platform, account);
+    }
+
+    /// @notice Bind an avatar to the owner's biometric template, with the statement of a signer
+    /// @param template Salted hash of the template, which stays off the chain
+    function bindBiometric(uint256 avatarId, bytes32 template, uint256 deadline, bytes calldata signature)
+        external
+        onlyAvatarOwner(avatarId)
+    {
+        require(template != bytes32(0), "Template required");
+        bytes32 subject = keccak256(abi.encode(BIOMETRIC_MATCH_TYPEHASH, avatarId));
+        bytes32 statement = keccak256(abi.encode(
+            BIOMETRIC_MATCH_TYPEHASH, avatarId, msg.sender, template, nonces[subject], deadline
+        ));
+        _requireAttested(subject, statement, deadline, signature);
+        biometricTemplates[avatarId] = template;
+        emit BiometricBound(avatarId, template);
+    }
+
+    /// @notice Let an account rate avatars, or stop it
+    function setRater(address rater, bool allowed) external {
+        require(msg.sender == admin, "Not authorized");
+        isRater[rater] = allowed;
+        emit RaterSet(rater, allowed);
+    }
+
+    /// @notice Change the score of an avatar by a few points
+    /// @param reason Hash of the text or document that explains it
+    function updateReputation(uint256 avatarId, int256 change, bytes32 reason) external {
+        require(isRater[msg.sender], "Not a rater");
+        require(avatars[avatarId].owner != address(0), "Avatar does not exist");
+        require(avatars[avatarId].owner != msg.sender, "Own avatar");
+        require(
+            change != 0 && change >= -int256(MAX_REPUTATION_CHANGE) && change <= int256(MAX_REPUTATION_CHANGE),
+            "Change too large"
+        );
+        uint256 last = lastRated[avatarId][msg.sender];
+        require(last == 0 || block.timestamp >= last + RATING_INTERVAL, "Rated too recently");
+        lastRated[avatarId][msg.sender] = block.timestamp;
+        int256 sum = int256(reputationScores[avatarId]) + change;
+        uint256 score = sum < 0 ? 0 : sum > int256(MAX_REPUTATION) ? MAX_REPUTATION : uint256(sum);
+        reputationScores[avatarId] = score;
+        reputationHistory[avatarId].push(ReputationEntry(msg.sender, change, score, block.timestamp, reason));
+        emit ReputationUpdated(avatarId, msg.sender, change, score, reason);
+    }
+
+    function getReputationCount(uint256 avatarId) external view returns (uint256) {
+        return reputationHistory[avatarId].length;
+    }
+
+    function getReputationEntry(uint256 avatarId, uint256 index) external view returns (ReputationEntry memory) {
+        return reputationHistory[avatarId][index];
+    }
+}

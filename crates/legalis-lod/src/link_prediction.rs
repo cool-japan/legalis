@@ -1,9 +1,11 @@
 //! Embedding-based link prediction for legal knowledge graphs.
 //!
 //! This module provides functionality for predicting missing links in knowledge graphs
-//! using embedding-based approaches.
+//! using embedding-based approaches: TransE, DistMult and ComplEx, trained on
+//! the links of the graph against corrupted ones.
 
-use crate::{RdfValue, Triple};
+use crate::kge::{self, Model, Settings};
+use crate::{LodError, LodResult, RdfValue, Triple};
 use std::collections::HashMap;
 
 /// An embedding vector.
@@ -18,7 +20,9 @@ pub struct PredictedLink {
     pub relation: String,
     /// Object entity
     pub object: String,
-    /// Confidence score (0.0 to 1.0)
+    /// The score of the model, mapped to 0.0 to 1.0 by the logistic function.
+    /// It ranks links; it is no probability. (TransE scores are negative
+    /// distances, so theirs are at most 0.5.)
     pub score: f64,
 }
 
@@ -45,6 +49,34 @@ pub struct EmbeddingLinkPredictor {
     scoring_fn: ScoringFunction,
 }
 
+/// How a predictor is trained.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct TrainingConfig {
+    /// Size of a gradient step.
+    pub learning_rate: f64,
+    /// How often all triples are gone through.
+    pub epochs: usize,
+    /// By how much TransE ranks a known triple before a corrupted one.
+    pub margin: f64,
+    /// Corrupted triples for each known one.
+    pub negatives: usize,
+    /// Seed of all random choices.
+    pub seed: u64,
+}
+
+impl Default for TrainingConfig {
+    fn default() -> Self {
+        Self {
+            learning_rate: 0.05,
+            epochs: 100,
+            margin: 1.0,
+            negatives: 4,
+            seed: 0,
+        }
+    }
+}
+
 /// Scoring function for link prediction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScoringFunction {
@@ -52,8 +84,19 @@ pub enum ScoringFunction {
     TransE,
     /// DistMult: score = <h, r, t> (element-wise product)
     DistMult,
-    /// ComplEx: score based on complex embeddings
+    /// ComplEx: score = Re(<h, r, conj(t)>). The first half of a vector holds
+    /// the real and the second half the imaginary parts.
     ComplEx,
+}
+
+impl ScoringFunction {
+    fn model(self) -> Model {
+        match self {
+            Self::TransE => Model::TransE,
+            Self::DistMult => Model::DistMult,
+            Self::ComplEx => Model::ComplEx,
+        }
+    }
 }
 
 impl EmbeddingLinkPredictor {
@@ -67,54 +110,135 @@ impl EmbeddingLinkPredictor {
         }
     }
 
-    /// Initializes embeddings from existing knowledge graph.
+    /// Trains embeddings on the links of an existing knowledge graph with the
+    /// default [`TrainingConfig`]; see [`Self::train`].
     pub fn initialize_from_triples(&mut self, triples: &[Triple]) {
-        // Collect all entities and relations
-        let mut entities = std::collections::HashSet::new();
-        let mut relations = std::collections::HashSet::new();
-
-        for triple in triples {
-            entities.insert(triple.subject.clone());
-            relations.insert(triple.predicate.clone());
-
-            if let RdfValue::Uri(ref obj) = triple.object {
-                entities.insert(obj.clone());
-            }
-        }
-
-        // Initialize random embeddings (in real implementation, would train these)
-        for entity in entities {
-            self.entity_embeddings
-                .insert(entity, self.random_embedding());
-        }
-
-        for relation in relations {
-            self.relation_embeddings
-                .insert(relation, self.random_embedding());
-        }
+        self.fit(triples, &TrainingConfig::default());
     }
 
-    fn random_embedding(&self) -> Embedding {
-        // Simple random initialization (in real implementation, would use proper initialization)
-        (0..self.embedding_dim)
-            .map(|i| (i as f64 * 0.1) % 1.0 - 0.5)
-            .collect()
+    /// Trains embeddings on the links of a knowledge graph. Triples with a
+    /// literal as their object are no links and are passed over. Vectors of
+    /// entities and relations that were known before are replaced.
+    ///
+    /// # Errors
+    ///
+    /// [`LodError::SerializationError`] when the dimension or the number of
+    /// corrupted triples is zero, the learning rate or margin is not a
+    /// positive number, or the learning rate is so large that the vectors grow
+    /// without bound. Earlier vectors are then kept.
+    pub fn train(&mut self, triples: &[Triple], config: &TrainingConfig) -> LodResult<()> {
+        let positive = |value: f64| value.is_finite() && value > 0.0;
+        if self.embedding_dim == 0
+            || config.negatives == 0
+            || !positive(config.learning_rate)
+            || !positive(config.margin)
+        {
+            return Err(LodError::SerializationError(format!(
+                "training with {} dimensions and {config:?}",
+                self.embedding_dim
+            )));
+        }
+        if !self.fit(triples, config) {
+            return Err(LodError::SerializationError(format!(
+                "training diverged with the learning rate {}",
+                config.learning_rate
+            )));
+        }
+        Ok(())
+    }
+
+    /// Whether the training gave finite vectors; others are not taken over.
+    fn fit(&mut self, triples: &[Triple], config: &TrainingConfig) -> bool {
+        let trained = kge::train(
+            triples,
+            &Settings {
+                model: self.scoring_fn.model(),
+                dimension: self.embedding_dim,
+                learning_rate: config.learning_rate,
+                epochs: config.epochs,
+                margin: config.margin,
+                negatives: config.negatives,
+                seed: config.seed,
+            },
+        );
+        let finite = trained
+            .entities
+            .values()
+            .chain(trained.relations.values())
+            .flatten()
+            .all(|value| value.is_finite());
+        if finite {
+            self.entity_embeddings.extend(trained.entities);
+            self.relation_embeddings.extend(trained.relations);
+        }
+        finite
+    }
+
+    fn checked(&self, name: &str, embedding: Embedding) -> LodResult<Embedding> {
+        if embedding.len() != self.embedding_dim {
+            return Err(LodError::SerializationError(format!(
+                "the embedding of {name} has {} components, not {}",
+                embedding.len(),
+                self.embedding_dim
+            )));
+        }
+        if embedding.iter().any(|value| !value.is_finite()) {
+            return Err(LodError::SerializationError(format!(
+                "the embedding of {name} has a component that is not finite"
+            )));
+        }
+        Ok(embedding)
     }
 
     /// Sets embedding for an entity.
-    pub fn set_entity_embedding(&mut self, entity: impl Into<String>, embedding: Embedding) {
-        if embedding.len() != self.embedding_dim {
-            panic!("Embedding dimension mismatch");
-        }
-        self.entity_embeddings.insert(entity.into(), embedding);
+    ///
+    /// # Errors
+    ///
+    /// [`LodError::SerializationError`] when the embedding has another
+    /// dimension than the predictor or a component that is not finite.
+    pub fn try_set_entity_embedding(
+        &mut self,
+        entity: impl Into<String>,
+        embedding: Embedding,
+    ) -> LodResult<()> {
+        let entity = entity.into();
+        let embedding = self.checked(&entity, embedding)?;
+        self.entity_embeddings.insert(entity, embedding);
+        Ok(())
     }
 
     /// Sets embedding for a relation.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::try_set_entity_embedding`].
+    pub fn try_set_relation_embedding(
+        &mut self,
+        relation: impl Into<String>,
+        embedding: Embedding,
+    ) -> LodResult<()> {
+        let relation = relation.into();
+        let embedding = self.checked(&relation, embedding)?;
+        self.relation_embeddings.insert(relation, embedding);
+        Ok(())
+    }
+
+    /// Sets embedding for an entity; one that does not fit is not set.
+    #[deprecated(
+        since = "0.1.7",
+        note = "an embedding that does not fit is dropped; use `try_set_entity_embedding`"
+    )]
+    pub fn set_entity_embedding(&mut self, entity: impl Into<String>, embedding: Embedding) {
+        let _ = self.try_set_entity_embedding(entity, embedding);
+    }
+
+    /// Sets embedding for a relation; one that does not fit is not set.
+    #[deprecated(
+        since = "0.1.7",
+        note = "an embedding that does not fit is dropped; use `try_set_relation_embedding`"
+    )]
     pub fn set_relation_embedding(&mut self, relation: impl Into<String>, embedding: Embedding) {
-        if embedding.len() != self.embedding_dim {
-            panic!("Embedding dimension mismatch");
-        }
-        self.relation_embeddings.insert(relation.into(), embedding);
+        let _ = self.try_set_relation_embedding(relation, embedding);
     }
 
     /// Predicts the top-k most likely objects for a given (subject, relation) pair.
@@ -141,7 +265,7 @@ impl EmbeddingLinkPredictor {
             .collect();
 
         // Sort by score (descending)
-        scores.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        scores.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
         // Return top-k
         scores
@@ -180,7 +304,7 @@ impl EmbeddingLinkPredictor {
             .collect();
 
         // Sort by score (descending)
-        scores.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        scores.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
         // Return top-k
         scores
@@ -197,35 +321,7 @@ impl EmbeddingLinkPredictor {
 
     /// Scores a triple (subject, relation, object).
     fn score_triple(&self, subj_emb: &[f64], rel_emb: &[f64], obj_emb: &[f64]) -> f64 {
-        match self.scoring_fn {
-            ScoringFunction::TransE => self.score_transe(subj_emb, rel_emb, obj_emb),
-            ScoringFunction::DistMult => self.score_distmult(subj_emb, rel_emb, obj_emb),
-            ScoringFunction::ComplEx => self.score_complex(subj_emb, rel_emb, obj_emb),
-        }
-    }
-
-    fn score_transe(&self, subj: &[f64], rel: &[f64], obj: &[f64]) -> f64 {
-        // TransE: score = -||h + r - t||
-        let mut sum = 0.0;
-        for i in 0..self.embedding_dim {
-            let diff = subj[i] + rel[i] - obj[i];
-            sum += diff * diff;
-        }
-        -sum.sqrt()
-    }
-
-    fn score_distmult(&self, subj: &[f64], rel: &[f64], obj: &[f64]) -> f64 {
-        // DistMult: score = sum(h * r * t)
-        let mut sum = 0.0;
-        for i in 0..self.embedding_dim {
-            sum += subj[i] * rel[i] * obj[i];
-        }
-        sum
-    }
-
-    fn score_complex(&self, subj: &[f64], rel: &[f64], obj: &[f64]) -> f64 {
-        // Simplified ComplEx (real part only for demo)
-        self.score_distmult(subj, rel, obj)
+        kge::score(self.scoring_fn.model(), subj_emb, rel_emb, obj_emb)
     }
 
     fn normalize_score(&self, score: f64) -> f64 {
@@ -267,7 +363,7 @@ impl EmbeddingLinkPredictor {
             .map(|(e, other_emb)| (e.clone(), self.cosine_similarity(emb, other_emb)))
             .collect();
 
-        similarities.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        similarities.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         similarities.truncate(k);
         similarities
     }
@@ -304,11 +400,19 @@ mod tests {
         let mut predictor = EmbeddingLinkPredictor::new(10, ScoringFunction::TransE);
 
         // Add some test embeddings
-        predictor.set_entity_embedding("A", vec![0.1; 10]);
-        predictor.set_entity_embedding("B", vec![0.2; 10]);
-        predictor.set_entity_embedding("C", vec![0.3; 10]);
+        predictor
+            .try_set_entity_embedding("A", vec![0.1; 10])
+            .unwrap();
+        predictor
+            .try_set_entity_embedding("B", vec![0.2; 10])
+            .unwrap();
+        predictor
+            .try_set_entity_embedding("C", vec![0.3; 10])
+            .unwrap();
 
-        predictor.set_relation_embedding("r1", vec![0.15; 10]);
+        predictor
+            .try_set_relation_embedding("r1", vec![0.15; 10])
+            .unwrap();
 
         predictor
     }
@@ -323,17 +427,29 @@ mod tests {
     #[test]
     fn test_set_embeddings() {
         let mut predictor = EmbeddingLinkPredictor::new(5, ScoringFunction::TransE);
-        predictor.set_entity_embedding("test", vec![0.1, 0.2, 0.3, 0.4, 0.5]);
+        predictor
+            .try_set_entity_embedding("test", vec![0.1, 0.2, 0.3, 0.4, 0.5])
+            .unwrap();
 
         assert_eq!(predictor.entity_embeddings.len(), 1);
         assert!(predictor.entity_embeddings.contains_key("test"));
     }
 
     #[test]
-    #[should_panic(expected = "Embedding dimension mismatch")]
     fn test_embedding_dimension_mismatch() {
         let mut predictor = EmbeddingLinkPredictor::new(5, ScoringFunction::TransE);
-        predictor.set_entity_embedding("test", vec![0.1, 0.2]); // Wrong dimension
+        assert!(
+            predictor
+                .try_set_entity_embedding("test", vec![0.1, 0.2])
+                .is_err()
+        );
+        assert!(
+            predictor
+                .try_set_relation_embedding("test", vec![f64::NAN; 5])
+                .is_err()
+        );
+        assert_eq!(predictor.stats().num_entities, 0);
+        assert_eq!(predictor.stats().num_relations, 0);
     }
 
     #[test]
@@ -443,21 +559,52 @@ mod tests {
 
     #[test]
     fn test_scoring_functions() {
-        let predictor_transe = EmbeddingLinkPredictor::new(5, ScoringFunction::TransE);
-        let predictor_distmult = EmbeddingLinkPredictor::new(5, ScoringFunction::DistMult);
-        let predictor_complex = EmbeddingLinkPredictor::new(5, ScoringFunction::ComplEx);
+        let score = |scoring_fn| {
+            EmbeddingLinkPredictor::new(4, scoring_fn).score_triple(
+                &[1.0, 2.0, 3.0, 4.0],
+                &[0.5, 0.0, 1.0, 0.0],
+                &[1.0, 1.0, 2.0, 0.0],
+            )
+        };
+        // h + r - t = (0.5, 1, 2, 4)
+        assert!((score(ScoringFunction::TransE) + 21.25_f64.sqrt()).abs() < 1e-12);
+        assert!((score(ScoringFunction::DistMult) - 6.5).abs() < 1e-12);
+        // Re((1 + 3i)(0.5 + i)(1 - 2i)) = Re((-2.5 + 2.5i)(1 - 2i)) = 2.5
+        assert!((score(ScoringFunction::ComplEx) - 2.5).abs() < 1e-12);
+    }
 
-        let subj = vec![0.1; 5];
-        let rel = vec![0.2; 5];
-        let obj = vec![0.3; 5];
-
-        let score_transe = predictor_transe.score_triple(&subj, &rel, &obj);
-        let score_distmult = predictor_distmult.score_triple(&subj, &rel, &obj);
-        let score_complex = predictor_complex.score_triple(&subj, &rel, &obj);
-
-        // Scores should be different (except ComplEx and DistMult which we simplified)
-        assert_ne!(score_transe, score_distmult);
-        assert_eq!(score_distmult, score_complex); // Simplified ComplEx = DistMult in our impl
+    #[test]
+    fn a_missing_link_is_predicted() {
+        // Every statute of a chapter is in the code of that chapter; one
+        // such link is missing.
+        let link = |s: String, p: &str, o: String| Triple {
+            subject: s,
+            predicate: p.to_string(),
+            object: RdfValue::Uri(o),
+        };
+        let mut triples = Vec::new();
+        for i in 0..40 {
+            triples.push(link(format!("s{i}"), "inChapter", format!("ch{}", i % 8)));
+            if i != 13 {
+                triples.push(link(format!("s{i}"), "inCode", format!("code{}", i % 4)));
+            }
+        }
+        let mut predictor = EmbeddingLinkPredictor::new(24, ScoringFunction::TransE);
+        predictor.initialize_from_triples(&triples);
+        let best = predictor.predict_objects("s13", "inCode", 1);
+        assert_eq!(best[0].object, "code1");
+        let none = TrainingConfig {
+            negatives: 0,
+            ..Default::default()
+        };
+        assert!(predictor.train(&triples, &none).is_err());
+        let wild = TrainingConfig {
+            learning_rate: 1e200,
+            ..Default::default()
+        };
+        let mut bilinear = EmbeddingLinkPredictor::new(24, ScoringFunction::ComplEx);
+        assert!(bilinear.train(&triples, &wild).is_err());
+        assert_eq!(bilinear.stats().num_entities, 0);
     }
 
     #[test]
@@ -499,14 +646,5 @@ mod tests {
         for i in 0..predictions.len() - 1 {
             assert!(predictions[i].score >= predictions[i + 1].score);
         }
-    }
-
-    #[test]
-    fn test_random_embedding() {
-        let predictor = EmbeddingLinkPredictor::new(10, ScoringFunction::TransE);
-        let emb = predictor.random_embedding();
-
-        assert_eq!(emb.len(), 10);
-        assert!(emb.iter().all(|x| *x >= -1.0 && *x <= 1.0));
     }
 }

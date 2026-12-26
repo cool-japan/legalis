@@ -332,7 +332,7 @@ esac"#;
             (
                 "exit1.sh",
                 "cat >/dev/null; echo oops >&2; exit 3",
-                "exited with",
+                "ended with",
             ),
             ("garbage.sh", "cat >/dev/null; echo 'not json'", "not JSON"),
             (
@@ -358,6 +358,22 @@ esac"#;
         let started = std::time::Instant::now();
         assert!(matches!(
             slow.predict_entailment("p", "h"),
+            Err(NeuralError::InferenceError(_))
+        ));
+        assert!(started.elapsed() < std::time::Duration::from_secs(4));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_deadline_holds_for_a_program_that_never_reads() {
+        let dir = tempdir("unread");
+        let backend = CommandBackend::new(script(&dir, "deaf.sh", "sleep 5"))
+            .with_timeout(std::time::Duration::from_millis(300));
+        // More than any pipe holds.
+        let premise = "x".repeat(1 << 20);
+        let started = std::time::Instant::now();
+        assert!(matches!(
+            backend.predict_entailment(&premise, "h"),
             Err(NeuralError::InferenceError(_))
         ));
         assert!(started.elapsed() < std::time::Duration::from_secs(4));

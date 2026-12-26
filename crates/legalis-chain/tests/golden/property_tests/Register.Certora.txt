@@ -1,0 +1,34 @@
+// Certora specification for Register, derived from its source.
+// Run with: certoraRun src/Register.sol:Register --verify Register:Register.spec
+
+methods {
+    function initialize(address, string memory) external;
+    function enter(uint256) external;
+    function rename(string memory) external;
+    function set(address, uint256) external;
+    function count() external returns (uint256);
+    function title() external returns (string memory) envfree;
+    function entries(address) external returns (uint256) envfree;
+    function list(uint256) external returns (uint256) envfree;
+    function owner() external returns (address) envfree;
+}
+
+// Nobody but the owner can call rename(string)
+rule onlyOwner_rename(string a0) {
+    env e;
+    address contractOwner = owner();
+
+    rename@withrevert(e, a0);
+
+    assert !lastReverted => e.msg.sender == contractOwner;
+}
+
+// Nobody but the owner can call set(address,uint256)
+rule onlyOwner_set(address a0, uint256 a1) {
+    env e;
+    address contractOwner = owner();
+
+    set@withrevert(e, a0, a1);
+
+    assert !lastReverted => e.msg.sender == contractOwner;
+}

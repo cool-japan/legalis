@@ -5,8 +5,13 @@
 //! - Permission-based access to graphs, resources, and operations
 //! - User and group management
 //! - Access control policy evaluation
+//!
+//! A role grants its permissions for every resource. Policies grant more, or
+//! with [`RbacManager::add_deny_policy`] take away, for the resources that a
+//! pattern matches; see [`RbacManager::check_permission`] for the order.
 
 use crate::Triple;
+use crate::rdf_io::standard_iri;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -219,15 +224,15 @@ impl Group {
 pub struct AccessPolicy {
     /// Policy ID
     pub id: String,
-    /// Resource URI pattern (supports wildcards)
+    /// Resource URI pattern, see [`AccessPolicy::matches_resource`]
     pub resource_pattern: String,
     /// Graph URI (optional, applies to specific graph)
     pub graph_uri: Option<String>,
-    /// Permissions granted
+    /// Permissions granted (or denied, see [`RbacManager::add_deny_policy`])
     pub permissions: HashSet<Permission>,
     /// Roles this policy applies to
     pub roles: HashSet<String>,
-    /// Users this policy applies to (overrides roles)
+    /// Users this policy applies to, whatever their roles
     pub users: HashSet<String>,
     /// Priority (higher priority policies take precedence)
     pub priority: i32,
@@ -278,15 +283,207 @@ impl AccessPolicy {
     }
 
     /// Checks if a resource matches this policy's pattern.
+    ///
+    /// The pattern describes the whole URI, character by character; only `*`
+    /// is special and stands for any text, `/` included. In front of the
+    /// path a `*` stays inside of the host: `https://*.example/*` does not
+    /// match `https://evil.test/x.example/`. A URI with the path segments `.`
+    /// or `..` has to match as it is and after these are resolved, so
+    /// `/public/../private` is not found under `/public/*`.
     pub fn matches_resource(&self, resource_uri: &str) -> bool {
-        if self.resource_pattern.contains('*') {
-            // Simple wildcard matching
-            let pattern = self.resource_pattern.replace('*', "");
-            resource_uri.contains(&pattern)
-        } else {
-            resource_uri == self.resource_pattern
+        covers(&self.resource_pattern, resource_uri)
+    }
+
+    /// Whether a policy that denies has to be applied to a resource: unlike
+    /// [`Self::matches_resource`], one of the [`spellings`] is enough.
+    fn concerns_resource(&self, resource_uri: &str) -> bool {
+        concerns(&self.resource_pattern, resource_uri)
+    }
+
+    /// Whether a policy that denies has to be applied to a request for a
+    /// graph; one of the [`spellings`] is enough here as well.
+    fn concerns_graph(&self, requested: Option<&str>) -> bool {
+        let (Some(own), Some(requested)) = (&self.graph_uri, requested) else {
+            return true;
+        };
+        let own = spellings(own);
+        spellings(requested).iter().any(|name| own.contains(name))
+    }
+}
+
+/// Whether a pattern covers a URI, see [`AccessPolicy::matches_resource`].
+pub(crate) fn covers(pattern: &str, uri: &str) -> bool {
+    glob(pattern, uri) && without_dot_segments(uri).is_none_or(|uri| glob(pattern, &uri))
+}
+
+/// Whether a pattern covers any of the [`spellings`] of a URI.
+pub(crate) fn concerns(pattern: &str, uri: &str) -> bool {
+    let patterns = spellings(pattern);
+    spellings(uri)
+        .iter()
+        .any(|uri| patterns.iter().any(|pattern| glob(pattern, uri)))
+}
+
+/// The forms of a URI that lead to the same place: as it is, with a standard
+/// prefix (`legalis:x`) written out, without dot segments, and as
+/// [`normalised`].
+fn spellings(uri: &str) -> Vec<String> {
+    let mut all = vec![uri.to_string()];
+    all.extend(standard_iri(uri));
+    for at in 0..all.len() {
+        all.extend(without_dot_segments(&all[at]));
+        all.extend(normalised(&all[at]));
+    }
+    all
+}
+
+/// The usual form of a web address (RFC 3986, section 6.2): scheme and host
+/// in lower case, without the default port, a user name or a dot at the end
+/// of the host; unreserved characters without percent-encoding; a path
+/// without dot segments and empty ones, at least `/`. `None` for a URI without a host.
+fn normalised(uri: &str) -> Option<String> {
+    let (front, rest) = split_authority(uri);
+    let (scheme, authority) = front.split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    let host = decode_unreserved(host).to_lowercase();
+    let default_port = match scheme.as_str() {
+        "http" => ":80",
+        "https" => ":443",
+        _ => ":",
+    };
+    let host = host.strip_suffix(default_port).unwrap_or(&host);
+    let host = host.strip_suffix(':').unwrap_or(host);
+    let host = host.strip_suffix('.').unwrap_or(host);
+    let rest = decode_unreserved(rest);
+    let (path, end) = rest.split_at(rest.find(['?', '#']).unwrap_or(rest.len()));
+    let mut plain = String::with_capacity(path.len() + 1);
+    if path.is_empty() {
+        plain.push('/');
+    }
+    for c in path.chars() {
+        if c != '/' || !plain.ends_with('/') {
+            plain.push(c);
         }
     }
+    let address = format!("{scheme}://{host}{plain}{end}");
+    Some(without_dot_segments(&address).unwrap_or(address))
+}
+
+/// Writes percent-encoded letters, digits and `-._~` as they are, and the
+/// other escapes in upper case.
+fn decode_unreserved(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('%') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let digits = rest
+            .get(1..3)
+            .filter(|d| d.bytes().all(|b| b.is_ascii_hexdigit()));
+        let Some(byte) = digits.and_then(|d| u8::from_str_radix(d, 16).ok()) else {
+            out.push('%');
+            rest = &rest[1..];
+            continue;
+        };
+        if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+            out.push(char::from(byte));
+        } else {
+            out.push_str(&rest[..3].to_ascii_uppercase());
+        }
+        rest = &rest[3..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Splits a URI in front of its path, query or fragment. A text without
+/// `://` has no part in front.
+fn split_authority(uri: &str) -> (&str, &str) {
+    let Some(start) = uri.find("://").map(|at| at + 3) else {
+        return ("", uri);
+    };
+    // The first of these characters is where the scheme ends, or the text
+    // `://` is inside of a path or query.
+    if uri.find(['/', '?', '#']) != Some(start - 2) {
+        return ("", uri);
+    }
+    let end = uri[start..].find(['/', '?', '#']);
+    uri.split_at(end.map_or(uri.len(), |end| start + end))
+}
+
+fn glob(pattern: &str, uri: &str) -> bool {
+    let (pattern_front, pattern_path) = split_authority(pattern);
+    if pattern_front.is_empty() {
+        return wildcard(pattern, uri);
+    }
+    let (front, path) = split_authority(uri);
+    // A user name could look like the host that the pattern begins with.
+    (!front.contains('@') || pattern_front.contains('@'))
+        && wildcard(pattern_front, front)
+        && wildcard(pattern_path, path)
+}
+
+/// Compares a whole text with a pattern in which `*` stands for any text.
+fn wildcard(pattern: &str, text: &str) -> bool {
+    let Some((first, rest)) = pattern.split_once('*') else {
+        return pattern == text;
+    };
+    let Some(mut text) = text.strip_prefix(first) else {
+        return false;
+    };
+    let (middle, last) = rest.rsplit_once('*').unwrap_or(("", rest));
+    // The first place of each part leaves the most text for the next ones.
+    for part in middle.split('*') {
+        match text.find(part) {
+            Some(at) => text = &text[at + part.len()..],
+            None => return false,
+        }
+    }
+    text.ends_with(last)
+}
+
+/// A URI after the removal of dot segments from its path (RFC 3986, section
+/// 5.2.4), which may be written with `%2E`; `None` when it has none.
+fn without_dot_segments(uri: &str) -> Option<String> {
+    let (mut front, mut rest) = split_authority(uri);
+    if front.is_empty()
+        && let Some(at) = uri.find([':', '/', '?', '#'])
+        && uri[at..].starts_with(':')
+    {
+        (front, rest) = uri.split_at(at + 1);
+    }
+    let (path, end) = rest.split_at(rest.find(['?', '#']).unwrap_or(rest.len()));
+    let dots = |segment: &str| {
+        let segment = segment.to_ascii_lowercase().replace("%2e", ".");
+        matches!(segment.as_str(), "." | "..").then_some(segment.len())
+    };
+    if !path.split('/').any(|segment| dots(segment).is_some()) {
+        return None;
+    }
+    let mut kept: Vec<&str> = Vec::new();
+    let mut directory = false;
+    for segment in path.split('/') {
+        let count = dots(segment);
+        directory = count.is_some();
+        match count {
+            None => kept.push(segment),
+            // The empty segment in front of the first slash stays.
+            Some(2) if kept != [""] && kept.pop().is_some() && kept.is_empty() => kept.push(""),
+            Some(_) => {}
+        }
+    }
+    if directory {
+        kept.push("");
+    }
+    Some(format!("{front}{}{end}", kept.join("/")))
+}
+
+struct Policy {
+    denies: bool,
+    policy: AccessPolicy,
 }
 
 /// RBAC manager for the knowledge graph.
@@ -297,8 +494,8 @@ pub struct RbacManager {
     users: HashMap<String, User>,
     /// All groups
     groups: HashMap<String, Group>,
-    /// Access policies
-    policies: Vec<AccessPolicy>,
+    /// Access policies in the order they are asked
+    policies: Vec<Policy>,
 }
 
 impl RbacManager {
@@ -331,15 +528,45 @@ impl RbacManager {
         Ok(())
     }
 
-    /// Removes a role.
+    /// Removes a role, also from the users and groups that hold it, so that a
+    /// role added later under the same ID has no holders from before.
+    ///
+    /// # Errors
+    ///
+    /// For a system role; and when a policy denies something to this role and
+    /// someone holds it, since the holders would no longer be denied it. Take
+    /// the role from them first ([`User::remove_role`],
+    /// [`Self::get_group_mut`]).
     pub fn remove_role(&mut self, role_id: &str) -> Result<(), String> {
         if let Some(role) = self.roles.get(role_id)
             && role.system_role
         {
             return Err("Cannot remove system role".to_string());
         }
+        let held = self.users.values().any(|user| user.roles.contains(role_id))
+            || self
+                .groups
+                .values()
+                .any(|group| group.roles.contains(role_id));
+        if let Some(denying) = self
+            .policies
+            .iter()
+            .find(|p| p.denies && p.policy.roles.contains(role_id))
+            && held
+        {
+            return Err(format!(
+                "Role {role_id} is held, and policy {} denies something to its holders",
+                denying.policy.id
+            ));
+        }
 
         self.roles.remove(role_id);
+        for user in self.users.values_mut() {
+            user.roles.remove(role_id);
+        }
+        for group in self.groups.values_mut() {
+            group.roles.remove(role_id);
+        }
         Ok(())
     }
 
@@ -371,13 +598,60 @@ impl RbacManager {
         Ok(())
     }
 
-    /// Adds an access policy.
+    /// Gets a mutable group.
+    pub fn get_group_mut(&mut self, group_id: &str) -> Option<&mut Group> {
+        self.groups.get_mut(group_id)
+    }
+
+    /// Adds a policy that grants its permissions. A role in it has to be known
+    /// to this manager to be granted anything.
     pub fn add_policy(&mut self, policy: AccessPolicy) {
-        self.policies.push(policy);
-        self.policies.sort_by_key(|b| std::cmp::Reverse(b.priority));
+        self.insert_policy(policy, false);
+    }
+
+    /// Adds a policy that takes its permissions away from its users and
+    /// roles, for the resources it matches. For the resource and the graph, a
+    /// name with a standard prefix and its full IRI are the same here, and so
+    /// are the spellings of one web address: another case of the host, the
+    /// default port, characters that need no percent-encoding, repeated
+    /// slashes. A policy for one graph also applies when a request names no
+    /// graph.
+    ///
+    /// ```
+    /// use legalis_lod::rbac::{AccessPolicy, Permission, RbacManager, User};
+    ///
+    /// let mut manager = RbacManager::new();
+    /// let mut user = User::new("u", "name", "u@example.org");
+    /// user.add_role("reader");
+    /// manager.add_user(user)?;
+    /// manager.add_deny_policy(
+    ///     AccessPolicy::new("sealed", "https://example.org/sealed/*")
+    ///         .with_permission(Permission::Read)
+    ///         .for_role("reader"),
+    /// );
+    /// let may_read = |uri| manager.check_permission("u", uri, Permission::Read, None);
+    /// assert!(may_read("https://example.org/open/1"));
+    /// assert!(!may_read("https://example.org/sealed/1"));
+    /// # Ok::<(), String>(())
+    /// ```
+    pub fn add_deny_policy(&mut self, policy: AccessPolicy) {
+        self.insert_policy(policy, true);
+    }
+
+    fn insert_policy(&mut self, policy: AccessPolicy, denies: bool) {
+        self.policies.push(Policy { denies, policy });
+        self.policies
+            .sort_by_key(|p| (std::cmp::Reverse(p.policy.priority), !p.denies));
     }
 
     /// Checks if a user has a specific permission for a resource.
+    ///
+    /// Of the policies about this user (or a role of theirs), resource, graph
+    /// and permission, the one with the highest priority decides; of equal
+    /// ones, a policy that denies. Without such a policy the roles decide.
+    ///
+    /// Without a `graph_uri`, policies that grant something in one graph only
+    /// do not apply, but those that deny something there do.
     pub fn check_permission(
         &self,
         user_id: &str,
@@ -399,32 +673,30 @@ impl RbacManager {
         }
 
         // Check policies (higher priority first)
-        for policy in &self.policies {
-            // Check if policy applies to this graph
-            if let Some(ref policy_graph) = policy.graph_uri {
-                if let Some(requested_graph) = graph_uri {
-                    if policy_graph != requested_graph {
-                        continue;
-                    }
-                } else {
-                    continue;
-                }
-            }
-
-            // Check if resource matches
-            if !policy.matches_resource(resource_uri) {
+        for Policy { denies, policy } in &self.policies {
+            // Check if policy applies to this graph and resource
+            let matches = if *denies {
+                policy.concerns_graph(graph_uri) && policy.concerns_resource(resource_uri)
+            } else {
+                policy
+                    .graph_uri
+                    .as_deref()
+                    .is_none_or(|own| graph_uri == Some(own))
+                    && policy.matches_resource(resource_uri)
+            };
+            if !matches {
                 continue;
             }
 
             // Check if user or role matches
             let applies_to_user = policy.users.contains(user_id);
-            let applies_to_role = policy.roles.iter().any(|r| all_roles.contains(r));
+            let applies_to_role = policy
+                .roles
+                .iter()
+                .any(|r| all_roles.contains(r) && (*denies || self.roles.contains_key(r)));
 
-            if applies_to_user || applies_to_role {
-                // Check if permission is granted
-                if policy.permissions.contains(&permission) {
-                    return true;
-                }
+            if (applies_to_user || applies_to_role) && policy.permissions.contains(&permission) {
+                return !denies;
             }
         }
 
@@ -679,5 +951,272 @@ mod tests {
             Permission::Read,
             None
         ));
+    }
+
+    #[test]
+    fn a_pattern_describes_the_whole_uri() {
+        for (pattern, uri, expected) in [
+            ("*", "urn:x", true),
+            ("*", "https://a.example/b?c", true),
+            ("https://a.example/*", "https://a.example/", true),
+            ("https://a.example/*", "https://a.example", false),
+            ("https://a.example/*", "http://a.example/b", false),
+            (
+                "https://a.example/*",
+                "https://a.example.evil.test/b",
+                false,
+            ),
+            ("https://a.example/*", "https://u@a.example/b", false),
+            ("https://a.example*", "https://a.example.evil.test", true),
+            ("https://a.example*", "https://a.example/b", false),
+            ("https://*.example/*", "https://a.b.example/c", true),
+            (
+                "https://*.example/*",
+                "https://evil.test/x.example/c",
+                false,
+            ),
+            (
+                "https://*.example/*",
+                "https://evil.test?x.example/c",
+                false,
+            ),
+            (
+                "https://*.example/*",
+                "https://evil.test#x.example/c",
+                false,
+            ),
+            (
+                "https://*.example/*",
+                "https://evil.test@x.example/c",
+                false,
+            ),
+            ("https://a.example/*.ttl", "https://a.example/b/c.ttl", true),
+            (
+                "https://a.example/*.ttl",
+                "https://a.example/b.ttl.exe",
+                false,
+            ),
+            ("https://a.example/x*x", "https://a.example/x", false),
+            ("https://a.example/x*x", "https://a.example/xx", true),
+            ("https://a.example/*a*a/", "https://a.example/ba/", false),
+            ("https://a.example/*a*a/", "https://a.example/baca/", true),
+            (
+                "https://a.example/a?b[1].",
+                "https://a.example/a?b[1].",
+                true,
+            ),
+            ("https://a.example/a?b", "https://a.example/axb", false),
+            ("legalis:*", "legalis:statute/民法", true),
+            ("statute:1", "statute:10", false),
+            ("", "urn:x", false),
+        ] {
+            let policy = AccessPolicy::new("p", pattern);
+            assert_eq!(policy.matches_resource(uri), expected, "{pattern} {uri}");
+        }
+    }
+
+    #[test]
+    fn dot_segments_are_resolved_as_the_rfc_says() {
+        // The first two are the examples of RFC 3986, section 5.2.4.
+        for (uri, expected) in [
+            ("/a/b/c/./../../g", Some("/a/g")),
+            (
+                "https://x/a/b/c/./../../g?q=/../#/./f",
+                Some("https://x/a/g?q=/../#/./f"),
+            ),
+            ("https://x/a/..", Some("https://x/")),
+            ("https://x/a/.", Some("https://x/a/")),
+            ("https://x/../../a", Some("https://x/a")),
+            ("https://x/a/%2e%2E/b", Some("https://x/b")),
+            ("https://x/a/.%2e/b", Some("https://x/b")),
+            ("legalis:public/../private/x", Some("legalis:/private/x")),
+            ("legalis:/public/../private", Some("legalis:/private")),
+            ("a/..", Some("/")),
+            ("../a", Some("a")),
+            ("https://x/a//../b", Some("https://x/a/b")),
+            ("https://x/a/...", None),
+            ("https://x/a?b=/../c", None),
+            ("https://x", None),
+        ] {
+            assert_eq!(without_dot_segments(uri).as_deref(), expected, "{uri}");
+        }
+    }
+
+    #[test]
+    fn the_first_policy_that_applies_decides() {
+        let policy = |id: &str, pattern: &str, priority: i32| {
+            AccessPolicy::new(id, pattern)
+                .with_permission(Permission::Read)
+                .for_user("u")
+                .with_priority(priority)
+        };
+        let manager = |role: Option<&str>| {
+            let mut manager = RbacManager::new();
+            let mut user = User::new("u", "name", "u@example.org");
+            role.into_iter().for_each(|role| user.add_role(role));
+            manager.add_user(user).unwrap();
+            manager
+        };
+        let reads = |manager: &RbacManager, uri: &str| {
+            manager.check_permission("u", uri, Permission::Read, None)
+        };
+        let (all, sealed, open) = ("https://x/*", "https://x/sealed/*", "https://x/sealed/1");
+
+        // Denying outweighs the role, and the grant of the same priority.
+        let mut m = manager(Some("admin"));
+        m.add_policy(policy("grant", all, 0));
+        m.add_deny_policy(policy("deny", sealed, 0));
+        m.add_policy(policy("grant too", all, 0));
+        assert!(reads(&m, "https://x/a") && !reads(&m, open));
+        assert!(!reads(&m, "https://x/a/../sealed/1"));
+        assert!(!reads(&m, "https://x/sealed/../a"));
+        // Other permissions are not concerned.
+        assert!(m.check_permission("u", open, Permission::Write, None));
+        // An exception from it has a higher priority.
+        m.add_policy(policy("exception", open, 1));
+        assert!(reads(&m, open) && !reads(&m, "https://x/sealed/2"));
+
+        // Without a role only the policies grant.
+        let mut m = manager(None);
+        m.add_deny_policy(policy("deny", sealed, -1));
+        m.add_policy(policy("grant", all, 0));
+        assert!(reads(&m, open) && !reads(&m, "https://y/a"));
+    }
+
+    /// A reader for whom one policy denies.
+    fn reader_without(policy: AccessPolicy) -> RbacManager {
+        let mut manager = RbacManager::new();
+        let mut user = User::new("u", "name", "u@example.org");
+        user.add_role("reader");
+        manager.add_user(user).unwrap();
+        manager.add_deny_policy(policy.with_permission(Permission::Read).for_role("reader"));
+        manager
+    }
+
+    #[test]
+    fn a_denied_name_is_denied_in_both_spellings() {
+        let full = "https://legalis.dev/ontology#";
+        for pattern in ["legalis:sealed/*".to_string(), format!("{full}sealed/*")] {
+            let manager = reader_without(AccessPolicy::new("deny", pattern.clone()));
+            let reads = |uri: &str| manager.check_permission("u", uri, Permission::Read, None);
+            assert!(!reads("legalis:sealed/1"), "{pattern}");
+            assert!(!reads(&format!("{full}sealed/1")), "{pattern}");
+            assert!(reads("legalis:open/1") && reads(&format!("{full}open/1")));
+        }
+    }
+
+    #[test]
+    fn a_denied_graph_is_denied_in_both_spellings() {
+        let full = "https://legalis.dev/ontology#sealed";
+        for own in ["legalis:sealed", full] {
+            let manager = reader_without(AccessPolicy::new("deny", "*").for_graph(own));
+            let reads = |graph| manager.check_permission("u", "urn:x", Permission::Read, graph);
+            assert!(
+                !reads(Some("legalis:sealed")) && !reads(Some(full)),
+                "{own}"
+            );
+            assert!(reads(Some("legalis:open")));
+        }
+        // One that grants stays with the name it was given.
+        let mut manager = RbacManager::new();
+        manager.add_user(User::new("u", "n", "e")).unwrap();
+        manager.add_policy(
+            AccessPolicy::new("grant", "*")
+                .for_graph("legalis:open")
+                .with_permission(Permission::Read)
+                .for_user("u"),
+        );
+        let reads = |graph| manager.check_permission("u", "urn:x", Permission::Read, graph);
+        assert!(reads(Some("legalis:open")) && !reads(Some("https://legalis.dev/ontology#open")));
+    }
+
+    #[test]
+    fn web_addresses_have_one_normal_form() {
+        for (uri, expected) in [
+            (
+                "HTTPS://User@EXAMPLE.org.:443/a//b/%7ec%2f",
+                "https://example.org/a/b/~c%2F",
+            ),
+            ("http://example.org:80", "http://example.org/"),
+            ("http://example.org:443/", "http://example.org:443/"),
+            ("https://example.org:/%", "https://example.org/%"),
+            (
+                "https://example.org/a/%2e%2E//b?c//d%41",
+                "https://example.org/b?c//dA",
+            ),
+            ("https://example.org/%é", "https://example.org/%é"),
+        ] {
+            assert_eq!(normalised(uri).as_deref(), Some(expected), "{uri}");
+        }
+        assert_eq!(normalised("urn:x"), None);
+    }
+
+    #[test]
+    fn a_removed_role_leaves_nothing_behind() {
+        let mut manager = RbacManager::new();
+        manager.add_role(Role::new("clerk", "Clerk")).unwrap();
+        let mut group = Group::new("office", "Office");
+        group.add_role("clerk");
+        manager.add_group(group).unwrap();
+        let mut user = User::new("u", "n", "e");
+        user.add_to_group("office");
+        manager.add_user(user).unwrap();
+        let clerk = |id: &str| {
+            AccessPolicy::new(id, "*")
+                .with_permission(Permission::Write)
+                .for_role("clerk")
+        };
+        manager.add_policy(clerk("grant"));
+        let writes = |m: &RbacManager| m.check_permission("u", "urn:x", Permission::Write, None);
+        assert!(writes(&manager));
+        manager.remove_role("clerk").unwrap();
+        assert!(!writes(&manager));
+        // Nobody holds a later role of the same name.
+        manager.add_role(Role::new("clerk", "Other")).unwrap();
+        assert!(!writes(&manager));
+
+        // Its holders must not get rid of a denial with it.
+        manager.add_deny_policy(clerk("deny"));
+        manager.get_group_mut("office").unwrap().add_role("clerk");
+        assert!(manager.remove_role("clerk").is_err());
+        assert!(manager.roles.contains_key("clerk"));
+        manager.get_group_mut("office").unwrap().roles.clear();
+        assert!(manager.remove_role("clerk").is_ok());
+
+        // A role that this manager does not know grants nothing.
+        manager.get_user_mut("u").unwrap().add_role("unknown");
+        manager.add_policy(
+            AccessPolicy::new("p", "*")
+                .with_permission(Permission::Write)
+                .with_priority(1)
+                .for_role("unknown"),
+        );
+        assert!(!writes(&manager));
+    }
+
+    #[test]
+    fn leaving_out_the_graph_does_not_avoid_a_denial() {
+        let manager = reader_without(AccessPolicy::new("deny", "*").for_graph("urn:g"));
+        let reads = |graph| manager.check_permission("u", "urn:x", Permission::Read, graph);
+        assert!(!reads(Some("urn:g")) && !reads(None));
+        assert!(reads(Some("urn:other")));
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn a_wildcard_is_the_text_between(parts in proptest::collection::vec("[ab/.%2?:é]{0,4}", 1..5), between in "[ab/.%2?:é]{0,6}") {
+            let pattern = parts.join("*");
+            proptest::prop_assert!(wildcard(&pattern, &parts.join(&between)));
+            let regex = parts.iter().map(|part| regex::escape(part)).collect::<Vec<_>>().join("(?s:.*)");
+            let regex = regex::Regex::new(&format!("^{regex}$")).unwrap();
+            proptest::prop_assert_eq!(wildcard(&pattern, &between), regex.is_match(&between));
+            for spelling in spellings(&format!("https://x/{between}")) {
+                let normal = normalised(&spelling).unwrap();
+                proptest::prop_assert_eq!(normalised(&normal), Some(normal.clone()));
+            }
+            if let Some(resolved) = without_dot_segments(&between) {
+                proptest::prop_assert_eq!(without_dot_segments(&resolved), None);
+            }
+        }
     }
 }

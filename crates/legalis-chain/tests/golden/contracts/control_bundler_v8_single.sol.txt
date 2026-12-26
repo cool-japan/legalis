@@ -1,0 +1,66 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+struct PackedUserOperation {
+    address sender;
+    uint256 nonce;
+    bytes initCode;
+    bytes callData;
+    bytes32 accountGasLimits;
+    uint256 preVerificationGas;
+    bytes32 gasFees;
+    bytes paymasterAndData;
+    bytes signature;
+}
+
+interface IEntryPoint {
+    function handleOps(PackedUserOperation[] calldata ops, address payable beneficiary) external;
+
+    function getNonce(address sender, uint192 key) external view returns (uint256 nonce);
+}
+
+/// @title BundlerEntryPoint
+/// @notice Hands user operations of authorized bundlers to the ERC-4337 entry point v0.8
+/// @dev It does not replace the entry point, which checks and executes the operations
+contract BundlerEntryPoint {
+    /// @notice EntryPoint v0.8
+    IEntryPoint public constant entryPoint = IEntryPoint(0x4337084D9E255Ff0702461CF8895CE9E3b5Ff108);
+    address public immutable owner;
+    mapping(address => bool) public authorizedBundlers;
+
+    event OperationsHandled(address indexed bundler, uint256 count);
+    event BundlerAuthorized(address indexed bundler, bool authorized);
+
+    modifier onlyOwner() {
+        require(msg.sender == owner, "Only owner");
+        _;
+    }
+
+    constructor() {
+        owner = msg.sender;
+        authorizedBundlers[msg.sender] = true;
+        emit BundlerAuthorized(msg.sender, true);
+    }
+
+    /// @notice Next nonce of an account, for the key 0
+    function getNonce(address account) external view returns (uint256) {
+        return entryPoint.getNonce(account, 0);
+    }
+
+    /// @notice Authorize a bundler, or stop it
+    function setBundlerAuthorization(address bundler, bool authorized) external onlyOwner {
+        authorizedBundlers[bundler] = authorized;
+        emit BundlerAuthorized(bundler, authorized);
+    }
+
+    /// @notice Have the entry point execute one operation
+    /// @param beneficiary Who gets the gas fee that the account pays
+    function handleOp(PackedUserOperation calldata op, address payable beneficiary) external {
+        require(authorizedBundlers[msg.sender], "Unauthorized bundler");
+        PackedUserOperation[] memory ops = new PackedUserOperation[](1);
+        ops[0] = op;
+        entryPoint.handleOps(ops, beneficiary);
+        emit OperationsHandled(msg.sender, 1);
+    }
+
+}

@@ -676,11 +676,16 @@ impl DiffFormatter for CsvFormatter {
     }
 }
 
-fn csv_escape(s: &str) -> String {
-    if s.contains(',') || s.contains('"') || s.contains('\n') {
-        format!("\"{}\"", s.replace('"', "\"\""))
+/// A text as one field of a CSV file: quoted when it contains a comma, a quote
+/// or a line break of any kind, and with an apostrophe in front when a
+/// spreadsheet would take it for a formula.
+pub(crate) fn csv_escape(s: &str) -> String {
+    let formula = s.starts_with(['=', '+', '-', '@', '\t', '\r']);
+    let field = format!("{}{s}", if formula { "'" } else { "" });
+    if field.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", field.replace('"', "\"\""))
     } else {
-        s.to_string()
+        field
     }
 }
 

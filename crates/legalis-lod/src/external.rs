@@ -7,22 +7,41 @@
 //! - DBpedia (structured Wikipedia data)
 //! - GovTrack.us (US federal legislation)
 
+use crate::iri::{encode_path, encode_segment};
 use crate::{RdfValue, Triple};
 
 /// EUR-Lex integration for European Union legislation.
 pub mod eurlex {
     use super::*;
 
-    /// EUR-Lex base URI.
+    /// Base of ELI addresses, which name an act by type, year and number
+    /// (`reg/2016/679/oj`). A CELEX number is no part of them, see
+    /// [`celex_uri`].
     pub const BASE_URI: &str = "http://data.europa.eu/eli/";
+
+    /// Base of the addresses that name an act by its CELEX number.
+    pub const CELEX_BASE_URI: &str = "http://publications.europa.eu/resource/celex/";
 
     /// EUR-Lex SPARQL endpoint.
     pub const SPARQL_ENDPOINT: &str = "http://publications.europa.eu/webapi/rdf/sparql";
 
-    /// Creates a link to EUR-Lex resource.
+    /// The address of the act with a CELEX number.
+    ///
+    /// ```
+    /// assert_eq!(
+    ///     legalis_lod::external::eurlex::celex_uri("32016R0679"),
+    ///     "http://publications.europa.eu/resource/celex/32016R0679"
+    /// );
+    /// ```
+    #[must_use]
+    pub fn celex_uri(celex_number: &str) -> String {
+        format!("{CELEX_BASE_URI}{}", encode_segment(celex_number))
+    }
+
+    /// Links a subject to the act with a CELEX number.
     pub fn create_eurlex_link(subject_uri: &str, celex_number: &str) -> Vec<Triple> {
         let mut triples = Vec::new();
-        let eurlex_uri = format!("{}{}", BASE_URI, celex_number);
+        let eurlex_uri = celex_uri(celex_number);
 
         // owl:sameAs link
         triples.push(Triple {
@@ -49,7 +68,7 @@ pub mod eurlex {
         date: Option<&str>,
     ) -> Vec<Triple> {
         let mut triples = Vec::new();
-        let eurlex_uri = format!("{}{}", BASE_URI, celex_number);
+        let eurlex_uri = celex_uri(celex_number);
 
         // Basic link
         triples.extend(create_eurlex_link(subject_uri, celex_number));
@@ -175,7 +194,7 @@ pub mod wikidata {
     /// Creates a link to Wikidata entity.
     pub fn create_wikidata_link(subject_uri: &str, wikidata_id: &str) -> Vec<Triple> {
         let mut triples = Vec::new();
-        let wikidata_uri = format!("{}{}", BASE_URI, wikidata_id);
+        let wikidata_uri = format!("{}{}", BASE_URI, encode_segment(wikidata_id));
 
         // owl:sameAs link (if it's the same concept)
         triples.push(Triple {
@@ -201,7 +220,7 @@ pub mod wikidata {
         relation: ConceptRelation,
     ) -> Vec<Triple> {
         let mut triples = Vec::new();
-        let wikidata_uri = format!("{}{}", BASE_URI, wikidata_id);
+        let wikidata_uri = format!("{}{}", BASE_URI, encode_segment(wikidata_id));
 
         let predicate = match relation {
             ConceptRelation::ExactMatch => "skos:exactMatch",
@@ -249,7 +268,7 @@ pub mod dbpedia {
     /// Creates a link to DBpedia resource.
     pub fn create_dbpedia_link(subject_uri: &str, resource_name: &str) -> Vec<Triple> {
         let mut triples = Vec::new();
-        let dbpedia_uri = format!("{}{}", BASE_URI, resource_name);
+        let dbpedia_uri = format!("{}{}", BASE_URI, encode_path(resource_name));
 
         // rdfs:seeAlso link (typically not exact match)
         triples.push(Triple {
@@ -275,7 +294,7 @@ pub mod dbpedia {
         relation: wikidata::ConceptRelation,
     ) -> Vec<Triple> {
         let mut triples = Vec::new();
-        let dbpedia_uri = format!("{}{}", BASE_URI, resource_name);
+        let dbpedia_uri = format!("{}{}", BASE_URI, encode_path(resource_name));
 
         let predicate = match relation {
             wikidata::ConceptRelation::ExactMatch => "skos:exactMatch",

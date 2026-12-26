@@ -189,7 +189,8 @@ pub struct ApprovalWorkflow {
 }
 
 impl ApprovalWorkflow {
-    /// Creates a new approval workflow.
+    /// Creates a new approval workflow. It is approved once every required
+    /// reviewer has approved, so one without required reviewers never is.
     ///
     /// # Examples
     ///
@@ -243,7 +244,9 @@ impl ApprovalWorkflow {
         self.update_status();
     }
 
-    /// Updates the workflow status based on votes.
+    /// Updates the workflow status based on votes. Only required reviewers
+    /// decide; a workflow without any stays pending, because nobody could have
+    /// approved it.
     fn update_status(&mut self) {
         // Check if any required reviewer rejected or requested changes
         for reviewer in &self.required_reviewers {
@@ -264,12 +267,12 @@ impl ApprovalWorkflow {
         }
 
         // Check if all required reviewers have approved
-        let all_approved = self.required_reviewers.iter().all(|reviewer| {
-            self.votes
-                .get(reviewer)
-                .map(|v| v.vote_type == VoteType::Approve)
-                .unwrap_or(false)
-        });
+        let all_approved = !self.required_reviewers.is_empty()
+            && self.required_reviewers.iter().all(|reviewer| {
+                self.votes
+                    .get(reviewer)
+                    .is_some_and(|v| v.vote_type == VoteType::Approve)
+            });
 
         if all_approved {
             self.status = ApprovalStatus::Approved;

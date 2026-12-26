@@ -1,0 +1,53 @@
+// Means Test
+// Contract: means_test
+//
+// Inputs (a text is the first 31 bytes of the Keccak-256 digest of its UTF-8 bytes, big-endian;
+// current_time is Unix seconds, UTC, and has to be checked by the verifier):
+//   age: age in completed years
+//   income: income in whole units of currency
+//   has_disability_card_1ae62388: whether the entity has the attribute "disability card"
+//   num_assets: attribute "assets" as a whole number
+//   num_debts: attribute "debts" as a whole number
+//   duration_years: duration in completed years
+//   attr_class: value of the attribute "class"
+//   has_class: whether the entity has the attribute "class"
+
+program statute.aleo {
+    mapping eligible: address => bool;
+
+    // The program cannot be changed after its deployment
+    @noupgrade
+    constructor() {}
+
+    // Check eligibility transition
+    fn check_eligibility(
+        public age: u64,
+        public income: u64,
+        public has_disability_card_1ae62388: bool,
+        public num_assets: u64,
+        public num_debts: u64,
+        public duration_years: u64,
+        public current_time: u64,
+        public attr_class: field,
+        public has_class: bool
+    ) -> bool {
+        assert(((age >= 65u64) ? 5u64 : 0u64) + ((has_disability_card_1ae62388) ? 3u64 : 0u64) + ((income <= 10000u64) ? 2u64 : 0u64) >= 5u64);
+        assert(2u128 * (num_assets as u128) < (num_debts as u128) + 3000u128);
+        assert(income != 2000u64);
+        assert(duration_years == 3u64);
+        assert(num_assets <= 1525u64);
+        assert(current_time <= 1962255844u64);
+        assert(current_time >= 1704067200u64);
+        assert(!has_class || (attr_class != 436851944838691352823155721789596822064002791133496773003081103981554742185field));
+        return true;
+    }
+
+    // Apply effect transition (only owner). Grant: Relief
+    fn apply_effect(public applicant: address) -> Final {
+        let caller: address = std::ctx::caller();
+        return final {
+            assert_eq(caller, std::ctx::program_owner());
+            eligible.set(applicant, true);
+        };
+    }
+}

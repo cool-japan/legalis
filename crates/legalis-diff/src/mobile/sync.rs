@@ -4,7 +4,7 @@
 //! different platforms (phone, tablet, desktop, server) using **vector clocks**
 //! for causality, **delta sync** to exchange only what a peer is missing, and a
 //! **convergent** conflict-resolution rule so that, after exchanging deltas, two
-//! replicas reach byte-for-byte identical state (an equal [`state_digest`]).
+//! replicas reach byte-for-byte identical state (an equal [`SyncEngine::state_digest`]).
 //!
 //! State resolution uses a single total order whose primary key is the Lamport
 //! projection of the vector clock (the sum of its components). Because a causally
@@ -40,7 +40,7 @@
 use crate::StatuteDiff;
 use crate::mobile::{sha256_hex, sha256_parts};
 use chrono::{DateTime, Utc};
-use legalis_core::Statute;
+use legalis_core::{Condition, Effect, EffectType, Statute, StatuteException, TemporalValidity};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -188,6 +188,18 @@ impl SyncPayload {
         }
     }
 
+    /// The JSON of the payload, with the parameters of an effect in
+    /// alphabetical order: their order in memory changes from call to call and
+    /// is lost on the way to another device.
+    fn bytes(&self) -> serde_json::Result<Vec<u8>> {
+        match self {
+            Self::Statute { statute } => serde_json::to_vec(&InOrder::Statute {
+                statute: StatuteInOrder::new(statute),
+            }),
+            Self::Diff { .. } | Self::Tombstone { .. } => serde_json::to_vec(self),
+        }
+    }
+
     fn label(&self) -> &'static str {
         match self {
             Self::Statute { .. } => "statute",
@@ -195,6 +207,100 @@ impl SyncPayload {
             Self::Tombstone { .. } => "tombstone",
         }
     }
+}
+
+/// [`SyncPayload::Statute`], written the same but for the order of parameters.
+#[derive(Serialize)]
+#[serde(tag = "payload")]
+enum InOrder<'a> {
+    Statute { statute: StatuteInOrder<'a> },
+}
+
+#[derive(Serialize)]
+struct StatuteInOrder<'a> {
+    id: &'a str,
+    title: &'a str,
+    preconditions: &'a [Condition],
+    effect: EffectInOrder<'a>,
+    discretion_logic: &'a Option<String>,
+    temporal_validity: &'a TemporalValidity,
+    version: u32,
+    jurisdiction: &'a Option<String>,
+    derives_from: &'a [String],
+    applies_to: &'a [String],
+    exceptions: &'a [StatuteException],
+}
+
+#[derive(Serialize)]
+struct EffectInOrder<'a> {
+    effect_type: &'a EffectType,
+    description: &'a str,
+    parameters: BTreeMap<&'a String, &'a String>,
+}
+
+impl<'a> StatuteInOrder<'a> {
+    fn new(statute: &'a Statute) -> Self {
+        // Without `..`: a field added to `Statute` must be part of the id.
+        let Statute {
+            id,
+            title,
+            preconditions,
+            effect,
+            discretion_logic,
+            temporal_validity,
+            version,
+            jurisdiction,
+            derives_from,
+            applies_to,
+            exceptions,
+        } = statute;
+        let Effect {
+            effect_type,
+            description,
+            parameters,
+        } = effect;
+        Self {
+            id,
+            title,
+            preconditions,
+            effect: EffectInOrder {
+                effect_type,
+                description,
+                parameters: parameters.iter().collect(),
+            },
+            discretion_logic,
+            temporal_validity,
+            version: *version,
+            jurisdiction,
+            derives_from,
+            applies_to,
+            exceptions,
+        }
+    }
+}
+
+/// The most operations of one device that a single operation may be ahead of
+/// what is known here. The bound is on the step and not on the counter: honest
+/// counting goes on past any fixed number, and whoever has not seen the
+/// operation that raised a counter gets it first with the next delta.
+const MAX_STEP: u64 = 1 << 32;
+
+/// Why [`SyncEngine::try_receive`] did not take an operation.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum SyncRefusal {
+    /// The id is not that of the content.
+    #[error("the id of the operation is not that of its content")]
+    OtherContent,
+    /// The payload is about another resource than the operation.
+    #[error("the payload of the operation is about another resource")]
+    OtherResource,
+    /// The clock states far more operations than are known here.
+    #[error("the clock of the operation states an impossible count for {device}")]
+    ImpossibleClock {
+        /// The device the count is for.
+        device: String,
+    },
 }
 
 /// A replicated operation: a payload stamped with origin, vector clock and time.
@@ -364,13 +470,52 @@ impl SyncEngine {
         op
     }
 
-    /// Integrates a remote operation, returning how it was classified.
+    /// Integrates a remote operation, returning how it was classified. One that
+    /// [`Self::try_receive`] refuses changes nothing and is
+    /// [`SyncOutcome::Stale`].
     pub fn receive(&mut self, op: SyncOp) -> SyncOutcome {
+        self.try_receive(op).unwrap_or(SyncOutcome::Stale)
+    }
+
+    /// Integrates a remote operation, returning how it was classified.
+    ///
+    /// The id of an operation is a hash of its content, so a changed operation
+    /// is noticed. It is not a signature: whoever can send an operation can also
+    /// make one in the name of another device.
+    ///
+    /// # Errors
+    ///
+    /// A [`SyncRefusal`] when the operation contradicts itself or its clock is
+    /// more than 2^32 operations of one device ahead of this engine. Nothing
+    /// has changed then.
+    pub fn try_receive(&mut self, op: SyncOp) -> Result<SyncOutcome, SyncRefusal> {
+        let device_of = |(device, count): (&String, &u64)| {
+            let step = count.saturating_sub(self.clock.get(device));
+            (step > MAX_STEP).then(|| SyncRefusal::ImpossibleClock {
+                device: device.clone(),
+            })
+        };
+        if let Some(refusal) = op.clock.entries.iter().find_map(device_of) {
+            return Err(refusal);
+        }
+        if op.payload.resource_id() != op.resource_id {
+            return Err(SyncRefusal::OtherResource);
+        }
+        let expected = Self::compute_op_id(
+            &op.origin,
+            &op.resource_id,
+            &op.clock,
+            op.timestamp,
+            &op.payload,
+        );
+        if expected != op.op_id {
+            return Err(SyncRefusal::OtherContent);
+        }
         if self.applied.contains_key(&op.op_id) {
-            return SyncOutcome::Duplicate;
+            return Ok(SyncOutcome::Duplicate);
         }
         self.clock.merge(&op.clock);
-        self.integrate(op)
+        Ok(self.integrate(op))
     }
 
     /// Returns the operations `their_clock` has not yet seen.
@@ -477,7 +622,7 @@ impl SyncEngine {
         timestamp: DateTime<Utc>,
         payload: &SyncPayload,
     ) -> String {
-        let payload_bytes = serde_json::to_vec(payload).unwrap_or_default();
+        let payload_bytes = payload.bytes().unwrap_or_default();
         let clock_bytes = serde_json::to_vec(clock).unwrap_or_default();
         let ts = timestamp.to_rfc3339();
         sha256_parts(&[
@@ -521,10 +666,128 @@ pub fn sync_pair(a: &mut SyncEngine, b: &mut SyncEngine) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use legalis_core::{Effect, EffectType};
+    use legalis_core::ComparisonOp;
 
     fn statute(id: &str, title: &str) -> Statute {
         Statute::new(id, title, Effect::new(EffectType::Grant, "Benefit"))
+    }
+
+    fn over_json(op: &SyncOp) -> SyncOp {
+        let text = serde_json::to_string(op).expect("json");
+        serde_json::from_str(&text).expect("op")
+    }
+
+    #[test]
+    fn an_id_survives_the_way_to_another_device() {
+        let mut law = statute("law", "Law");
+        for i in 0..10 {
+            let name = format!("p{i}");
+            law.effect.parameters.insert(name, i.to_string());
+        }
+        let age = Condition::age(ComparisonOp::GreaterOrEqual, 18);
+        law.preconditions.push(Condition::Composite {
+            conditions: vec![(0.1 + 0.2, Box::new(age))],
+            threshold: 1.0 / 3.0,
+        });
+        for round in 0..20 {
+            let mut sender = SyncEngine::new("sender");
+            let op = sender.local_change(SyncPayload::Statute {
+                statute: Box::new(law.clone()),
+            });
+            let mut receiver = SyncEngine::new("receiver");
+            let outcome = receiver.try_receive(over_json(&op));
+            assert_eq!(outcome, Ok(SyncOutcome::NewResource), "{round}");
+        }
+    }
+
+    #[test]
+    fn the_ids_of_0_1_6_are_still_those_of_the_content() {
+        let mut law = statute("law", "Law");
+        law.effect.parameters.insert("amount".into(), "1".into());
+        law.exceptions.push(StatuteException::new(
+            "e",
+            "text",
+            Condition::age(ComparisonOp::LessThan, 18),
+        ));
+        let diff = crate::diff(&statute("law", "Old"), &law).expect("same id");
+        for payload in [
+            SyncPayload::Statute {
+                statute: Box::new(law),
+            },
+            SyncPayload::Diff {
+                diff: Box::new(diff),
+            },
+        ] {
+            // 0.1.6 hashed this text.
+            let before = serde_json::to_vec(&payload).expect("json");
+            assert_eq!(payload.bytes().expect("json"), before);
+        }
+    }
+
+    #[test]
+    fn a_high_count_does_not_silence_a_device() {
+        // The highest count for the victim that is accepted from somebody else.
+        let forged = |count: u64| {
+            let payload = SyncPayload::Tombstone {
+                resource_id: "other".into(),
+            };
+            let mut clock = VectorClock::new();
+            clock.entries.insert("victim".into(), count);
+            let timestamp = Utc::now();
+            let op_id = SyncEngine::compute_op_id("eve", "other", &clock, timestamp, &payload);
+            SyncOp {
+                op_id,
+                origin: "eve".into(),
+                resource_id: "other".into(),
+                clock,
+                timestamp,
+                payload,
+            }
+        };
+        let accepted = |count: u64| SyncEngine::new("probe").try_receive(forged(count)).is_ok();
+        let (mut low, mut high) = (1, u64::MAX);
+        while low + 1 < high {
+            let middle = low + (high - low) / 2;
+            if accepted(middle) {
+                low = middle;
+            } else {
+                high = middle;
+            }
+        }
+        let mut victim = SyncEngine::new("victim");
+        victim.try_receive(forged(low)).expect("accepted");
+        victim.local_change(SyncPayload::Statute {
+            statute: Box::new(statute("law", "Mine")),
+        });
+        let mut bob = SyncEngine::new("bob");
+        assert!(sync_pair(&mut victim, &mut bob) < 5);
+        assert!(bob.current("law").is_some());
+        assert_eq!(victim.state_digest(), bob.state_digest());
+    }
+
+    #[test]
+    fn a_contradictory_operation_is_refused_and_changes_nothing() {
+        let op = SyncEngine::new("a").local_change(SyncPayload::Statute {
+            statute: Box::new(statute("law", "Law")),
+        });
+        let mut changed = op.clone();
+        changed.origin = "b".into();
+        let mut misfiled = op.clone();
+        misfiled.resource_id = "other".into();
+        let mut endless = op.clone();
+        endless.clock.entries.insert("a".into(), u64::MAX);
+        let mut engine = SyncEngine::new("mine");
+        for (op, refusal) in [
+            (changed, SyncRefusal::OtherContent),
+            (misfiled, SyncRefusal::OtherResource),
+            (endless, SyncRefusal::ImpossibleClock { device: "a".into() }),
+        ] {
+            assert_eq!(engine.try_receive(op.clone()), Err(refusal));
+            assert_eq!(engine.receive(op), SyncOutcome::Stale);
+            assert!(engine.clock().is_empty());
+            assert_eq!(engine.applied_count(), 0);
+        }
+        assert_eq!(engine.try_receive(op), Ok(SyncOutcome::NewResource));
     }
 
     #[test]

@@ -15,6 +15,7 @@
 //! - Simple Features spatial relations (sfWithin, sfContains, etc.)
 //! - Egenhofer topology relations
 
+use crate::iri::{iri_ref, prefix_declaration, string_literal};
 use crate::{RdfValue, Triple};
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -229,21 +230,21 @@ impl Geometry {
         Self::new(GeometryType::LineString, wkt)
     }
 
-    /// Creates a MultiPolygon geometry
+    /// Creates a MultiPolygon geometry from the outer ring of each polygon
     pub fn multi_polygon(polygons: &[Vec<(f64, f64)>]) -> Self {
         let mut wkt = String::from("MULTIPOLYGON (");
         for (i, polygon) in polygons.iter().enumerate() {
             if i > 0 {
                 wkt.push_str(", ");
             }
-            wkt.push('(');
+            wkt.push_str("((");
             for (j, (lon, lat)) in polygon.iter().enumerate() {
                 if j > 0 {
                     wkt.push_str(", ");
                 }
                 wkt.push_str(&format!("{} {}", lon, lat));
             }
-            wkt.push(')');
+            wkt.push_str("))");
         }
         wkt.push(')');
         Self::new(GeometryType::MultiPolygon, wkt)
@@ -271,14 +272,19 @@ impl Geometry {
         triples.push(Triple {
             subject: uri.to_string(),
             predicate: "geo:asWKT".to_string(),
-            object: RdfValue::TypedLiteral(self.wkt.clone(), "geo:wktLiteral".to_string()),
+            object: RdfValue::TypedLiteral(self.wkt_literal(), "geo:wktLiteral".to_string()),
         });
 
         // CRS
         triples.push(Triple {
             subject: uri.to_string(),
             predicate: "geo:hasSpatialReference".to_string(),
-            object: RdfValue::Uri(self.crs.uri()),
+            object: RdfValue::Uri(if self.crs.epsg_code == 4326 {
+                // The coordinates have the longitude first.
+                crate::geometry::CRS84.to_string()
+            } else {
+                self.crs.uri()
+            }),
         });
 
         triples
@@ -572,6 +578,7 @@ impl GeoSparqlQuery {
         query.add_prefix("geof", "http://www.opengis.net/def/function/geosparql/");
         query.add_prefix("eli", "http://data.europa.eu/eli/ontology#");
         query.add_prefix("legalis", "https://legalis.dev/ontology#");
+        query.add_prefix("rdfs", "http://www.w3.org/2000/01/rdf-schema#");
 
         query
     }
@@ -604,7 +611,10 @@ impl GeoSparqlQuery {
         let mut query = Self::new();
         query.select("?feature");
         query.select("?label");
-        query.where_clause(&format!("?feature geo:sfWithin <{}>", jurisdiction_uri));
+        query.where_clause(&format!(
+            "?feature geo:sfWithin {}",
+            iri_ref(jurisdiction_uri)
+        ));
         query.where_clause("?feature rdfs:label ?label");
         query
     }
@@ -615,26 +625,27 @@ impl GeoSparqlQuery {
         query.select("?jurisdiction");
         query.select("?name");
         query.where_clause("?jurisdiction a eli:Jurisdiction");
-        query.where_clause("?jurisdiction geo:hasGeometry ?geom");
+        query.where_clause("?jurisdiction geo:hasGeometry/geo:asWKT ?wkt");
         query.where_clause("?jurisdiction rdfs:label ?name");
         query.spatial_filter(&format!(
-            "geof:sfContains(?geom, \"POINT ({} {})\"^^geo:wktLiteral)",
+            "geof:sfContains(?wkt, \"POINT ({} {})\"^^geo:wktLiteral)",
             lon, lat
         ));
         query
     }
 
-    /// Finds legal zones intersecting a geometry
+    /// Finds legal zones intersecting a geometry, given as the text of a
+    /// `geo:wktLiteral`
     pub fn zones_intersecting_geometry(wkt: &str) -> Self {
         let mut query = Self::new();
         query.select("?zone");
         query.select("?name");
         query.where_clause("?zone a legalis:LegalZone");
-        query.where_clause("?zone geo:hasGeometry ?geom");
+        query.where_clause("?zone geo:hasGeometry/geo:asWKT ?wkt");
         query.where_clause("?zone rdfs:label ?name");
         query.spatial_filter(&format!(
-            "geof:sfIntersects(?geom, \"{}\"^^geo:wktLiteral)",
-            wkt
+            "geof:sfIntersects(?wkt, {}^^geo:wktLiteral)",
+            string_literal(wkt)
         ));
         query
     }
@@ -645,7 +656,7 @@ impl GeoSparqlQuery {
 
         // Prefixes
         for (prefix, uri) in &self.prefixes {
-            query.push_str(&format!("PREFIX {}: <{}>\n", prefix, uri));
+            query.push_str(&prefix_declaration(prefix, uri));
         }
         query.push('\n');
 
@@ -662,7 +673,7 @@ impl GeoSparqlQuery {
         for clause in &self.where_clauses {
             query.push_str("  ");
             query.push_str(clause);
-            if !clause.trim().ends_with('.') {
+            if !clause.trim().ends_with(['.', '}']) {
                 query.push_str(" .");
             }
             query.push('\n');

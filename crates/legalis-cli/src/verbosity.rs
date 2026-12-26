@@ -105,7 +105,7 @@ impl Verbosity {
         Verbosity::Normal
     }
 
-    /// Maps a raw `-v` repetition count onto a level (`0` stays [`Normal`]).
+    /// Maps a raw `-v` repetition count onto a level (`0` stays [`Self::Normal`]).
     ///
     /// `1 => Verbose`, `2 => Debug`, `>=3 => Trace`.
     pub fn from_verbose_count(count: u8) -> Self {

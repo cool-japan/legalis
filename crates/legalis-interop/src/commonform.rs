@@ -13,8 +13,9 @@
 
 use crate::{
     ConversionReport, FormatExporter, FormatImporter, InteropError, InteropResult, LegalFormat,
+    loss, prose,
 };
-use legalis_core::{Condition, Effect, EffectType, Statute};
+use legalis_core::{Effect, EffectType, Statute};
 use serde::{Deserialize, Serialize};
 
 /// CommonForm JSON structure.
@@ -93,39 +94,47 @@ impl CommonFormImporter {
         text.trim().to_string()
     }
 
-    fn extract_conditions(&self, text: &str) -> Vec<Condition> {
-        let mut conditions = Vec::new();
-
-        // Look for age conditions
-        if text.contains("age") || text.contains("years") {
-            let re = regex_lite::Regex::new(
-                r"(?:age|years)\s*(?:of\s*)?(?:at least|minimum|>=)\s*(\d+)",
-            )
-            .expect("regex pattern is valid");
-            if let Some(cap) = re.captures(text)
-                && let Some(age_str) = cap.get(1)
-                && let Ok(age_val) = age_str.as_str().parse::<u32>()
+    fn form_to_statute(
+        &self,
+        form: &CommonForm,
+        index: usize,
+        report: &mut ConversionReport,
+    ) -> Statute {
+        let text = self.extract_text_from_content(&form.content);
+        // The first text is a heading when it ends like none of a sentence.
+        let (heading, items) = match form.content.split_first() {
+            Some((CommonFormContent::Text(first), rest))
+                if !rest.is_empty() && !first.trim_end().ends_with(['.', ';', ':', ',']) =>
             {
-                conditions.push(Condition::Age {
-                    operator: legalis_core::ComparisonOp::GreaterOrEqual,
-                    value: age_val,
-                });
+                (Some(first.trim()).filter(|t| !t.is_empty()), rest)
+            }
+            _ => (None, form.content.as_slice()),
+        };
+        let mut conditions = Vec::new();
+        let mut provisions = Vec::new();
+        for item in items {
+            match item {
+                CommonFormContent::Text(line) => {
+                    let (formal, rest) = prose::requirements(line, report);
+                    conditions.extend(formal);
+                    if !rest.trim().is_empty() {
+                        provisions.push(CommonFormContent::Text(rest));
+                    }
+                }
+                other => provisions.push(other.clone()),
             }
         }
+        let provisions = self.extract_text_from_content(&provisions);
+        conditions.extend(prose::conditions(&provisions, report));
 
-        conditions
-    }
-
-    fn form_to_statute(&self, form: &CommonForm, index: usize) -> Statute {
-        let text = self.extract_text_from_content(&form.content);
-        let conditions = self.extract_conditions(&text);
-
-        // Generate title from first few words
-        let title = text
-            .split_whitespace()
-            .take(5)
-            .collect::<Vec<_>>()
-            .join(" ");
+        // The heading, or the first few words
+        let title = heading.map_or_else(
+            || {
+                let words: Vec<&str> = text.split_whitespace().take(5).collect();
+                words.join(" ")
+            },
+            str::to_string,
+        );
 
         let title = if title.is_empty() {
             format!("CommonForm Clause {}", index + 1)
@@ -133,26 +142,8 @@ impl CommonFormImporter {
             title
         };
 
-        let id = title
-            .to_lowercase()
-            .replace(|c: char| !c.is_alphanumeric(), "-")
-            .trim_matches('-')
-            .to_string();
-
-        // Determine effect type
-        let effect_type =
-            if text.to_lowercase().contains("shall") || text.to_lowercase().contains("must") {
-                EffectType::Obligation
-            } else if text.to_lowercase().contains("may") {
-                EffectType::Grant
-            } else if text.to_lowercase().contains("shall not")
-                || text.to_lowercase().contains("prohibited")
-            {
-                EffectType::Prohibition
-            } else {
-                EffectType::Grant
-            };
-
+        let id = prose::id_of(&title);
+        let effect_type = prose::modality(&provisions, &format!("'{title}'"), report);
         let mut effect = Effect::new(effect_type, "provision");
         effect.parameters.insert("text".to_string(), text.clone());
 
@@ -191,9 +182,21 @@ impl FormatImporter for CommonFormImporter {
             InteropError::ParseError(format!("Failed to parse CommonForm JSON: {}", e))
         })?;
 
-        let mut statutes = Vec::new();
-        let statute = self.form_to_statute(&form, 0);
-        statutes.push(statute);
+        // The exporter writes several statutes as a form made of forms only.
+        let mut forms = Vec::new();
+        for item in &form.content {
+            if let CommonFormContent::Form { form } = item {
+                forms.push(form);
+            }
+        }
+        if forms.len() < 2 || forms.len() < form.content.len() {
+            forms = vec![&form];
+        }
+        let statutes: Vec<Statute> = forms
+            .iter()
+            .enumerate()
+            .map(|(n, form)| self.form_to_statute(form, n, &mut report))
+            .collect();
 
         report.statutes_converted = statutes.len();
 
@@ -219,7 +222,13 @@ impl CommonFormExporter {
         Self
     }
 
-    fn statute_to_form(&self, statute: &Statute) -> CommonForm {
+    fn statute_to_form(
+        &self,
+        statute: &Statute,
+        report: &mut ConversionReport,
+    ) -> InteropResult<CommonForm> {
+        prose::report_effect(statute, report);
+        loss::text_conditions(statute, report)?;
         let mut content = Vec::new();
 
         // Add title as text
@@ -229,25 +238,7 @@ impl CommonFormExporter {
 
         // Add conditions as text
         for condition in &statute.preconditions {
-            let condition_text = match condition {
-                Condition::Age { operator, value } => {
-                    let op_text = match operator {
-                        legalis_core::ComparisonOp::GreaterOrEqual => "at least",
-                        legalis_core::ComparisonOp::LessThan => "less than",
-                        legalis_core::ComparisonOp::Equal => "exactly",
-                        legalis_core::ComparisonOp::GreaterThan => "greater than",
-                        legalis_core::ComparisonOp::LessOrEqual => "at most",
-                        legalis_core::ComparisonOp::NotEqual => "not equal to",
-                    };
-                    format!("The party must be {} {} years of age.", op_text, value)
-                }
-                Condition::AttributeEquals { key, value } if key == "citizenship" => {
-                    format!("The party must be a citizen of {}.", value)
-                }
-                _ => "Additional conditions apply.".to_string(),
-            };
-
-            content.push(CommonFormContent::Text(condition_text));
+            content.push(CommonFormContent::Text(prose::requirement(condition)?));
         }
 
         // Add effect
@@ -277,10 +268,10 @@ impl CommonFormExporter {
 
         let conspicuous = statute.effect.parameters.get("conspicuous").cloned();
 
-        CommonForm {
+        Ok(CommonForm {
             content,
             conspicuous,
-        }
+        })
     }
 }
 
@@ -290,12 +281,9 @@ impl Default for CommonFormExporter {
     }
 }
 
-impl FormatExporter for CommonFormExporter {
-    fn format(&self) -> LegalFormat {
-        LegalFormat::CommonForm
-    }
-
-    fn export(&self, statutes: &[Statute]) -> InteropResult<(String, ConversionReport)> {
+impl CommonFormExporter {
+    /// Writes the document. Its report does not name every loss.
+    fn render(&self, statutes: &[Statute]) -> InteropResult<(String, ConversionReport)> {
         let mut report = ConversionReport::new(LegalFormat::Legalis, LegalFormat::CommonForm);
 
         // For multiple statutes, we'll export as an array
@@ -305,14 +293,14 @@ impl FormatExporter for CommonFormExporter {
                     content: Vec::new(),
                     conspicuous: None,
                 })
-                .expect("serializing an empty CommonForm should not fail"),
+                .map_err(|e| InteropError::SerializationError(e.to_string()))?,
                 report,
             ));
         }
 
         // For single statute, export as single form
         if statutes.len() == 1 {
-            let form = self.statute_to_form(&statutes[0]);
+            let form = self.statute_to_form(&statutes[0], &mut report)?;
             let output = serde_json::to_string_pretty(&form)
                 .map_err(|e| InteropError::SerializationError(e.to_string()))?;
             report.statutes_converted = 1;
@@ -322,7 +310,7 @@ impl FormatExporter for CommonFormExporter {
         // For multiple statutes, create a composite form
         let mut content = Vec::new();
         for statute in statutes {
-            let form = self.statute_to_form(statute);
+            let form = self.statute_to_form(statute, &mut report)?;
             content.push(CommonFormContent::Form { form });
         }
 
@@ -337,10 +325,19 @@ impl FormatExporter for CommonFormExporter {
         report.statutes_converted = statutes.len();
         Ok((output, report))
     }
+}
 
-    fn can_represent(&self, _statute: &Statute) -> Vec<String> {
-        // CommonForm can represent most features
-        Vec::new()
+impl FormatExporter for CommonFormExporter {
+    fn format(&self) -> LegalFormat {
+        LegalFormat::CommonForm
+    }
+
+    fn export(&self, statutes: &[Statute]) -> InteropResult<(String, ConversionReport)> {
+        crate::loss::with_report(statutes, self.format(), |s| self.render(s))
+    }
+
+    fn can_represent(&self, statute: &Statute) -> Vec<String> {
+        crate::loss::unrepresented(statute, self.format(), |s| self.render(s))
     }
 }
 

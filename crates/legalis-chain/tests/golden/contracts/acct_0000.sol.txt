@@ -1,0 +1,113 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+import {ECDSA} from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
+import {MessageHashUtils} from "@openzeppelin/contracts/utils/cryptography/MessageHashUtils.sol";
+
+/// @dev A user operation as the entry points of ERC-4337 take it from v0.7 on
+struct PackedUserOperation {
+    address sender;
+    uint256 nonce;
+    bytes initCode;
+    bytes callData;
+    bytes32 accountGasLimits;
+    uint256 preVerificationGas;
+    bytes32 gasFees;
+    bytes paymasterAndData;
+    bytes signature;
+}
+
+/// @title Wallet
+/// @notice An ERC-4337 account that acts for its owner
+/// @dev A key signs the hash of a user operation as an Ethereum signed message
+/// (`personal_sign`), with every version of the entry point. The nonces are those
+/// of the entry point.
+contract Wallet {
+    /// @notice The entry point, v0.7 or later
+    address public immutable entryPoint;
+    address public owner;
+
+    event OwnershipTransferred(address indexed previousOwner, address indexed newOwner);
+
+    /// @dev The owner signs for a call of the account to itself, or calls from its own address
+    modifier onlyOwner() {
+        require(msg.sender == owner || msg.sender == address(this), "Only owner");
+        _;
+    }
+
+    modifier onlyEntryPointOrOwner() {
+        require(msg.sender == entryPoint || msg.sender == owner, "Not EntryPoint or Owner");
+        _;
+    }
+
+    constructor(address entryPoint_, address owner_) payable {
+        require(entryPoint_.code.length > 0, "Entry point has no code");
+        require(owner_ != address(0), "Owner required");
+        entryPoint = entryPoint_;
+        owner = owner_;
+        emit OwnershipTransferred(address(0), owner_);
+    }
+
+    receive() external payable {}
+
+    /// @notice Called by the entry point: is the operation signed by a key that may do it?
+    /// @return validationData 0 or the time in which the signature is good, 1 for no
+    function validateUserOp(PackedUserOperation calldata userOp, bytes32 userOpHash, uint256 missingAccountFunds)
+        external
+        returns (uint256 validationData)
+    {
+        require(msg.sender == entryPoint, "Only the entry point");
+        validationData = _validate(userOp, userOpHash);
+        if (missingAccountFunds > 0) {
+            (bool paid, ) = payable(msg.sender).call{value: missingAccountFunds}("");
+            require(paid, "Prefund failed");
+        }
+    }
+
+    function execute(address target, uint256 value, bytes calldata data) external onlyEntryPointOrOwner {
+        _call(target, value, data);
+    }
+
+    /// @notice Make several calls, all of them or none
+    function executeBatch(address[] calldata targets, uint256[] calldata values, bytes[] calldata datas)
+        external
+        onlyEntryPointOrOwner
+    {
+        require(targets.length == values.length && targets.length == datas.length, "Wrong array lengths");
+        for (uint256 i = 0; i < targets.length; i++) {
+            _call(targets[i], values[i], datas[i]);
+        }
+    }
+
+    function transferOwnership(address newOwner) external onlyOwner {
+        _setOwner(newOwner);
+    }
+
+    /// @dev Reads no clock: the entry point checks the time that this returns
+    function _validate(PackedUserOperation calldata userOp, bytes32 userOpHash) private view returns (uint256) {
+        if (userOp.paymasterAndData.length != 0) {
+            return 1;
+        }
+        (address signer, ECDSA.RecoverError problem, ) =
+            ECDSA.tryRecoverCalldata(MessageHashUtils.toEthSignedMessageHash(userOpHash), userOp.signature);
+        if (problem != ECDSA.RecoverError.NoError) {
+            return 1;
+        }
+        return signer == owner ? 0 : 1;
+    }
+
+    function _setOwner(address newOwner) private {
+        require(newOwner != address(0) && newOwner != address(this), "Invalid owner");
+        emit OwnershipTransferred(owner, newOwner);
+        owner = newOwner;
+    }
+
+    function _call(address target, uint256 value, bytes calldata data) private {
+        require(data.length == 0 || target.code.length > 0, "Target has no code");
+        (bool success, bytes memory result) = target.call{value: value}(data);
+        if (!success) {
+            require(result.length > 0, "Call failed");
+            assembly { revert(add(result, 32), mload(result)) }
+        }
+    }
+}

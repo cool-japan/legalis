@@ -1,0 +1,75 @@
+{
+  "ulf_version": "1.0.0",
+  "metadata": {
+    "id": "old-1",
+    "title": "Old statute",
+    "source_format": "L4",
+    "jurisdiction": "JP",
+    "document_type": "statute",
+    "created_at": "2026-12-25T05:55:32.662066Z",
+    "modified_at": "2026-12-25T05:55:32.662066Z",
+    "authors": [],
+    "version": "1.0",
+    "language": "en",
+    "custom": {}
+  },
+  "provisions": [
+    {
+      "id": "old-1",
+      "title": "Old statute",
+      "provision_type": "grant",
+      "conditions": [
+        {
+          "condition_type": "age",
+          "description": "age < 30",
+          "operator": null,
+          "sub_conditions": [],
+          "parameters": {
+            "value": "30",
+            "operator": "LessThan"
+          }
+        },
+        {
+          "condition_type": "custom",
+          "description": "is a resident",
+          "operator": null,
+          "sub_conditions": [],
+          "parameters": {}
+        }
+      ],
+      "effects": [
+        {
+          "effect_type": "transfer",
+          "description": "pay the grant",
+          "target": null,
+          "action": "pay the grant",
+          "parameters": {
+            "amount": "100"
+          }
+        }
+      ],
+      "exceptions": [],
+      "discretion": null,
+      "temporal": {
+        "start": "2030-01-02T00:00:00Z",
+        "end": null,
+        "duration": null,
+        "renewal": null
+      },
+      "scope": {
+        "geographic": [
+          "JP"
+        ],
+        "subject_matter": [],
+        "entities": [],
+        "custom": {}
+      },
+      "provenance": null,
+      "format_specific": {}
+    }
+  ],
+  "structure": null,
+  "cross_references": [],
+  "annotations": [],
+  "extensions": {}
+}

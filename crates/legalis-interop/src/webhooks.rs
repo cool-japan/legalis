@@ -7,6 +7,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+mod http;
+#[cfg(feature = "net")]
+pub use http::HttpDelivery;
+
 /// Webhook event type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -151,8 +155,9 @@ pub trait WebhookDelivery: Send + Sync {
     fn name(&self) -> &str;
 }
 
-/// HTTP webhook delivery implementation.
-#[derive(Debug, Clone)]
+/// Webhook delivery as an HTTP POST of the payload as JSON; see
+/// [`HttpWebhook::deliver`].
+#[derive(Clone)]
 pub struct HttpWebhook {
     /// Webhook URL
     pub url: String,
@@ -185,30 +190,26 @@ impl HttpWebhook {
     }
 }
 
-impl WebhookDelivery for HttpWebhook {
-    fn send(&self, payload: &WebhookPayload) -> Result<(), String> {
-        // In a real implementation, this would use an HTTP client to send the payload
-        // For now, we'll just simulate it
-        let _json = payload
-            .to_json()
-            .map_err(|e| format!("Failed to serialize payload: {}", e))?;
-
-        // Simulate HTTP POST (would use reqwest or similar in production)
-        // reqwest::blocking::Client::new()
-        //     .post(&self.url)
-        //     .headers(...)
-        //     .json(&payload)
-        //     .send()
-
-        Ok(())
-    }
-
-    fn name(&self) -> &str {
-        "http"
+/// Neither the values of the headers nor the parts of the URL that can hold a
+/// credential are shown.
+impl std::fmt::Debug for HttpWebhook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut headers: Vec<&String> = self.headers.keys().collect();
+        headers.sort();
+        #[cfg(feature = "net")]
+        let url = legalis_net::redact::redact_url(&self.url);
+        #[cfg(not(feature = "net"))]
+        let url = "[not shown]";
+        f.debug_struct("HttpWebhook")
+            .field("url", &url)
+            .field("headers", &headers)
+            .field("timeout_ms", &self.timeout_ms)
+            .finish()
     }
 }
 
-/// File-based webhook delivery (for testing/logging).
+/// File-based webhook delivery (for testing/logging). The file holds the
+/// last payload; each one replaces the one before.
 #[derive(Debug, Clone)]
 pub struct FileWebhook {
     /// File path to write webhooks

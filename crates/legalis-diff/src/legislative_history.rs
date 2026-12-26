@@ -3,9 +3,12 @@
 //! This module tracks the complete legislative history of statutes,
 //! including bill origins, amendments, debates, and committee reviews.
 
+use crate::sentences::split_sentences;
 use chrono::{DateTime, Utc};
+use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::LazyLock;
 
 /// Complete legislative history for a statute.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -103,6 +106,19 @@ impl LegislativeHistory {
                 timestamp: review.review_date,
                 event_type: EventType::CommitteeReview,
                 description: format!("Reviewed by {}", review.committee_name),
+            });
+        }
+
+        // Add debates
+        for debate in &self.debates {
+            events.push(HistoryEvent {
+                timestamp: debate.date,
+                event_type: EventType::Debate,
+                description: format!(
+                    "Debate in {:?}: {} statement(s)",
+                    debate.chamber,
+                    debate.statements.len()
+                ),
             });
         }
 
@@ -302,7 +318,15 @@ pub enum EventType {
     Vetoed,
 }
 
-/// Analyzes the legislative intent from history.
+/// Reports what the recorded texts say about the purpose of the legislation.
+///
+/// The sentences that state a purpose ("the purpose of this bill is", "intends
+/// to", "in order to", ...) are taken from the bill text, the adopted
+/// amendments, the committee reports and the statements of members who did not
+/// speak against, and ranked by TextRank (Mihalcea and Tarau, 2004), so that a
+/// purpose that several sources state comes first. At most five are quoted,
+/// each with its source. The cues are English; a purpose worded otherwise is
+/// not found, and the report says when none was.
 ///
 /// # Examples
 ///
@@ -310,39 +334,133 @@ pub enum EventType {
 /// use legalis_diff::legislative_history::{LegislativeHistory, Bill, analyze_intent};
 /// use chrono::Utc;
 ///
-/// let bill = Bill::new("HB-123", "Tax Reform", Utc::now());
+/// let mut bill = Bill::new("HB-123", "Tax Reform", Utc::now());
+/// bill.text = Some("The purpose of this act is to simplify filing.".to_string());
 /// let history = LegislativeHistory::new("statute-1", bill);
 ///
-/// let intent = analyze_intent(&history);
-/// assert!(!intent.is_empty());
+/// assert!(analyze_intent(&history).contains("to simplify filing"));
 /// ```
 pub fn analyze_intent(history: &LegislativeHistory) -> String {
-    let mut intent_analysis = String::new();
-
-    // Analyze bill title for intent
-    intent_analysis.push_str(&format!(
-        "Original purpose: {}\n",
-        history.origin_bill.title
-    ));
-
-    // Analyze amendments for changes in intent
-    if !history.amendments.is_empty() {
-        intent_analysis.push_str(&format!(
-            "\nAmended {} times, indicating evolving legislative intent.\n",
-            history.amendments.len()
-        ));
+    let mut report = format!("Bill: {}\n", history.origin_bill.title);
+    let statements = statements_of_purpose(history);
+    if statements.is_empty() {
+        report.push_str("No statement of purpose was found in the recorded texts.\n");
+        return report;
     }
-
-    // Analyze debates for stated purposes
-    let total_statements: usize = history.debates.iter().map(|d| d.statements.len()).sum();
-    if total_statements > 0 {
-        intent_analysis.push_str(&format!(
-            "\n{} debate statements provide insight into legislative intent.\n",
-            total_statements
-        ));
+    report.push_str("Stated purpose:\n");
+    for (sentence, source) in rank(statements).into_iter().take(QUOTED) {
+        report.push_str(&format!("- \"{sentence}\" ({source})\n"));
     }
+    report
+}
 
-    intent_analysis
+/// Most sentences that [`analyze_intent`] quotes.
+const QUOTED: usize = 5;
+/// Most sentences that are ranked (the ranking is quadratic).
+const RANKED: usize = 500;
+/// The damping factor of the ranking.
+const DAMPING: f64 = 0.85;
+/// Rounds of the ranking.
+const ROUNDS: usize = 50;
+
+static PURPOSE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\b(purposes? of (this|the)|objectives?\b|goal of (this|the)|in order to|so as to|so that|intend(s|ed)? to|aims? (to|at)|aimed at|designed to|seeks? to|is meant to|to ensure)",
+    )
+    .ok()
+});
+
+/// The sentences that carry a cue, each with where it stands.
+fn statements_of_purpose(history: &LegislativeHistory) -> Vec<(String, String)> {
+    let Some(cue) = PURPOSE.as_ref() else {
+        return Vec::new();
+    };
+    let bill = history.origin_bill.text.iter().map(|text| {
+        (
+            text.as_str(),
+            format!("bill {}", history.origin_bill.bill_number),
+        )
+    });
+    let amendments = history
+        .amendments
+        .iter()
+        .filter(|a| a.adopted)
+        .map(|a| (a.text.as_str(), format!("amendment {}", a.amendment_number)));
+    let reports = history.committee_reviews.iter().filter_map(|review| {
+        Some((
+            review.report.as_deref()?,
+            format!("report of {}", review.committee_name),
+        ))
+    });
+    let debates = history
+        .debates
+        .iter()
+        .flat_map(|debate| &debate.statements)
+        .filter(|statement| statement.position != Position::Against)
+        .map(|statement| {
+            (
+                statement.content.as_str(),
+                format!("debate, {}", statement.speaker),
+            )
+        });
+    bill.chain(amendments)
+        .chain(reports)
+        .chain(debates)
+        .flat_map(|(text, source)| {
+            split_sentences(text)
+                .into_iter()
+                .filter(|sentence| cue.is_match(sentence))
+                .map(move |sentence| (sentence.to_string(), source.clone()))
+        })
+        .take(RANKED)
+        .collect()
+}
+
+fn words(sentence: &str) -> BTreeSet<String> {
+    const COMMON: &[&str] = &[
+        "the", "of", "to", "and", "a", "an", "is", "in", "this", "that", "for", "be", "it",
+        "order", "so", "purpose", "bill", "act",
+    ];
+    sentence
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_lowercase)
+        .filter(|word| !COMMON.contains(&word.as_str()))
+        .collect()
+}
+
+/// TextRank: the similarity of two sentences is the number of words they share
+/// over the sum of the logarithms of their lengths, and the score is the
+/// PageRank of that weighted graph. Equal scores keep their order.
+fn rank(sentences: Vec<(String, String)>) -> Vec<(String, String)> {
+    let sets: Vec<BTreeSet<String>> = sentences.iter().map(|(s, _)| words(s)).collect();
+    let n = sentences.len();
+    let mut weight = vec![vec![0.0; n]; n];
+    for i in 0..n {
+        for j in 0..n {
+            let shared = sets[i].intersection(&sets[j]).count();
+            let length = (sets[i].len() as f64).ln() + (sets[j].len() as f64).ln();
+            if i != j && shared > 0 && length > 0.0 {
+                weight[i][j] = shared as f64 / length;
+            }
+        }
+    }
+    let totals: Vec<f64> = weight.iter().map(|row| row.iter().sum()).collect();
+    let mut scores = vec![1.0; n];
+    for _ in 0..ROUNDS {
+        scores = (0..n)
+            .map(|i| {
+                let incoming: f64 = (0..n)
+                    .filter(|&j| totals[j] > 0.0)
+                    .map(|j| weight[j][i] / totals[j] * scores[j])
+                    .sum();
+                (1.0 - DAMPING) + DAMPING * incoming
+            })
+            .collect();
+    }
+    let mut ranked: Vec<(f64, (String, String))> = scores.into_iter().zip(sentences).collect();
+    ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
+    ranked.into_iter().map(|(_, sentence)| sentence).collect()
 }
 
 /// Tracks how a statute evolved through amendments.
@@ -465,6 +583,39 @@ mod tests {
 
         let intent = analyze_intent(&history);
         assert!(intent.contains("Tax Reform Act"));
+    }
+
+    #[test]
+    fn a_purpose_stated_twice_ranks_first_and_opponents_are_left_out() {
+        let date = DateTime::from_timestamp(0, 0).unwrap();
+        let mut bill = Bill::new("HB-1", "Housing", date);
+        bill.text = Some(
+            "The objective is to fund libraries. Rents are high. This act aims to protect \
+             tenants from eviction."
+                .to_string(),
+        );
+        let mut history = LegislativeHistory::new("law", bill);
+        let statement = |content: &str, position| Statement {
+            speaker: "Member".to_string(),
+            content: content.to_string(),
+            position,
+        };
+        history.add_debate(Debate {
+            date,
+            chamber: Chamber::House,
+            statements: vec![
+                statement(
+                    "We seek to protect tenants against eviction.",
+                    Position::For,
+                ),
+                statement("It is designed to ruin landlords.", Position::Against),
+            ],
+        });
+        let report = analyze_intent(&history);
+        let first = report.lines().nth(2).unwrap();
+        assert!(first.contains("protect tenants"), "{report}");
+        assert!(report.contains("fund libraries"));
+        assert!(!report.contains("landlords") && !report.contains("Rents are high"));
     }
 
     #[test]

@@ -2,14 +2,19 @@
 //!
 //! BPMN is an OMG standard for business process modeling.
 //! This module provides conversion between BPMN process models and Legalis statutes.
+//!
+//! Every activity of a process is a statute. Its preconditions are the
+//! conditions on the way from a start event to it; alternative ways are
+//! joined with `OR`, the branches that a parallel gateway joins with `AND`.
 
-use crate::{
-    ConversionReport, FormatExporter, FormatImporter, InteropError, InteropResult, LegalFormat,
-};
-use legalis_core::{Condition, Effect, EffectType, Statute};
+use crate::xml_write::{self, Ids};
+use crate::{ConversionReport, FormatExporter, FormatImporter, InteropResult, LegalFormat};
+use legalis_core::Statute;
 
 #[cfg(test)]
-use legalis_core::ComparisonOp;
+use legalis_core::{ComparisonOp, Condition, Effect, EffectType};
+
+mod graph;
 
 /// BPMN format importer.
 pub struct BpmnImporter;
@@ -33,66 +38,7 @@ impl FormatImporter for BpmnImporter {
     }
 
     fn import(&self, source: &str) -> InteropResult<(Vec<Statute>, ConversionReport)> {
-        let mut report = ConversionReport::new(LegalFormat::Bpmn, LegalFormat::Legalis);
-        let mut statutes = Vec::new();
-
-        // Parse BPMN XML
-        if !source.trim_start().starts_with('<') {
-            return Err(InteropError::ParseError(
-                "BPMN must be XML format".to_string(),
-            ));
-        }
-
-        // Check for BPMN namespace
-        if !source.contains("bpmn") && !source.contains("definitions") {
-            return Err(InteropError::ParseError(
-                "Not a valid BPMN document".to_string(),
-            ));
-        }
-
-        // Extract process definitions
-        // Look for <process> elements
-        let process_pattern =
-            regex_lite::Regex::new(r#"<process[^>]*id="([^"]*)"[^>]*name="([^"]*)"[^>]*>"#)
-                .map_err(|e| InteropError::ParseError(e.to_string()))?;
-
-        for cap in process_pattern.captures_iter(source) {
-            let id = cap.get(1).map(|m| m.as_str()).unwrap_or("unknown");
-            let name = cap.get(2).map(|m| m.as_str()).unwrap_or("Process");
-
-            // Create a statute for each process
-            let effect = Effect::new(EffectType::Grant, format!("execute_{}", id));
-            let mut statute = Statute::new(id, name, effect);
-
-            // Look for start events, tasks, and gateways within this process
-            // This is a simplified extraction - a full parser would use proper XML parsing
-            if source.contains("startEvent") {
-                report.add_warning("BPMN start events mapped to statute preconditions".to_string());
-            }
-
-            if source.contains("userTask") || source.contains("serviceTask") {
-                statute = statute.with_precondition(Condition::Custom {
-                    description: "task_available".to_string(),
-                });
-            }
-
-            if source.contains("exclusiveGateway") {
-                report.add_warning("BPMN exclusive gateways require manual review".to_string());
-            }
-
-            statutes.push(statute);
-        }
-
-        if statutes.is_empty() {
-            // Create a default statute if no processes found
-            let effect = Effect::new(EffectType::Grant, "process_execution");
-            let statute = Statute::new("bpmn_process", "BPMN Process", effect);
-            statutes.push(statute);
-            report.add_warning("No explicit BPMN processes found, created default".to_string());
-        }
-
-        report.statutes_converted = statutes.len();
-        Ok((statutes, report))
+        graph::read(source)
     }
 
     fn validate(&self, source: &str) -> bool {
@@ -117,77 +63,48 @@ impl Default for BpmnExporter {
     }
 }
 
-impl FormatExporter for BpmnExporter {
-    fn format(&self) -> LegalFormat {
-        LegalFormat::Bpmn
-    }
-
-    fn export(&self, statutes: &[Statute]) -> InteropResult<(String, ConversionReport)> {
+impl BpmnExporter {
+    /// Writes one process for each statute: a start event, a flow that
+    /// carries the preconditions, a task for the effect and an end event.
+    fn render(&self, statutes: &[Statute]) -> InteropResult<(String, ConversionReport)> {
         let mut report = ConversionReport::new(LegalFormat::Legalis, LegalFormat::Bpmn);
-        let mut output = String::new();
+        let mut ids = Ids::default();
+        let mut output = String::from(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<definitions xmlns="http://www.omg.org/spec/BPMN/20100524/MODEL"
+             xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+             xmlns:legalis="urn:legalis:bpmn:1"
+             id="Definitions_1" targetNamespace="urn:legalis:bpmn:1">
+"#,
+        );
+        ids.id("Definitions_1");
 
-        // BPMN XML header
-        output.push_str(r#"<?xml version="1.0" encoding="UTF-8"?>"#);
-        output.push('\n');
-        output.push_str(r#"<definitions xmlns="http://www.omg.org/spec/BPMN/20100524/MODEL""#);
-        output.push('\n');
-        output.push_str(r#"             xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance""#);
-        output.push('\n');
-        output.push_str(r#"             id="Definitions_1">"#);
-        output.push('\n');
-
-        // Convert each statute to a BPMN process
         for statute in statutes {
+            let process = ids.id(&statute.id);
+            let [start, task, end, first, second] = ["start", "task", "end", "flow1", "flow2"]
+                .map(|prefix| ids.id(&format!("{prefix}_{}", statute.id)));
+            let title = xml_write::escape(&statute.title)?;
+            let description = xml_write::escape(&statute.effect.description)?;
+            let original = xml_write::escape(&statute.id)?;
+            let effect = xml_write::effect_name(&statute.effect.effect_type);
+            let condition = match xml_write::expression(statute)? {
+                Some(text) => format!(
+                    "\n      <conditionExpression xsi:type=\"tFormalExpression\">{}</conditionExpression>\n    </sequenceFlow>",
+                    xml_write::escape(&text)?
+                ),
+                None => String::new(),
+            };
+            let close = if condition.is_empty() { "/>" } else { ">" };
             output.push_str(&format!(
-                r#"  <process id="{}" name="{}" isExecutable="true">"#,
-                statute.id, statute.title
+                r#"  <process id="{process}" name="{title}" isExecutable="false" legalis:legalisId="{original}">
+    <startEvent id="{start}" name="Start"/>
+    <userTask id="{task}" name="{description}" legalis:legalisEffect="{effect}"/>
+    <endEvent id="{end}" name="End"/>
+    <sequenceFlow id="{first}" sourceRef="{start}" targetRef="{task}"{close}{condition}
+    <sequenceFlow id="{second}" sourceRef="{task}" targetRef="{end}"/>
+  </process>
+"#
             ));
-            output.push('\n');
-
-            // Add start event
-            output.push_str(&format!(
-                r#"    <startEvent id="start_{}" name="Start"/>"#,
-                statute.id
-            ));
-            output.push('\n');
-
-            // Add a task for the effect
-            let task_id = format!("task_{}", statute.id);
-            output.push_str(&format!(
-                r#"    <userTask id="{}" name="{}"/>"#,
-                task_id, statute.effect.description
-            ));
-            output.push('\n');
-
-            // Add end event
-            output.push_str(&format!(
-                r#"    <endEvent id="end_{}" name="End"/>"#,
-                statute.id
-            ));
-            output.push('\n');
-
-            // Add sequence flows
-            output.push_str(&format!(
-                r#"    <sequenceFlow id="flow1_{}" sourceRef="start_{}" targetRef="{}"/>"#,
-                statute.id, statute.id, task_id
-            ));
-            output.push('\n');
-
-            output.push_str(&format!(
-                r#"    <sequenceFlow id="flow2_{}" sourceRef="{}" targetRef="end_{}"/>"#,
-                statute.id, task_id, statute.id
-            ));
-            output.push('\n');
-
-            output.push_str("  </process>\n");
-
-            if !statute.preconditions.is_empty() {
-                report.add_warning(format!(
-                    "Statute {} has {} preconditions that were simplified in BPMN",
-                    statute.id,
-                    statute.preconditions.len()
-                ));
-            }
         }
 
         output.push_str("</definitions>\n");
@@ -195,21 +112,19 @@ impl FormatExporter for BpmnExporter {
         report.statutes_converted = statutes.len();
         Ok((output, report))
     }
+}
+
+impl FormatExporter for BpmnExporter {
+    fn format(&self) -> LegalFormat {
+        LegalFormat::Bpmn
+    }
+
+    fn export(&self, statutes: &[Statute]) -> InteropResult<(String, ConversionReport)> {
+        crate::loss::with_report(statutes, self.format(), |s| self.render(s))
+    }
 
     fn can_represent(&self, statute: &Statute) -> Vec<String> {
-        let mut limitations = Vec::new();
-
-        if statute.preconditions.len() > 3 {
-            limitations.push(format!(
-                "Complex preconditions ({}) may require gateways",
-                statute.preconditions.len()
-            ));
-        }
-
-        // Note: metadata is handled through the statute's general metadata mechanism
-        // No specific field check needed here
-
-        limitations
+        crate::loss::unrepresented(statute, self.format(), |s| self.render(s))
     }
 }
 
@@ -298,9 +213,10 @@ mod tests {
 
         let simple_statute = Statute::new("simple", "Simple", Effect::new(EffectType::Grant, "x"));
         let limitations = exporter.can_represent(&simple_statute);
-        assert!(limitations.is_empty() || limitations.len() <= 1);
+        assert!(limitations.is_empty(), "{limitations:?}");
 
-        let complex_statute =
+        // Any number of preconditions is written; an exception has no place.
+        let mut complex_statute =
             Statute::new("complex", "Complex", Effect::new(EffectType::Grant, "x"))
                 .with_precondition(Condition::Age {
                     operator: ComparisonOp::GreaterOrEqual,
@@ -308,13 +224,15 @@ mod tests {
                 })
                 .with_precondition(Condition::Custom {
                     description: "cond1".to_string(),
-                })
-                .with_precondition(Condition::Custom {
-                    description: "cond2".to_string(),
-                })
-                .with_precondition(Condition::Custom {
-                    description: "cond3".to_string(),
                 });
+        assert!(exporter.can_represent(&complex_statute).is_empty());
+        complex_statute
+            .exceptions
+            .push(legalis_core::StatuteException::new(
+                "e",
+                "except",
+                Condition::has_attribute("zexempt"),
+            ));
 
         let limitations = exporter.can_represent(&complex_statute);
         assert!(!limitations.is_empty());

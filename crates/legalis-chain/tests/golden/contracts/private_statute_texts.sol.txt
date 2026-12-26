@@ -1,0 +1,95 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+/// @dev Written by verifiers::groth16_verifier
+interface IGroth16Verifier {
+    function verifyProof(
+        uint256[2] calldata a,
+        uint256[2][2] calldata b,
+        uint256[2] calldata c,
+        uint256[] calldata publicInputs
+    ) external view returns (bool);
+}
+
+/// @title PrivatePayments - Private Statute Execution
+/// @notice payments
+/// @dev Accepts Groth16 proofs of the circuit of generate_private_statute_circuit
+contract PrivatePayments {
+    /// @notice First 31 bytes of the Keccak-256 digest of the statute's id
+    uint256 public constant STATUTE_ID = 336417449392846086119963948559096234198650125111378941656211867645898543362;
+    /// @notice SHA-256 digest of the statute's canonical form
+    bytes32 public constant STATUTE_DIGEST = 0xdc1e3d1ad546f68fc56445bd9f85bb145d877307d6cb126124bd7b7472a9daf8;
+    /// @notice Seconds for which a proof is accepted
+    uint256 public constant MAX_PROOF_AGE = 1 hours;
+
+    /// @notice Verifier contract: payments
+    IGroth16Verifier public immutable verifier;
+    /// @notice Who vouches for the facts
+    address public immutable attester;
+
+    /// @notice Commitments to facts that the attester vouches for
+    mapping(bytes32 => bool) public factsCommitments;
+    /// @notice Nullifiers of executed rights
+    mapping(bytes32 => bool) public nullifiers;
+    /// @notice Who was shown to have the right
+    mapping(address => bool) public entitled;
+
+    /// @notice Grant: Support
+    event EffectApplied(address indexed beneficiary, string effectType);
+
+    event FactsCommitted(bytes32 indexed factsCommitment, bool valid);
+    event StatuteExecutedPrivately(bytes32 indexed factsCommitment, bytes32 indexed nullifier);
+
+    constructor(address verifierAddress) {
+        require(verifierAddress.code.length > 0, "Verifier required");
+        verifier = IGroth16Verifier(verifierAddress);
+        attester = msg.sender;
+    }
+
+    /// @notice Vouch for the facts under a commitment, or withdraw that
+    function setFactsCommitment(bytes32 factsCommitment, bool valid) external {
+        require(msg.sender == attester, "Not authorized");
+        factsCommitments[factsCommitment] = valid;
+        emit FactsCommitted(factsCommitment, valid);
+    }
+
+    /// @notice Execute the statute with a proof that it applies
+    /// @param timestamp The time the proof is about, in Unix seconds
+    function executePrivate(
+        bytes32 factsCommitment,
+        uint256 timestamp,
+        address beneficiary,
+        bytes32 nullifier,
+        bytes calldata proof
+    ) external returns (bool) {
+        require(!nullifiers[nullifier], "Nullifier already used");
+        require(factsCommitments[factsCommitment], "Unknown facts");
+        require(
+            timestamp <= block.timestamp && block.timestamp - timestamp <= MAX_PROOF_AGE,
+            "Proof not current"
+        );
+        uint256[] memory inputs = new uint256[](5);
+        inputs[0] = uint256(nullifier);
+        inputs[1] = uint256(factsCommitment);
+        inputs[2] = STATUTE_ID;
+        inputs[3] = timestamp;
+        inputs[4] = uint256(uint160(beneficiary));
+        require(_verify(verifier, proof, inputs), "Invalid zero-knowledge proof");
+
+        nullifiers[nullifier] = true;
+        entitled[beneficiary] = true;
+        emit EffectApplied(beneficiary, "Grant");
+        emit StatuteExecutedPrivately(factsCommitment, nullifier);
+        return true;
+    }
+
+    /// @dev The proof is abi.encode(uint256[2] a, uint256[2][2] b, uint256[2] c)
+    function _verify(IGroth16Verifier target, bytes calldata proof, uint256[] memory publicInputs)
+        internal view returns (bool)
+    {
+        if (proof.length != 256) return false;
+        (uint256[2] memory a, uint256[2][2] memory b, uint256[2] memory c) =
+            abi.decode(proof, (uint256[2], uint256[2][2], uint256[2]));
+        return target.verifyProof(a, b, c, publicInputs);
+    }
+}

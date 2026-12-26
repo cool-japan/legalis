@@ -1,17 +1,29 @@
 //! Collaborative diff review system for statute changes.
 //!
 //! This module provides:
-//! - Real-time collaborative diff viewing
-//! - Commenting and annotation system
-//! - Approval workflow integration
-//! - Change request management
-//! - Stakeholder notification system
+//! - Review sessions with participants, comments and annotations
+//! - Approval by every approver of a session
+//! - Change requests
+//! - Notifications, kept per user in memory
+//!
+//! It holds the state of a review and sends nothing to anybody: the
+//! application shows it and stores it (sessions can be serialized).
+//!
+//! User ids are taken as given. Whoever can call the methods, or change a
+//! stored session, can act for every user; authenticate the users before.
+//! Where approvals have to be proved later, use
+//! [`crate::blockchain::review::ReviewWorkflow`], which takes signed ones.
 
 use crate::StatuteDiff;
+use crate::digests::diff_digest;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use uuid::Uuid;
+
+/// How the id of an annotation begins that records an approval. All other
+/// annotations have a UUID for their id.
+const APPROVAL: &str = "approval:";
 
 /// A review session for collaborative diff review.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -24,9 +36,12 @@ pub struct ReviewSession {
     pub participants: Vec<Participant>,
     /// Comments on the diff.
     pub comments: Vec<Comment>,
-    /// Annotations.
+    /// Annotations. An approval is recorded as an annotation of the approver,
+    /// with an id that begins with `approval:` and the digest of the approved
+    /// diff as its text.
     pub annotations: Vec<Annotation>,
-    /// Review state.
+    /// Review state, as of the last action. [`Self::is_approved`] checks the
+    /// approvals themselves.
     pub state: ReviewState,
     /// Creation timestamp.
     pub created_at: DateTime<Utc>,
@@ -54,11 +69,11 @@ pub struct Participant {
 pub enum ReviewRole {
     /// Can view and comment.
     Reviewer,
-    /// Must approve changes.
+    /// Must approve changes; can also request changes and reject.
     Approver,
     /// Owns the changes.
     Author,
-    /// Can moderate the review.
+    /// Can request changes and reject.
     Moderator,
 }
 
@@ -115,7 +130,8 @@ impl ReviewSession {
         }
     }
 
-    /// Adds a participant to the review.
+    /// Adds a participant to the review. A new approver has to approve as
+    /// well: an approved review is in progress again.
     pub fn add_participant(&mut self, user_id: &str, name: &str, role: ReviewRole) {
         self.participants.push(Participant {
             user_id: user_id.to_string(),
@@ -124,6 +140,12 @@ impl ReviewSession {
             joined_at: Utc::now(),
             is_active: true,
         });
+        if role == ReviewRole::Approver
+            && self.state == ReviewState::Approved
+            && !self.is_approved()
+        {
+            self.state = ReviewState::InProgress;
+        }
         self.updated_at = Utc::now();
     }
 
@@ -160,42 +182,167 @@ impl ReviewSession {
         self.updated_at = Utc::now();
     }
 
-    /// Approves the review.
+    /// Records the approval of an approver for the diff as it is now. The
+    /// review is approved when every approver has approved this diff.
+    ///
+    /// # Errors
+    ///
+    /// When the user is not an approver, and when the review was rejected or
+    /// cancelled.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use legalis_core::{Effect, Statute};
+    /// use legalis_diff::collaborative_review::{ReviewRole, ReviewSession, ReviewState};
+    ///
+    /// let old = Statute::new("law", "Old", Effect::grant("Benefit"));
+    /// let new = Statute::new("law", "New", Effect::grant("Benefit"));
+    /// let mut session = ReviewSession::new(legalis_diff::diff(&old, &new)?, "alice");
+    /// session.add_participant("bob", "Bob", ReviewRole::Approver);
+    /// session.add_participant("carol", "Carol", ReviewRole::Approver);
+    /// session.approve("bob")?;
+    /// assert_eq!(session.state, ReviewState::InProgress);
+    /// assert_eq!(session.pending_approvers(), ["carol"]);
+    /// session.approve("carol")?;
+    /// assert!(session.is_approved());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn approve(&mut self, user_id: &str) -> Result<(), String> {
-        // Check if user is an approver
-        let is_approver = self
-            .participants
-            .iter()
-            .any(|p| p.user_id == user_id && p.role == ReviewRole::Approver);
-
-        if !is_approver {
+        if !self.has_role(user_id, &[ReviewRole::Approver]) {
             return Err("User is not an approver".to_string());
         }
-
-        // Check if all approvers have approved (simplified)
-        self.state = ReviewState::Approved;
-        self.updated_at = Utc::now();
+        self.check_open()?;
+        let digest = diff_digest(&self.diff).map_err(|err| err.to_string())?;
+        let now = Utc::now();
+        self.annotations
+            .retain(|a| !(is_approval(a) && a.user_id == user_id));
+        self.annotations.push(Annotation {
+            id: format!("{APPROVAL}{}", Uuid::new_v4()),
+            user_id: user_id.to_string(),
+            target: "review".to_string(),
+            text: digest,
+            annotation_type: AnnotationType::Note,
+            created_at: now,
+        });
+        if self.pending_approvers().is_empty() {
+            self.state = ReviewState::Approved;
+        } else if self.state == ReviewState::Approved {
+            self.state = ReviewState::InProgress;
+        }
+        self.updated_at = now;
         Ok(())
     }
 
-    /// Requests changes.
-    pub fn request_changes(&mut self, user_id: &str, reason: &str) {
-        self.state = ReviewState::ChangesRequested;
-        self.add_comment(user_id, reason, None);
-        self.updated_at = Utc::now();
+    /// The approvers who have not approved the diff as it is now.
+    #[must_use]
+    pub fn pending_approvers(&self) -> Vec<&str> {
+        let digest = diff_digest(&self.diff).ok();
+        let approved = |user_id: &str| {
+            self.annotations.iter().any(|a| {
+                is_approval(a) && a.user_id == user_id && Some(a.text.as_str()) == digest.as_deref()
+            })
+        };
+        let mut pending: Vec<&str> = Vec::new();
+        for user_id in self.approvers() {
+            if !approved(user_id) && !pending.contains(&user_id) {
+                pending.push(user_id);
+            }
+        }
+        pending
     }
 
-    /// Rejects the review.
-    pub fn reject(&mut self, user_id: &str, reason: &str) {
+    /// Whether the review is approved: its state says so, it has an approver,
+    /// and every approver has approved the diff as it is now. A session that
+    /// 0.1.6 stored as approved has no approvals on record, so this is `false`
+    /// for it.
+    #[must_use]
+    pub fn is_approved(&self) -> bool {
+        self.state == ReviewState::Approved
+            && self.approvers().next().is_some()
+            && self.pending_approvers().is_empty()
+    }
+
+    /// Requests changes and records why. All approvals given so far lapse.
+    ///
+    /// # Errors
+    ///
+    /// When the user is neither an approver nor a moderator, and when the
+    /// review was rejected or cancelled.
+    pub fn try_request_changes(&mut self, user_id: &str, reason: &str) -> Result<(), String> {
+        self.check_objection(user_id)?;
+        self.annotations.retain(|a| !is_approval(a));
+        self.state = ReviewState::ChangesRequested;
+        self.add_comment(user_id, reason, None);
+        Ok(())
+    }
+
+    /// Rejects the review for good and records why.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::try_request_changes`].
+    pub fn try_reject(&mut self, user_id: &str, reason: &str) -> Result<(), String> {
+        self.check_objection(user_id)?;
         self.state = ReviewState::Rejected;
         self.add_comment(user_id, reason, None);
-        self.updated_at = Utc::now();
+        Ok(())
+    }
+
+    /// Requests changes. Does nothing when the user may not.
+    #[deprecated(
+        since = "0.1.7",
+        note = "does not say when the user may not request changes; use `try_request_changes`"
+    )]
+    pub fn request_changes(&mut self, user_id: &str, reason: &str) {
+        let _ = self.try_request_changes(user_id, reason);
+    }
+
+    /// Rejects the review. Does nothing when the user may not.
+    #[deprecated(
+        since = "0.1.7",
+        note = "does not say when the user may not reject the review; use `try_reject`"
+    )]
+    pub fn reject(&mut self, user_id: &str, reason: &str) {
+        let _ = self.try_reject(user_id, reason);
+    }
+
+    fn approvers(&self) -> impl Iterator<Item = &str> {
+        let approvers = self.participants.iter();
+        approvers
+            .filter(|p| p.role == ReviewRole::Approver)
+            .map(|p| p.user_id.as_str())
+    }
+
+    fn has_role(&self, user_id: &str, roles: &[ReviewRole]) -> bool {
+        self.participants
+            .iter()
+            .any(|p| p.user_id == user_id && roles.contains(&p.role))
+    }
+
+    fn check_open(&self) -> Result<(), String> {
+        match self.state {
+            ReviewState::Rejected => Err("Review was rejected".to_string()),
+            ReviewState::Cancelled => Err("Review was cancelled".to_string()),
+            _ => Ok(()),
+        }
+    }
+
+    fn check_objection(&self, user_id: &str) -> Result<(), String> {
+        if !self.has_role(user_id, &[ReviewRole::Approver, ReviewRole::Moderator]) {
+            return Err("User is neither an approver nor a moderator".to_string());
+        }
+        self.check_open()
     }
 
     /// Gets all unresolved comments.
     pub fn unresolved_comments(&self) -> Vec<&Comment> {
         self.comments.iter().filter(|c| !c.resolved).collect()
     }
+}
+
+fn is_approval(annotation: &Annotation) -> bool {
+    annotation.id.starts_with(APPROVAL)
 }
 
 /// A comment on a diff.
@@ -493,9 +640,16 @@ impl ApprovalWorkflow {
         Ok(())
     }
 
-    /// Checks if the workflow is complete.
+    /// Checks if the workflow is complete: at least the minimum number of the
+    /// required approvers have approved. Each counts once, and approvals of
+    /// others do not count.
     pub fn is_complete(&self) -> bool {
-        self.approved_by.len() >= self.min_approvals
+        let approved: BTreeSet<&String> = self
+            .approved_by
+            .iter()
+            .filter(|user| self.required_approvers.contains(user))
+            .collect();
+        approved.len() >= self.min_approvals
     }
 
     /// Gets pending approvers.
@@ -561,6 +715,80 @@ mod tests {
         let result = session.approve("bob");
         assert!(result.is_ok());
         assert_eq!(session.state, ReviewState::Approved);
+    }
+
+    fn session() -> ReviewSession {
+        let mut session = ReviewSession::new(test_diff(), "alice");
+        session.add_participant("bob", "Bob", ReviewRole::Approver);
+        session.add_participant("carol", "Carol", ReviewRole::Approver);
+        session.add_participant("mod", "Mod", ReviewRole::Moderator);
+        session.add_participant("rita", "Rita", ReviewRole::Reviewer);
+        session
+    }
+
+    #[test]
+    fn approvals_are_for_the_diff_they_were_given_for() {
+        let mut session = session();
+        for user in ["alice", "mod", "rita", "mallory"] {
+            assert!(session.approve(user).is_err());
+        }
+        session.approve("bob").unwrap();
+        // Written by hand, an approval is only an annotation.
+        let digest = diff_digest(&session.diff).unwrap();
+        session.add_annotation("carol", "review", &digest, AnnotationType::Note);
+        assert_eq!(session.pending_approvers(), ["carol"]);
+        session.approve("carol").unwrap();
+        assert!(session.is_approved());
+
+        let text = serde_json::to_string(&session).unwrap();
+        let stored: ReviewSession = serde_json::from_str(&text).unwrap();
+        assert!(stored.is_approved());
+
+        session.diff.changes[0].new_value = Some("Something else".to_string());
+        assert!(!session.is_approved());
+        assert_eq!(session.pending_approvers(), ["bob", "carol"]);
+        session.approve("bob").unwrap();
+        assert_eq!(session.state, ReviewState::InProgress);
+        session.approve("carol").unwrap();
+        assert!(session.is_approved());
+
+        session.add_participant("dave", "Dave", ReviewRole::Reviewer);
+        assert_eq!(session.state, ReviewState::Approved);
+        session.add_participant("erin", "Erin", ReviewRole::Approver);
+        assert_eq!(session.state, ReviewState::InProgress);
+    }
+
+    #[test]
+    fn an_objection_voids_the_approvals() {
+        let mut session = session();
+        session.approve("bob").unwrap();
+        for user in ["alice", "rita", "mallory"] {
+            assert!(session.try_request_changes(user, "no").is_err());
+            assert!(session.try_reject(user, "no").is_err());
+        }
+        assert!(session.comments.is_empty());
+        session.try_request_changes("mod", "Clarify").unwrap();
+        assert_eq!(session.state, ReviewState::ChangesRequested);
+        assert_eq!(session.comments[0].content, "Clarify");
+        session.approve("carol").unwrap();
+        assert_eq!(session.state, ReviewState::ChangesRequested);
+        session.approve("bob").unwrap();
+        assert!(session.is_approved());
+
+        session.try_reject("carol", "Withdrawn").unwrap();
+        assert_eq!(session.state, ReviewState::Rejected);
+        assert!(!session.is_approved());
+        assert!(session.approve("bob").is_err());
+        assert!(session.try_request_changes("mod", "again").is_err());
+    }
+
+    #[test]
+    fn a_workflow_counts_only_required_approvers() {
+        let mut workflow = ApprovalWorkflow::new(vec!["alice".into(), "bob".into()], 2);
+        workflow.approved_by = vec!["alice".into(), "alice".into(), "mallory".into()];
+        assert!(!workflow.is_complete());
+        workflow.approve("bob").unwrap();
+        assert!(workflow.is_complete());
     }
 
     #[test]

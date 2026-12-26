@@ -1,0 +1,19 @@
+{
+ "about": "Tests of plonk.t.sol that passed in Foundry with solc 0.8.30 (via IR, optimizer, Cancun), with proofs of snarkjs 0.8.1 in plonk_proofs.json. To renew: as for lifecycle_evm.json, with plonk_proofs.json beside the test.",
+ "test": "0xe78e2e1324cd0dfe7d1ba922a39e2c0ce8f2979962ef5b1f6a1ae75a8dae9490",
+ "sources": {
+  "plonk_verifier.sol": "0xd28f73408047394fe65d1254bff9c9d826004d1ddbb7db77b985e04c51ecfede",
+  "plonk_verifier_one_input.sol": "0x1e250e8fa9fb3cb2b4125e2f677edbe3c8695d88143e3cde2959e5506d83c9af",
+  "plonk_verifier_statute.sol": "0x6c4dc7cb84cc477caaeb1830b5f91de350401d05ea2780e5e7a5524c0e30a7fc",
+  "private_statute_hidden.sol": "0x70e15df234040ee12d58ada807548df58208aa8b3052991afb01c2492cb64d8d"
+ },
+ "passed": [
+  "test_ARefusedProofDoesNotTakeTheForwardedGas",
+  "test_AStatuteIsExecutedWithAProof",
+  "test_AnEmptyProofIsRefused",
+  "test_EveryPointOfTheProofCounts",
+  "test_EveryPublicInputCounts",
+  "test_EveryWordOfTheProofCounts",
+  "test_ProofsOfSnarkjsAreAccepted"
+ ]
+}

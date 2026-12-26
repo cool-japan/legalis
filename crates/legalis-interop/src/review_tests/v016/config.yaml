@@ -1,0 +1,13 @@
+source_dir: out016/src
+output_dir: out016/batchout
+source_format: L4
+target_formats:
+- Catala
+recursive: true
+pattern: null
+max_parallel: 1
+enable_cache: true
+cache_size: 100
+skip_existing: false
+enable_checkpoints: true
+checkpoint_file: out016/batch.yaml

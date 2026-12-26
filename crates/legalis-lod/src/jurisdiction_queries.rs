@@ -3,7 +3,11 @@
 //! This module provides advanced query capabilities for jurisdiction geometries,
 //! including spatial queries, hierarchical queries, and relationship detection.
 
+use crate::iri::{double_literal, iri_ref, prefix_declaration, string_literal};
 use std::collections::HashMap;
+
+/// The unit of the distances asked for.
+const METRE: &str = "<http://www.opengis.net/def/uom/OGC/1.0/metre>";
 
 /// Query results for jurisdiction queries
 #[derive(Debug, Clone)]
@@ -117,8 +121,8 @@ impl JurisdictionQuery {
             .where_clauses
             .push("?jurisdiction rdfs:label ?name".to_string());
         query.parts.where_clauses.push(format!(
-            "?jurisdiction legalis:jurisdictionType \"{}\"",
-            jurisdiction_type
+            "?jurisdiction legalis:jurisdictionType {}",
+            string_literal(jurisdiction_type)
         ));
         query.build()
     }
@@ -164,42 +168,27 @@ impl JurisdictionQuery {
             .parts
             .where_clauses
             .push("?jurisdiction rdfs:label ?name".to_string());
-        query
-            .parts
-            .where_clauses
-            .push(format!("?jurisdiction geo:sfWithin <{}>", parent_uri));
+        query.parts.where_clauses.push(format!(
+            "?jurisdiction geo:sfWithin {}",
+            iri_ref(parent_uri)
+        ));
         query.build()
     }
 
     /// Finds neighboring jurisdictions (those that touch or share a border)
     pub fn neighboring_jurisdictions(jurisdiction_uri: &str) -> String {
+        let own = iri_ref(jurisdiction_uri);
         let mut query = Self::new("https://example.org/");
         query.parts.select.push("?neighbor".to_string());
         query.parts.select.push("?name".to_string());
-        query
-            .parts
-            .where_clauses
-            .push(format!("<{}>", "geo:hasGeometry ?geom1"));
-        query
-            .parts
-            .where_clauses
-            .push("?neighbor a eli:Jurisdiction".to_string());
-        query
-            .parts
-            .where_clauses
-            .push("?neighbor rdfs:label ?name".to_string());
-        query
-            .parts
-            .where_clauses
-            .push("?neighbor geo:hasGeometry ?geom2".to_string());
-        query
-            .parts
-            .where_clauses
-            .push(format!("FILTER (<{}> != ?neighbor)", jurisdiction_uri));
-        query.parts.where_clauses.push(
-            "FILTER (geof:sfTouches(?geom1, ?geom2) || geof:sfOverlaps(?geom1, ?geom2))"
-                .to_string(),
-        );
+        query.parts.where_clauses.extend([
+            format!("{own} geo:hasGeometry/geo:asWKT ?wkt1"),
+            "?neighbor a eli:Jurisdiction".to_string(),
+            "?neighbor rdfs:label ?name".to_string(),
+            "?neighbor geo:hasGeometry/geo:asWKT ?wkt2".to_string(),
+            format!("FILTER ({own} != ?neighbor)"),
+            "FILTER (geof:sfTouches(?wkt1, ?wkt2) || geof:sfOverlaps(?wkt1, ?wkt2))".to_string(),
+        ]);
         query.build()
     }
 
@@ -268,7 +257,7 @@ impl JurisdictionQuery {
         query.build()
     }
 
-    /// Finds jurisdictions by area size
+    /// Finds jurisdictions by area size, in square metres
     pub fn by_area_size(min_area: Option<f64>, max_area: Option<f64>) -> String {
         let mut query = Self::new("https://example.org/");
         query.parts.select.push("?jurisdiction".to_string());
@@ -289,14 +278,18 @@ impl JurisdictionQuery {
         query
             .parts
             .where_clauses
-            .push("BIND(geof:area(?geom) AS ?area)".to_string());
+            .push("?geom geo:asWKT ?wkt".to_string());
+        query
+            .parts
+            .where_clauses
+            .push("BIND(geof:metricArea(?wkt) AS ?area)".to_string());
 
         let mut filters = Vec::new();
         if let Some(min) = min_area {
-            filters.push(format!("?area >= {}", min));
+            filters.push(format!("?area >= {}", double_literal(min)));
         }
         if let Some(max) = max_area {
-            filters.push(format!("?area <= {}", max));
+            filters.push(format!("?area <= {}", double_literal(max)));
         }
         if !filters.is_empty() {
             query.parts.filter = Some(filters.join(" && "));
@@ -312,7 +305,7 @@ impl JurisdictionQuery {
 
         // Prefixes
         for (prefix, uri) in &self.parts.prefixes {
-            query.push_str(&format!("PREFIX {}: <{}>\n", prefix, uri));
+            query.push_str(&prefix_declaration(prefix, uri));
         }
         query.push('\n');
 
@@ -381,7 +374,8 @@ pub struct JurisdictionDistance {
 }
 
 impl JurisdictionDistance {
-    /// Creates a SPARQL query to find distances between jurisdictions
+    /// Creates a SPARQL query to find distances between jurisdictions, in
+    /// metres
     pub fn distance_query(from_uri: &str, to_uri: &str) -> String {
         format!(
             r#"PREFIX geo: <http://www.opengis.net/ont/geosparql#>
@@ -389,18 +383,20 @@ PREFIX geof: <http://www.opengis.net/def/function/geosparql/>
 
 SELECT ?distance
 WHERE {{
-  <{}> geo:hasGeometry ?geom1 .
-  <{}> geo:hasGeometry ?geom2 .
+  {} geo:hasGeometry ?geom1 .
+  {} geo:hasGeometry ?geom2 .
   ?geom1 geo:asWKT ?wkt1 .
   ?geom2 geo:asWKT ?wkt2 .
-  BIND(geof:distance(?wkt1, ?wkt2) AS ?distance)
+  BIND(geof:distance(?wkt1, ?wkt2, {METRE}) AS ?distance)
 }}
 "#,
-            from_uri, to_uri
+            iri_ref(from_uri),
+            iri_ref(to_uri)
         )
     }
 
-    /// Creates a query to find nearest jurisdictions to a point
+    /// Creates a query to find nearest jurisdictions to a point, with the
+    /// distance in metres
     pub fn nearest_jurisdictions(lon: f64, lat: f64, limit: usize) -> String {
         format!(
             r#"PREFIX geo: <http://www.opengis.net/ont/geosparql#>
@@ -414,7 +410,7 @@ WHERE {{
   ?jurisdiction rdfs:label ?name .
   ?jurisdiction geo:hasGeometry ?geom .
   ?geom geo:asWKT ?wkt .
-  BIND(geof:distance(?wkt, "POINT ({} {})"^^geo:wktLiteral) AS ?distance)
+  BIND(geof:distance(?wkt, "POINT ({} {})"^^geo:wktLiteral, {METRE}) AS ?distance)
 }}
 ORDER BY ?distance
 LIMIT {}

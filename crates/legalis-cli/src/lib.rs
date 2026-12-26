@@ -238,7 +238,7 @@ pub enum Commands {
 
     /// Compare two statute files
     Diff {
-        /// First statute file
+        /// First statute file (the DSL, or JSON if its name ends with .json)
         #[arg(short, long)]
         old: String,
 
@@ -249,6 +249,10 @@ pub enum Commands {
         /// Output format
         #[arg(long, default_value = "text")]
         diff_format: DiffFormat,
+
+        /// Fail when the changes are of this severity or a higher one
+        #[arg(long, value_name = "SEVERITY")]
+        fail_on: Option<DiffSeverity>,
     },
 
     /// Run a simulation on a population

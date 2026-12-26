@@ -10,7 +10,8 @@ use crate::{
 use legalis_core::{Effect, EffectType, Statute};
 use serde::{Deserialize, Serialize};
 
-/// LegalCite citation structure (simplified).
+/// A citation of a document that the exporter writes: the fields below; other
+/// elements of LegalCiteM are not read.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[allow(dead_code)]
 struct LegalCitation {
@@ -148,12 +149,9 @@ impl Default for LegalCiteExporter {
     }
 }
 
-impl FormatExporter for LegalCiteExporter {
-    fn format(&self) -> LegalFormat {
-        LegalFormat::LegalCite
-    }
-
-    fn export(&self, statutes: &[Statute]) -> InteropResult<(String, ConversionReport)> {
+impl LegalCiteExporter {
+    /// Writes the document. Its report does not name every loss.
+    fn render(&self, statutes: &[Statute]) -> InteropResult<(String, ConversionReport)> {
         let mut report = ConversionReport::new(LegalFormat::Legalis, LegalFormat::LegalCite);
 
         let citations: Vec<LegalCitation> = statutes
@@ -174,12 +172,19 @@ impl FormatExporter for LegalCiteExporter {
 
         Ok((output, report))
     }
+}
 
-    fn can_represent(&self, _statute: &Statute) -> Vec<String> {
-        vec![
-            "Complex preconditions not supported".to_string(),
-            "Effect semantics reduced to citations".to_string(),
-        ]
+impl FormatExporter for LegalCiteExporter {
+    fn format(&self) -> LegalFormat {
+        LegalFormat::LegalCite
+    }
+
+    fn export(&self, statutes: &[Statute]) -> InteropResult<(String, ConversionReport)> {
+        crate::loss::with_report(statutes, self.format(), |s| self.render(s))
+    }
+
+    fn can_represent(&self, statute: &Statute) -> Vec<String> {
+        crate::loss::unrepresented(statute, self.format(), |s| self.render(s))
     }
 }
 

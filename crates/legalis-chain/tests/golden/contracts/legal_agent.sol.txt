@@ -1,0 +1,225 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+/// @dev Accepts EIP-712 statements of registered signers
+abstract contract AttestedStatements {
+    address public immutable signerAdmin;
+    mapping(address => bool) public isSigner;
+    /// @notice The nonce of the next statement about a subject
+    mapping(bytes32 => uint256) public nonces;
+    bytes32 private immutable _nameHash;
+
+    event SignerSet(address indexed signer, bool accepted);
+
+    constructor(string memory name, address firstSigner) {
+        require(firstSigner != address(0), "Signer required");
+        signerAdmin = msg.sender;
+        _nameHash = keccak256(bytes(name));
+        isSigner[firstSigner] = true;
+        emit SignerSet(firstSigner, true);
+    }
+
+    /// @notice Register or remove a signer
+    function setSigner(address signer, bool accepted) external {
+        require(msg.sender == signerAdmin, "Not authorized");
+        require(signer != address(0), "Signer required");
+        isSigner[signer] = accepted;
+        emit SignerSet(signer, accepted);
+    }
+
+    /// @notice The EIP-712 domain separator
+    function domainSeparator() public view returns (bytes32) {
+        return keccak256(abi.encode(
+            keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"),
+            _nameHash,
+            keccak256("1"),
+            block.chainid,
+            address(this)
+        ));
+    }
+
+    /// @dev Whether a registered signer signed the statement
+    function _isAttested(bytes32 structHash, uint256 deadline, bytes calldata signature)
+        internal view returns (bool)
+    {
+        if (block.timestamp > deadline || signature.length != 65) return false;
+        bytes32 r = bytes32(signature[0:32]);
+        bytes32 s = bytes32(signature[32:64]);
+        uint8 v = uint8(signature[64]);
+        // Of the two signatures (r, s) and (r, -s) only the lower one is accepted.
+        if (uint256(s) > 0x7fffffffffffffffffffffffffffffff5d576e7357a4501ddfe92f46681b20a0) return false;
+        bytes32 digest = keccak256(abi.encodePacked("\x19\x01", domainSeparator(), structHash));
+        address signer = ecrecover(digest, v, r, s);
+        return signer != address(0) && isSigner[signer];
+    }
+
+    /// @dev Requires the statement and uses up the nonce it was signed with
+    function _requireAttested(
+        bytes32 subject,
+        bytes32 structHash,
+        uint256 deadline,
+        bytes calldata signature
+    ) internal {
+        require(_isAttested(structHash, deadline, signature), "Statement not attested");
+        nonces[subject] += 1;
+    }
+}
+
+/// @title Sample - Personal Legal Agent Contract
+/// @notice Keeps the findings that a registered signer attests about its users
+/// @dev Compliance: true, contract review: true, risk assessment: true
+contract Sample is AttestedStatements {
+    /// @notice User legal profile
+    struct LegalProfile {
+        address user;
+        bytes32 profileHash;
+        uint256 createdAt;
+        bool active;
+    }
+
+    mapping(address => LegalProfile) public profiles;
+
+    event ProfileCreated(address indexed user, bytes32 profileHash);
+
+    constructor(address firstSigner) AttestedStatements("Sample", firstSigner) {}
+
+    /// @notice Create legal profile
+    function createProfile(bytes32 profileHash) external {
+        require(!profiles[msg.sender].active, "Profile already exists");
+        profiles[msg.sender] = LegalProfile({
+            user: msg.sender,
+            profileHash: profileHash,
+            createdAt: block.timestamp,
+            active: true
+        });
+        emit ProfileCreated(msg.sender, profileHash);
+    }
+
+    /// @notice Compliance checks
+    struct ComplianceCheck {
+        bytes32 checkHash;
+        uint256 timestamp;
+        bool passed;
+        string jurisdiction;
+    }
+
+    mapping(address => ComplianceCheck[]) public complianceHistory;
+
+    /// @notice Type of the statement a signer signs
+    bytes32 public constant COMPLIANCE_FINDING_TYPEHASH = keccak256(
+        "ComplianceFinding(address user,bytes32 checkHash,string jurisdiction,bool passed,uint256 nonce,uint256 deadline)"
+    );
+
+    event ComplianceCheckPerformed(address indexed user, bool passed, string jurisdiction);
+
+    /// @notice Record a signed compliance finding about the caller
+    /// @param checkHash Hash of what was checked
+    function performComplianceCheck(
+        bytes32 checkHash,
+        string calldata jurisdiction,
+        bool passed,
+        uint256 deadline,
+        bytes calldata signature
+    ) external returns (bool) {
+        require(profiles[msg.sender].active, "Profile not found");
+        bytes32 subject = keccak256(abi.encode(COMPLIANCE_FINDING_TYPEHASH, msg.sender));
+        bytes32 statement = keccak256(abi.encode(
+            COMPLIANCE_FINDING_TYPEHASH, msg.sender, checkHash, keccak256(bytes(jurisdiction)), passed, nonces[subject], deadline
+        ));
+        _requireAttested(subject, statement, deadline, signature);
+
+        complianceHistory[msg.sender].push(ComplianceCheck({
+            checkHash: checkHash,
+            timestamp: block.timestamp,
+            passed: passed,
+            jurisdiction: jurisdiction
+        }));
+        emit ComplianceCheckPerformed(msg.sender, passed, jurisdiction);
+        return passed;
+    }
+
+    /// @notice Contract review results
+    struct ReviewResult {
+        bytes32 contractHash;
+        uint256 riskScore;
+        bytes32 analysisHash;
+        uint256 timestamp;
+    }
+
+    mapping(bytes32 => ReviewResult) public reviews;
+
+    /// @notice Type of the statement a signer signs
+    bytes32 public constant CONTRACT_REVIEW_TYPEHASH = keccak256(
+        "ContractReview(bytes32 contractHash,uint256 riskScore,bytes32 analysisHash,uint256 nonce,uint256 deadline)"
+    );
+
+    event ContractReviewed(bytes32 indexed contractHash, uint256 riskScore);
+
+    /// @notice Record the signed review of a contract
+    /// @param contractHash Keccak-256 digest of the contract
+    /// @param riskScore 0 (none) to 100
+    /// @param analysisHash Hash of the written analysis
+    function reviewContract(
+        bytes32 contractHash,
+        uint256 riskScore,
+        bytes32 analysisHash,
+        uint256 deadline,
+        bytes calldata signature
+    ) external returns (uint256) {
+        require(riskScore <= 100, "Invalid score");
+        bytes32 subject = keccak256(abi.encode(CONTRACT_REVIEW_TYPEHASH, contractHash));
+        bytes32 statement = keccak256(abi.encode(
+            CONTRACT_REVIEW_TYPEHASH, contractHash, riskScore, analysisHash, nonces[subject], deadline
+        ));
+        _requireAttested(subject, statement, deadline, signature);
+
+        reviews[contractHash] = ReviewResult({
+            contractHash: contractHash,
+            riskScore: riskScore,
+            analysisHash: analysisHash,
+            timestamp: block.timestamp
+        });
+        emit ContractReviewed(contractHash, riskScore);
+        return riskScore;
+    }
+
+    /// @notice Risk assessment of a user
+    struct RiskResult {
+        uint256 riskScore;
+        bytes32 analysisHash;
+        uint256 timestamp;
+    }
+
+    mapping(address => RiskResult) public risks;
+
+    /// @notice Type of the statement a signer signs
+    bytes32 public constant RISK_FINDING_TYPEHASH = keccak256(
+        "RiskFinding(address user,uint256 riskScore,bytes32 analysisHash,uint256 nonce,uint256 deadline)"
+    );
+
+    event RiskAssessed(address indexed user, uint256 riskScore);
+
+    /// @notice Record a signed risk assessment of the caller
+    /// @param riskScore 0 (none) to 100
+    function recordRisk(
+        uint256 riskScore,
+        bytes32 analysisHash,
+        uint256 deadline,
+        bytes calldata signature
+    ) external {
+        require(profiles[msg.sender].active, "Profile not found");
+        require(riskScore <= 100, "Invalid score");
+        bytes32 subject = keccak256(abi.encode(RISK_FINDING_TYPEHASH, msg.sender));
+        bytes32 statement = keccak256(abi.encode(
+            RISK_FINDING_TYPEHASH, msg.sender, riskScore, analysisHash, nonces[subject], deadline
+        ));
+        _requireAttested(subject, statement, deadline, signature);
+
+        risks[msg.sender] = RiskResult({
+            riskScore: riskScore,
+            analysisHash: analysisHash,
+            timestamp: block.timestamp
+        });
+        emit RiskAssessed(msg.sender, riskScore);
+    }
+}

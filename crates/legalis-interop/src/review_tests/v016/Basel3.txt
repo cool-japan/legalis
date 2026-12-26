@@ -1,0 +1,11 @@
+{
+  "metadata": {
+    "report_id": "BASEL3-REPORT-001",
+    "bank_lei": "BANK123456789012",
+    "reporting_date": "2024-12-31",
+    "jurisdiction": "Global",
+    "supervisor": "BIS"
+  },
+  "capital_requirements": [],
+  "liquidity_requirements": []
+}

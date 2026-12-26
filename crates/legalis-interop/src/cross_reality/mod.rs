@@ -17,9 +17,9 @@
 //! - **Metaverse-native** ([`metaverse`]): an interactive virtual-world scene
 //!   graph with avatar interactions and portals between linked provisions.
 //!
-//! Every format embeds a [`StructuredStatute`] provenance record (reused from
+//! Every format embeds a [`StructuredStatute`](crate::formats_nextgen::StructuredStatute) provenance record (reused from
 //! [`crate::formats_nextgen`]) so that, in addition to its immersive view, it
-//! losslessly round-trips the underlying [`Statute`] set through the standard
+//! losslessly round-trips the underlying [`Statute`](legalis_core::Statute) set through the standard
 //! [`crate::FormatImporter`] / [`crate::FormatExporter`] pipeline.
 //!
 //! All geometry is computed by deterministic, dependency-free formulas (beyond

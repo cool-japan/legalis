@@ -5,6 +5,7 @@
 
 use crate::{ConversionReport, InteropResult, LegalConverter, LegalFormat};
 use legalis_core::Statute;
+use legalis_core::digest::statute_digest;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
@@ -59,8 +60,8 @@ impl StatuteDiff {
         let mut unchanged = 0;
 
         // Build maps for efficient lookup
-        let old_map: HashMap<_, _> = old_statutes.iter().map(|s| (&s.id, s)).collect();
-        let new_map: HashMap<_, _> = new_statutes.iter().map(|s| (&s.id, s)).collect();
+        let old_map = Self::by_id(old_statutes);
+        let new_map = Self::by_id(new_statutes);
 
         let old_ids: HashSet<_> = old_map.keys().copied().collect();
         let new_ids: HashSet<_> = new_map.keys().copied().collect();
@@ -69,7 +70,7 @@ impl StatuteDiff {
         for id in new_ids.difference(&old_ids) {
             if let Some(statute) = new_map.get(id) {
                 changes.push(StatuteChange {
-                    id: id.to_string(),
+                    id: id.0.to_string(),
                     change_type: ChangeType::Added,
                     old_statute: None,
                     new_statute: Some((*statute).clone()),
@@ -82,7 +83,7 @@ impl StatuteDiff {
         for id in old_ids.difference(&new_ids) {
             if let Some(statute) = old_map.get(id) {
                 changes.push(StatuteChange {
-                    id: id.to_string(),
+                    id: id.0.to_string(),
                     change_type: ChangeType::Removed,
                     old_statute: Some((*statute).clone()),
                     new_statute: None,
@@ -96,7 +97,7 @@ impl StatuteDiff {
             if let (Some(old_statute), Some(new_statute)) = (old_map.get(id), new_map.get(id)) {
                 if Self::statutes_equal(old_statute, new_statute) {
                     changes.push(StatuteChange {
-                        id: id.to_string(),
+                        id: id.0.to_string(),
                         change_type: ChangeType::Unchanged,
                         old_statute: Some((*old_statute).clone()),
                         new_statute: Some((*new_statute).clone()),
@@ -104,7 +105,7 @@ impl StatuteDiff {
                     unchanged += 1;
                 } else {
                     changes.push(StatuteChange {
-                        id: id.to_string(),
+                        id: id.0.to_string(),
                         change_type: ChangeType::Modified,
                         old_statute: Some((*old_statute).clone()),
                         new_statute: Some((*new_statute).clone()),
@@ -123,13 +124,26 @@ impl StatuteDiff {
         }
     }
 
+    /// The statutes by id; those that share one also by their position among
+    /// them.
+    fn by_id(statutes: &[Statute]) -> HashMap<(&str, usize), &Statute> {
+        let mut seen: HashMap<&str, usize> = HashMap::new();
+        statutes
+            .iter()
+            .map(|s| {
+                let n = seen.entry(&s.id).or_default();
+                *n += 1;
+                ((s.id.as_str(), *n), s)
+            })
+            .collect()
+    }
+
     fn statutes_equal(a: &Statute, b: &Statute) -> bool {
-        // Simple comparison - could be made more sophisticated
-        a.id == b.id
-            && a.title == b.title
-            && a.preconditions.len() == b.preconditions.len()
-            && a.effect.effect_type == b.effect.effect_type
-            && a.effect.description == b.effect.description
+        // Every field counts. A statute without a digest counts as changed.
+        match (statute_digest(a), statute_digest(b)) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        }
     }
 
     /// Returns true if there are any changes.
@@ -202,7 +216,10 @@ impl IncrementalConverter {
 
     /// Performs incremental conversion.
     ///
-    /// Only converts changed statutes and merges with previous output.
+    /// Reads `source`, reports what changed since the previous call and
+    /// writes the output. The output always is that of the whole source: the
+    /// formats have parts that depend on all statutes, so there is nothing a
+    /// partial output could be merged into.
     ///
     /// # Arguments
     /// * `source` - New source text
@@ -220,59 +237,13 @@ impl IncrementalConverter {
         // Import new statutes
         let (new_statutes, mut import_report) = self.converter.import(source, source_format)?;
 
-        // Check if we have previous state
-        if let Some(state) = &self.state
-            && state.source_format == source_format
-            && state.target_format == target_format
-        {
-            // Compute diff
-            let diff = StatuteDiff::compute(&state.last_statutes, &new_statutes);
+        // The changes since the previous conversion of this kind.
+        let previous = self
+            .state
+            .as_ref()
+            .filter(|s| s.source_format == source_format && s.target_format == target_format)
+            .map(|state| StatuteDiff::compute(&state.last_statutes, &new_statutes));
 
-            if !diff.has_changes() {
-                // No changes, return cached output
-                return Ok((state.last_output.clone(), state.last_report.clone(), diff));
-            }
-
-            // Only convert changed statutes
-            let changed_statutes: Vec<_> = diff
-                .changes
-                .iter()
-                .filter_map(|change| match change.change_type {
-                    ChangeType::Added | ChangeType::Modified => change.new_statute.clone(),
-                    _ => None,
-                })
-                .collect();
-
-            // Convert changed statutes
-            let (_partial_output, export_report) =
-                self.converter.export(&changed_statutes, target_format)?;
-
-            // Merge reports
-            import_report.target_format = Some(target_format);
-            import_report
-                .unsupported_features
-                .extend(export_report.unsupported_features);
-            import_report.warnings.extend(export_report.warnings);
-            import_report.confidence =
-                (import_report.confidence * export_report.confidence).max(0.0);
-
-            // For now, we do a full conversion of all statutes
-            // A more sophisticated implementation would merge the partial output
-            let (full_output, _) = self.converter.export(&new_statutes, target_format)?;
-
-            // Update state
-            self.state = Some(IncrementalState::new(
-                source_format,
-                target_format,
-                new_statutes,
-                full_output.clone(),
-                import_report.clone(),
-            ));
-
-            return Ok((full_output, import_report, diff));
-        }
-
-        // No previous state or format mismatch - do full conversion
         let (output, export_report) = self.converter.export(&new_statutes, target_format)?;
 
         import_report.target_format = Some(target_format);
@@ -282,7 +253,7 @@ impl IncrementalConverter {
         import_report.warnings.extend(export_report.warnings);
         import_report.confidence = (import_report.confidence * export_report.confidence).max(0.0);
 
-        let diff = StatuteDiff {
+        let diff = previous.unwrap_or_else(|| StatuteDiff {
             changes: new_statutes
                 .iter()
                 .map(|s| StatuteChange {
@@ -296,7 +267,7 @@ impl IncrementalConverter {
             modifications: 0,
             removals: 0,
             unchanged: 0,
-        };
+        });
 
         // Save state
         self.state = Some(IncrementalState::new(

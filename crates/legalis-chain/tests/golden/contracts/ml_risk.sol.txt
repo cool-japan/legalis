@@ -1,0 +1,98 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+/// @title Sample - Risk Assessment
+/// @notice Keeps the risk scores (0 to 100) that the oracle reports
+/// @dev Risk types: 0 security, 1 economic. Continuous monitoring expected of the oracle: true
+contract Sample {
+    /// @notice Risk assessment result
+    struct RiskAssessment {
+        uint256 timestamp;
+        uint256 blockNumber;
+        uint8 riskScore;
+        uint8 riskType;
+        bool anomalyDetected;
+        string details;
+    }
+
+    RiskAssessment[] public assessments;
+    /// @notice Indexes of the assessments of a risk type
+    mapping(uint8 => uint256[]) public historyOf;
+
+    uint8 public constant RISK_THRESHOLD = 70;
+    /// @notice Blocks that count as recent
+    uint64 public constant HISTORICAL_WINDOW = 10000;
+    /// @dev One bit per risk type
+    uint256 private constant RISK_TYPES = 3;
+
+    event RiskAssessed(uint256 indexed assessmentId, uint8 riskScore, bool anomaly);
+    event HighRiskDetected(uint256 indexed assessmentId, uint8 riskScore);
+    event AnomalyDetected(uint256 indexed assessmentId);
+
+    address public immutable riskOracle;
+
+    constructor(address _riskOracle) {
+        require(_riskOracle != address(0), "Oracle required");
+        riskOracle = _riskOracle;
+    }
+
+    /// @notice Report a risk score
+    function assessRisk(uint8 riskType, uint8 riskScore, string calldata details)
+        external returns (uint256)
+    {
+        require(msg.sender == riskOracle, "Not authorized");
+        require(riskScore <= 100, "Invalid score");
+        require((RISK_TYPES >> riskType) & 1 == 1, "Unknown risk type");
+
+        bool anomaly = _detectAnomaly(riskType, riskScore);
+        uint256 assessmentId = assessments.length;
+        assessments.push(RiskAssessment({
+            timestamp: block.timestamp,
+            blockNumber: block.number,
+            riskScore: riskScore,
+            riskType: riskType,
+            anomalyDetected: anomaly,
+            details: details
+        }));
+        historyOf[riskType].push(assessmentId);
+
+        emit RiskAssessed(assessmentId, riskScore, anomaly);
+        if (riskScore >= RISK_THRESHOLD) {
+            emit HighRiskDetected(assessmentId, riskScore);
+        }
+        if (anomaly) {
+            emit AnomalyDetected(assessmentId);
+        }
+        return assessmentId;
+    }
+
+    /// @notice Scores looked at for an anomaly
+    uint256 public constant MAX_SAMPLES = 64;
+    uint256 public constant MIN_SAMPLES = 8;
+
+    /// @dev Whether the score is more than two standard deviations from the mean of the latest
+    /// scores of its type: (n * score - sum)^2 > 4 * (n * sumOfSquares - sum^2)
+    function _detectAnomaly(uint8 riskType, uint8 riskScore) internal view returns (bool) {
+        uint256[] storage history = historyOf[riskType];
+        uint256 n;
+        uint256 sum;
+        uint256 squares;
+        for (uint256 i = history.length; i > 0 && n < MAX_SAMPLES; i--) {
+            RiskAssessment storage past = assessments[history[i - 1]];
+            if (past.blockNumber + HISTORICAL_WINDOW < block.number) break;
+            n += 1;
+            sum += past.riskScore;
+            squares += uint256(past.riskScore) * past.riskScore;
+        }
+        if (n < MIN_SAMPLES) return false;
+        uint256 scaled = n * riskScore;
+        uint256 distance = scaled > sum ? scaled - sum : sum - scaled;
+        return distance * distance > 4 * (n * squares - sum * sum);
+    }
+
+    /// @notice The score reported last
+    function latestRisk() external view returns (uint8) {
+        require(assessments.length > 0, "No assessment");
+        return assessments[assessments.length - 1].riskScore;
+    }
+}

@@ -165,15 +165,8 @@ impl ToCore for EffectNode {
     type Output = legalis_core::Effect;
 
     fn to_core(&self) -> DslResult<Self::Output> {
-        let effect_type = match self.effect_type.to_lowercase().as_str() {
-            "grant" => legalis_core::EffectType::Grant,
-            "revoke" => legalis_core::EffectType::Revoke,
-            "obligation" => legalis_core::EffectType::Obligation,
-            "prohibition" => legalis_core::EffectType::Prohibition,
-            "monetary" | "transfer" => legalis_core::EffectType::MonetaryTransfer,
-            "status" => legalis_core::EffectType::StatusChange,
-            _ => legalis_core::EffectType::Custom,
-        };
+        let effect_type = crate::ExpectedEffect::from_keyword(&self.effect_type)
+            .map_or(legalis_core::EffectType::Custom, |kind| kind.effect_type());
 
         let mut effect = legalis_core::Effect::new(effect_type, &self.description);
         for (key, value) in &self.parameters {

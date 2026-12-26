@@ -1,0 +1,155 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+/// @dev Accepts EIP-712 statements of registered signers
+abstract contract AttestedStatements {
+    address public immutable signerAdmin;
+    mapping(address => bool) public isSigner;
+    /// @notice The nonce of the next statement about a subject
+    mapping(bytes32 => uint256) public nonces;
+    bytes32 private immutable _nameHash;
+
+    event SignerSet(address indexed signer, bool accepted);
+
+    constructor(string memory name, address firstSigner) {
+        require(firstSigner != address(0), "Signer required");
+        signerAdmin = msg.sender;
+        _nameHash = keccak256(bytes(name));
+        isSigner[firstSigner] = true;
+        emit SignerSet(firstSigner, true);
+    }
+
+    /// @notice Register or remove a signer
+    function setSigner(address signer, bool accepted) external {
+        require(msg.sender == signerAdmin, "Not authorized");
+        require(signer != address(0), "Signer required");
+        isSigner[signer] = accepted;
+        emit SignerSet(signer, accepted);
+    }
+
+    /// @notice The EIP-712 domain separator
+    function domainSeparator() public view returns (bytes32) {
+        return keccak256(abi.encode(
+            keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"),
+            _nameHash,
+            keccak256("1"),
+            block.chainid,
+            address(this)
+        ));
+    }
+
+    /// @dev Whether a registered signer signed the statement
+    function _isAttested(bytes32 structHash, uint256 deadline, bytes calldata signature)
+        internal view returns (bool)
+    {
+        if (block.timestamp > deadline || signature.length != 65) return false;
+        bytes32 r = bytes32(signature[0:32]);
+        bytes32 s = bytes32(signature[32:64]);
+        uint8 v = uint8(signature[64]);
+        // Of the two signatures (r, s) and (r, -s) only the lower one is accepted.
+        if (uint256(s) > 0x7fffffffffffffffffffffffffffffff5d576e7357a4501ddfe92f46681b20a0) return false;
+        bytes32 digest = keccak256(abi.encodePacked("\x19\x01", domainSeparator(), structHash));
+        address signer = ecrecover(digest, v, r, s);
+        return signer != address(0) && isSigner[signer];
+    }
+
+    /// @dev Requires the statement and uses up the nonce it was signed with
+    function _requireAttested(
+        bytes32 subject,
+        bytes32 structHash,
+        uint256 deadline,
+        bytes calldata signature
+    ) internal {
+        require(_isAttested(structHash, deadline, signature), "Statement not attested");
+        nonces[subject] += 1;
+    }
+}
+/// @title Credits
+/// @notice Register of carbon credits (removal of carbon)
+/// @dev A registered signer, the verifier, confirms with an EIP-712 statement that a credit
+/// stands in a registry under a serial, and that nobody else can use it there. The contract
+/// trusts the signers with this.
+contract Credits is AttestedStatements {
+    struct CarbonCredit {
+        address issuer;
+        uint256 tokens;
+        /// @dev Hash of the name of the registry and the serial there
+        bytes32 registryEntry;
+        uint256 issuedAt;
+        bool verified;
+    }
+
+    /// @notice CO2 equivalent of a token in kilograms
+    uint256 public constant CO2_PER_TOKEN = 1000;
+    mapping(uint256 => CarbonCredit) public credits;
+    uint256 public totalCredits;
+    mapping(uint256 creditId => mapping(address holder => uint256)) public balanceOf;
+    /// @notice Whether a registry entry is used up by a verified credit
+    mapping(bytes32 => bool) public registryEntryUsed;
+    /// @notice Tokens that are used up
+    uint256 public totalRetired;
+    mapping(uint256 creditId => mapping(address holder => uint256)) public retiredBy;
+
+    event CreditIssued(uint256 indexed creditId, address indexed issuer, uint256 tokens, bytes32 registryEntry);
+    event CreditVerified(uint256 indexed creditId);
+    event CreditTransferred(uint256 indexed creditId, address indexed from, address indexed to, uint256 tokens);
+    event CreditRetired(uint256 indexed creditId, address indexed holder, uint256 tokens, string beneficiary);
+
+    /// @notice Type of the statement a signer signs
+    bytes32 public constant CARBON_CREDIT_CHECK_TYPEHASH = keccak256(
+        "CarbonCreditCheck(uint256 creditId,address issuer,uint256 tokens,uint256 co2PerToken,bytes32 registryEntry,uint256 nonce,uint256 deadline)"
+    );
+
+    constructor(address firstSigner) AttestedStatements("Credits", firstSigner) {}
+
+    /// @notice Enter a credit. It is worth nothing before it is verified.
+    function issueCredit(uint256 tokens, bytes32 registryEntry) external returns (uint256 creditId) {
+        require(tokens > 0 && tokens <= type(uint128).max, "Invalid amount");
+        require(registryEntry != bytes32(0), "Registry entry required");
+        creditId = totalCredits++;
+        credits[creditId] = CarbonCredit(msg.sender, tokens, registryEntry, block.timestamp, false);
+        emit CreditIssued(creditId, msg.sender, tokens, registryEntry);
+    }
+
+    /// @notice Verify a credit with the statement of a verifier. Its issuer gets the tokens.
+    function verifyCredit(uint256 creditId, uint256 deadline, bytes calldata signature) external {
+        CarbonCredit storage credit = credits[creditId];
+        require(credit.issuer != address(0), "No such credit");
+        require(!credit.verified, "Already verified");
+        require(!registryEntryUsed[credit.registryEntry], "Registry entry already used");
+        bytes32 subject = keccak256(abi.encode(CARBON_CREDIT_CHECK_TYPEHASH, creditId));
+        bytes32 statement = keccak256(abi.encode(
+            CARBON_CREDIT_CHECK_TYPEHASH, creditId, credit.issuer, credit.tokens, CO2_PER_TOKEN, credit.registryEntry, nonces[subject], deadline
+        ));
+        _requireAttested(subject, statement, deadline, signature);
+        credit.verified = true;
+        registryEntryUsed[credit.registryEntry] = true;
+        balanceOf[creditId][credit.issuer] = credit.tokens;
+        emit CreditVerified(creditId);
+        emit CreditTransferred(creditId, address(0), credit.issuer, credit.tokens);
+    }
+
+    /// @notice Give tokens of a credit to another account
+    function transferCredit(uint256 creditId, address to, uint256 tokens) external {
+        require(to != address(0), "Invalid recipient");
+        require(tokens > 0 && balanceOf[creditId][msg.sender] >= tokens, "Not enough tokens");
+        balanceOf[creditId][msg.sender] -= tokens;
+        balanceOf[creditId][to] += tokens;
+        emit CreditTransferred(creditId, msg.sender, to, tokens);
+    }
+
+    /// @notice Use up tokens of the caller for good
+    /// @param beneficiary For whom the emissions are offset
+    function retireCredit(uint256 creditId, uint256 tokens, string calldata beneficiary) external {
+        require(tokens > 0 && balanceOf[creditId][msg.sender] >= tokens, "Not enough tokens");
+        balanceOf[creditId][msg.sender] -= tokens;
+        retiredBy[creditId][msg.sender] += tokens;
+        totalRetired += tokens;
+        emit CreditRetired(creditId, msg.sender, tokens, beneficiary);
+    }
+
+    /// @notice CO2 equivalent of all retired tokens in kilograms
+    function getTotalCO2Offset() external view returns (uint256) {
+        return totalRetired * CO2_PER_TOKEN;
+    }
+}

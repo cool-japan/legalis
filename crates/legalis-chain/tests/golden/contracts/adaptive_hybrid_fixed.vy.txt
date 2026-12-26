@@ -1,0 +1,172 @@
+# @version ^0.3.0
+# @title AdaptivePayments
+# @notice A parameter that adapts itself: the mean of what the price, the usage
+# and, where there is a new one, the prediction suggest
+# @dev Between two adaptations pass at least UPDATE_FREQUENCY blocks
+
+# A Chainlink price feed
+interface PriceFeed:
+    def decimals() -> uint8: view
+    def latestRoundData() -> (uint80, int256, uint256, uint256, uint80): view
+
+struct ParameterHistory:
+    value: uint256
+    block_number: uint256
+    timestamp: uint256
+
+parameter_name: public(String[64])
+INITIAL_VALUE: public(constant(uint256)) = 500
+MIN_VALUE: public(constant(uint256)) = 0
+MAX_VALUE: public(constant(uint256)) = 340282366920938463463374607431768211455
+UPDATE_FREQUENCY: public(constant(uint256)) = 10
+
+current_value: public(uint256)
+last_update_block: public(uint256)
+history: public(HashMap[uint256, ParameterHistory])
+history_length: public(uint256)
+
+price_feed: public(immutable(address))
+# Age in seconds from which a price is refused
+max_price_age: public(immutable(uint256))
+# The price when the contract was deployed; it stands for the initial value
+reference_price: public(uint256)
+
+# Who reports the usage
+meter: public(immutable(address))
+# Usage in UPDATE_FREQUENCY blocks at which the value stays as it is
+target_usage: public(immutable(uint256))
+# Usage since the last adaptation
+usage: public(uint256)
+
+model_id: public(String[64])
+# Sends the predictions of the model, which runs off-chain
+model_oracle: public(immutable(address))
+prediction: public(uint256)
+prediction_pending: public(bool)
+
+event PredictionSubmitted:
+    predicted: uint256
+
+event ParameterUpdated:
+    old_value: uint256
+    new_value: uint256
+    block_number: uint256
+
+@external
+def __init__(feed: address, max_age: uint256, usage_meter: address, target: uint256):
+    assert feed.is_contract, "Price feed required"
+    assert max_age > 0, "Invalid price age"
+    price_feed = feed
+    max_price_age = max_age
+    self.reference_price = self._latest_price(feed, max_age)
+    assert usage_meter != empty(address), "Meter required"
+    assert target > 0 and target <= convert(max_value(uint64), uint256), "Invalid target"
+    meter = usage_meter
+    target_usage = target
+    first_oracle: address = 0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed
+    assert first_oracle != empty(address), "Oracle required"
+    model_oracle = first_oracle
+    self.model_id = "payments"
+    self.parameter_name = "payments"
+    self.current_value = INITIAL_VALUE
+    self.last_update_block = block.number
+    self.history[0] = ParameterHistory({
+        value: INITIAL_VALUE, block_number: block.number, timestamp: block.timestamp
+    })
+    self.history_length = 1
+
+@internal
+@view
+def _latest_price(feed: address, max_age: uint256) -> uint256:
+    """The price with the decimals of the feed; the contract trusts the feed"""
+    round_id: uint80 = 0
+    answer: int256 = 0
+    started_at: uint256 = 0
+    updated_at: uint256 = 0
+    answered_in: uint80 = 0
+    (round_id, answer, started_at, updated_at, answered_in) = PriceFeed(feed).latestRoundData()
+    assert answer > 0 and answer <= convert(max_value(uint96), int256), "Invalid price"
+    assert updated_at <= block.timestamp and block.timestamp - updated_at <= max_age, "Stale price"
+    return convert(answer, uint256)
+
+@internal
+@view
+def _market_value() -> uint256:
+    """initial value * price / reference price"""
+    return INITIAL_VALUE * self._latest_price(price_feed, max_price_age) / self.reference_price
+
+@external
+def record_usage(units: uint256):
+    """Report usage"""
+    assert msg.sender == meter, "Not authorized"
+    self.usage += units
+
+@internal
+@view
+def _usage_value() -> uint256:
+    """
+    The rule for the base fee in EIP-1559: the value changes by an eighth of its relative
+    distance to the target, and usage above twice the target counts as twice the target
+    """
+    blocks: uint256 = max(block.number - self.last_update_block, UPDATE_FREQUENCY)
+    target: uint256 = target_usage * blocks / UPDATE_FREQUENCY
+    used: uint256 = min(self.usage, 2 * target)
+    if used > target:
+        return self.current_value + max(self.current_value * (used - target) / target / 8, 1)
+    return self.current_value - self.current_value * (target - used) / target / 8
+
+@external
+def submit_prediction(predicted: uint256):
+    """Hand in a prediction of the best value; the next adaptation uses it"""
+    assert msg.sender == model_oracle, "Not authorized"
+    assert predicted >= MIN_VALUE and predicted <= MAX_VALUE, "Out of range"
+    self.prediction = predicted
+    self.prediction_pending = True
+    log PredictionSubmitted(predicted)
+
+@internal
+@view
+def _predicted_value() -> uint256:
+    """Exponential smoothing with the factor 1/4: a quarter of the way, at least 1"""
+    if self.prediction > self.current_value:
+        return self.current_value + (self.prediction - self.current_value + 3) / 4
+    return self.current_value - (self.current_value - self.prediction + 3) / 4
+
+@internal
+@view
+def _calculate_adaptation() -> uint256:
+    value: uint256 = 0
+    value = self._market_value() + self._usage_value()
+    if self.prediction_pending:
+        value = (value + self._predicted_value()) / 3
+    else:
+        value = value / 2
+    return min(max(value, MIN_VALUE), MAX_VALUE)
+
+@external
+@view
+def calculate_adaptation() -> uint256:
+    """The value that an adaptation would give now, within the limits"""
+    return self._calculate_adaptation()
+
+@external
+@view
+def can_update() -> bool:
+    """Whether an adaptation is due"""
+    return block.number >= self.last_update_block + UPDATE_FREQUENCY
+
+@external
+def adapt_parameter():
+    """Adapt the parameter; anyone can call this when it is due"""
+    assert block.number >= self.last_update_block + UPDATE_FREQUENCY, "Too soon"
+    adapted: uint256 = self._calculate_adaptation()
+    self.last_update_block = block.number
+    self.usage = 0
+    self.prediction_pending = False
+    if adapted != self.current_value:
+        log ParameterUpdated(self.current_value, adapted, block.number)
+        self.current_value = adapted
+        self.history[self.history_length] = ParameterHistory({
+            value: adapted, block_number: block.number, timestamp: block.timestamp
+        })
+        self.history_length += 1

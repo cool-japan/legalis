@@ -1,8 +1,13 @@
 //! Verifiable Credentials for legal data.
 //!
-//! This module implements W3C Verifiable Credentials standard for legal knowledge,
-//! enabling trustable and cryptographically verifiable legal information.
+//! The documents follow version 1.1 of the W3C Verifiable Credentials Data
+//! Model. Their proofs are made and checked in [`crate::credential_proof`]
+//! (keys the caller trusts) and, with the feature `x509`, in
+//! `certificate_proof` (certificates). For other systems, a credential can be
+//! written with a proof of the W3C cryptosuite `eddsa-rdfc-2022`; see
+//! [`crate::data_integrity`].
 
+use crate::credential_proof::CredentialTrust;
 use crate::did::Did;
 use crate::{LodError, LodResult, RdfValue, Triple};
 use serde::{Deserialize, Serialize};
@@ -88,11 +93,14 @@ impl VerifiableCredential {
         }
     }
 
-    /// Verifies the credential.
+    /// Always `false`: whether a proof holds cannot be known without the
+    /// keys of the issuer.
+    #[deprecated(
+        since = "0.1.7",
+        note = "nothing can be verified without keys; use `verify_with`"
+    )]
     pub fn verify(&self) -> bool {
-        // In a real implementation, this would verify the cryptographic proof
-        // For now, we just check basic validity
-        !self.is_expired() && self.proof.is_some()
+        false
     }
 
     /// Exports to JSON.
@@ -105,13 +113,21 @@ impl VerifiableCredential {
         serde_json::from_str(json).map_err(|e| LodError::SerializationError(e.to_string()))
     }
 
-    /// Converts to RDF triples.
+    /// A blank node for a credential without an identifier. It comes from the
+    /// content, so that two credentials do not become one.
+    fn blank_node(&self) -> String {
+        let content = serde_json::to_value(self)
+            .and_then(|value| serde_json::to_vec(&value))
+            .unwrap_or_default();
+        let digest = legalis_crypto::hash::sha256(&content).to_hex();
+        format!("_:credential-{digest}")
+    }
+
+    /// Converts to RDF triples. A claim whose name is no IRI becomes a term
+    /// of the legalis vocabulary.
     pub fn to_triples(&self) -> Vec<Triple> {
         let mut triples = Vec::new();
-        let subject = self
-            .id
-            .clone()
-            .unwrap_or_else(|| "_:credential".to_string());
+        let subject = self.id.clone().unwrap_or_else(|| self.blank_node());
 
         // Type
         triples.push(Triple {
@@ -157,7 +173,11 @@ impl VerifiableCredential {
         for (key, value) in &self.credential_subject.claims {
             triples.push(Triple {
                 subject: subject_id.clone(),
-                predicate: key.clone(),
+                predicate: if key.contains(':') {
+                    key.clone()
+                } else {
+                    crate::iri::legalis_iri(key)
+                },
                 object: RdfValue::string(value),
             });
         }
@@ -199,7 +219,7 @@ impl CredentialSubject {
 /// Cryptographic proof for a verifiable credential.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Proof {
-    /// Proof type (e.g., "Ed25519Signature2020")
+    /// Proof type; see [`crate::credential_proof::PROOF_TYPE`]
     #[serde(rename = "type")]
     pub proof_type: String,
     /// Creation timestamp
@@ -274,9 +294,14 @@ impl VerifiablePresentation {
         self
     }
 
-    /// Verifies all credentials in the presentation.
+    /// Always `false`: whether a proof holds cannot be known without the
+    /// keys of the holder and the issuers.
+    #[deprecated(
+        since = "0.1.7",
+        note = "nothing can be verified without keys; use `verify_with`"
+    )]
     pub fn verify(&self) -> bool {
-        self.verifiable_credential.iter().all(|vc| vc.verify())
+        false
     }
 
     /// Exports to JSON.
@@ -352,7 +377,27 @@ impl CredentialRegistry {
             .collect()
     }
 
-    /// Filters valid (non-expired) credentials.
+    /// The credentials with a proof that holds at the time `at`, ordered by
+    /// identifier.
+    pub fn filter_verified(
+        &self,
+        trust: &CredentialTrust,
+        at: chrono::DateTime<chrono::Utc>,
+    ) -> Vec<&VerifiableCredential> {
+        let mut verified: Vec<_> = self
+            .credentials
+            .iter()
+            .filter(|(_, credential)| credential.verify_with(trust, at).is_ok())
+            .collect();
+        verified.sort_by_key(|(id, _)| *id);
+        verified
+            .into_iter()
+            .map(|(_, credential)| credential)
+            .collect()
+    }
+
+    /// The credentials that have not expired. Their proofs are not checked;
+    /// see [`Self::filter_verified`].
     pub fn filter_valid(&self) -> Vec<&VerifiableCredential> {
         self.credentials
             .values()
@@ -551,7 +596,14 @@ mod tests {
 
         vp.add_credential(vc);
 
-        assert!(vp.verify());
+        // The value is no signature.
+        #[allow(deprecated)]
+        let verified = vp.verify();
+        assert!(!verified);
+        assert!(
+            vp.verify_with(&CredentialTrust::new(), chrono::Utc::now())
+                .is_err()
+        );
     }
 
     #[test]

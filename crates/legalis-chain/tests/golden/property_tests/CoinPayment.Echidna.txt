@@ -1,0 +1,111 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+import {CoinPayment} from "../src/CoinPayment.sol";
+
+// Properties for CoinPayment, derived from its source.
+// Run with: echidna . --contract CoinPaymentEchidna --config echidna.yaml
+// and this echidna.yaml:
+//
+//   testMode: property
+//   testLimit: 100000
+
+interface Hevm {
+    function deal(address who, uint256 amount) external;
+}
+
+contract Stranger {
+    function tryCall(address to, bytes memory data) external returns (bool, bytes memory) {
+        return to.call(data);
+    }
+}
+
+contract CoinPaymentEchidna {
+    Hevm internal constant HEVM = Hevm(address(uint160(uint256(keccak256("hevm cheat code")))));
+    CoinPayment internal target;
+    Stranger internal stranger = new Stranger();
+    bool internal applyEffectOpen;
+    mapping(address => uint256) internal applied;
+    bool internal effectFailed;
+    bool internal ruleBroken;
+
+    constructor() {
+        target = new CoinPayment();
+        require(target.owner() == address(this), "this contract has to own the target");
+    }
+
+    function stranger_applyEffect(address a0) public {
+        (bool accepted, bytes memory answer) = stranger.tryCall(
+            address(target),
+            abi.encodeWithSignature("applyEffect(address)", _beneficiary(uint160(a0)))
+        );
+        if (accepted || !_isRefusal(answer, "Only owner can apply effects")) applyEffectOpen = true;
+    }
+
+    function owner_applyEffect(uint256 seed) public {
+        address who = _beneficiary(seed);
+        uint256 payment = target.PAYMENT();
+        HEVM.deal(address(this), payment);
+        uint256 before = who.balance;
+        try target.applyEffect{value: payment}(who) {
+            applied[who]++;
+            if (!(target.paid(who) == applied[who] * target.PAYMENT()) || who.balance != before + payment) effectFailed = true;
+        } catch {
+            effectFailed = true;
+        }
+    }
+
+    function anybody_checkEligibility() public {
+        bool wanted;
+        try this.expected() returns (bool answer) {
+            wanted = answer;
+        } catch {}
+        (bool accepted, bytes memory result) = address(target).call(
+            abi.encodeWithSignature("checkEligibility()")
+        );
+        accepted = accepted && abi.decode(result, (bool));
+        if (accepted != wanted) ruleBroken = true;
+    }
+
+    /// No call changes the owner
+    function echidna_owner_stays() public view returns (bool) {
+        return target.owner() == address(this);
+    }
+
+    /// Nobody but the owner can call applyEffect(address)
+    function echidna_only_owner_applyEffect() public view returns (bool) {
+        return !applyEffectOpen;
+    }
+
+    /// The owner applies the effect, and the contract records it
+    function echidna_effect_is_recorded() public view returns (bool) {
+        return !effectFailed;
+    }
+
+    /// The record holds what the owner applied, and nothing else
+    function echidna_record_is_of_the_owner() public view returns (bool) {
+        for (uint256 i = 0; i < 4; i++) {
+            address who = _beneficiary(i);
+            if (!(target.paid(who) == applied[who] * target.PAYMENT())) return false;
+        }
+        return true;
+    }
+
+    /// checkEligibility accepts exactly the facts that meet the rule
+    function echidna_eligibility_follows_the_rule() public view returns (bool) {
+        return !ruleBroken;
+    }
+
+    function _beneficiary(uint256 seed) private pure returns (address) {
+        return address(uint160(0xBE0000 + seed % 4));
+    }
+
+    /// The rule of the source of the contract
+    function expected() external pure returns (bool) {
+        return true;
+    }
+
+    function _isRefusal(bytes memory answer, string memory text) private pure returns (bool) {
+        return keccak256(answer) == keccak256(abi.encodeWithSignature("Error(string)", text));
+    }
+}

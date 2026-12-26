@@ -333,8 +333,8 @@ impl RdfValidator {
 
             // Check object URI
             if let RdfValue::Uri(ref uri) = triple.object
+                && !uri.starts_with("_:")
                 && !is_valid_uri(uri)
-                && !uri.contains(':')
             {
                 issues.push(ValidationIssue::InvalidUri {
                     uri: uri.clone(),
@@ -494,18 +494,7 @@ impl RdfValidator {
 
 /// Checks if a string is a valid URI.
 fn is_valid_uri(uri: &str) -> bool {
-    // Basic URI validation
-    if uri.starts_with("http://") || uri.starts_with("https://") {
-        return true;
-    }
-
-    // Check for prefixed URI (namespace:local)
-    if uri.contains(':') && !uri.starts_with("http") {
-        let parts: Vec<&str> = uri.splitn(2, ':').collect();
-        return parts.len() == 2 && !parts[0].is_empty() && !parts[1].is_empty();
-    }
-
-    false
+    crate::iri::is_absolute(uri)
 }
 
 #[cfg(test)]
@@ -625,6 +614,9 @@ mod tests {
         assert!(is_valid_uri("rdf:type"));
         assert!(is_valid_uri("legalis:Statute"));
         assert!(!is_valid_uri("not a uri"));
+        assert!(!is_valid_uri("not a:uri"));
+        assert!(!is_valid_uri("https://example.org/<a b>"));
+        assert!(!is_valid_uri("legalis:a b"));
         assert!(!is_valid_uri(""));
     }
 

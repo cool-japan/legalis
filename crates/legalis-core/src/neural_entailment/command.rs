@@ -16,21 +16,20 @@
 //! confidence is that probability.
 //!
 //! Output is read up to [`MAX_RESPONSE_BYTES`]; a program that writes more,
-//! or does not finish within the timeout, is killed and reported as failed.
+//! or does not finish within the timeout, is killed and reported as failed
+//! (see [`crate::subprocess`], also for the processes it started).
 //! No program is configured by default: [`CommandBackend::from_config`]
 //! without one returns [`BackendError::NotConfigured`].
 
 use super::{EntailmentLabel, EntailmentPrediction, NeuralBackend, NeuralError};
 use crate::backend::BackendError;
+use crate::subprocess::{ProgramError, UserProgram};
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-/// Largest response (and error output) read from the program.
+/// Largest response read from the program.
 pub const MAX_RESPONSE_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Default time a request may take.
@@ -93,85 +92,19 @@ impl CommandBackend {
     /// Sends `request` and returns the parsed response object.
     fn call(&self, request: &Value) -> Result<Value, NeuralError> {
         let fail = |what: String| NeuralError::InferenceError(what);
-        let mut child = Command::new(&self.program)
-            .args(&self.args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| {
-                NeuralError::ModelLoadError(format!("cannot start {}: {e}", self.program.display()))
-            })?;
-        let mut stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| fail("no standard input pipe".to_string()))?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| fail("no standard output pipe".to_string()))?;
-        let stderr = child
-            .stderr
-            .take()
-            .ok_or_else(|| fail("no standard error pipe".to_string()))?;
-
-        let reader = |mut pipe: Box<dyn Read + Send>| {
-            let (tx, rx) = mpsc::channel();
-            std::thread::spawn(move || {
-                let mut buffer = Vec::new();
-                let result = (&mut pipe)
-                    .take(MAX_RESPONSE_BYTES + 1)
-                    .read_to_end(&mut buffer);
-                let _ = tx.send(result.map(|_| buffer));
-            });
-            rx
-        };
-        let out_rx = reader(Box::new(stdout));
-        let err_rx = reader(Box::new(stderr));
-
         let mut line = request.to_string();
         line.push('\n');
-        // A program that exits without reading its input closes the pipe;
-        // its answer (or exit status) is judged below.
-        let _ = stdin.write_all(line.as_bytes());
-        drop(stdin);
-
-        let deadline = Instant::now() + self.timeout;
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break status,
-                Ok(None) if Instant::now() >= deadline => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(fail(format!(
-                        "{} did not answer within {:?}",
-                        self.program.display(),
-                        self.timeout
-                    )));
+        let out = UserProgram::new(&self.program)
+            .args(&self.args)
+            .timeout(self.timeout)
+            .max_answer_bytes(MAX_RESPONSE_BYTES)
+            .run(line.into_bytes())
+            .map_err(|e| match e {
+                ProgramError::NotFound { .. } | ProgramError::Start { .. } => {
+                    NeuralError::ModelLoadError(e.to_string())
                 }
-                Ok(None) => std::thread::sleep(Duration::from_millis(5)),
-                Err(e) => return Err(fail(format!("waiting for the program failed: {e}"))),
-            }
-        };
-        let collect = |rx: mpsc::Receiver<std::io::Result<Vec<u8>>>| {
-            rx.recv_timeout(Duration::from_secs(5))
-                .map_err(|_| fail("the program's output was not closed".to_string()))?
-                .map_err(|e| fail(format!("reading the program's output failed: {e}")))
-        };
-        let out = collect(out_rx)?;
-        let err = collect(err_rx)?;
-        if out.len() as u64 > MAX_RESPONSE_BYTES {
-            return Err(fail(format!(
-                "response longer than {MAX_RESPONSE_BYTES} bytes"
-            )));
-        }
-        if !status.success() {
-            let text: String = String::from_utf8_lossy(&err).chars().take(200).collect();
-            return Err(fail(format!(
-                "{} exited with {status}: {text}",
-                self.program.display()
-            )));
-        }
+                _ => fail(format!("{}: {e}", self.program.display())),
+            })?;
         let value: Value =
             serde_json::from_slice(&out).map_err(|e| fail(format!("response is not JSON: {e}")))?;
         if let Some(message) = value.get("error").and_then(Value::as_str) {

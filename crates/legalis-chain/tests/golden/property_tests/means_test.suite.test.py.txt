@@ -1,0 +1,121 @@
+# Test suite for means_test, derived from its source.
+# Needs: pip install eth-ape ape-vyper
+# Run with: ape test
+import pytest
+import ape
+from ape import accounts, project
+
+
+@pytest.fixture
+def contract(accounts):
+    return accounts[0].deploy(project.means_test)
+
+
+def test_deployment(contract, accounts):
+    assert contract.owner() == accounts[0]
+
+
+def test_eligibility_valid(contract, accounts, chain):
+    if chain.pending_timestamp > 1962255844:
+        pytest.skip("the case is in the past")
+    chain.pending_timestamp = 1962255844
+    chain.mine()
+    assert contract.check_eligibility.call(65, "", 3, False, False, 0, 0, 0, sender=accounts[0]) is True
+
+
+def test_eligibility_refused_1(contract, accounts, chain):
+    # These facts miss a condition:
+    # ((age >= 65) ? uint256(5) : uint256(0)) + ((has_disability_card_1ae62388) ? uint256(3) : uint256(0)) + ((income <= 10000) ? uint256(2) : uint256(0)) >= 5
+    if chain.pending_timestamp > 1962255844:
+        pytest.skip("the case is in the past")
+    chain.pending_timestamp = 1962255844
+    chain.mine()
+    with ape.reverts():
+        contract.check_eligibility.call(64, "", 3, False, False, 0, 0, 0, sender=accounts[0])
+
+
+def test_eligibility_refused_2(contract, accounts, chain):
+    # These facts miss a condition:
+    # 2 * num_assets < num_debts + 3000
+    if chain.pending_timestamp > 1962255844:
+        pytest.skip("the case is in the past")
+    chain.pending_timestamp = 1962255844
+    chain.mine()
+    with ape.reverts():
+        contract.check_eligibility.call(65, "", 3, False, False, 0, 1500, 0, sender=accounts[0])
+
+
+def test_eligibility_refused_3(contract, accounts, chain):
+    # These facts miss a condition:
+    # income != 2000
+    if chain.pending_timestamp > 1962255844:
+        pytest.skip("the case is in the past")
+    chain.pending_timestamp = 1962255844
+    chain.mine()
+    with ape.reverts():
+        contract.check_eligibility.call(65, "", 3, False, False, 2000, 0, 0, sender=accounts[0])
+
+
+def test_eligibility_refused_4(contract, accounts, chain):
+    # These facts miss a condition:
+    # duration_years == 3
+    if chain.pending_timestamp > 1962255844:
+        pytest.skip("the case is in the past")
+    chain.pending_timestamp = 1962255844
+    chain.mine()
+    with ape.reverts():
+        contract.check_eligibility.call(65, "", 4, False, False, 0, 0, 0, sender=accounts[0])
+
+
+def test_eligibility_refused_5(contract, accounts, chain):
+    # These facts miss a condition:
+    # num_assets <= 1525
+    if chain.pending_timestamp > 1962255844:
+        pytest.skip("the case is in the past")
+    chain.pending_timestamp = 1962255844
+    chain.mine()
+    with ape.reverts():
+        contract.check_eligibility.call(65, "", 3, False, False, 0, 1526, 0, sender=accounts[0])
+
+
+def test_eligibility_refused_6(contract, accounts, chain):
+    # These facts miss a condition:
+    # block.timestamp <= 1962255844
+    if chain.pending_timestamp > 1962255845:
+        pytest.skip("the case is in the past")
+    chain.pending_timestamp = 1962255845
+    chain.mine()
+    with ape.reverts():
+        contract.check_eligibility.call(65, "", 3, False, False, 0, 0, 0, sender=accounts[0])
+
+
+def test_eligibility_refused_7(contract, accounts, chain):
+    # These facts miss a condition:
+    # block.timestamp >= 1704067200
+    if chain.pending_timestamp > 1704067199:
+        pytest.skip("the case is in the past")
+    chain.pending_timestamp = 1704067199
+    chain.mine()
+    with ape.reverts():
+        contract.check_eligibility.call(65, "", 3, False, False, 0, 0, 0, sender=accounts[0])
+
+
+def test_eligibility_refused_8(contract, accounts, chain):
+    # These facts miss a condition:
+    # !has_class || (keccak256(bytes(attr_class)) != 0xf73fdb35152ce6e1f5faa0cb05256df9b576f1f2bdb022521bf224a1bcb3a991)
+    if chain.pending_timestamp > 1962255844:
+        pytest.skip("the case is in the past")
+    chain.pending_timestamp = 1962255844
+    chain.mine()
+    with ape.reverts():
+        contract.check_eligibility.call(65, "excluded", 3, True, False, 0, 0, 0, sender=accounts[0])
+
+
+def test_only_the_owner_applies_the_effect(contract, accounts):
+    with ape.reverts():
+        contract.apply_effect(accounts[1], sender=accounts[2])
+
+
+def test_apply_effect(contract, accounts):
+    contract.apply_effect(accounts[1], sender=accounts[0])
+    assert contract.eligible(accounts[1]) is True

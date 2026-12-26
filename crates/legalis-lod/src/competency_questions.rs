@@ -3,11 +3,13 @@
 //! Competency questions are natural language questions that an ontology should be able
 //! to answer. This module provides tools for:
 //! - Defining competency questions
-//! - Translating them to SPARQL queries
-//! - Executing and validating answers
+//! - Attaching the SPARQL query that answers each of them
+//! - Running the queries against a graph ([`crate::query`]) and checking the answers
 //! - Generating test reports
 
-use crate::Triple;
+use crate::query::{Dataset, QueryResults};
+use crate::rdf_io::PrefixMap;
+use crate::{LodResult, Namespaces, RdfValue, Triple};
 use serde::{Deserialize, Serialize};
 
 /// Priority level for a competency question.
@@ -38,9 +40,11 @@ pub struct CompetencyQuestion {
     pub priority: QuestionPriority,
     /// Category/domain of the question
     pub category: Option<String>,
-    /// Expected minimum number of results (for SELECT queries)
+    /// Expected minimum number of results (for SELECT and CONSTRUCT queries);
+    /// one when not set
     pub min_results: Option<usize>,
-    /// Example expected results (for validation)
+    /// Results that must be among the answers: IRIs, prefixed names or the
+    /// texts of literals; `true` (the default) or `false` for ASK queries
     pub example_results: Vec<String>,
 }
 
@@ -107,7 +111,7 @@ pub struct QuestionTestResult {
     pub question_id: String,
     /// Whether the test passed
     pub passed: bool,
-    /// Actual result count (for SELECT queries)
+    /// Actual result count (for SELECT and CONSTRUCT queries)
     pub result_count: Option<usize>,
     /// Actual result (for ASK queries)
     pub boolean_result: Option<bool>,
@@ -201,72 +205,137 @@ impl CompetencyQuestionTester {
         Self { triples }
     }
 
-    /// Tests a single competency question.
+    /// Runs the query of a question and returns its answers.
+    ///
+    /// # Errors
+    ///
+    /// When the data are no RDF or the query cannot be run.
+    pub fn answer(&self, question: &CompetencyQuestion) -> LodResult<QueryResults> {
+        Ok(self.dataset()?.query(&question.sparql_query)?)
+    }
+
+    fn dataset(&self) -> LodResult<Dataset> {
+        Dataset::from_triples(&self.triples, &Namespaces::default())
+    }
+
+    /// Tests a single competency question: its query is run against the data.
+    /// It passes when the query is of the kind the question names, has at
+    /// least [`CompetencyQuestion::min_results`] answers (one when that is not
+    /// set; `true` for ASK), and all of
+    /// [`CompetencyQuestion::example_results`] are among them.
     pub fn test_question(&self, question: &CompetencyQuestion) -> QuestionTestResult {
+        self.test_on(&self.dataset(), question)
+    }
+
+    fn test_on(
+        &self,
+        dataset: &LodResult<Dataset>,
+        question: &CompetencyQuestion,
+    ) -> QuestionTestResult {
         let start_time = std::time::Instant::now();
-
-        // For now, we'll do a simple validation based on query structure
-        // In a real implementation, this would execute SPARQL against an RDF store
-        let passed = self.validate_question(question);
-
-        let execution_time_ms = start_time.elapsed().as_millis() as u64;
-
-        let mut result = QuestionTestResult::new(&question.id, passed);
-        result.execution_time_ms = execution_time_ms;
-
-        if passed {
-            result = result.with_message("Query is well-formed and executable");
-        } else {
-            result = result.with_message("Query validation failed");
-        }
-
-        // For SELECT queries, check if we have enough triples
-        if question.result_type == QueryResultType::Select {
-            let result_count = self.estimate_result_count(question);
-            result.result_count = Some(result_count);
-
-            if let Some(min_results) = question.min_results
-                && result_count < min_results
-            {
-                result.passed = false;
-                result = result.with_message(format!(
-                    "Expected at least {} results, got {}",
-                    min_results, result_count
-                ));
+        let answer = match dataset {
+            Ok(dataset) => dataset
+                .query(&question.sparql_query)
+                .map_err(|e| e.to_string()),
+            Err(error) => Err(error.to_string()),
+        };
+        let mut result = QuestionTestResult::new(&question.id, false);
+        result.execution_time_ms = u64::try_from(start_time.elapsed().as_millis()).unwrap_or(0);
+        let problems = match &answer {
+            Ok(answer) => {
+                result.result_count = answer.count();
+                if let QueryResults::Boolean(value) = answer {
+                    result.boolean_result = Some(*value);
+                }
+                problems(question, answer)
             }
+            Err(error) => vec![format!("The query cannot be run: {error}")],
+        };
+        result.passed = problems.is_empty();
+        result.messages = problems;
+        if result.passed {
+            result = result.with_message("The answers are as expected");
         }
-
         result
     }
 
     /// Tests all questions in a suite.
     pub fn test_suite(&self, suite: &CompetencyQuestionSuite) -> SuiteTestReport {
-        let mut results = Vec::new();
-
-        for question in &suite.questions {
-            results.push(self.test_question(question));
-        }
-
+        let dataset = self.dataset();
+        let results = suite
+            .questions
+            .iter()
+            .map(|question| self.test_on(&dataset, question))
+            .collect();
         SuiteTestReport::new(suite.name.clone(), results)
     }
+}
 
-    /// Validates that a question is well-formed.
-    fn validate_question(&self, question: &CompetencyQuestion) -> bool {
-        let query = question.sparql_query.to_lowercase();
-
-        // Check for basic SPARQL query structure
-        match question.result_type {
-            QueryResultType::Ask => query.contains("ask"),
-            QueryResultType::Select => query.contains("select") && query.contains("where"),
-            QueryResultType::Construct => query.contains("construct") && query.contains("where"),
+/// What is wrong with the answers to a question.
+fn problems(question: &CompetencyQuestion, answer: &QueryResults) -> Vec<String> {
+    let kind = match answer {
+        QueryResults::Solutions(_) => QueryResultType::Select,
+        QueryResults::Boolean(_) => QueryResultType::Ask,
+        QueryResults::Graph(_) => QueryResultType::Construct,
+    };
+    if kind != question.result_type {
+        return vec![format!(
+            "The query is of kind {kind:?}, not {:?}",
+            question.result_type
+        )];
+    }
+    let mut problems = Vec::new();
+    if let QueryResults::Boolean(value) = answer {
+        let expected = question
+            .example_results
+            .first()
+            .map_or("true", String::as_str);
+        if value.to_string() != expected.trim().to_lowercase() {
+            problems.push(format!("Expected {expected}, got {value}"));
+        }
+        return problems;
+    }
+    let count = answer.count().unwrap_or(0);
+    let expected = question.min_results.unwrap_or(1);
+    if count < expected {
+        problems.push(format!("Expected at least {expected} results, got {count}"));
+    }
+    let prefixes = PrefixMap::new(&Namespaces::default()).ok();
+    let terms = terms(answer);
+    for example in &question.example_results {
+        let iri = prefixes
+            .as_ref()
+            .and_then(|prefixes| prefixes.expand(example).ok());
+        let found = terms.iter().any(|term| match term {
+            RdfValue::Uri(uri) => {
+                uri == example || iri.as_ref().is_some_and(|iri| iri.as_str() == uri)
+            }
+            RdfValue::BlankNode(_) => false,
+            RdfValue::Literal(text, _) | RdfValue::TypedLiteral(text, _) => text == example,
+        });
+        if !found {
+            problems.push(format!("{example:?} is not among the answers"));
         }
     }
+    problems
+}
 
-    /// Estimates result count for a SELECT query (simplified).
-    fn estimate_result_count(&self, _question: &CompetencyQuestion) -> usize {
-        // In a real implementation, this would execute the query
-        // For now, return the number of triples as a rough estimate
-        self.triples.len().min(100)
+fn terms(answer: &QueryResults) -> Vec<RdfValue> {
+    match answer {
+        QueryResults::Solutions(solutions) => {
+            solutions.rows.iter().flatten().flatten().cloned().collect()
+        }
+        QueryResults::Boolean(_) => Vec::new(),
+        QueryResults::Graph(triples) => triples
+            .iter()
+            .flat_map(|t| {
+                [
+                    RdfValue::Uri(t.subject.clone()),
+                    RdfValue::Uri(t.predicate.clone()),
+                    t.object.clone(),
+                ]
+            })
+            .collect(),
     }
 }
 
@@ -522,7 +591,70 @@ mod tests {
         let report = tester.test_suite(&suite);
 
         assert_eq!(report.total_tests, 2);
-        assert!(report.pass_rate >= 0.0 && report.pass_rate <= 1.0);
+        assert_eq!(report.passed_tests, 0, "there are no data to answer with");
+    }
+
+    #[test]
+    fn answers_are_checked() {
+        let triple = |s: &str, p: &str, o: RdfValue| Triple {
+            subject: s.to_string(),
+            predicate: p.to_string(),
+            object: o,
+        };
+        let statute = || RdfValue::Uri("legalis:Statute".to_string());
+        let tester = CompetencyQuestionTester::new(vec![
+            triple("https://example.org/a", "rdf:type", statute()),
+            triple("https://example.org/b", "rdf:type", statute()),
+            triple(
+                "https://example.org/b",
+                "dcterms:title",
+                RdfValue::string("B"),
+            ),
+        ]);
+        let select = "SELECT ?s ?t WHERE { ?s a legalis:Statute OPTIONAL { ?s dcterms:title ?t } }";
+        let ask = |query: &str, kind| CompetencyQuestion::new("q", "?", query, kind);
+        let test = |question: &CompetencyQuestion| tester.test_question(question);
+
+        let question = ask(select, QueryResultType::Select).with_min_results(2);
+        let result = test(&question);
+        assert!(result.passed, "{:?}", result.messages);
+        assert_eq!(result.result_count, Some(2));
+        assert!(!test(&question.clone().with_min_results(3)).passed);
+        let known = question
+            .with_example_result("https://example.org/a")
+            .with_example_result("B");
+        assert!(test(&known).passed);
+        let result = test(&known.with_example_result("https://example.org/c"));
+        assert_eq!(result.messages.len(), 1);
+
+        assert!(
+            !test(&ask(select, QueryResultType::Ask)).passed,
+            "another kind"
+        );
+        assert!(!test(&ask("SELECT where", QueryResultType::Select)).passed);
+        let none = ask("ASK { ?s a legalis:Court }", QueryResultType::Ask);
+        assert!(!test(&none).passed);
+        assert!(test(&none.with_example_result("false")).passed);
+        let graph = "CONSTRUCT { ?s a legalis:Act } WHERE { ?s a legalis:Statute }";
+        let graph = ask(graph, QueryResultType::Construct).with_example_result("legalis:Act");
+        assert_eq!(test(&graph).result_count, Some(2));
+        assert!(test(&graph).passed);
+    }
+
+    #[test]
+    fn the_standard_questions_fit_the_export() {
+        use legalis_core::{Effect, EffectType, Statute};
+        let statute = Statute::new("s", "Title", Effect::new(EffectType::Grant, "Effect"))
+            .with_jurisdiction("California");
+        let format = crate::RdfFormat::NTriples;
+        let text = crate::LodExporter::new(format).export(&statute).unwrap();
+        let triples = crate::rdf_io::parse(format, &text, None).unwrap();
+        let suite = CompetencyQuestionBuilder::new("Export")
+            .add_statute_effects_question()
+            .add_jurisdiction_question()
+            .build();
+        let report = CompetencyQuestionTester::new(triples).test_suite(&suite);
+        assert_eq!(report.failed_tests, 0, "{:?}", report.results);
     }
 
     #[test]

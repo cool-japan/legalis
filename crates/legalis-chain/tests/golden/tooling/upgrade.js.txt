@@ -1,0 +1,24 @@
+// Upgrade script for Hardhat
+// Needs: npm install --save-dev @openzeppelin/hardhat-upgrades@3, and in the configuration
+// require("@openzeppelin/hardhat-upgrades")
+const { ethers, upgrades } = require("hardhat");
+
+async function main() {
+  const address = process.env.PROXY_ADDRESS;
+  if (!ethers.isAddress(address)) {
+    throw new Error("Set PROXY_ADDRESS to the address of what is to be upgraded");
+  }
+  const Implementation = await ethers.getContractFactory("Case");
+  console.log("Upgrading with UUPS...");
+  const { deployTransaction } = await upgrades.upgradeProxy(address, Implementation, { kind: "uups" });
+  if (!deployTransaction) {
+    throw new Error("The plugin gave no transaction: look up whether the upgrade went through");
+  }
+  await deployTransaction.wait();
+  console.log("Upgrade completed successfully");
+}
+
+main().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});

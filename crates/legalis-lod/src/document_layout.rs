@@ -94,7 +94,7 @@ impl ZoneType {
             ZoneType::Caption => "legalis:CaptionZone".to_string(),
             ZoneType::Footnote => "legalis:FootnoteZone".to_string(),
             ZoneType::PageNumber => "legalis:PageNumberZone".to_string(),
-            ZoneType::Custom(s) => format!("legalis:{}Zone", s.replace(' ', "")),
+            ZoneType::Custom(s) => crate::iri::legalis_iri(&format!("{}Zone", s.replace(' ', ""))),
         }
     }
 }
@@ -118,7 +118,11 @@ impl LayoutToRdfConverter {
         let mut triples = Vec::new();
 
         // Document metadata
-        let doc_uri = format!("{}document/{}", self.base_uri, document.id);
+        let doc_uri = format!(
+            "{}document/{}",
+            self.base_uri,
+            crate::iri::encode_segment(&document.id)
+        );
 
         triples.push(Triple {
             subject: doc_uri.clone(),
@@ -146,7 +150,12 @@ impl LayoutToRdfConverter {
 
         // Pages
         for page in &document.pages {
-            let page_uri = format!("{}page/{}/{}", self.base_uri, document.id, page.page_number);
+            let page_uri = format!(
+                "{}page/{}/{}",
+                self.base_uri,
+                crate::iri::encode_segment(&document.id),
+                page.page_number
+            );
 
             triples.push(Triple {
                 subject: page_uri.clone(),
@@ -209,10 +218,20 @@ impl LayoutToRdfConverter {
         let zone_uri = if let Some(parent) = parent_idx {
             format!(
                 "{}zone/{}/{}/{}/{}",
-                self.base_uri, doc_id, page_num, parent, zone_idx
+                self.base_uri,
+                crate::iri::encode_segment(doc_id),
+                page_num,
+                parent,
+                zone_idx
             )
         } else {
-            format!("{}zone/{}/{}/{}", self.base_uri, doc_id, page_num, zone_idx)
+            format!(
+                "{}zone/{}/{}/{}",
+                self.base_uri,
+                crate::iri::encode_segment(doc_id),
+                page_num,
+                zone_idx
+            )
         };
 
         triples.push(Triple {
@@ -284,7 +303,11 @@ impl LayoutToRdfConverter {
 
             let child_uri = format!(
                 "{}zone/{}/{}/{}/{}",
-                self.base_uri, doc_id, page_num, zone_idx, child_idx
+                self.base_uri,
+                crate::iri::encode_segment(doc_id),
+                page_num,
+                zone_idx,
+                child_idx
             );
 
             triples.push(Triple {

@@ -1,0 +1,331 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.24;
+
+import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {IERC20Metadata} from "@openzeppelin/contracts/token/ERC20/extensions/IERC20Metadata.sol";
+import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
+import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
+import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
+import {Pausable} from "@openzeppelin/contracts/utils/Pausable.sol";
+import {ECDSA} from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
+import {EIP712} from "@openzeppelin/contracts/utils/cryptography/EIP712.sol";
+
+/// @dev Takes tokens and refuses those that deliver less than was sent
+abstract contract ExactTransfers is ReentrancyGuard {
+    using SafeERC20 for IERC20;
+
+    function _pull(IERC20 token, uint256 amount) internal {
+        if (amount == 0) return;
+        uint256 balance = token.balanceOf(address(this));
+        token.safeTransferFrom(msg.sender, address(this), amount);
+        require(token.balanceOf(address(this)) - balance == amount, "Token takes a fee");
+    }
+}
+
+
+/// @notice Contracts on several chains, one of which tells the others what happened on it
+/// @dev Deploy one on each chain, and name each the others with `setPeer`. No chain sees another
+/// one: the validators state what a contract sent, `threshold` of them for each message. That
+/// many of them together can state what never happened, so they have to be independent of each
+/// other, and have to wait until a message cannot be taken back by its chain. The owner names
+/// the peers and can stop the contract, but can state nothing
+abstract contract CrossChainMessages is Ownable, Pausable, EIP712 {
+    uint256 public constant MAX_VALIDATORS = 50;
+    uint256 public constant MAX_PEERS = 50;
+
+    bytes32 private constant MESSAGE_TYPEHASH = keccak256(
+        "Message(uint256 fromChainId,address fromContract,uint256 nonce,bytes32 contentHash)"
+    );
+    bytes32 private constant VALIDATORS_TYPEHASH =
+        keccak256("Validators(address[] validators,uint256 threshold,uint256 epoch)");
+
+    /// @notice The contract on another chain
+    mapping(uint256 => address) public peers;
+    uint256[] private _peerChains;
+
+    address[] private _validators;
+    mapping(address => bool) public isValidator;
+    uint256 public threshold;
+    /// @notice Goes up with every change of the validators
+    uint256 public epoch;
+
+    /// @notice The number of the last message sent to a chain
+    mapping(uint256 => uint256) public lastNonce;
+    /// @notice Whether the message with a number was received from a chain
+    mapping(uint256 => mapping(uint256 => bool)) public received;
+
+    event PeerSet(uint256 indexed chainId, address peer);
+    event MessageSent(uint256 indexed toChainId, uint256 indexed nonce, bytes content);
+    event MessageReceived(uint256 indexed fromChainId, uint256 indexed nonce, bytes content);
+    event ValidatorsChanged(address[] validators, uint256 threshold);
+
+    /// @param required Validators that have to sign, more than half of them
+    constructor(address[] memory validators, uint256 required) {
+        _setValidators(validators, required);
+    }
+
+    /// @notice Names the contract on another chain, once for each chain
+    function setPeer(uint256 chainId, address peer) external onlyOwner {
+        require(chainId != block.chainid, "Not another chain");
+        require(peers[chainId] == address(0), "Peer already set");
+        require(peer != address(0), "Invalid peer");
+        require(_peerChains.length < MAX_PEERS, "Too many peers");
+        peers[chainId] = peer;
+        _peerChains.push(chainId);
+        emit PeerSet(chainId, peer);
+    }
+
+    /// @notice The chains that have a peer
+    function peerChains() public view returns (uint256[] memory) {
+        return _peerChains;
+    }
+
+    /// @notice Changes the validators, with the signatures of the present ones
+    function setValidators(address[] calldata validators, uint256 required, bytes[] calldata signatures)
+        external
+    {
+        bytes32 list = keccak256(abi.encodePacked(validators));
+        _requireSigned(
+            keccak256(abi.encode(VALIDATORS_TYPEHASH, list, required, epoch)),
+            signatures
+        );
+        _setValidators(validators, required);
+    }
+
+    function getValidators() external view returns (address[] memory) {
+        return _validators;
+    }
+
+    function pause() external onlyOwner {
+        _pause();
+    }
+
+    function unpause() external onlyOwner {
+        _unpause();
+    }
+
+    /// @dev Everything that leaves this chain is in the event that this writes
+    function _send(uint256 toChainId, bytes memory content) internal whenNotPaused {
+        require(peers[toChainId] != address(0), "No peer on that chain");
+        uint256 number = ++lastNonce[toChainId];
+        emit MessageSent(toChainId, number, content);
+    }
+
+    /// @dev Fails unless the validators state that the peer sent `content` to this contract, and
+    /// for a message that was received before
+    /// @param signatures EIP-712 signatures of validators, in the order of their addresses
+    function _receive(
+        uint256 fromChainId,
+        uint256 number,
+        bytes memory content,
+        bytes[] calldata signatures
+    ) internal whenNotPaused {
+        address peer = peers[fromChainId];
+        require(peer != address(0), "No peer on that chain");
+        require(!received[fromChainId][number], "Already received");
+        _requireSigned(
+            keccak256(
+                abi.encode(MESSAGE_TYPEHASH, fromChainId, peer, number, keccak256(content))
+            ),
+            signatures
+        );
+        received[fromChainId][number] = true;
+        emit MessageReceived(fromChainId, number, content);
+    }
+
+    function _requireSigned(bytes32 structHash, bytes[] calldata signatures) private view {
+        bytes32 digest = _hashTypedDataV4(structHash);
+        require(signatures.length >= threshold, "Not enough signatures");
+        address last = address(0);
+        for (uint256 i = 0; i < signatures.length; i++) {
+            address signer = ECDSA.recover(digest, signatures[i]);
+            require(signer > last, "Signatures not in order");
+            require(isValidator[signer], "Not a validator");
+            last = signer;
+        }
+    }
+
+    function _setValidators(address[] memory validators, uint256 required) private {
+        require(validators.length <= MAX_VALIDATORS, "Too many validators");
+        require(
+            required <= validators.length && required * 2 > validators.length,
+            "Invalid threshold"
+        );
+        for (uint256 i = 0; i < _validators.length; i++) {
+            isValidator[_validators[i]] = false;
+        }
+        for (uint256 i = 0; i < validators.length; i++) {
+            require(validators[i] != address(0) && !isValidator[validators[i]], "Invalid validator");
+            isValidator[validators[i]] = true;
+        }
+        _validators = validators;
+        threshold = required;
+        epoch++;
+        emit ValidatorsChanged(validators, required);
+    }
+}
+
+/// @title Sample Unified Liquidity Pool
+/// @notice Pools of one token each, spread over several chains: what was added on one chain can be
+/// taken on another one
+/// @dev Everyone has a claim, on one chain, for what they added. A claim moves to another chain
+/// against the signatures of the validators; the tokens stay where they are. All claims together
+/// are as much as all tokens together, but not on each chain: a claim is paid from the tokens on
+/// its chain, and waits, or moves, when there are not enough. The pools earn nothing
+contract SampleUnifiedLiquidity is CrossChainMessages, ExactTransfers {
+    bytes32 private constant CLAIM = keccak256("claim");
+    bytes32 private constant REPORT = keccak256("report");
+
+    struct Report {
+        uint256 liquidity;
+        uint256 number;
+        uint256 receivedAt;
+    }
+
+    /// @notice The token of a pool on this chain
+    mapping(bytes32 => IERC20) public poolToken;
+    /// @notice The tokens of a pool on this chain
+    mapping(bytes32 => uint256) public localLiquidity;
+    /// @notice What someone can take from a pool on this chain
+    mapping(bytes32 => mapping(address => uint256)) public claims;
+    /// @notice The last report about a pool from another chain
+    mapping(bytes32 => mapping(uint256 => Report)) public reports;
+
+    event PoolCreated(bytes32 indexed poolId, string name, address token, uint8 decimals);
+    event LiquidityAdded(bytes32 indexed poolId, address indexed provider, uint256 amount);
+    event LiquidityRemoved(bytes32 indexed poolId, address indexed provider, uint256 amount);
+    event ClaimSent(
+        bytes32 indexed poolId,
+        address indexed from,
+        address indexed to,
+        uint256 amount,
+        uint256 toChainId
+    );
+    event ClaimReceived(
+        bytes32 indexed poolId,
+        address indexed to,
+        uint256 amount,
+        uint256 fromChainId
+    );
+    event LiquidityReported(bytes32 indexed poolId, uint256 indexed chainId, uint256 liquidity);
+
+    constructor(address[] memory validators, uint256 required)
+        Ownable(msg.sender)
+        EIP712("SampleUnifiedLiquidity", "1")
+        CrossChainMessages(validators, required)
+    {}
+
+    /// @notice The id of a pool, the same on every chain. Tokens with other decimals have another
+    /// pool, because their amounts mean something else
+    function poolIdOf(string memory name, uint8 decimals) public pure returns (bytes32) {
+        return keccak256(abi.encode(name, decimals));
+    }
+
+    /// @notice Creates a pool on this chain. Give it the same name on every chain
+    /// @param token What stands on this chain for the token of the pool
+    function createPool(string calldata name, IERC20Metadata token)
+        external
+        onlyOwner
+        returns (bytes32 poolId)
+    {
+        uint8 decimals = token.decimals();
+        poolId = poolIdOf(name, decimals);
+        require(address(poolToken[poolId]) == address(0), "Pool exists");
+        poolToken[poolId] = token;
+        emit PoolCreated(poolId, name, address(token), decimals);
+    }
+
+    /// @notice Adds tokens to a pool on this chain
+    function addLiquidity(bytes32 poolId, uint256 amount) external whenNotPaused nonReentrant {
+        IERC20 token = _tokenOf(poolId);
+        require(amount > 0, "Amount must be positive");
+        _pull(token, amount);
+        localLiquidity[poolId] += amount;
+        claims[poolId][msg.sender] += amount;
+        emit LiquidityAdded(poolId, msg.sender, amount);
+    }
+
+    /// @notice Takes tokens from a pool on this chain, wherever they were added
+    function removeLiquidity(bytes32 poolId, uint256 amount) external whenNotPaused nonReentrant {
+        IERC20 token = _tokenOf(poolId);
+        require(amount > 0, "Amount must be positive");
+        require(claims[poolId][msg.sender] >= amount, "Insufficient claim");
+        require(localLiquidity[poolId] >= amount, "Not enough liquidity on this chain");
+        claims[poolId][msg.sender] -= amount;
+        localLiquidity[poolId] -= amount;
+        SafeERC20.safeTransfer(token, msg.sender, amount);
+        emit LiquidityRemoved(poolId, msg.sender, amount);
+    }
+
+    /// @notice Moves a claim to another chain
+    /// @param to Who has the claim there
+    function moveClaim(bytes32 poolId, address to, uint256 amount, uint256 toChainId) external {
+        require(to != address(0), "Invalid recipient");
+        require(amount > 0, "Amount must be positive");
+        require(claims[poolId][msg.sender] >= amount, "Insufficient claim");
+        claims[poolId][msg.sender] -= amount;
+        _send(toChainId, abi.encode(CLAIM, poolId, to, amount));
+        emit ClaimSent(poolId, msg.sender, to, amount, toChainId);
+    }
+
+    /// @notice Takes in a claim from another chain. Anyone may bring the signatures
+    /// @param number The number of the message there
+    function receiveClaim(
+        bytes32 poolId,
+        address to,
+        uint256 amount,
+        uint256 fromChainId,
+        uint256 number,
+        bytes[] calldata signatures
+    ) external {
+        _receive(fromChainId, number, abi.encode(CLAIM, poolId, to, amount), signatures);
+        claims[poolId][to] += amount;
+        emit ClaimReceived(poolId, to, amount, fromChainId);
+    }
+
+    /// @notice Tells another chain what a pool has on this one
+    function reportLiquidity(bytes32 poolId, uint256 toChainId) external {
+        _tokenOf(poolId);
+        _send(toChainId, abi.encode(REPORT, poolId, localLiquidity[poolId]));
+    }
+
+    /// @notice Takes in what a pool has on another chain. Anyone may bring the signatures
+    function receiveReport(
+        bytes32 poolId,
+        uint256 liquidity,
+        uint256 fromChainId,
+        uint256 number,
+        bytes[] calldata signatures
+    ) external {
+        require(number > reports[poolId][fromChainId].number, "Older than the last report");
+        _receive(fromChainId, number, abi.encode(REPORT, poolId, liquidity), signatures);
+        reports[poolId][fromChainId] = Report(liquidity, number, block.timestamp);
+        emit LiquidityReported(poolId, fromChainId, liquidity);
+    }
+
+    /// @notice What a pool has on this chain, and on the others by their last reports. A chain that
+    /// never reported counts as nothing
+    /// @return total The sum
+    /// @return oldestReport When the oldest of these reports came in, 0 when one is missing
+    function getTotalLiquidity(bytes32 poolId)
+        external
+        view
+        returns (uint256 total, uint256 oldestReport)
+    {
+        total = localLiquidity[poolId];
+        oldestReport = block.timestamp;
+        uint256[] memory chains = peerChains();
+        for (uint256 i = 0; i < chains.length; i++) {
+            Report storage last = reports[poolId][chains[i]];
+            total += last.liquidity;
+            if (last.receivedAt < oldestReport) {
+                oldestReport = last.receivedAt;
+            }
+        }
+    }
+
+    function _tokenOf(bytes32 poolId) private view returns (IERC20 token) {
+        token = poolToken[poolId];
+        require(address(token) != address(0), "Unknown pool");
+    }
+}

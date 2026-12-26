@@ -1,0 +1,3 @@
+<https://e.org/a> <eli:title> "x \"q\"\n"@en .
+<https://e.org/a b> <eli:n> "3"^^<xsd:integer> .
+<https://e.org/a> <eli:b> _:z .

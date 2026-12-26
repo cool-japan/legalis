@@ -1,0 +1,18 @@
+{
+  "iss": "https://idp.example",
+  "sub": "alice",
+  "aud": "legalis-diff",
+  "exp": "2026-01-02T04:04:05Z",
+  "iat": "2026-01-02T03:04:05Z",
+  "nbf": "2026-01-02T03:04:05Z",
+  "name": "Alice Counsel",
+  "email": "alice@example.com",
+  "groups": [
+    "legal-editors",
+    "all"
+  ],
+  "extra": {
+    "dept": "tax"
+  },
+  "signature": "6eaa059cb4a73d6235cc5b3dc2dac86120a6fa10546110798cfbd19d661b6c76"
+}

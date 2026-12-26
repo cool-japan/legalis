@@ -1,0 +1,89 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+/// @dev Written by verifiers::plonk_verifier, or by snarkjs, for 4 public inputs
+interface IPlonkVerifier4 {
+    function verifyProof(
+        uint256[24] calldata proof,
+        uint256[4] calldata publicInputs
+    ) external view returns (bool);
+}
+
+/// @title PrivateHousingSupport - Private Statute Execution
+/// @notice Housing Support Act
+/// @dev Accepts Plonk proofs of the circuit of generate_private_statute_circuit
+contract PrivateHousingSupport {
+    /// @notice First 31 bytes of the Keccak-256 digest of the statute's id
+    uint256 public constant STATUTE_ID = 305733524010644048161498253692792904960737407026032702969362313216551609388;
+    /// @notice SHA-256 digest of the statute's canonical form
+    bytes32 public constant STATUTE_DIGEST = 0x3ab7ea87ed28745c7607a0c90408330242aba606e5400368a39259061eb1472c;
+    /// @notice Seconds for which a proof is accepted
+    uint256 public constant MAX_PROOF_AGE = 1 hours;
+
+    /// @notice Verifier contract: StatuteVerifier
+    IPlonkVerifier4 public immutable verifier;
+    /// @notice Who vouches for the facts
+    address public immutable attester;
+
+    /// @notice Commitments to facts that the attester vouches for
+    mapping(bytes32 => bool) public factsCommitments;
+    /// @notice Nullifiers of executed rights
+    mapping(bytes32 => bool) public nullifiers;
+    /// @notice Hash chain of the nullifiers of all executions
+    bytes32 public executions;
+
+    event FactsCommitted(bytes32 indexed factsCommitment, bool valid);
+    event StatuteExecutedPrivately(bytes32 indexed factsCommitment, bytes32 indexed nullifier);
+
+    constructor(address verifierAddress) {
+        require(verifierAddress.code.length > 0, "Verifier required");
+        verifier = IPlonkVerifier4(verifierAddress);
+        attester = msg.sender;
+    }
+
+    /// @notice Vouch for the facts under a commitment, or withdraw that
+    function setFactsCommitment(bytes32 factsCommitment, bool valid) external {
+        require(msg.sender == attester, "Not authorized");
+        factsCommitments[factsCommitment] = valid;
+        emit FactsCommitted(factsCommitment, valid);
+    }
+
+    /// @notice Execute the statute with a proof that it applies
+    /// @param timestamp The time the proof is about, in Unix seconds
+    function executePrivate(
+        bytes32 factsCommitment,
+        uint256 timestamp,
+        bytes32 nullifier,
+        bytes calldata proof
+    ) external returns (bool) {
+        require(!nullifiers[nullifier], "Nullifier already used");
+        require(factsCommitments[factsCommitment], "Unknown facts");
+        require(
+            timestamp <= block.timestamp && block.timestamp - timestamp <= MAX_PROOF_AGE,
+            "Proof not current"
+        );
+        uint256[] memory inputs = new uint256[](4);
+        inputs[0] = uint256(nullifier);
+        inputs[1] = uint256(factsCommitment);
+        inputs[2] = STATUTE_ID;
+        inputs[3] = timestamp;
+        require(_verify(verifier, proof, inputs), "Invalid zero-knowledge proof");
+
+        nullifiers[nullifier] = true;
+        executions = keccak256(abi.encode(executions, nullifier));
+        emit StatuteExecutedPrivately(factsCommitment, nullifier);
+        return true;
+    }
+
+    /// @dev The proof is abi.encode(uint256[24])
+    function _verify(IPlonkVerifier4 target, bytes calldata proof, uint256[] memory publicInputs)
+        internal view returns (bool)
+    {
+        if (proof.length != 768) return false;
+        uint256[4] memory signals;
+        for (uint256 i = 0; i < 4; i++) {
+            signals[i] = publicInputs[i];
+        }
+        return target.verifyProof(abi.decode(proof, (uint256[24])), signals);
+    }
+}

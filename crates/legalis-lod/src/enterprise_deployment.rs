@@ -1,16 +1,21 @@
-//! Enterprise knowledge graph deployment framework.
+//! Knowledge graphs run as services: their configurations, tenants and
+//! quotas, and the state of those that were deployed.
 //!
-//! This module provides tools for deploying and managing knowledge graphs in
-//! enterprise environments:
-//! - Multi-tenant graph management
-//! - Scalability configuration
-//! - High availability setup
-//! - Performance monitoring
-//! - Backup and recovery
+//! A [`DeploymentManager`] keeps the instances in memory. To run one, pass
+//! it a [`DeploymentTarget`]: with the feature `kubernetes` that is
+//! `KubernetesTarget`, which applies it to a cluster. What this crate does
+//! not have is the program that serves the graph: a target needs an image
+//! of one. Health metrics are those you hand in.
+//!
+//! Backups are made by [`crate::backup`].
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
+
+use crate::{LodError, LodResult};
 
 /// Deployment environment type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -179,11 +184,11 @@ impl ResourceQuota {
 
     /// Checks if the quota allows adding more triples.
     pub fn can_add_triples(&self, current_count: usize, to_add: usize) -> bool {
-        if let Some(max) = self.max_triples {
-            current_count + to_add <= max
-        } else {
-            true
-        }
+        self.max_triples.is_none_or(|max| {
+            current_count
+                .checked_add(to_add)
+                .is_some_and(|total| total <= max)
+        })
     }
 }
 
@@ -290,7 +295,50 @@ impl DeploymentInstance {
     }
 }
 
+/// The answer of a target, when it is there.
+pub type TargetFuture<'a, T> = Pin<Box<dyn Future<Output = LodResult<T>> + Send + 'a>>;
+
+/// Where instances run. Every status is what the target observed, not what
+/// was asked for.
+pub trait DeploymentTarget: Send + Sync {
+    /// Brings the instance to its configuration, starting it when it does
+    /// not run.
+    fn apply<'a>(&'a self, instance: &'a DeploymentInstance) -> TargetFuture<'a, DeploymentStatus>;
+
+    /// Changes only the number of replicas (of every shard).
+    fn scale<'a>(
+        &'a self,
+        instance: &'a DeploymentInstance,
+        replicas: usize,
+    ) -> TargetFuture<'a, DeploymentStatus>;
+
+    /// Looks up the state; [`DeploymentStatus::Stopped`] when the target
+    /// does not run the instance.
+    fn observe<'a>(
+        &'a self,
+        instance: &'a DeploymentInstance,
+    ) -> TargetFuture<'a, DeploymentStatus>;
+
+    /// Stops the instance and removes it. The state is
+    /// [`DeploymentStatus::Stopped`] only when nothing of it runs any more.
+    fn remove<'a>(&'a self, instance: &'a DeploymentInstance)
+    -> TargetFuture<'a, DeploymentStatus>;
+}
+
 /// Manager for enterprise deployments.
+///
+/// ```
+/// use legalis_lod::enterprise_deployment::{
+///     DeploymentConfig, DeploymentManager, DeploymentStatus,
+/// };
+///
+/// let mut manager = DeploymentManager::new();
+/// manager.register("statutes", "Statutes", DeploymentConfig::production())?;
+/// // Nothing runs before `deploy_to`.
+/// let instance = manager.get_deployment("statutes").ok_or("not registered")?;
+/// assert_eq!(instance.status, DeploymentStatus::Stopped);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub struct DeploymentManager {
     /// All deployments
     deployments: HashMap<String, DeploymentInstance>,
@@ -304,8 +352,13 @@ impl DeploymentManager {
         }
     }
 
-    /// Deploys a new knowledge graph instance.
-    pub fn deploy(
+    /// Adds an instance, which does not run yet: its status is
+    /// [`DeploymentStatus::Stopped`] until [`Self::deploy_to`].
+    ///
+    /// # Errors
+    ///
+    /// When the configuration is invalid or there is an instance of this ID.
+    pub fn register(
         &mut self,
         id: impl Into<String>,
         name: impl Into<String>,
@@ -318,10 +371,127 @@ impl DeploymentManager {
             return Err(format!("Deployment {} already exists", id_str));
         }
 
-        let instance = DeploymentInstance::new(id_str.clone(), name, config);
+        let mut instance = DeploymentInstance::new(id_str.clone(), name, config);
+        instance.status = DeploymentStatus::Stopped;
         self.deployments.insert(id_str.clone(), instance);
 
         Ok(id_str)
+    }
+
+    /// Fails: without a target nothing can be deployed.
+    ///
+    /// # Errors
+    ///
+    /// Always.
+    #[deprecated(
+        since = "0.1.7",
+        note = "it only changed a table; use `register` and then `deploy_to` with a target"
+    )]
+    pub fn deploy(
+        &mut self,
+        id: impl Into<String>,
+        _name: impl Into<String>,
+        _config: DeploymentConfig,
+    ) -> Result<String, String> {
+        Err(format!(
+            "{} was not deployed: no target is configured; use `register` and `deploy_to`",
+            id.into()
+        ))
+    }
+
+    fn instance(&self, id: &str) -> LodResult<&DeploymentInstance> {
+        self.deployments
+            .get(id)
+            .ok_or_else(|| LodError::MissingMetadata(format!("there is no deployment {id:?}")))
+    }
+
+    fn observed(&mut self, id: &str, status: DeploymentStatus) -> DeploymentStatus {
+        if let Some(instance) = self.deployments.get_mut(id) {
+            instance.status = status;
+        }
+        status
+    }
+
+    /// Runs a registered instance on a target, or brings a running one to
+    /// its present configuration. Returns the state that was observed, which
+    /// is usually [`DeploymentStatus::Deploying`]; ask again with
+    /// [`Self::refresh`].
+    ///
+    /// # Errors
+    ///
+    /// Those of the target. The instance keeps the status it had;
+    /// [`Self::refresh`] tells what the target runs then.
+    pub async fn deploy_to(
+        &mut self,
+        target: &dyn DeploymentTarget,
+        id: &str,
+    ) -> LodResult<DeploymentStatus> {
+        let instance = self.instance(id)?;
+        instance
+            .config
+            .validate()
+            .map_err(LodError::SerializationError)?;
+        let status = target.apply(instance).await?;
+        if let Some(instance) = self.deployments.get_mut(id) {
+            instance.deployed_at = Utc::now();
+        }
+        Ok(self.observed(id, status))
+    }
+
+    /// Changes the number of replicas of an instance on a target. The
+    /// configuration follows when the target did it.
+    ///
+    /// # Errors
+    ///
+    /// Zero replicas, and the errors of the target. The configuration stays
+    /// as it was then.
+    pub async fn scale_on(
+        &mut self,
+        target: &dyn DeploymentTarget,
+        id: &str,
+        replicas: usize,
+    ) -> LodResult<DeploymentStatus> {
+        let instance = self.instance(id)?;
+        if replicas == 0 {
+            return Err(LodError::SerializationError(
+                "Replicas must be at least 1".to_string(),
+            ));
+        }
+        let status = target.scale(instance, replicas).await?;
+        if let Some(instance) = self.deployments.get_mut(id) {
+            instance.config.replicas = replicas;
+        }
+        Ok(self.observed(id, status))
+    }
+
+    /// Asks a target for the state of an instance.
+    ///
+    /// # Errors
+    ///
+    /// Those of the target.
+    pub async fn refresh(
+        &mut self,
+        target: &dyn DeploymentTarget,
+        id: &str,
+    ) -> LodResult<DeploymentStatus> {
+        let status = target.observe(self.instance(id)?).await?;
+        Ok(self.observed(id, status))
+    }
+
+    /// Stops an instance on a target. It stays registered. Returns the state
+    /// that was observed: until it is [`DeploymentStatus::Stopped`], parts of
+    /// the instance still run; ask again with [`Self::refresh`].
+    ///
+    /// # Errors
+    ///
+    /// Those of the target.
+    pub async fn undeploy(
+        &mut self,
+        target: &dyn DeploymentTarget,
+        id: &str,
+    ) -> LodResult<DeploymentStatus> {
+        let status = target.remove(self.instance(id)?).await?;
+        Ok(self.observed(id, status))
     }
 
     /// Gets a deployment by ID.
@@ -334,7 +504,8 @@ impl DeploymentManager {
         self.deployments.get_mut(id)
     }
 
-    /// Updates deployment status.
+    /// Notes a status that you found out yourself; [`Self::refresh`] asks a
+    /// target.
     pub fn update_status(&mut self, id: &str, status: DeploymentStatus) -> Result<(), String> {
         let deployment = self
             .deployments
@@ -369,19 +540,19 @@ impl DeploymentManager {
             .collect()
     }
 
-    /// Scales a deployment (updates replica count).
+    /// Fails: without a target nothing can be scaled.
+    ///
+    /// # Errors
+    ///
+    /// Always.
+    #[deprecated(
+        since = "0.1.7",
+        note = "it only changed a number; use `scale_on` with a target"
+    )]
     pub fn scale(&mut self, id: &str, new_replicas: usize) -> Result<(), String> {
-        if new_replicas == 0 {
-            return Err("Replicas must be at least 1".to_string());
-        }
-
-        let deployment = self
-            .deployments
-            .get_mut(id)
-            .ok_or_else(|| format!("Deployment {} not found", id))?;
-
-        deployment.config.replicas = new_replicas;
-        Ok(())
+        Err(format!(
+            "{id} was not scaled to {new_replicas}: no target is configured; use `scale_on`"
+        ))
     }
 }
 
@@ -391,10 +562,10 @@ impl Default for DeploymentManager {
     }
 }
 
-/// Backup configuration and management.
+/// Where and how [`crate::backup::BackupManager`] keeps backups.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BackupConfig {
-    /// Backup storage location
+    /// Backup storage location: a directory, or the name of another storage
     pub storage_location: String,
     /// Retention period in days
     pub retention_days: usize,
@@ -415,7 +586,9 @@ impl Default for BackupConfig {
     }
 }
 
-/// Represents a backup of a knowledge graph.
+/// The record of a backup of a knowledge graph. One that
+/// [`crate::backup::BackupManager::create`] returns has the figures of the
+/// files that were written.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Backup {
     /// Backup ID
@@ -424,7 +597,7 @@ pub struct Backup {
     pub deployment_id: String,
     /// Backup timestamp
     pub created_at: DateTime<Utc>,
-    /// Size in MB
+    /// Size in MB (2^20 bytes), rounded up
     pub size_mb: usize,
     /// Number of triples
     pub triple_count: usize,
@@ -435,7 +608,8 @@ pub struct Backup {
 }
 
 impl Backup {
-    /// Creates a new backup record.
+    /// Creates a record without a size and a path. This makes no backup; see
+    /// [`crate::backup::BackupManager`].
     pub fn new(
         id: impl Into<String>,
         deployment_id: impl Into<String>,
@@ -452,7 +626,11 @@ impl Backup {
         }
     }
 
-    /// Estimates backup size based on triple count.
+    /// Sets the size to a guess of 200 bytes for each triple.
+    #[deprecated(
+        since = "0.1.7",
+        note = "`backup::BackupManager::create` returns a record with the size of the files"
+    )]
     pub fn estimate_size(&mut self) {
         // Rough estimate: ~200 bytes per triple when compressed
         self.size_mb = (self.triple_count * 200) / (1024 * 1024);
@@ -533,21 +711,21 @@ mod tests {
         let mut manager = DeploymentManager::new();
 
         let config = DeploymentConfig::development();
-        let deploy_id = manager.deploy("deploy1", "Test Deploy", config).unwrap();
+        let deploy_id = manager.register("deploy1", "Test Deploy", config).unwrap();
 
         assert_eq!(deploy_id, "deploy1");
         assert!(manager.get_deployment("deploy1").is_some());
 
         // Try to deploy duplicate
         let config2 = DeploymentConfig::development();
-        assert!(manager.deploy("deploy1", "Duplicate", config2).is_err());
+        assert!(manager.register("deploy1", "Duplicate", config2).is_err());
     }
 
     #[test]
     fn test_deployment_status_update() {
         let mut manager = DeploymentManager::new();
         let config = DeploymentConfig::development();
-        manager.deploy("deploy1", "Test", config).unwrap();
+        manager.register("deploy1", "Test", config).unwrap();
 
         manager
             .update_status("deploy1", DeploymentStatus::Running)
@@ -557,19 +735,106 @@ mod tests {
         assert_eq!(deployment.status, DeploymentStatus::Running);
     }
 
+    /// Runs in memory; a refusal stands for a cluster that is not there.
+    #[derive(Default)]
+    struct Memory {
+        replicas: std::sync::Mutex<HashMap<String, usize>>,
+        refuses: bool,
+    }
+
+    impl Memory {
+        fn set(&self, id: &str, replicas: usize) -> LodResult<DeploymentStatus> {
+            if self.refuses {
+                return Err(LodError::SerializationError("refused".to_string()));
+            }
+            self.replicas.lock().unwrap().insert(id.into(), replicas);
+            Ok(DeploymentStatus::Running)
+        }
+    }
+
+    impl DeploymentTarget for Memory {
+        fn apply<'a>(
+            &'a self,
+            instance: &'a DeploymentInstance,
+        ) -> TargetFuture<'a, DeploymentStatus> {
+            Box::pin(async { self.set(&instance.id, instance.config.replicas) })
+        }
+
+        fn scale<'a>(
+            &'a self,
+            instance: &'a DeploymentInstance,
+            replicas: usize,
+        ) -> TargetFuture<'a, DeploymentStatus> {
+            Box::pin(async move { self.set(&instance.id, replicas) })
+        }
+
+        fn observe<'a>(
+            &'a self,
+            instance: &'a DeploymentInstance,
+        ) -> TargetFuture<'a, DeploymentStatus> {
+            Box::pin(async {
+                let running = self.replicas.lock().unwrap().contains_key(&instance.id);
+                Ok(if running {
+                    DeploymentStatus::Running
+                } else {
+                    DeploymentStatus::Stopped
+                })
+            })
+        }
+
+        fn remove<'a>(
+            &'a self,
+            instance: &'a DeploymentInstance,
+        ) -> TargetFuture<'a, DeploymentStatus> {
+            Box::pin(async {
+                self.replicas.lock().unwrap().remove(&instance.id);
+                Ok(DeploymentStatus::Stopped)
+            })
+        }
+    }
+
     #[test]
-    fn test_deployment_scaling() {
+    #[allow(deprecated)]
+    fn without_a_target_nothing_is_deployed_or_scaled() {
         let mut manager = DeploymentManager::new();
         let config = DeploymentConfig::development();
-        manager.deploy("deploy1", "Test", config).unwrap();
+        assert!(manager.deploy("a", "A", config.clone()).is_err());
+        assert!(manager.get_deployment("a").is_none());
+        manager.register("a", "A", config).unwrap();
+        assert!(manager.scale("a", 5).is_err());
+        assert_eq!(manager.get_deployment("a").unwrap().config.replicas, 1);
+    }
 
-        manager.scale("deploy1", 5).unwrap();
+    #[tokio::test]
+    async fn the_table_follows_the_target() {
+        let mut manager = DeploymentManager::new();
+        manager
+            .register("a", "A", DeploymentConfig::production())
+            .unwrap();
+        let target = Memory::default();
+        let status = manager.refresh(&target, "a").await.unwrap();
+        assert_eq!(status, DeploymentStatus::Stopped);
+        let status = manager.deploy_to(&target, "a").await.unwrap();
+        assert_eq!(status, manager.get_deployment("a").unwrap().status);
+        assert_eq!(target.replicas.lock().unwrap()["a"], 3);
+        manager.scale_on(&target, "a", 5).await.unwrap();
+        assert_eq!(target.replicas.lock().unwrap()["a"], 5);
+        assert_eq!(manager.get_deployment("a").unwrap().config.replicas, 5);
 
-        let deployment = manager.get_deployment("deploy1").unwrap();
-        assert_eq!(deployment.config.replicas, 5);
+        // What the target refuses did not happen.
+        let refusing = Memory {
+            refuses: true,
+            ..Memory::default()
+        };
+        assert!(manager.scale_on(&refusing, "a", 7).await.is_err());
+        assert!(manager.scale_on(&target, "a", 0).await.is_err());
+        assert!(manager.deploy_to(&target, "b").await.is_err());
+        assert_eq!(manager.get_deployment("a").unwrap().config.replicas, 5);
 
-        // Try to scale to 0
-        assert!(manager.scale("deploy1", 0).is_err());
+        manager.undeploy(&target, "a").await.unwrap();
+        assert!(target.replicas.lock().unwrap().is_empty());
+        let status = manager.get_deployment("a").unwrap().status;
+        assert_eq!(status, DeploymentStatus::Stopped);
     }
 
     #[test]
@@ -577,10 +842,10 @@ mod tests {
         let mut manager = DeploymentManager::new();
 
         manager
-            .deploy("deploy1", "Test1", DeploymentConfig::development())
+            .register("deploy1", "Test1", DeploymentConfig::development())
             .unwrap();
         manager
-            .deploy("deploy2", "Test2", DeploymentConfig::development())
+            .register("deploy2", "Test2", DeploymentConfig::development())
             .unwrap();
 
         manager
@@ -590,8 +855,8 @@ mod tests {
         let running = manager.list_by_status(DeploymentStatus::Running);
         assert_eq!(running.len(), 1);
 
-        let deploying = manager.list_by_status(DeploymentStatus::Deploying);
-        assert_eq!(deploying.len(), 1);
+        let stopped = manager.list_by_status(DeploymentStatus::Stopped);
+        assert_eq!(stopped.len(), 1);
     }
 
     #[test]
@@ -610,6 +875,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)]
     fn test_backup_creation() {
         let mut backup = Backup::new("backup1", "deploy1", 1_000_000);
         assert_eq!(backup.id, "backup1");

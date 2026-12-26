@@ -6,6 +6,7 @@
 use super::{
     GradualRolloutConfig, RolloutStrategy, rollout_basis_points_at, validate_gradual_rollout,
 };
+use crate::ident::checked_name;
 use crate::tokenization::jurisdiction_compliance_tag;
 use crate::{ChainResult, ContractGenerator, GeneratedContract};
 
@@ -16,6 +17,7 @@ impl ContractGenerator {
         config: &GradualRolloutConfig,
     ) -> ChainResult<GeneratedContract> {
         validate_gradual_rollout(config)?;
+        checked_name("GradualRolloutConfig.name", &config.name)?;
         let compliance_tag = jurisdiction_compliance_tag(config.jurisdiction);
         let time_based = matches!(
             config.strategy,
@@ -94,7 +96,7 @@ impl ContractGenerator {
             source.push_str("    uint256 public manualBps;\n");
         }
         if is_canary {
-            source.push_str("    /// @notice Canary allowlist served regardless of percentage.\n");
+            source.push_str("    /// @notice Canary allowlist served regardless of percentage while the rollout is active.\n");
             source.push_str("    mapping(address => bool) public allowlist;\n");
         }
         if config.guardian_rollback {
@@ -221,14 +223,14 @@ impl ContractGenerator {
         source.push_str("    }\n\n");
         source.push_str("    /// @notice Whether the rolled-out feature is live for a user.\n");
         source.push_str("    function isActiveFor(address user) public view returns (bool) {\n");
+        source.push_str("        if (!active) {\n");
+        source.push_str("            return false;\n");
+        source.push_str("        }\n");
         if is_canary {
             source.push_str("        if (allowlist[user]) {\n");
             source.push_str("            return true;\n");
             source.push_str("        }\n");
         }
-        source.push_str("        if (!active) {\n");
-        source.push_str("            return false;\n");
-        source.push_str("        }\n");
         source.push_str("        return bucketOf(user) < currentBps();\n");
         source.push_str("    }\n");
 

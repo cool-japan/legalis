@@ -1,0 +1,17 @@
+module 0x1::LegalisModule {
+
+    /// Right to sign
+    public fun adult-rights() {
+        // Implementation
+    }
+
+    /// Pay the tax
+    public fun tax-duty() {
+        // Implementation
+    }
+
+    /// Sell alcohol
+    public fun ban() {
+        // Implementation
+    }
+}

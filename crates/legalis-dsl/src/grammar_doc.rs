@@ -448,11 +448,17 @@ pub fn legalis_grammar() -> GrammarSpec {
     spec.add_rule(
         GrammarRule::new(
             "EFFECT",
-            "(\"GRANT\" | \"REVOKE\" | \"OBLIGATION\" | \"PROHIBITION\") STRING",
+            "(\"GRANT\" | \"REVOKE\" | \"OBLIGATION\" | \"PROHIBITION\" | \"MONETARY_TRANSFER\" | \"MONETARY\" | \"TRANSFER\" | \"STATUS_CHANGE\" | \"STATUS\" | \"CUSTOM\") STRING [\"WITH\" PARAMETER {\",\" PARAMETER}]",
         )
         .with_description(
-            "A legal effect that grants, revokes, obligates, or prohibits something.",
-        ),
+            "A legal effect that grants, revokes, obligates, or prohibits something, pays or changes a status.",
+        )
+        .with_example(r#"TRANSFER "Housing support" WITH amount = "350.50", currency = "EUR""#),
+    );
+
+    spec.add_rule(
+        GrammarRule::new("PARAMETER", "(IDENT | STRING) \"=\" (IDENT | STRING)")
+            .with_description("A parameter of an effect. Numbers are written in quotes."),
     );
 
     spec.add_rule(

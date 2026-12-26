@@ -7,21 +7,28 @@
 //! - Interactive error resolution
 //! - Error pattern analysis
 
-use crate::{ConversionReport, InteropError, InteropResult, LegalConverter, LegalFormat, Statute};
+use crate::{ConversionReport, InteropError, Statute};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+
+mod resilient;
+pub use resilient::ResilientConverter;
 
 /// Error recovery strategy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum RecoveryStrategy {
-    /// Skip the problematic element and continue
+    /// Leave the problematic record out and continue
     #[default]
     Skip,
-    /// Use a default/fallback value
+    /// Leave the record out and add the statute of
+    /// [`ResilientConverter::with_default_statute`], if there is one, after
+    /// the statutes that were converted
     UseDefault,
-    /// Try an alternative conversion method
+    /// Read the document as another format. Only for a document of which
+    /// no record can be read; a single record is left out
     TryAlternative,
-    /// Ask user for resolution (interactive mode)
+    /// Ask the callback of [`ResilientConverter::with_callback`]. Without
+    /// one, or when it gives this answer, the record is left out
     AskUser,
     /// Abort the entire conversion
     Abort,
@@ -34,9 +41,10 @@ pub struct ErrorHandlingConfig {
     pub default_strategy: RecoveryStrategy,
     /// Per-error-type strategies
     pub strategy_map: HashMap<String, RecoveryStrategy>,
-    /// Whether to collect detailed error information
+    /// Whether the errors come with the suggestions of
+    /// [`ErrorPatternAnalyzer`]
     pub collect_diagnostics: bool,
-    /// Maximum number of errors before aborting
+    /// A conversion with this many errors is aborted
     pub max_errors: Option<usize>,
     /// Whether to attempt partial conversion
     pub allow_partial: bool,
@@ -229,253 +237,6 @@ impl Default for PartialConversionResult {
 /// Callback for interactive error resolution.
 pub type ErrorResolutionCallback = Box<dyn Fn(&DetailedError) -> RecoveryStrategy + Send + Sync>;
 
-/// Converter with advanced error handling.
-pub struct ResilientConverter {
-    converter: LegalConverter,
-    config: ErrorHandlingConfig,
-    error_callback: Option<ErrorResolutionCallback>,
-}
-
-impl ResilientConverter {
-    /// Creates a new resilient converter.
-    pub fn new(converter: LegalConverter, config: ErrorHandlingConfig) -> Self {
-        Self {
-            converter,
-            config,
-            error_callback: None,
-        }
-    }
-
-    /// Creates a resilient converter with default configuration.
-    pub fn with_defaults(converter: LegalConverter) -> Self {
-        Self::new(converter, ErrorHandlingConfig::default())
-    }
-
-    /// Sets an error resolution callback for interactive mode.
-    pub fn with_callback<F>(mut self, callback: F) -> Self
-    where
-        F: Fn(&DetailedError) -> RecoveryStrategy + Send + Sync + 'static,
-    {
-        self.error_callback = Some(Box::new(callback));
-        self
-    }
-
-    /// Attempts a partial import with error recovery.
-    pub fn import_partial(
-        &mut self,
-        source: &str,
-        format: LegalFormat,
-    ) -> InteropResult<PartialConversionResult> {
-        let mut result = PartialConversionResult::new();
-
-        // Try normal import first
-        match self.converter.import(source, format) {
-            Ok((statutes, report)) => {
-                result.converted_statutes = statutes;
-                result.report = report;
-                result.is_complete = true;
-                Ok(result)
-            }
-            Err(e) => {
-                if !self.config.allow_partial {
-                    return Err(e);
-                }
-
-                // Create detailed error
-                let detailed_error = DetailedError::new("import_error", e.to_string())
-                    .with_context(format!("Importing {:?} format", format))
-                    .with_strategy(self.config.default_strategy)
-                    .with_severity(8);
-
-                // Try recovery strategies
-                let strategy = self.resolve_error(&detailed_error);
-
-                match strategy {
-                    RecoveryStrategy::Abort => Err(e),
-                    RecoveryStrategy::Skip => {
-                        result.errors.push(detailed_error);
-                        result.is_complete = false;
-                        Ok(result)
-                    }
-                    RecoveryStrategy::TryAlternative => {
-                        // Try auto-detection as alternative
-                        match self.converter.auto_import(source) {
-                            Ok((statutes, report)) => {
-                                result.converted_statutes = statutes;
-                                result.report = report;
-                                result.is_complete = true;
-                                Ok(result)
-                            }
-                            Err(_) => {
-                                result.errors.push(detailed_error);
-                                result.is_complete = false;
-                                Ok(result)
-                            }
-                        }
-                    }
-                    RecoveryStrategy::UseDefault => {
-                        // Return empty result with error
-                        result.errors.push(detailed_error);
-                        result.is_complete = false;
-                        Ok(result)
-                    }
-                    RecoveryStrategy::AskUser => {
-                        // Already handled by resolve_error
-                        result.errors.push(detailed_error);
-                        result.is_complete = false;
-                        Ok(result)
-                    }
-                }
-            }
-        }
-    }
-
-    /// Attempts a partial export with error recovery.
-    pub fn export_partial(
-        &mut self,
-        statutes: &[Statute],
-        format: LegalFormat,
-    ) -> InteropResult<PartialConversionResult> {
-        let mut result = PartialConversionResult::new();
-        let mut converted = Vec::new();
-        let mut errors = Vec::new();
-
-        if !self.config.allow_partial {
-            // Try all-or-nothing conversion
-            match self.converter.export(statutes, format) {
-                Ok((output, report)) => {
-                    result.converted_statutes = statutes.to_vec();
-                    result.report = report;
-                    result.output = Some(output);
-                    result.is_complete = true;
-                    return Ok(result);
-                }
-                Err(e) => return Err(e),
-            }
-        }
-
-        // Try converting each statute individually
-        for (idx, statute) in statutes.iter().enumerate() {
-            match self.converter.export(std::slice::from_ref(statute), format) {
-                Ok((output, report)) => {
-                    converted.push(statute.clone());
-                    // Merge output (simplified - in real implementation would be more sophisticated)
-                    if result.output.is_none() {
-                        result.output = Some(output);
-                    } else {
-                        // Append to existing output
-                        result.output = Some(format!(
-                            "{}\n\n{}",
-                            result
-                                .output
-                                .as_ref()
-                                .expect("invariant: output is Some (else branch of is_none check)"),
-                            output
-                        ));
-                    }
-                    // Merge report
-                    result.report.statutes_converted += report.statutes_converted;
-                    result.report.warnings.extend(report.warnings);
-                    result
-                        .report
-                        .unsupported_features
-                        .extend(report.unsupported_features);
-                }
-                Err(e) => {
-                    let detailed_error = DetailedError::new(
-                        "export_error",
-                        format!("Failed to export statute: {}", e),
-                    )
-                    .with_context(format!("Exporting to {:?} format", format))
-                    .with_location(format!("Statute #{}: {}", idx, statute.id))
-                    .with_strategy(RecoveryStrategy::Skip)
-                    .with_severity(6);
-
-                    let strategy = self.resolve_error(&detailed_error);
-
-                    match strategy {
-                        RecoveryStrategy::Abort => {
-                            return Err(InteropError::ConversionError(format!(
-                                "Conversion aborted at statute #{}: {}",
-                                idx, e
-                            )));
-                        }
-                        RecoveryStrategy::Skip => {
-                            errors.push(detailed_error);
-                            result
-                                .report
-                                .add_warning(format!("Skipped statute #{}: {}", idx, statute.id));
-                        }
-                        _ => {
-                            errors.push(detailed_error);
-                        }
-                    }
-                }
-            }
-
-            // Check max errors
-            if let Some(max) = self.config.max_errors
-                && errors.len() >= max
-            {
-                return Err(InteropError::ConversionError(format!(
-                    "Maximum error count ({}) exceeded",
-                    max
-                )));
-            }
-        }
-
-        result.converted_statutes = converted;
-        result.errors = errors;
-        result.is_complete = result.errors.is_empty();
-
-        Ok(result)
-    }
-
-    /// Converts with partial conversion support.
-    pub fn convert_partial(
-        &mut self,
-        source: &str,
-        from: LegalFormat,
-        to: LegalFormat,
-    ) -> InteropResult<PartialConversionResult> {
-        // Import with error recovery
-        let import_result = self.import_partial(source, from)?;
-
-        if import_result.converted_statutes.is_empty() {
-            return Ok(import_result);
-        }
-
-        // Export with error recovery
-        let mut export_result = self.export_partial(&import_result.converted_statutes, to)?;
-
-        // Merge errors
-        export_result.errors.extend(import_result.errors);
-
-        Ok(export_result)
-    }
-
-    /// Resolves an error using the configured strategy and optional callback.
-    fn resolve_error(&self, error: &DetailedError) -> RecoveryStrategy {
-        // First, check if we have an interactive callback
-        if let Some(ref callback) = self.error_callback {
-            return callback(error);
-        }
-
-        // Otherwise, use configured strategy
-        self.config.strategy_for(&error.error_type)
-    }
-
-    /// Returns a reference to the inner converter.
-    pub fn converter(&self) -> &LegalConverter {
-        &self.converter
-    }
-
-    /// Returns a mutable reference to the inner converter.
-    pub fn converter_mut(&mut self) -> &mut LegalConverter {
-        &mut self.converter
-    }
-}
-
 /// Error pattern analyzer for detecting common issues.
 pub struct ErrorPatternAnalyzer {
     patterns: Vec<ErrorPattern>,
@@ -586,6 +347,7 @@ impl ErrorPattern {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{LegalConverter, LegalFormat};
     use legalis_core::{ComparisonOp, Condition, Effect, EffectType};
 
     #[test]
@@ -745,22 +507,6 @@ mod tests {
                 .iter()
                 .any(|s| s.contains("well-formed"))
         );
-    }
-
-    #[test]
-    fn test_resilient_converter_with_callback() {
-        let converter = LegalConverter::new();
-        let config = ErrorHandlingConfig::new();
-
-        let resilient = ResilientConverter::new(converter, config).with_callback(|error| {
-            if error.severity >= 8 {
-                RecoveryStrategy::Abort
-            } else {
-                RecoveryStrategy::Skip
-            }
-        });
-
-        assert!(resilient.error_callback.is_some());
     }
 
     #[test]

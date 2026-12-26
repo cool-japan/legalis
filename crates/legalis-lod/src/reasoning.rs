@@ -1,18 +1,82 @@
-//! OWL 2 RL reasoning and legal-specific inference rules.
+//! Reasoning over RDF graphs: the rules of the profile OWL 2 RL, and
+//! conclusions about statutes.
 //!
-//! This module provides reasoning capabilities for RDF graphs, including
-//! OWL 2 RL reasoning and custom legal domain inference rules.
+//! # OWL 2 RL
+//!
+//! All rules of *OWL 2 Web Ontology Language Profiles (Second Edition)*,
+//! section 4.3, tables 4 to 9, are applied to the graph and to what follows
+//! from it, until nothing new follows. The ontology is part of the graph:
+//! an `owl:inverseOf` or a `rdfs:subClassOf` counts for every triple in it.
+//! Beyond that it is known that `skos:related` is symmetric (SKOS, S23) and
+//! that `geo:sfWithin` and its inverse `geo:sfContains` are transitive, by
+//! which a court district lies in the state of its city.
+//!
+//! These conclusions are drawn but not returned, as they say nothing:
+//! that something is the same as, or below, itself; that it is an
+//! `owl:Thing`; that `owl:Nothing` is below it; what holds for the built-in
+//! vocabulary alone; and triples that RDF cannot express, such as the type
+//! of a literal.
+//!
+//! A prefixed name and its full IRI are the same term. It is returned as it
+//! was written first in the graph, and one that is not in the graph with
+//! its usual prefix, as `owl:sameAs`.
+//!
+//! # Statutes
+//!
+//! - A statute without an `eli:jurisdiction` gets that of the nearest
+//!   statutes it refers to (`legalis:references`, `dcterms:references`).
+//! - A resource without an `eli:in_force` gets one when its dates are clear.
+//!   It begins with `eli:first_date_entry_in_force`, or for a
+//!   `legalis:Statute` with `eli:date_document`, and ends after
+//!   `legalis:expiryDate` or `eli:date_no_longer_in_force`: both name the last
+//!   day in force (so the ELI ontology defines the latter). A missing end
+//!   counts as none. The day is that of the clock, or of
+//!   [`ReasoningEngine::as_of`].
+//!
+//! Both are assumptions about what a graph leaves out, not entailments of
+//! OWL. That a place lies in another one never gives a statute the
+//! jurisdiction of either.
 
-use crate::{LodResult, RdfValue, Triple};
-use std::collections::{HashMap, HashSet};
+mod closure;
+mod datatypes;
+mod legal;
+mod rules;
+mod terms;
+#[cfg(test)]
+mod tests;
 
-/// Reasoning engine for RDF triples.
+use crate::{LodResult, Triple};
+use chrono::NaiveDate;
+use closure::{Closure, Limits};
+use legalis_core::clock::{Clock, SystemClock};
+use std::sync::Arc;
+
+/// Draws conclusions from RDF triples.
+///
+/// ```
+/// use legalis_lod::reasoning::ReasoningEngine;
+/// use legalis_lod::{RdfFormat, RdfValue, rdf_io};
+///
+/// let graph = rdf_io::parse(
+///     RdfFormat::Turtle,
+///     "@prefix : <https://law.example/> .
+///      @prefix owl: <http://www.w3.org/2002/07/owl#> .
+///      :amends owl:inverseOf :amendedBy .
+///      :act2 :amends :act1 .",
+///     None,
+/// )?;
+/// let inferred = ReasoningEngine::new().reason(&graph)?;
+/// assert!(inferred.iter().any(|t| t.predicate == "https://law.example/amendedBy"
+///     && t.object == RdfValue::Uri("https://law.example/act2".into())));
+/// # Ok::<(), legalis_lod::LodError>(())
+/// ```
 #[derive(Debug)]
 pub struct ReasoningEngine {
-    /// Inference rules to apply
+    /// The rules that were added
     rules: Vec<Box<dyn InferenceRule>>,
-    /// Maximum iterations for fixed-point reasoning
-    max_iterations: usize,
+    limits: Limits,
+    clock: Arc<dyn Clock>,
+    day: Option<NaiveDate>,
 }
 
 impl Default for ReasoningEngine {
@@ -21,27 +85,40 @@ impl Default for ReasoningEngine {
     }
 }
 
+/// What follows from a graph.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct Inference {
+    /// The new triples.
+    pub inferred: Vec<Triple>,
+    /// Where the graph contradicts itself; at most 1000 are listed. From a
+    /// contradiction everything follows in logic, so do not rely on the
+    /// inferred triples when there is one.
+    pub contradictions: Vec<Contradiction>,
+}
+
+/// Facts that cannot all be true.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Contradiction {
+    /// The name of the rule in *OWL 2 Profiles*.
+    pub rule: String,
+    /// The facts, given or inferred.
+    pub triples: Vec<String>,
+}
+
 impl ReasoningEngine {
-    /// Creates a new reasoning engine with default rules.
+    /// An engine with the rules of this [module](self).
     pub fn new() -> Self {
-        let mut engine = Self {
+        Self {
             rules: Vec::new(),
-            max_iterations: 10,
-        };
-
-        // Add OWL 2 RL rules
-        engine.add_rule(Box::new(TransitivityRule));
-        engine.add_rule(Box::new(SymmetricPropertyRule));
-        engine.add_rule(Box::new(InversePropertyRule));
-        engine.add_rule(Box::new(SubClassRule));
-        engine.add_rule(Box::new(SubPropertyRule));
-
-        // Add legal-specific rules
-        engine.add_rule(Box::new(LegalInheritanceRule));
-        engine.add_rule(Box::new(TemporalReasoningRule));
-        engine.add_rule(Box::new(JurisdictionInheritanceRule));
-
-        engine
+            limits: Limits {
+                rounds: 10_000,
+                triples: 1_000_000,
+            },
+            clock: Arc::new(SystemClock),
+            day: None,
+        }
     }
 
     /// Adds an inference rule to the engine.
@@ -49,48 +126,92 @@ impl ReasoningEngine {
         self.rules.push(rule);
     }
 
-    /// Sets the maximum number of reasoning iterations.
+    /// Sets the maximum number of reasoning iterations (10000 by default).
+    /// When it is not enough, [`Self::reason`] fails.
     pub fn set_max_iterations(&mut self, max_iterations: usize) {
-        self.max_iterations = max_iterations;
+        self.limits.rounds = max_iterations;
     }
 
-    /// Applies reasoning to a set of triples, returning inferred triples.
-    pub fn reason(&self, triples: &[Triple]) -> LodResult<Vec<Triple>> {
-        let mut all_triples: HashSet<String> = triples.iter().map(Self::triple_key).collect();
+    /// Sets how many triples there may be, the given ones included (one
+    /// million by default). When it is not enough, [`Self::reason`] fails.
+    pub fn set_max_triples(&mut self, max_triples: usize) {
+        self.limits.triples = max_triples;
+    }
 
-        let mut inferred = Vec::new();
-        let mut iteration = 0;
+    /// Takes the day on which statutes are in force from this clock.
+    #[must_use]
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
+    }
 
+    /// Decides which statutes are in force on this day, not today.
+    #[must_use]
+    pub fn as_of(mut self, day: NaiveDate) -> Self {
+        self.day = Some(day);
+        self
+    }
+
+    fn close(&self, triples: &[Triple]) -> LodResult<Closure> {
+        let mut closure = Closure::new(self.limits)?;
+        for triple in triples {
+            closure.give(triple)?;
+        }
+        self.saturate(&mut closure, triples)?;
+        legal::conclude(&mut closure, self.day.unwrap_or_else(|| self.clock.today()))?;
+        self.saturate(&mut closure, triples)?;
+        Ok(closure)
+    }
+
+    fn saturate(&self, closure: &mut Closure, triples: &[Triple]) -> LodResult<()> {
         loop {
-            if iteration >= self.max_iterations {
-                break;
+            closure.run()?;
+            if self.rules.is_empty() {
+                return Ok(());
             }
-
-            let mut new_inferences = Vec::new();
-
-            // Apply each rule
+            let inferred = closure.inferred();
+            let mut grew = false;
             for rule in &self.rules {
-                let rule_inferences = rule.apply(triples, &inferred)?;
-                for triple in rule_inferences {
-                    let key = Self::triple_key(&triple);
-                    if all_triples.insert(key) {
-                        new_inferences.push(triple);
-                    }
+                for triple in rule.apply(triples, &inferred)? {
+                    grew |= closure.conclude(&triple, rule.name(), Vec::new())?;
                 }
             }
-
-            if new_inferences.is_empty() {
-                break;
+            if !grew {
+                return Ok(());
             }
-
-            inferred.extend(new_inferences);
-            iteration += 1;
         }
+    }
 
-        Ok(inferred)
+    /// The triples that follow from a graph and are not in it.
+    ///
+    /// Whether the graph contradicts itself is told by [`Self::infer`].
+    ///
+    /// # Errors
+    ///
+    /// When a limit is reached before everything was inferred, or an added
+    /// rule fails.
+    pub fn reason(&self, triples: &[Triple]) -> LodResult<Vec<Triple>> {
+        Ok(self.close(triples)?.inferred())
+    }
+
+    /// What follows from a graph, and where it contradicts itself.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::reason`].
+    pub fn infer(&self, triples: &[Triple]) -> LodResult<Inference> {
+        let mut closure = self.close(triples)?;
+        Ok(Inference {
+            inferred: closure.inferred(),
+            contradictions: closure.contradictions()?,
+        })
     }
 
     /// Applies reasoning and returns all triples (original + inferred).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::reason`].
     pub fn reason_all(&self, triples: &[Triple]) -> LodResult<Vec<Triple>> {
         let mut all = triples.to_vec();
         let inferred = self.reason(triples)?;
@@ -98,31 +219,31 @@ impl ReasoningEngine {
         Ok(all)
     }
 
-    /// Generates explanations for inferred triples.
+    /// The steps by which a triple follows from a graph, the last one first.
+    ///
+    /// Empty when the triple is in the graph, does not follow from it, or
+    /// when [`Self::reason`] fails for the graph.
     pub fn explain(&self, triple: &Triple, original_triples: &[Triple]) -> Vec<Explanation> {
-        let mut explanations = Vec::new();
-
-        for rule in &self.rules {
-            if let Some(explanation) = rule.explain(triple, original_triples) {
-                explanations.push(explanation);
-            }
+        let Ok(closure) = self.close(original_triples) else {
+            return Vec::new();
+        };
+        let mut steps = closure.explain(triple);
+        // An added rule knows more about its own step.
+        if let Some(step) = steps.first_mut()
+            && let Some(rule) = self.rules.iter().find(|rule| rule.name() == step.rule_name)
+            && let Some(own) = rule.explain(triple, original_triples)
+        {
+            *step = own;
         }
-
-        explanations
-    }
-
-    fn triple_key(triple: &Triple) -> String {
-        format!(
-            "{} {} {:?}",
-            triple.subject, triple.predicate, triple.object
-        )
+        steps
     }
 }
 
-/// Explanation for an inferred triple.
+/// One step that led to an inferred triple.
 #[derive(Debug, Clone)]
 pub struct Explanation {
-    /// The rule that generated the inference
+    /// The rule: its name in *OWL 2 Profiles*, `axiom`, or that of a legal
+    /// rule or of one that was added
     pub rule_name: String,
     /// Description of how the inference was made
     pub description: String,
@@ -130,9 +251,10 @@ pub struct Explanation {
     pub source_triples: Vec<String>,
 }
 
-/// Trait for inference rules.
+/// A rule of your own, for [`ReasoningEngine::add_rule`].
 pub trait InferenceRule: std::fmt::Debug {
-    /// Applies the rule to generate new triples.
+    /// The triples that follow from the graph and from what was inferred so
+    /// far. It is called again until nothing new follows.
     fn apply(&self, triples: &[Triple], inferred: &[Triple]) -> LodResult<Vec<Triple>>;
 
     /// Explains how a triple was inferred (if applicable).
@@ -140,510 +262,4 @@ pub trait InferenceRule: std::fmt::Debug {
 
     /// Returns the name of the rule.
     fn name(&self) -> &str;
-}
-
-/// OWL 2 RL: Transitivity rule (e.g., if A subClassOf B and B subClassOf C, then A subClassOf C).
-#[derive(Debug)]
-struct TransitivityRule;
-
-impl InferenceRule for TransitivityRule {
-    fn apply(&self, triples: &[Triple], _inferred: &[Triple]) -> LodResult<Vec<Triple>> {
-        let mut inferred = Vec::new();
-        let transitive_props = vec!["rdfs:subClassOf", "rdfs:subPropertyOf"];
-
-        for prop in transitive_props {
-            let mut graph: HashMap<String, Vec<String>> = HashMap::new();
-
-            // Build graph
-            for triple in triples {
-                if triple.predicate == prop
-                    && let RdfValue::Uri(obj) = &triple.object
-                {
-                    graph
-                        .entry(triple.subject.clone())
-                        .or_default()
-                        .push(obj.clone());
-                }
-            }
-
-            // Compute transitive closure
-            for start in graph.keys() {
-                let mut visited = HashSet::new();
-                let mut stack = vec![start.clone()];
-
-                while let Some(current) = stack.pop() {
-                    if visited.insert(current.clone())
-                        && let Some(neighbors) = graph.get(&current)
-                    {
-                        for neighbor in neighbors {
-                            // Add transitive triple
-                            if neighbor != start && !visited.contains(neighbor) {
-                                inferred.push(Triple {
-                                    subject: start.clone(),
-                                    predicate: prop.to_string(),
-                                    object: RdfValue::Uri(neighbor.clone()),
-                                });
-                                stack.push(neighbor.clone());
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        Ok(inferred)
-    }
-
-    fn explain(&self, triple: &Triple, _original_triples: &[Triple]) -> Option<Explanation> {
-        if triple.predicate == "rdfs:subClassOf" || triple.predicate == "rdfs:subPropertyOf" {
-            Some(Explanation {
-                rule_name: self.name().to_string(),
-                description: "Inferred through transitivity".to_string(),
-                source_triples: Vec::new(),
-            })
-        } else {
-            None
-        }
-    }
-
-    fn name(&self) -> &str {
-        "TransitivityRule"
-    }
-}
-
-/// OWL 2 RL: Symmetric property rule.
-#[derive(Debug)]
-struct SymmetricPropertyRule;
-
-impl InferenceRule for SymmetricPropertyRule {
-    fn apply(&self, triples: &[Triple], _inferred: &[Triple]) -> LodResult<Vec<Triple>> {
-        let mut inferred = Vec::new();
-        let symmetric_props = ["owl:sameAs", "skos:related"];
-
-        let symmetric_set: HashSet<&str> = symmetric_props.iter().copied().collect();
-
-        for triple in triples {
-            if symmetric_set.contains(triple.predicate.as_str())
-                && let RdfValue::Uri(obj) = &triple.object
-            {
-                inferred.push(Triple {
-                    subject: obj.clone(),
-                    predicate: triple.predicate.clone(),
-                    object: RdfValue::Uri(triple.subject.clone()),
-                });
-            }
-        }
-
-        Ok(inferred)
-    }
-
-    fn explain(&self, triple: &Triple, _original_triples: &[Triple]) -> Option<Explanation> {
-        let symmetric_props = ["owl:sameAs", "skos:related"];
-        if symmetric_props.contains(&triple.predicate.as_str()) {
-            Some(Explanation {
-                rule_name: self.name().to_string(),
-                description: "Inferred from symmetric property".to_string(),
-                source_triples: Vec::new(),
-            })
-        } else {
-            None
-        }
-    }
-
-    fn name(&self) -> &str {
-        "SymmetricPropertyRule"
-    }
-}
-
-/// OWL 2 RL: Inverse property rule.
-#[derive(Debug)]
-struct InversePropertyRule;
-
-impl InferenceRule for InversePropertyRule {
-    fn apply(&self, _triples: &[Triple], _inferred: &[Triple]) -> LodResult<Vec<Triple>> {
-        // Simplified implementation - would need inverse property definitions
-        Ok(Vec::new())
-    }
-
-    fn explain(&self, _triple: &Triple, _original_triples: &[Triple]) -> Option<Explanation> {
-        None
-    }
-
-    fn name(&self) -> &str {
-        "InversePropertyRule"
-    }
-}
-
-/// OWL 2 RL: Subclass rule.
-#[derive(Debug)]
-struct SubClassRule;
-
-impl InferenceRule for SubClassRule {
-    fn apply(&self, triples: &[Triple], _inferred: &[Triple]) -> LodResult<Vec<Triple>> {
-        let mut inferred = Vec::new();
-
-        // Build subclass hierarchy
-        let mut subclass_map: HashMap<String, Vec<String>> = HashMap::new();
-        for triple in triples {
-            if triple.predicate == "rdfs:subClassOf"
-                && let RdfValue::Uri(superclass) = &triple.object
-            {
-                subclass_map
-                    .entry(triple.subject.clone())
-                    .or_default()
-                    .push(superclass.clone());
-            }
-        }
-
-        // Apply subclass inference
-        for triple in triples {
-            if triple.predicate == "rdf:type"
-                && let RdfValue::Uri(class) = &triple.object
-                && let Some(superclasses) = subclass_map.get(class)
-            {
-                for superclass in superclasses {
-                    inferred.push(Triple {
-                        subject: triple.subject.clone(),
-                        predicate: "rdf:type".to_string(),
-                        object: RdfValue::Uri(superclass.clone()),
-                    });
-                }
-            }
-        }
-
-        Ok(inferred)
-    }
-
-    fn explain(&self, triple: &Triple, _original_triples: &[Triple]) -> Option<Explanation> {
-        if triple.predicate == "rdf:type" {
-            Some(Explanation {
-                rule_name: self.name().to_string(),
-                description: "Inferred from subclass relationship".to_string(),
-                source_triples: Vec::new(),
-            })
-        } else {
-            None
-        }
-    }
-
-    fn name(&self) -> &str {
-        "SubClassRule"
-    }
-}
-
-/// OWL 2 RL: Subproperty rule.
-#[derive(Debug)]
-struct SubPropertyRule;
-
-impl InferenceRule for SubPropertyRule {
-    fn apply(&self, triples: &[Triple], _inferred: &[Triple]) -> LodResult<Vec<Triple>> {
-        let mut inferred = Vec::new();
-
-        // Build subproperty hierarchy
-        let mut subprop_map: HashMap<String, Vec<String>> = HashMap::new();
-        for triple in triples {
-            if triple.predicate == "rdfs:subPropertyOf"
-                && let RdfValue::Uri(superprop) = &triple.object
-            {
-                subprop_map
-                    .entry(triple.subject.clone())
-                    .or_default()
-                    .push(superprop.clone());
-            }
-        }
-
-        // Apply subproperty inference
-        for triple in triples {
-            if let Some(superprops) = subprop_map.get(&triple.predicate) {
-                for superprop in superprops {
-                    inferred.push(Triple {
-                        subject: triple.subject.clone(),
-                        predicate: superprop.clone(),
-                        object: triple.object.clone(),
-                    });
-                }
-            }
-        }
-
-        Ok(inferred)
-    }
-
-    fn explain(&self, _triple: &Triple, _original_triples: &[Triple]) -> Option<Explanation> {
-        Some(Explanation {
-            rule_name: self.name().to_string(),
-            description: "Inferred from subproperty relationship".to_string(),
-            source_triples: Vec::new(),
-        })
-    }
-
-    fn name(&self) -> &str {
-        "SubPropertyRule"
-    }
-}
-
-/// Legal-specific: Inheritance of statute properties through references.
-#[derive(Debug)]
-struct LegalInheritanceRule;
-
-impl InferenceRule for LegalInheritanceRule {
-    fn apply(&self, triples: &[Triple], _inferred: &[Triple]) -> LodResult<Vec<Triple>> {
-        let mut inferred = Vec::new();
-
-        // Find statute references
-        for triple in triples {
-            if (triple.predicate == "legalis:references"
-                || triple.predicate == "dcterms:references")
-                && let RdfValue::Uri(referenced) = &triple.object
-            {
-                // Inherit jurisdiction
-                for t in triples {
-                    if t.subject == *referenced && t.predicate == "eli:jurisdiction" {
-                        // Add inferred jurisdiction if not explicitly set
-                        let has_jurisdiction = triples.iter().any(|existing| {
-                            existing.subject == triple.subject
-                                && existing.predicate == "eli:jurisdiction"
-                        });
-
-                        if !has_jurisdiction {
-                            inferred.push(Triple {
-                                subject: triple.subject.clone(),
-                                predicate: "eli:jurisdiction".to_string(),
-                                object: t.object.clone(),
-                            });
-                        }
-                    }
-                }
-            }
-        }
-
-        Ok(inferred)
-    }
-
-    fn explain(&self, triple: &Triple, _original_triples: &[Triple]) -> Option<Explanation> {
-        if triple.predicate == "eli:jurisdiction" {
-            Some(Explanation {
-                rule_name: self.name().to_string(),
-                description: "Jurisdiction inherited from referenced statute".to_string(),
-                source_triples: Vec::new(),
-            })
-        } else {
-            None
-        }
-    }
-
-    fn name(&self) -> &str {
-        "LegalInheritanceRule"
-    }
-}
-
-/// Legal-specific: Temporal reasoning for effective dates.
-#[derive(Debug)]
-struct TemporalReasoningRule;
-
-impl InferenceRule for TemporalReasoningRule {
-    fn apply(&self, _triples: &[Triple], _inferred: &[Triple]) -> LodResult<Vec<Triple>> {
-        // Simplified - would check effective/expiry dates and infer eli:in_force
-        Ok(Vec::new())
-    }
-
-    fn explain(&self, _triple: &Triple, _original_triples: &[Triple]) -> Option<Explanation> {
-        None
-    }
-
-    fn name(&self) -> &str {
-        "TemporalReasoningRule"
-    }
-}
-
-/// Legal-specific: Jurisdiction hierarchy inference.
-#[derive(Debug)]
-struct JurisdictionInheritanceRule;
-
-impl InferenceRule for JurisdictionInheritanceRule {
-    fn apply(&self, _triples: &[Triple], _inferred: &[Triple]) -> LodResult<Vec<Triple>> {
-        // Simplified - would infer jurisdiction relationships
-        Ok(Vec::new())
-    }
-
-    fn explain(&self, _triple: &Triple, _original_triples: &[Triple]) -> Option<Explanation> {
-        None
-    }
-
-    fn name(&self) -> &str {
-        "JurisdictionInheritanceRule"
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_reasoning_engine() {
-        let engine = ReasoningEngine::new();
-        assert!(!engine.rules.is_empty());
-    }
-
-    #[test]
-    fn test_transitivity_rule() {
-        let triples = vec![
-            Triple {
-                subject: "A".to_string(),
-                predicate: "rdfs:subClassOf".to_string(),
-                object: RdfValue::Uri("B".to_string()),
-            },
-            Triple {
-                subject: "B".to_string(),
-                predicate: "rdfs:subClassOf".to_string(),
-                object: RdfValue::Uri("C".to_string()),
-            },
-        ];
-
-        let engine = ReasoningEngine::new();
-        let inferred = engine.reason(&triples).unwrap();
-
-        // Should infer A subClassOf C
-        assert!(inferred.iter().any(|t| {
-            t.subject == "A"
-                && t.predicate == "rdfs:subClassOf"
-                && matches!(&t.object, RdfValue::Uri(u) if u == "C")
-        }));
-    }
-
-    #[test]
-    fn test_symmetric_property_rule() {
-        let triples = vec![Triple {
-            subject: "A".to_string(),
-            predicate: "owl:sameAs".to_string(),
-            object: RdfValue::Uri("B".to_string()),
-        }];
-
-        let rule = SymmetricPropertyRule;
-        let inferred = rule.apply(&triples, &[]).unwrap();
-
-        // Should infer B sameAs A
-        assert!(inferred.iter().any(|t| {
-            t.subject == "B"
-                && t.predicate == "owl:sameAs"
-                && matches!(&t.object, RdfValue::Uri(u) if u == "A")
-        }));
-    }
-
-    #[test]
-    fn test_subclass_rule() {
-        let triples = vec![
-            Triple {
-                subject: "legalis:Statute".to_string(),
-                predicate: "rdfs:subClassOf".to_string(),
-                object: RdfValue::Uri("eli:LegalResource".to_string()),
-            },
-            Triple {
-                subject: "statute:1".to_string(),
-                predicate: "rdf:type".to_string(),
-                object: RdfValue::Uri("legalis:Statute".to_string()),
-            },
-        ];
-
-        let rule = SubClassRule;
-        let inferred = rule.apply(&triples, &[]).unwrap();
-
-        // Should infer statute:1 type LegalResource
-        assert!(inferred.iter().any(|t| {
-            t.subject == "statute:1"
-                && t.predicate == "rdf:type"
-                && matches!(&t.object, RdfValue::Uri(u) if u == "eli:LegalResource")
-        }));
-    }
-
-    #[test]
-    fn test_reasoning_fixed_point() {
-        let triples = vec![
-            Triple {
-                subject: "A".to_string(),
-                predicate: "rdfs:subClassOf".to_string(),
-                object: RdfValue::Uri("B".to_string()),
-            },
-            Triple {
-                subject: "B".to_string(),
-                predicate: "rdfs:subClassOf".to_string(),
-                object: RdfValue::Uri("C".to_string()),
-            },
-        ];
-
-        let engine = ReasoningEngine::new();
-        let inferred = engine.reason(&triples).unwrap();
-
-        // Should reach fixed point and not generate duplicates
-        let a_to_c_count = inferred
-            .iter()
-            .filter(|t| {
-                t.subject == "A"
-                    && t.predicate == "rdfs:subClassOf"
-                    && matches!(&t.object, RdfValue::Uri(u) if u == "C")
-            })
-            .count();
-
-        assert_eq!(a_to_c_count, 1);
-    }
-
-    #[test]
-    fn test_explanation_generation() {
-        let triples = vec![Triple {
-            subject: "A".to_string(),
-            predicate: "owl:sameAs".to_string(),
-            object: RdfValue::Uri("B".to_string()),
-        }];
-
-        let engine = ReasoningEngine::new();
-
-        let inferred_triple = Triple {
-            subject: "B".to_string(),
-            predicate: "owl:sameAs".to_string(),
-            object: RdfValue::Uri("A".to_string()),
-        };
-
-        let explanations = engine.explain(&inferred_triple, &triples);
-        assert!(!explanations.is_empty());
-    }
-
-    #[test]
-    fn test_legal_inheritance_rule() {
-        let triples = vec![
-            Triple {
-                subject: "statute:1".to_string(),
-                predicate: "legalis:references".to_string(),
-                object: RdfValue::Uri("statute:2".to_string()),
-            },
-            Triple {
-                subject: "statute:2".to_string(),
-                predicate: "eli:jurisdiction".to_string(),
-                object: RdfValue::string("EU"),
-            },
-        ];
-
-        let rule = LegalInheritanceRule;
-        let inferred = rule.apply(&triples, &[]).unwrap();
-
-        // Should inherit jurisdiction from referenced statute
-        assert!(
-            inferred
-                .iter()
-                .any(|t| { t.subject == "statute:1" && t.predicate == "eli:jurisdiction" })
-        );
-    }
-
-    #[test]
-    fn test_reason_all() {
-        let triples = vec![Triple {
-            subject: "A".to_string(),
-            predicate: "owl:sameAs".to_string(),
-            object: RdfValue::Uri("B".to_string()),
-        }];
-
-        let engine = ReasoningEngine::new();
-        let all = engine.reason_all(&triples).unwrap();
-
-        // Should include both original and inferred
-        assert!(all.len() > triples.len());
-    }
 }

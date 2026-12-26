@@ -1,0 +1,219 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+/// @dev Accepts EIP-712 statements of registered signers
+abstract contract AttestedStatements {
+    address public immutable signerAdmin;
+    mapping(address => bool) public isSigner;
+    /// @notice The nonce of the next statement about a subject
+    mapping(bytes32 => uint256) public nonces;
+    bytes32 private immutable _nameHash;
+
+    event SignerSet(address indexed signer, bool accepted);
+
+    constructor(string memory name, address firstSigner) {
+        require(firstSigner != address(0), "Signer required");
+        signerAdmin = msg.sender;
+        _nameHash = keccak256(bytes(name));
+        isSigner[firstSigner] = true;
+        emit SignerSet(firstSigner, true);
+    }
+
+    /// @notice Register or remove a signer
+    function setSigner(address signer, bool accepted) external {
+        require(msg.sender == signerAdmin, "Not authorized");
+        require(signer != address(0), "Signer required");
+        isSigner[signer] = accepted;
+        emit SignerSet(signer, accepted);
+    }
+
+    /// @notice The EIP-712 domain separator
+    function domainSeparator() public view returns (bytes32) {
+        return keccak256(abi.encode(
+            keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"),
+            _nameHash,
+            keccak256("1"),
+            block.chainid,
+            address(this)
+        ));
+    }
+
+    /// @dev Whether a registered signer signed the statement
+    function _isAttested(bytes32 structHash, uint256 deadline, bytes calldata signature)
+        internal view returns (bool)
+    {
+        if (block.timestamp > deadline || signature.length != 65) return false;
+        bytes32 r = bytes32(signature[0:32]);
+        bytes32 s = bytes32(signature[32:64]);
+        uint8 v = uint8(signature[64]);
+        // Of the two signatures (r, s) and (r, -s) only the lower one is accepted.
+        if (uint256(s) > 0x7fffffffffffffffffffffffffffffff5d576e7357a4501ddfe92f46681b20a0) return false;
+        bytes32 digest = keccak256(abi.encodePacked("\x19\x01", domainSeparator(), structHash));
+        address signer = ecrecover(digest, v, r, s);
+        return signer != address(0) && isSigner[signer];
+    }
+
+    /// @dev Requires the statement and uses up the nonce it was signed with
+    function _requireAttested(
+        bytes32 subject,
+        bytes32 structHash,
+        uint256 deadline,
+        bytes calldata signature
+    ) internal {
+        require(_isAttested(structHash, deadline, signature), "Statement not attested");
+        nonces[subject] += 1;
+    }
+}
+
+/// @title DisputeResolutionPayments
+/// @notice Dispute resolution for payments: a model proposes, a person has the last word
+/// @dev The model runs off-chain. A registered signer signs its decision together with the
+/// evidence it was made from. A decision below the threshold and one that a party appeals
+/// against go to the human arbitrator
+contract DisputeResolutionPayments is AttestedStatements {
+    string public disputeType = "payments";
+    /// @notice Confidence in percent from which a decision of the model stands
+    uint8 public constant RESOLUTION_THRESHOLD = 60;
+    bool public constant ALLOW_APPEAL = true;
+    uint256 public constant APPEAL_PERIOD = 7 days;
+    /// @notice Time for evidence; the model decides afterwards, so that no party can hold it up
+    uint256 public constant EVIDENCE_PERIOD = 7 days;
+    /// @notice Number of kinds of evidence: 0 payments, 1 payments
+    uint256 public constant EVIDENCE_KINDS = 2;
+
+    /// @notice Decides what the model leaves open and what a party appeals against
+    address public immutable humanArbitrator;
+
+    enum DisputeStatus { None, Open, Resolved, Appealed, Escalated, Closed }
+
+    struct Dispute {
+        address plaintiff;
+        address defendant;
+        string description;
+        DisputeStatus status;
+        uint256 evidenceDeadline;
+        uint8 aiConfidence;
+        bytes aiDecision;
+        /// @dev When the model's decision was recorded
+        uint256 decidedAt;
+        /// @dev Hash chain over all evidence in its order
+        bytes32 evidenceHash;
+        bytes finalDecision;
+    }
+
+    mapping(bytes32 => Dispute) public disputes;
+    uint256 public disputeCount;
+
+    /// @notice Type of the statement a signer signs
+    bytes32 public constant DECISION_TYPEHASH = keccak256(
+        "Decision(bytes32 disputeId,uint8 confidence,bytes decision,bytes32 evidenceHash,uint256 nonce,uint256 deadline)"
+    );
+
+    event DisputeCreated(bytes32 indexed disputeId, address plaintiff, address defendant);
+    event EvidenceSubmitted(bytes32 indexed disputeId, address submitter, uint256 kind, bytes evidenceData);
+    event AIResolution(bytes32 indexed disputeId, uint8 confidence, bytes decision);
+    event DisputeAppealed(bytes32 indexed disputeId, address appellant);
+    event DisputeEscalated(bytes32 indexed disputeId);
+    event DisputeClosed(bytes32 indexed disputeId, bytes decision);
+
+    constructor(address firstSigner, address lastInstance) AttestedStatements("DisputeResolutionPayments", firstSigner) {
+        address arbitrator = lastInstance;
+        require(arbitrator != address(0), "Arbitrator required");
+        humanArbitrator = arbitrator;
+    }
+
+    /// @notice Create a new dispute
+    function createDispute(address defendant, string calldata description)
+        external returns (bytes32 disputeId)
+    {
+        require(defendant != address(0) && defendant != msg.sender, "Invalid defendant");
+        disputeId = keccak256(abi.encode(block.chainid, address(this), disputeCount++));
+        Dispute storage dispute = disputes[disputeId];
+        dispute.plaintiff = msg.sender;
+        dispute.defendant = defendant;
+        dispute.description = description;
+        dispute.status = DisputeStatus.Open;
+        dispute.evidenceDeadline = block.timestamp + EVIDENCE_PERIOD;
+        emit DisputeCreated(disputeId, msg.sender, defendant);
+    }
+
+    /// @notice Submit evidence until evidenceDeadline
+    function submitEvidence(bytes32 disputeId, uint256 kind, bytes calldata evidenceData) external {
+        Dispute storage dispute = disputes[disputeId];
+        require(dispute.status == DisputeStatus.Open, "Dispute not open");
+        require(block.timestamp <= dispute.evidenceDeadline, "Evidence period ended");
+        require(_isParty(dispute), "Not a party to dispute");
+        require(kind < EVIDENCE_KINDS, "Unknown kind of evidence");
+        dispute.evidenceHash = keccak256(
+            abi.encode(dispute.evidenceHash, msg.sender, kind, keccak256(evidenceData))
+        );
+        emit EvidenceSubmitted(disputeId, msg.sender, kind, evidenceData);
+    }
+
+    /// @notice Record the signed decision of the model about all evidence
+    /// @param confidence Confidence of the model (0 to 100)
+    function resolveWithAI(
+        bytes32 disputeId,
+        uint8 confidence,
+        bytes calldata decision,
+        uint256 deadline,
+        bytes calldata signature
+    ) external {
+        Dispute storage dispute = disputes[disputeId];
+        require(dispute.status == DisputeStatus.Open, "Dispute not open");
+        require(block.timestamp > dispute.evidenceDeadline, "Evidence period not ended");
+        require(confidence <= 100, "Invalid confidence");
+        bytes32 subject = keccak256(abi.encode(DECISION_TYPEHASH, disputeId));
+        bytes32 statement = keccak256(abi.encode(
+            DECISION_TYPEHASH, disputeId, confidence, keccak256(decision), dispute.evidenceHash, nonces[subject], deadline
+        ));
+        _requireAttested(subject, statement, deadline, signature);
+
+        dispute.aiConfidence = confidence;
+        dispute.aiDecision = decision;
+        dispute.decidedAt = block.timestamp;
+        emit AIResolution(disputeId, confidence, decision);
+        if (confidence >= RESOLUTION_THRESHOLD) {
+            dispute.status = DisputeStatus.Resolved;
+        } else {
+            dispute.status = DisputeStatus.Escalated;
+            emit DisputeEscalated(disputeId);
+        }
+    }
+
+    /// @notice A party takes a decision of the model to the human arbitrator
+    function appealDispute(bytes32 disputeId) external {
+        Dispute storage dispute = disputes[disputeId];
+        require(ALLOW_APPEAL, "Appeals not allowed");
+        require(dispute.status == DisputeStatus.Resolved, "Not resolved");
+        require(block.timestamp <= dispute.decidedAt + APPEAL_PERIOD, "Too late");
+        require(_isParty(dispute), "Not a party to dispute");
+        dispute.status = DisputeStatus.Appealed;
+        emit DisputeAppealed(disputeId, msg.sender);
+    }
+
+    /// @notice The human arbitrator decides an escalated or appealed dispute
+    function decide(bytes32 disputeId, bytes calldata decision) external {
+        Dispute storage dispute = disputes[disputeId];
+        require(msg.sender == humanArbitrator, "Not authorized");
+        require(
+            dispute.status == DisputeStatus.Escalated || dispute.status == DisputeStatus.Appealed,
+            "Nothing to decide"
+        );
+        dispute.status = DisputeStatus.Closed;
+        dispute.finalDecision = decision;
+        emit DisputeClosed(disputeId, decision);
+    }
+
+    /// @notice Whether the decision cannot change any more
+    function isFinal(bytes32 disputeId) external view returns (bool) {
+        Dispute storage dispute = disputes[disputeId];
+        if (dispute.status == DisputeStatus.Closed) return true;
+        return dispute.status == DisputeStatus.Resolved
+            && (!ALLOW_APPEAL || block.timestamp > dispute.decidedAt + APPEAL_PERIOD);
+    }
+
+    function _isParty(Dispute storage dispute) private view returns (bool) {
+        return msg.sender == dispute.plaintiff || msg.sender == dispute.defendant;
+    }
+}

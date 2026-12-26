@@ -1,0 +1,47 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+import {Test} from "forge-std/Test.sol";
+import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
+import {Register} from "../src/Register.sol";
+
+// Fuzz and invariant tests for Register, derived from its source.
+// They run on the state of a live chain: that of the block FORK_BLOCK_NUMBER at the node
+// FORK_RPC_URL.
+// Run with: forge test --match-contract RegisterFork
+
+address constant OWNER = address(0xA11CE);
+address constant STRANGER = address(0xBAD);
+
+contract RegisterForkTest is Test {
+    Register internal target;
+    address internal owner;
+
+    function setUp() public {
+        vm.createSelectFork(vm.envString("FORK_RPC_URL"), vm.envUint("FORK_BLOCK_NUMBER"));
+        vm.startPrank(OWNER);
+        target = Register(payable(address(new ERC1967Proxy(address(new Register()), abi.encodeWithSignature("initialize(address,string)", OWNER, string("first"))))));
+        vm.stopPrank();
+        owner = target.owner();
+    }
+
+    /// Nobody but the owner can call rename(string)
+    function testFuzz_onlyOwner_rename(address caller, string memory a0) public {
+        vm.assume(caller != owner);
+        vm.prank(caller);
+        (bool accepted, ) = address(target).call(
+            abi.encodeWithSignature("rename(string)", a0)
+        );
+        assertFalse(accepted, "only the owner may call rename(string)");
+    }
+
+    /// Nobody but the owner can call set(address,uint256)
+    function testFuzz_onlyOwner_set(address caller, address a0, uint256 a1) public {
+        vm.assume(caller != owner);
+        vm.prank(caller);
+        (bool accepted, ) = address(target).call(
+            abi.encodeWithSignature("set(address,uint256)", a0, a1)
+        );
+        assertFalse(accepted, "only the owner may call set(address,uint256)");
+    }
+}

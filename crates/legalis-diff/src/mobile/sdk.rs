@@ -6,12 +6,12 @@
 //! serialized [`MobileRequest`], dispatches to the in-process diff engine and
 //! returns a serialized [`MobileResponse`], never panicking. A thin
 //! UniFFI/cbindgen layer wrapping this one method is all a platform binding
-//! needs — which is why that layer is the *only* part deferred here.
+//! needs; this crate does not contain that layer.
 //!
 //! Platform services that genuinely require the OS — secure key/value storage
 //! (Keychain / Android Keystore) and push notifications (APNs / FCM) — are
-//! abstracted behind the [`MobileBridge`] trait. [`InMemoryBridge`] implements
-//! the full contract in pure Rust for tests and embedding.
+//! abstracted behind the [`MobileBridge`] trait. [`InMemoryBridge`] keeps values
+//! and notifications in memory; it neither protects nor delivers them.
 //!
 //! # Example
 //!
@@ -194,12 +194,11 @@ pub enum MobileResponse {
     },
 }
 
-/// Platform services a native host must provide, deferred behind this trait.
+/// Platform services a native host must provide.
 ///
 /// A production iOS/Android binding implements this against Keychain / Android
 /// Keystore (for [`persist`](MobileBridge::persist) / [`load`](MobileBridge::load))
-/// and APNs / FCM (for [`notify`](MobileBridge::notify)). [`InMemoryBridge`]
-/// provides a complete pure-Rust implementation for tests and embedding.
+/// and APNs / FCM (for [`notify`](MobileBridge::notify)).
 pub trait MobileBridge {
     /// A short name for the host platform (e.g. `ios`, `android`, `memory`).
     fn platform_name(&self) -> String;

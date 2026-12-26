@@ -1,0 +1,170 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.24;
+
+import "@openzeppelin/contracts/token/ERC721/ERC721.sol";
+
+/// @dev Accepts EIP-712 statements of registered signers
+abstract contract AttestedStatements {
+    address public immutable signerAdmin;
+    mapping(address => bool) public isSigner;
+    /// @notice The nonce of the next statement about a subject
+    mapping(bytes32 => uint256) public nonces;
+    bytes32 private immutable _nameHash;
+
+    event SignerSet(address indexed signer, bool accepted);
+
+    constructor(string memory name, address firstSigner) {
+        require(firstSigner != address(0), "Signer required");
+        signerAdmin = msg.sender;
+        _nameHash = keccak256(bytes(name));
+        isSigner[firstSigner] = true;
+        emit SignerSet(firstSigner, true);
+    }
+
+    /// @notice Register or remove a signer
+    function setSigner(address signer, bool accepted) external {
+        require(msg.sender == signerAdmin, "Not authorized");
+        require(signer != address(0), "Signer required");
+        isSigner[signer] = accepted;
+        emit SignerSet(signer, accepted);
+    }
+
+    /// @notice The EIP-712 domain separator
+    function domainSeparator() public view returns (bytes32) {
+        return keccak256(abi.encode(
+            keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"),
+            _nameHash,
+            keccak256("1"),
+            block.chainid,
+            address(this)
+        ));
+    }
+
+    /// @dev Whether a registered signer signed the statement
+    function _isAttested(bytes32 structHash, uint256 deadline, bytes calldata signature)
+        internal view returns (bool)
+    {
+        if (block.timestamp > deadline || signature.length != 65) return false;
+        bytes32 r = bytes32(signature[0:32]);
+        bytes32 s = bytes32(signature[32:64]);
+        uint8 v = uint8(signature[64]);
+        // Of the two signatures (r, s) and (r, -s) only the lower one is accepted.
+        if (uint256(s) > 0x7fffffffffffffffffffffffffffffff5d576e7357a4501ddfe92f46681b20a0) return false;
+        bytes32 digest = keccak256(abi.encodePacked("\x19\x01", domainSeparator(), structHash));
+        address signer = ecrecover(digest, v, r, s);
+        return signer != address(0) && isSigner[signer];
+    }
+
+    /// @dev Requires the statement and uses up the nonce it was signed with
+    function _requireAttested(
+        bytes32 subject,
+        bytes32 structHash,
+        uint256 deadline,
+        bytes calldata signature
+    ) internal {
+        require(_isAttested(structHash, deadline, signature), "Statement not attested");
+        nonces[subject] += 1;
+    }
+}
+
+/// @title Sample RWA Tokenization
+/// @notice One ERC-721 token per real-world asset. An asset counts as verified after a registered
+/// verifier has signed what is recorded about it
+/// @dev Trusts the registered signers for what they attest; ownership of the asset itself is a
+/// matter of law, not of this contract. A verification survives a transfer of the token:
+/// verifiedOwner is the holder whom the verifier confirmed.
+contract SampleRWA is ERC721, AttestedStatements {
+    struct Asset {
+        string identifier;
+        uint256 value;
+        bool verified;
+        /// Digest of the documents the verifier examined
+        bytes32 documentHash;
+        address verifiedOwner;
+    }
+
+    mapping(uint256 => Asset) public assets;
+    uint256 public assetCount;
+    /// @notice The verified asset of an identifier (its keccak256) plus one, or zero
+    mapping(bytes32 => uint256) public verifiedAsset;
+
+    /// @notice Type of the statement a signer signs
+    bytes32 public constant ASSET_VERIFICATION_TYPEHASH = keccak256(
+        "AssetVerification(uint256 assetId,string identifier,uint256 value,address owner,bytes32 documentHash,uint256 nonce,uint256 deadline)"
+    );
+
+    event AssetTokenized(uint256 indexed assetId, string identifier, uint256 value);
+    event AssetVerified(uint256 indexed assetId, address indexed owner, bytes32 documentHash);
+    event VerificationRevoked(uint256 indexed assetId);
+    event ValueChanged(uint256 indexed assetId, uint256 value);
+
+    constructor(address firstSigner)
+        ERC721("Sample RWA", "RWA")
+        AttestedStatements("SampleRWA", firstSigner)
+    {}
+
+    /// @notice Tokenize real-world asset; it is unverified at first
+    function tokenizeAsset(string calldata identifier, uint256 value) external returns (uint256) {
+        require(bytes(identifier).length > 0, "Identifier required");
+        uint256 assetId = assetCount++;
+        assets[assetId] = Asset(identifier, value, false, bytes32(0), address(0));
+        emit AssetTokenized(assetId, identifier, value);
+        _safeMint(msg.sender, assetId);
+        return assetId;
+    }
+
+    /// @notice Record that a verifier confirmed the asset, its value and its owner
+    /// @param documentHash digest of the documents the verifier examined
+    /// @param signature EIP-712 signature of a registered signer over the statement
+    function verifyAsset(
+        uint256 assetId,
+        bytes32 documentHash,
+        uint256 deadline,
+        bytes calldata signature
+    ) external {
+        Asset storage asset = assets[assetId];
+        address owner = ownerOf(assetId);
+        require(!asset.verified, "Already verified");
+        require(documentHash != bytes32(0), "Documents required");
+        bytes32 key = keccak256(bytes(asset.identifier));
+        require(verifiedAsset[key] == 0, "Identifier already verified");
+        bytes32 subject = keccak256(abi.encode(ASSET_VERIFICATION_TYPEHASH, assetId));
+        bytes32 statement = keccak256(abi.encode(
+            ASSET_VERIFICATION_TYPEHASH, assetId, keccak256(bytes(asset.identifier)), asset.value, owner, documentHash, nonces[subject], deadline
+        ));
+        _requireAttested(subject, statement, deadline, signature);
+        asset.verified = true;
+        asset.documentHash = documentHash;
+        asset.verifiedOwner = owner;
+        verifiedAsset[key] = assetId + 1;
+        emit AssetVerified(assetId, owner, documentHash);
+    }
+
+    /// @notice Withdraw a verification, as a registered signer
+    function revokeVerification(uint256 assetId) external {
+        require(isSigner[msg.sender], "Not authorized");
+        require(assets[assetId].verified, "Not verified");
+        _unverify(assetId);
+    }
+
+    /// @notice State a new value, which needs a new verification
+    function setValue(uint256 assetId, uint256 value) external {
+        require(ownerOf(assetId) == msg.sender, "Not owner");
+        assets[assetId].value = value;
+        _unverify(assetId);
+        emit ValueChanged(assetId, value);
+    }
+
+    /// @notice Whether an asset is verified
+    function isVerified(uint256 assetId) external view returns (bool) {
+        return assets[assetId].verified;
+    }
+
+    function _unverify(uint256 assetId) private {
+        Asset storage asset = assets[assetId];
+        if (!asset.verified) return;
+        asset.verified = false;
+        delete verifiedAsset[keccak256(bytes(asset.identifier))];
+        emit VerificationRevoked(assetId);
+    }
+}

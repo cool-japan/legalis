@@ -7,7 +7,13 @@
 //! - Risk assessment rules
 //! - Capital adequacy requirements
 //! - Liquidity coverage requirements
+//!
+//! An export needs, in the effect parameters of the statutes, `document_id`,
+//! `document_title`, `framework` and `version` (or
+//! [`FinRegExporter::export_with_metadata`]) and a jurisdiction; nothing is
+//! made up in their place.
 
+use crate::report_fields;
 use crate::{
     ConversionReport, FormatExporter, FormatImporter, InteropError, InteropResult, LegalFormat,
 };
@@ -89,48 +95,55 @@ impl FinRegImporter {
             .map_err(|e| InteropError::ParseError(format!("Failed to parse FinReg JSON: {}", e)))
     }
 
-    fn convert_condition(&self, condition: &FinRegCondition) -> Condition {
-        // Try to parse as numeric comparison
-        if let Ok(value) = condition.value.parse::<i64>() {
-            let op = match condition.operator.as_str() {
-                ">=" => ComparisonOp::GreaterOrEqual,
-                ">" => ComparisonOp::GreaterThan,
-                "<=" => ComparisonOp::LessOrEqual,
-                "<" => ComparisonOp::LessThan,
-                "==" | "=" => ComparisonOp::Equal,
-                "!=" => ComparisonOp::NotEqual,
-                _ => ComparisonOp::Equal,
-            };
-
-            match condition.parameter.to_lowercase().as_str() {
-                "age" => Condition::Age {
-                    operator: op,
-                    value: value as u32,
-                },
-                "income" => Condition::Income {
-                    operator: op,
-                    value: value as u64,
-                },
-                "duration" => Condition::Duration {
-                    operator: op,
-                    value: value as u32,
-                    unit: legalis_core::DurationUnit::Years,
-                },
-                _ => Condition::Custom {
-                    description: format!(
-                        "{} {} {}",
-                        condition.parameter,
-                        FinRegExporter::comparison_op_to_str(&op),
-                        condition.value
-                    ),
-                },
-            }
-        } else {
-            // String-based condition
-            Condition::Custom {
-                description: format!("{} == {}", condition.parameter, condition.value),
-            }
+    fn convert_condition(
+        &self,
+        condition: &FinRegCondition,
+        report: &mut ConversionReport,
+    ) -> Condition {
+        // What the export writes for a condition that has no parameter form.
+        if condition.parameter == "text" && condition.operator == "is" {
+            return Condition::custom(condition.value.clone());
         }
+        if condition.parameter == "condition" && condition.value == "true" {
+            report.add_unsupported(
+                "a condition is the placeholder 'condition == true' that legalis-interop 0.1.6 \
+                 wrote for what it could not express; it says nothing"
+                    .to_string(),
+            );
+        }
+        let text = format!(
+            "{} {} {}",
+            condition.parameter, condition.operator, condition.value
+        );
+        let operator = match condition.operator.trim() {
+            ">=" => ComparisonOp::GreaterOrEqual,
+            ">" => ComparisonOp::GreaterThan,
+            "<=" => ComparisonOp::LessOrEqual,
+            "<" => ComparisonOp::LessThan,
+            "==" | "=" => ComparisonOp::Equal,
+            "!=" => ComparisonOp::NotEqual,
+            other => {
+                report.add_unsupported(format!(
+                    "FinReg operator '{other}'; the condition is kept as text: {text}"
+                ));
+                return Condition::custom(text);
+            }
+        };
+        // A value that is out of range is no age or income, and a duration
+        // has no unit in this format: they stay as they are written.
+        let value = condition.value.trim();
+        match condition.parameter.to_lowercase().as_str() {
+            "age" => value
+                .parse()
+                .map(|value| Condition::Age { operator, value })
+                .ok(),
+            "income" => value
+                .parse()
+                .map(|value| Condition::Income { operator, value })
+                .ok(),
+            _ => None,
+        }
+        .unwrap_or_else(|| Condition::custom(text))
     }
 }
 
@@ -150,12 +163,15 @@ impl FormatImporter for FinRegImporter {
         let mut statutes = Vec::new();
         let mut report = ConversionReport::new(LegalFormat::FinReg, LegalFormat::Legalis);
 
+        let in_force = report_fields::effective_day(doc.metadata.effective_date.as_ref())?;
         for req in &doc.requirements {
-            let effect_type = match req.requirement_type.to_lowercase().as_str() {
-                "reporting" => EffectType::Obligation,
-                "prohibition" | "restriction" => EffectType::Prohibition,
-                _ => EffectType::Grant,
-            };
+            let (effect_type, known) = effect_type_of(&req.requirement_type);
+            if !known {
+                report.add_warning(format!(
+                    "requirement '{}' has no known requirement type ('{}'); its effect is Custom",
+                    req.id, req.requirement_type
+                ));
+            }
 
             let mut effect = Effect::new(effect_type, &req.obligation);
 
@@ -174,31 +190,39 @@ impl FormatImporter for FinRegImporter {
 
             // Add conditions
             for condition in &req.conditions {
-                statute = statute.with_precondition(self.convert_condition(condition));
+                statute = statute.with_precondition(self.convert_condition(condition, &mut report));
             }
 
             // Add metadata to parameters
-            statute
-                .effect
-                .parameters
-                .insert("framework".to_string(), doc.metadata.framework.clone());
-            statute
-                .effect
-                .parameters
-                .insert("requirement_type".to_string(), req.requirement_type.clone());
-            statute
-                .effect
-                .parameters
-                .insert("version".to_string(), doc.metadata.version.clone());
-
-            if let Some(effective_date) = &doc.metadata.effective_date {
+            let metadata = &doc.metadata;
+            let values = [
+                ("document_id", Some(&metadata.id)),
+                ("document_title", Some(&metadata.title)),
+                ("framework", Some(&metadata.framework)),
+                ("requirement_type", Some(&req.requirement_type)),
+                ("version", Some(&metadata.version)),
+                ("effective_date", metadata.effective_date.as_ref()),
+            ];
+            for (name, value) in values {
+                if let Some(value) = value.filter(|v| !v.is_empty()) {
+                    statute
+                        .effect
+                        .parameters
+                        .insert(name.to_string(), value.clone());
+                }
+            }
+            if !req.penalties.is_empty() {
+                let penalties = serde_json::Value::from(req.penalties.clone());
                 statute
                     .effect
                     .parameters
-                    .insert("effective_date".to_string(), effective_date.clone());
+                    .insert("penalties".to_string(), penalties.to_string());
             }
 
-            statute = statute.with_jurisdiction(&doc.metadata.jurisdiction);
+            statute.temporal_validity.effective_date = in_force;
+            if !doc.metadata.jurisdiction.is_empty() {
+                statute = statute.with_jurisdiction(&doc.metadata.jurisdiction);
+            }
 
             statutes.push(statute);
         }
@@ -230,10 +254,38 @@ impl FinRegExporter {
         Self
     }
 
-    fn statute_to_requirement(&self, statute: &Statute) -> FinRegRequirement {
+    /// [`FormatExporter::export`] with the metadata of the document given
+    /// beside the statutes, which then need none of it in their parameters.
+    pub fn export_with_metadata(
+        &self,
+        statutes: &[Statute],
+        metadata: &FinRegMetadata,
+    ) -> InteropResult<(String, ConversionReport)> {
+        let mut statutes = report_fields::with_parameters(
+            statutes,
+            &[
+                ("document_id", Some(&metadata.id)),
+                ("document_title", Some(&metadata.title)),
+                ("framework", Some(&metadata.framework)),
+                ("version", Some(&metadata.version)),
+                ("effective_date", metadata.effective_date.as_deref()),
+            ],
+        )?;
+        report_fields::set_jurisdiction(&mut statutes, &metadata.jurisdiction)?;
+        self.export(&statutes)
+    }
+
+    fn statute_to_requirement(
+        &self,
+        statute: &Statute,
+        report: &mut ConversionReport,
+    ) -> InteropResult<FinRegRequirement> {
         let mut conditions = Vec::new();
 
         for precondition in &statute.preconditions {
+            precondition
+                .check_nesting()
+                .map_err(|e| report_fields::invalid(statute, e))?;
             let (parameter, operator, value) = match precondition {
                 Condition::Age { operator, value } => (
                     "age".to_string(),
@@ -245,35 +297,30 @@ impl FinRegExporter {
                     Self::comparison_op_to_str(operator),
                     value.to_string(),
                 ),
-                Condition::Duration {
-                    operator, value, ..
-                } => (
-                    "duration".to_string(),
-                    Self::comparison_op_to_str(operator),
-                    value.to_string(),
-                ),
-                Condition::Custom { description } => {
-                    // Parse description like "param op value"
-                    let parts: Vec<&str> = description.split_whitespace().collect();
-                    if parts.len() >= 3 {
-                        (
-                            parts[0].to_string(),
-                            parts[1].to_string(),
-                            parts[2..].join(" "),
-                        )
-                    } else {
-                        (
-                            "condition".to_string(),
-                            "==".to_string(),
-                            description.clone(),
-                        )
+                other => {
+                    let written = match other {
+                        Condition::Custom { description } => description.clone(),
+                        other => other.to_string(),
+                    };
+                    let parts = comparison_parts(&written)
+                        .filter(|_| matches!(other, Condition::Custom { .. }));
+                    match parts {
+                        Some((parameter, operator, value)) => (
+                            parameter.to_string(),
+                            operator.to_string(),
+                            value.to_string(),
+                        ),
+                        None => {
+                            if !matches!(other, Condition::Custom { .. }) {
+                                report.add_unsupported(format!(
+                                    "a condition of statute '{}' is written as text",
+                                    statute.id
+                                ));
+                            }
+                            ("text".to_string(), "is".to_string(), written)
+                        }
                     }
                 }
-                _ => (
-                    "condition".to_string(),
-                    "==".to_string(),
-                    "true".to_string(),
-                ),
             };
 
             conditions.push(FinRegCondition {
@@ -284,33 +331,32 @@ impl FinRegExporter {
             });
         }
 
-        let requirement_type = statute
-            .effect
-            .parameters
-            .get("requirement_type")
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| match statute.effect.effect_type {
-                EffectType::Obligation => "reporting".to_string(),
-                EffectType::Prohibition => "prohibition".to_string(),
-                _ => "compliance".to_string(),
-            });
+        let requirement_type = report_fields::optional(statute, "requirement_type")
+            .filter(|t| effect_type_of(t).0 == statute.effect.effect_type)
+            .map_or_else(
+                || requirement_type_of(&statute.effect.effect_type).to_string(),
+                str::to_string,
+            );
 
         let mut thresholds = HashMap::new();
         for (key, value) in &statute.effect.parameters {
-            if key != "formula"
-                && key != "framework"
-                && key != "requirement_type"
-                && key != "version"
-                && key != "effective_date"
+            if !NOT_THRESHOLDS.contains(&key.as_str())
                 && let Ok(num) = value.parse::<f64>()
+                && num.is_finite()
             {
                 thresholds.insert(key.clone(), num);
             }
         }
 
         let formula = statute.effect.parameters.get("formula").cloned();
+        let penalties = match report_fields::optional(statute, "penalties") {
+            Some(text) => serde_json::from_str(text).map_err(|e| {
+                report_fields::invalid(statute, format!("'penalties' is no list: {e}"))
+            })?,
+            None => Vec::new(),
+        };
 
-        FinRegRequirement {
+        Ok(FinRegRequirement {
             id: statute.id.clone(),
             title: statute.title.clone(),
             requirement_type,
@@ -318,8 +364,39 @@ impl FinRegExporter {
             obligation: statute.effect.description.clone(),
             thresholds,
             formula,
-            penalties: Vec::new(), // Not directly mapped from Statute
+            penalties,
+        })
+    }
+
+    /// Writes the document. Its report does not name every loss.
+    fn render(&self, statutes: &[Statute]) -> InteropResult<(String, ConversionReport)> {
+        let mut report = ConversionReport::new(LegalFormat::Legalis, LegalFormat::FinReg);
+
+        let metadata = FinRegMetadata {
+            id: report_fields::of_the_report(statutes, "document_id")?,
+            title: report_fields::of_the_report(statutes, "document_title")?,
+            framework: report_fields::of_the_report(statutes, "framework")?,
+            jurisdiction: report_fields::jurisdiction(statutes)?,
+            version: report_fields::of_the_report(statutes, "version")?,
+            effective_date: report_fields::effective_date(statutes)?,
+        };
+
+        let mut requirements = Vec::with_capacity(statutes.len());
+        for statute in statutes {
+            requirements.push(self.statute_to_requirement(statute, &mut report)?);
         }
+
+        let doc = FinRegDocument {
+            metadata,
+            requirements,
+        };
+
+        let json = serde_json::to_string_pretty(&doc).map_err(|e| {
+            InteropError::SerializationError(format!("Failed to serialize FinReg: {}", e))
+        })?;
+
+        report.statutes_converted = statutes.len();
+        Ok((json, report))
     }
 
     fn comparison_op_to_str(op: &ComparisonOp) -> String {
@@ -347,55 +424,64 @@ impl FormatExporter for FinRegExporter {
     }
 
     fn export(&self, statutes: &[Statute]) -> InteropResult<(String, ConversionReport)> {
-        let mut report = ConversionReport::new(LegalFormat::Legalis, LegalFormat::FinReg);
-
-        let first_statute = statutes.first();
-        let metadata = FinRegMetadata {
-            id: first_statute
-                .and_then(|s| s.effect.parameters.get("document_id"))
-                .unwrap_or(&"finreg-doc".to_string())
-                .clone(),
-            title: first_statute
-                .map(|s| s.title.clone())
-                .unwrap_or_else(|| "Financial Regulatory Requirements".to_string()),
-            framework: first_statute
-                .and_then(|s| s.effect.parameters.get("framework"))
-                .unwrap_or(&"General".to_string())
-                .clone(),
-            jurisdiction: first_statute
-                .and_then(|s| s.jurisdiction.as_ref())
-                .unwrap_or(&"Global".to_string())
-                .clone(),
-            version: first_statute
-                .and_then(|s| s.effect.parameters.get("version"))
-                .unwrap_or(&"1.0".to_string())
-                .clone(),
-            effective_date: first_statute
-                .and_then(|s| s.effect.parameters.get("effective_date"))
-                .cloned(),
-        };
-
-        let requirements: Vec<FinRegRequirement> = statutes
-            .iter()
-            .map(|statute| self.statute_to_requirement(statute))
-            .collect();
-
-        let doc = FinRegDocument {
-            metadata,
-            requirements,
-        };
-
-        let json = serde_json::to_string_pretty(&doc).map_err(|e| {
-            InteropError::SerializationError(format!("Failed to serialize FinReg: {}", e))
-        })?;
-
-        report.statutes_converted = statutes.len();
-        Ok((json, report))
+        crate::loss::with_report(statutes, self.format(), |s| self.render(s))
     }
 
-    fn can_represent(&self, _statute: &Statute) -> Vec<String> {
-        // FinReg can represent most regulatory requirements
-        vec![]
+    fn can_represent(&self, statute: &Statute) -> Vec<String> {
+        crate::loss::unrepresented(statute, self.format(), |s| self.render(s))
+    }
+}
+
+/// The parameters that are not thresholds.
+const NOT_THRESHOLDS: [&str; 7] = [
+    "formula",
+    "framework",
+    "requirement_type",
+    "version",
+    "effective_date",
+    "document_id",
+    "document_title",
+];
+
+/// `parameter operator value`, when `text` is exactly that with a
+/// comparison operator; `age` and `income` comparisons stay as text, because
+/// the reader would turn them into another kind of condition.
+fn comparison_parts(text: &str) -> Option<(&str, &str, &str)> {
+    let (parameter, rest) = text.split_once(' ')?;
+    let (operator, value) = rest.split_once(' ')?;
+    let known = matches!(operator, "==" | "=" | "!=" | ">" | ">=" | "<" | "<=");
+    let typed = parameter.eq_ignore_ascii_case("age") || parameter.eq_ignore_ascii_case("income");
+    (known && !typed && !parameter.is_empty() && !value.is_empty())
+        .then_some((parameter, operator, value))
+}
+
+/// The effect of a requirement type, and whether the type is known.
+fn effect_type_of(requirement_type: &str) -> (EffectType, bool) {
+    let effect = match requirement_type.to_lowercase().as_str() {
+        "capital" | "liquidity" | "reporting" | "risk" | "obligation" | "requirement" => {
+            EffectType::Obligation
+        }
+        "prohibition" | "restriction" => EffectType::Prohibition,
+        "compliance" | "permission" | "grant" => EffectType::Grant,
+        "revoke" => EffectType::Revoke,
+        "monetary_transfer" => EffectType::MonetaryTransfer,
+        "status_change" => EffectType::StatusChange,
+        "custom" => EffectType::Custom,
+        _ => return (EffectType::Custom, false),
+    };
+    (effect, true)
+}
+
+/// What [`effect_type_of`] reads back as `effect`.
+fn requirement_type_of(effect: &EffectType) -> &'static str {
+    match effect {
+        EffectType::Obligation => "obligation",
+        EffectType::Prohibition => "prohibition",
+        EffectType::Grant => "compliance",
+        EffectType::Revoke => "revoke",
+        EffectType::MonetaryTransfer => "monetary_transfer",
+        EffectType::StatusChange => "status_change",
+        EffectType::Custom => "custom",
     }
 }
 
@@ -483,6 +569,15 @@ mod tests {
             .parameters
             .insert("version".to_string(), "1.0".to_string());
 
+        statute
+            .effect
+            .parameters
+            .insert("document_id".to_string(), "D-1".to_string());
+        statute
+            .effect
+            .parameters
+            .insert("document_title".to_string(), "Capital".to_string());
+
         let exporter = FinRegExporter::new();
         let (output, report) = exporter.export(&[statute]).unwrap();
 
@@ -526,6 +621,11 @@ mod tests {
 
         assert_eq!(statutes.len(), roundtrip_statutes.len());
         assert_eq!(statutes[0].id, roundtrip_statutes[0].id);
+        let original: serde_json::Value = serde_json::from_str(source).unwrap();
+        let written: serde_json::Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(original["metadata"]["id"], written["metadata"]["id"]);
+        assert_eq!(original["metadata"]["title"], written["metadata"]["title"]);
+        assert_eq!(original["requirements"], written["requirements"]);
     }
 
     #[test]

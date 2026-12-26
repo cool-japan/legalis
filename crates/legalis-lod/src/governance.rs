@@ -88,17 +88,30 @@ impl GovernanceWorkflow {
 
     /// Assigns a reviewer.
     pub fn assign_reviewer(&mut self, reviewer: impl Into<String>) {
-        self.reviewers.push(reviewer.into());
+        let reviewer = reviewer.into();
+        if !self.reviewers.contains(&reviewer) {
+            self.reviewers.push(reviewer);
+        }
         self.updated_at = Utc::now();
     }
 
-    /// Assigns an approver.
+    /// Assigns an approver. Every approver has to approve, also one who is
+    /// assigned after the others did.
     pub fn assign_approver(&mut self, approver: impl Into<String>) {
-        self.approvers.push(approver.into());
+        let approver = approver.into();
+        if !self.approvers.contains(&approver) {
+            self.approvers.push(approver);
+        }
         self.updated_at = Utc::now();
     }
 
-    /// Submits for review.
+    /// Submits for review. The reviews and approvals of an earlier submission
+    /// are discarded: they were about the triples as they were then.
+    ///
+    /// # Errors
+    ///
+    /// When this is no draft, nobody is assigned to review it, or the
+    /// submitter is assigned to review or approve it.
     pub fn submit_for_review(&mut self) -> Result<(), String> {
         if self.state != WorkflowState::Draft {
             return Err("Can only submit from Draft state".to_string());
@@ -108,49 +121,119 @@ impl GovernanceWorkflow {
             return Err("At least one reviewer must be assigned".to_string());
         }
 
+        if self.reviewers.contains(&self.submitter) || self.approvers.contains(&self.submitter) {
+            return Err(format!(
+                "{} submits the changes and cannot review or approve them",
+                self.submitter
+            ));
+        }
+
+        self.reviews.clear();
+        self.approvals.clear();
         self.state = WorkflowState::PendingReview;
         self.updated_at = Utc::now();
         Ok(())
     }
 
-    /// Adds a review.
+    /// Adds a review. One that rejects ends the workflow as
+    /// [`WorkflowState::Rejected`]; one that requests changes makes it a
+    /// draft again, to be submitted anew.
+    ///
+    /// # Errors
+    ///
+    /// When the workflow is not under review, or the reviewer is not
+    /// assigned, is the submitter, or has already reviewed this submission.
     pub fn add_review(&mut self, review: Review) -> Result<(), String> {
         if self.state != WorkflowState::PendingReview && self.state != WorkflowState::InReview {
             return Err("Cannot review in current state".to_string());
         }
+        self.check_person(&review.reviewer, &self.reviewers, "reviewer")?;
+        if self.reviews.iter().any(|r| r.reviewer == review.reviewer) {
+            return Err(format!("{} has already reviewed", review.reviewer));
+        }
 
+        self.state = match review.decision {
+            ReviewDecision::Approve => WorkflowState::InReview,
+            ReviewDecision::RequestChanges => WorkflowState::Draft,
+            ReviewDecision::Reject => WorkflowState::Rejected,
+        };
         self.reviews.push(review);
-        self.state = WorkflowState::InReview;
         self.updated_at = Utc::now();
         Ok(())
     }
 
-    /// Adds an approval decision.
+    /// Whether someone may act as one of `assigned`.
+    fn check_person(&self, person: &str, assigned: &[String], role: &str) -> Result<(), String> {
+        if person == self.submitter {
+            return Err(format!(
+                "{person} submitted the changes and cannot judge them"
+            ));
+        }
+        if !assigned.iter().any(|name| name == person) {
+            return Err(format!("{person} is not an assigned {role}"));
+        }
+        Ok(())
+    }
+
+    /// Whether there are approvers and each of them approved.
+    fn approved_by_all(&self) -> bool {
+        !self.approvers.is_empty()
+            && self.approvals.iter().all(|a| a.approved)
+            && self
+                .approvers
+                .iter()
+                .all(|name| self.approvals.iter().any(|a| a.approver == *name))
+    }
+
+    /// Adds an approval decision. The workflow is approved when every
+    /// assigned approver has approved, and rejected as soon as one refuses.
+    ///
+    /// # Errors
+    ///
+    /// When the workflow has not been reviewed, or the approver is not
+    /// assigned, is the submitter, or has already decided.
     pub fn add_approval(&mut self, approval: Approval) -> Result<(), String> {
-        if self.state != WorkflowState::InReview {
+        // An approved one still takes the decision of an approver who was
+        // assigned later.
+        if !matches!(
+            self.state,
+            WorkflowState::InReview | WorkflowState::Approved
+        ) {
             return Err("Must be in review state to approve".to_string());
         }
+        self.check_person(&approval.approver, &self.approvers, "approver")?;
+        if self
+            .approvals
+            .iter()
+            .any(|a| a.approver == approval.approver)
+        {
+            return Err(format!("{} has already decided", approval.approver));
+        }
 
+        let approved = approval.approved;
         self.approvals.push(approval);
         self.updated_at = Utc::now();
-
-        // Check if all approvers have decided
-        if self.approvals.len() >= self.approvers.len() {
-            let all_approved = self.approvals.iter().all(|a| a.approved);
-            self.state = if all_approved {
-                WorkflowState::Approved
-            } else {
-                WorkflowState::Rejected
-            };
+        if !approved {
+            self.state = WorkflowState::Rejected;
+        } else if self.approved_by_all() {
+            self.state = WorkflowState::Approved;
         }
 
         Ok(())
     }
 
-    /// Publishes the workflow (applies changes).
+    /// Marks the workflow as published. The caller applies its triples.
+    ///
+    /// # Errors
+    ///
+    /// When it is not approved, or the approval of an assigned approver is
+    /// not among those recorded.
     pub fn publish(&mut self) -> Result<(), String> {
         if self.state != WorkflowState::Approved {
             return Err("Must be approved before publishing".to_string());
+        }
+        if !self.approved_by_all() {
+            return Err("Every assigned approver must have approved".to_string());
         }
 
         self.state = WorkflowState::Published;
@@ -272,13 +355,25 @@ impl DataSteward {
     }
 
     /// Checks if responsible for a resource.
+    ///
+    /// An area with `*` describes the whole URI, see
+    /// [`crate::rbac::AccessPolicy::matches_resource`]. Any other area covers
+    /// the resource it names and what is below it: `https://e.org/legal`
+    /// covers `https://e.org/legal/1`, not `https://e.org/legally`.
     pub fn is_responsible_for(&self, resource_uri: &str) -> bool {
+        let covers = |pattern: &str| crate::rbac::covers(pattern, resource_uri);
         self.areas.iter().any(|area| {
             if area.contains('*') {
-                let pattern = area.replace('*', "");
-                resource_uri.contains(&pattern)
+                covers(area)
+            } else if area.is_empty() {
+                false
+            } else if area.ends_with(['/', '#', '?', ':']) {
+                covers(&format!("{area}*"))
             } else {
-                resource_uri.starts_with(area)
+                covers(area)
+                    || ["/", "#", "?"]
+                        .iter()
+                        .any(|end| covers(&format!("{area}{end}*")))
             }
         })
     }
@@ -423,10 +518,124 @@ mod tests {
         let review = Review::new("reviewer1", ReviewDecision::Reject, "Issues found");
         workflow.add_review(review).unwrap();
 
-        let approval = Approval::new("approver1", false, "Rejected due to issues");
-        workflow.add_approval(approval).unwrap();
-
         assert_eq!(workflow.state, WorkflowState::Rejected);
+
+        let approval = Approval::new("approver1", true, "Approved all the same");
+        assert!(workflow.add_approval(approval).is_err());
+        assert_eq!(workflow.state, WorkflowState::Rejected);
+    }
+
+    fn reviewed(approvers: &[&str]) -> GovernanceWorkflow {
+        let mut workflow = GovernanceWorkflow::new("wf1", "Test", "user1", sample_triples());
+        workflow.assign_reviewer("reviewer1");
+        for approver in approvers {
+            workflow.assign_approver(*approver);
+        }
+        workflow.submit_for_review().unwrap();
+        let review = Review::new("reviewer1", ReviewDecision::Approve, "Good");
+        workflow.add_review(review).unwrap();
+        workflow
+    }
+
+    #[test]
+    fn every_assigned_approver_decides_once() {
+        let approve = |name: &str| Approval::new(name, true, "");
+        let mut workflow = reviewed(&["a", "a", "b"]);
+        for stranger in ["user1", "reviewer1", "x"] {
+            assert!(workflow.add_approval(approve(stranger)).is_err());
+        }
+        workflow.add_approval(approve("a")).unwrap();
+        assert!(workflow.add_approval(approve("a")).is_err());
+        assert!(workflow.publish().is_err());
+        workflow.add_approval(approve("b")).unwrap();
+        assert_eq!(workflow.state, WorkflowState::Approved);
+        // Someone assigned later has to agree as well.
+        workflow.assign_approver("c");
+        assert!(workflow.publish().is_err());
+        workflow.add_approval(approve("c")).unwrap();
+        assert!(workflow.publish().is_ok());
+
+        let mut refused = reviewed(&["a", "b"]);
+        refused
+            .add_approval(Approval::new("a", false, "no"))
+            .unwrap();
+        assert_eq!(refused.state, WorkflowState::Rejected);
+        assert!(refused.add_approval(approve("b")).is_err());
+
+        // Without an approver nothing is approved.
+        assert!(reviewed(&[]).add_approval(approve("x")).is_err());
+    }
+
+    #[test]
+    fn requested_changes_begin_a_new_round() {
+        let mut workflow = GovernanceWorkflow::new("wf1", "Test", "user1", sample_triples());
+        workflow.assign_reviewer("r1");
+        workflow.assign_reviewer("r2");
+        workflow.assign_approver("a");
+        workflow.assign_approver("b");
+        workflow.submit_for_review().unwrap();
+        let review = |name: &str, decision| Review::new(name, decision, "");
+        workflow
+            .add_review(review("r1", ReviewDecision::Approve))
+            .unwrap();
+        assert!(
+            workflow
+                .add_review(review("r1", ReviewDecision::Approve))
+                .is_err()
+        );
+        workflow.add_approval(Approval::new("a", true, "")).unwrap();
+        workflow
+            .add_review(review("r2", ReviewDecision::RequestChanges))
+            .unwrap();
+        assert_eq!(workflow.state, WorkflowState::Draft);
+        assert!(workflow.add_approval(Approval::new("b", true, "")).is_err());
+
+        workflow.submit_for_review().unwrap();
+        workflow
+            .add_review(review("r1", ReviewDecision::Approve))
+            .unwrap();
+        // The approval of the first version does not count for this one.
+        workflow.add_approval(Approval::new("b", true, "")).unwrap();
+        assert_eq!(workflow.state, WorkflowState::InReview);
+        workflow.add_approval(Approval::new("a", true, "")).unwrap();
+        assert_eq!(workflow.state, WorkflowState::Approved);
+    }
+
+    #[test]
+    fn the_submitter_is_no_judge() {
+        for approver in [false, true] {
+            let mut workflow = GovernanceWorkflow::new("wf1", "Test", "user1", sample_triples());
+            workflow.assign_reviewer("r");
+            if approver {
+                workflow.assign_approver("user1");
+            } else {
+                workflow.assign_reviewer("user1");
+            }
+            assert!(workflow.submit_for_review().is_err());
+        }
+    }
+
+    #[test]
+    fn an_area_ends_at_a_boundary() {
+        let responsible = |area: &str, uri: &str| {
+            let mut steward = DataSteward::new("s", "s", "s@example.com");
+            steward.add_area(area);
+            steward.is_responsible_for(uri)
+        };
+        for (area, uri, expected) in [
+            ("https://e.org/legal", "https://e.org/legal", true),
+            ("https://e.org/legal", "https://e.org/legal/1", true),
+            ("https://e.org/legal", "https://e.org/legal#a", true),
+            ("https://e.org/legal", "https://e.org/legally", false),
+            ("https://e.org/legal", "https://e.org/legal/../x", false),
+            ("https://e.org", "https://e.org/a", true),
+            ("https://e.org", "https://e.org.evil.test/a", false),
+            ("https://e.org/ns#", "https://e.org/ns#A", true),
+            ("legalis:", "legalis:A", true),
+            ("", "https://e.org/", false),
+        ] {
+            assert_eq!(responsible(area, uri), expected, "{area} {uri}");
+        }
     }
 
     #[test]
@@ -434,7 +643,12 @@ mod tests {
         let mut workflow =
             GovernanceWorkflow::new("wf1", "Test Workflow", "user1", sample_triples());
         workflow.state = WorkflowState::Approved;
+        // The state alone is no approval.
+        assert!(workflow.publish().is_err());
 
+        let mut workflow = reviewed(&["approver1"]);
+        let approval = Approval::new("approver1", true, "Approved");
+        workflow.add_approval(approval).unwrap();
         assert!(workflow.publish().is_ok());
         assert_eq!(workflow.state, WorkflowState::Published);
     }

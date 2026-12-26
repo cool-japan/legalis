@@ -1,0 +1,73 @@
+// Solana program (Rust)
+use anchor_lang::prelude::*;
+
+// Run `anchor keys sync` to write the id of your program key pair here.
+declare_id!("REPLACE_WITH_PROGRAM_ID");
+
+/// Housing Support Act
+#[program]
+pub mod housing_support {
+    use super::*;
+
+    pub fn initialize(ctx: Context<Initialize>) -> Result<()> {
+        let account = &mut ctx.accounts.statute_account;
+        account.owner = *ctx.accounts.owner.key;
+        account.initialized = true;
+        Ok(())
+    }
+
+    /// Whether the statute applies to the stated facts:
+    ///
+    /// * age: age in completed years
+    /// * income: income in whole units of currency
+    /// * rel_employment: whether the entity has any relationship employment
+    /// * residency_months: completed months of residence
+    /// * in_country_JP: whether the entity is in the country "JP"
+    /// * has_status: whether the entity has the attribute "status"
+    /// * attr_status: value of the attribute "status"
+    /// * pct_ownership: percentage of "ownership"
+    pub fn check_eligibility(
+        _ctx: Context<CheckEligibility>,
+        age: u64,
+        income: u64,
+        rel_employment: bool,
+        residency_months: u64,
+        in_country_JP: bool,
+        has_status: bool,
+        attr_status: String,
+        pct_ownership: u64,
+    ) -> Result<bool> {
+        let current_time = u64::try_from(Clock::get()?.unix_timestamp)
+            .map_err(|_| ProgramError::InvalidArgument)?;
+        if !(current_time >= 1711929600) { return Ok(false); }
+        if !(current_time < 2027462400) { return Ok(false); }
+        if !(age >= 18) { return Ok(false); }
+        if !((income < 30000) || ((income < 45000) && !rel_employment)) { return Ok(false); }
+        if !(residency_months >= 24) { return Ok(false); }
+        if !(in_country_JP) { return Ok(false); }
+        if !(has_status) { return Ok(false); }
+        if !((attr_status == "tenant") || (attr_status == "homeless")) { return Ok(false); }
+        if !(pct_ownership <= 50) { return Ok(false); }
+        Ok(true)
+    }
+}
+
+#[derive(Accounts)]
+pub struct Initialize<'info> {
+    #[account(init, payer = owner, space = 8 + 32 + 1)]
+    pub statute_account: Account<'info, StatuteAccount>,
+    #[account(mut)]
+    pub owner: Signer<'info>,
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+pub struct CheckEligibility<'info> {
+    pub statute_account: Account<'info, StatuteAccount>,
+}
+
+#[account]
+pub struct StatuteAccount {
+    pub owner: Pubkey,
+    pub initialized: bool,
+}

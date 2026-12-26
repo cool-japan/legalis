@@ -642,3 +642,115 @@ fn test_negated_set_membership_roundtrip() {
         other => panic!("expected a single negated SetMembership, got {other:?}\nDSL:\n{dsl}"),
     }
 }
+
+/// Payments and changes of status keep their type and parameters through both
+/// parsers and both printers.
+#[test]
+fn effects_keep_their_type_and_parameters() {
+    use legalis_core::EffectType;
+    let parser = crate::LegalDslParser::new();
+    let source = |effect: &str| format!("STATUTE s: \"S\" {{\n WHEN AGE >= 18\n THEN {effect}\n}}");
+    for (word, wanted) in [
+        ("TRANSFER", EffectType::MonetaryTransfer),
+        ("monetary", EffectType::MonetaryTransfer),
+        ("MONETARY_TRANSFER", EffectType::MonetaryTransfer),
+        ("STATUS_CHANGE", EffectType::StatusChange),
+        ("STATUS", EffectType::StatusChange),
+        ("CUSTOM", EffectType::Custom),
+        ("GRANT", EffectType::Grant),
+    ] {
+        let text = source(&format!(
+            "{word} \"Support\" WITH amount = \"1200.50\", currency = EUR, \"version\" = \"2\""
+        ));
+        let statute = parser.parse_statute(&text).expect("flat parser");
+        assert_eq!(statute.effect.effect_type, wanted, "{word}");
+        assert_eq!(statute.effect.description, "Support");
+        assert_eq!(statute.effect.parameters.len(), 3);
+        assert_eq!(statute.effect.parameters["amount"], "1200.50");
+        assert_eq!(statute.effect.parameters["version"], "2");
+        // The word VERSION in it is not the version of the statute.
+        assert_eq!(statute.version, 1);
+
+        let printed = crate::DslPrinter::new().format(&statute);
+        let again = parser.parse_statute(&printed).expect("printed text");
+        assert_eq!(again.effect, statute.effect, "{printed}");
+
+        let document = parser.parse_document(&text).expect("document parser");
+        let printed = crate::format_document(&document);
+        for document in [
+            &document,
+            &parser.parse_document(&printed).expect("printed document"),
+        ] {
+            let effect = document.statutes[0].effects[0].to_core().expect("lowered");
+            assert_eq!(effect, statute.effect, "{printed}");
+        }
+    }
+    // Without a description the parameters are still parameters.
+    let bare = parser.parse_statute(&source("TRANSFER WITH amount = \"1\""));
+    assert_eq!(
+        bare.expect("no description").effect.parameters["amount"],
+        "1"
+    );
+}
+
+/// What cannot be read exactly is refused, never shortened or dropped.
+#[test]
+fn malformed_effect_parameters_are_errors() {
+    let parser = crate::LegalDslParser::new();
+    for parameters in [
+        "WITH",
+        "WITH amount",
+        "WITH amount = ",
+        "WITH amount \"5\"",
+        "WITH amount == \"5\"",
+        "WITH = \"5\"",
+        "WITH \"\" = \"5\"",
+        "WITH amount = \"5\",",
+        "WITH amount = \"5\", amount = \"6\"",
+        // Tokens that are machine numbers.
+        "WITH amount = 99999999999999999999999",
+        "WITH amount = 0.1000000000000000055511151231257827",
+        // A keyword as a name.
+        "WITH version = \"5\"",
+    ] {
+        let text = format!("STATUTE s: \"S\" {{\n THEN TRANSFER \"t\" {parameters}\n}}");
+        for refused in [
+            parser.parse_statute(&text).err(),
+            parser.parse_document(&text).err(),
+        ] {
+            assert!(
+                matches!(refused, Some(crate::DslError::InvalidEffect(_))),
+                "{parameters}: {refused:?}"
+            );
+        }
+    }
+}
+
+/// Nothing in a string is an escape for the reader, so nothing may be one for
+/// the printer.
+#[test]
+fn effect_parameters_keep_their_backslashes() {
+    let parser = crate::LegalDslParser::new();
+    let text = r#"STATUTE s: "S" { THEN CUSTOM "c" WITH path = "a\b", other = "\\x" }"#;
+    let statute = parser.parse_statute(text).expect("read");
+    assert_eq!(statute.effect.parameters["path"], r"a\b");
+    let printed = crate::DslPrinter::new().format(&statute);
+    let again = parser.parse_statute(&printed).expect("printed text");
+    assert_eq!(again.effect, statute.effect, "{printed}");
+}
+
+/// A value with a quotation mark has no text form; what is printed for it is
+/// refused and adds no parameter.
+#[test]
+fn a_quotation_mark_in_a_parameter_adds_no_other() {
+    let parser = crate::LegalDslParser::new();
+    for value in ["x\", \"amount\" = \"9", "say \"hi\"", "\"", "x\" }"] {
+        let mut statute = parser
+            .parse_statute("STATUTE s: \"S\" { THEN TRANSFER \"t\" WITH zone = \"z\" }")
+            .expect("read");
+        statute.effect = statute.effect.with_parameter("zone", value);
+        let printed = crate::DslPrinter::new().format(&statute);
+        assert!(parser.parse_statute(&printed).is_err(), "{printed}");
+        assert!(parser.parse_document(&printed).is_err(), "{printed}");
+    }
+}

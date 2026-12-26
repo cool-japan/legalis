@@ -1,0 +1,50 @@
+version: 2.1
+
+jobs:
+  test:
+    docker:
+      - image: ghcr.io/foundry-rs/foundry:stable
+    steps:
+      - checkout
+      - run: git submodule update --init --recursive
+      - run: forge test -vvv
+      - run: forge test --gas-report
+  security:
+    docker:
+      - image: cimg/python:3.12
+    steps:
+      - checkout
+      - run: git submodule update --init --recursive
+      - run: |
+          curl -L https://foundry.paradigm.xyz | bash
+          export PATH="$HOME/.foundry/bin:$PATH"
+          foundryup
+          pip install slither-analyzer==0.11.6
+          slither .
+  # Needs script/Deploy.s.sol with a contract Deploy, and RPC_URL and PRIVATE_KEY in the
+  # context production
+  deploy:
+    docker:
+      - image: ghcr.io/foundry-rs/foundry:stable
+    steps:
+      - checkout
+      - run: git submodule update --init --recursive
+      - run: forge script script/Deploy.s.sol:Deploy --rpc-url "$RPC_URL" --private-key "$PRIVATE_KEY" --broadcast
+
+workflows:
+  contracts:
+    jobs:
+      - test
+      - security
+      - approve-deployment:
+          type: approval
+          filters:
+            branches:
+              only: main
+          requires: [test, security]
+      - deploy:
+          context: production
+          requires: [approve-deployment]
+          filters:
+            branches:
+              only: main

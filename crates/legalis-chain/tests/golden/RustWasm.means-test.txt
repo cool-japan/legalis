@@ -1,0 +1,40 @@
+//! Auto-generated from Legalis-RS
+
+use wasm_bindgen::prelude::*;
+
+/// Means Test
+#[wasm_bindgen]
+pub struct MeansTest {
+    eligible: std::collections::HashSet<String>,
+}
+
+#[wasm_bindgen]
+impl MeansTest {
+    #[wasm_bindgen(constructor)]
+    pub fn new() -> Self {
+        Self { eligible: std::collections::HashSet::new() }
+    }
+
+    /// Whether the statute applies to the stated facts:
+    ///
+    /// * age: age in completed years
+    /// * attr_class: value of the attribute "class"
+    /// * duration_years: duration in completed years
+    /// * has_class: whether the entity has the attribute "class"
+    /// * has_disability_card_1ae62388: whether the entity has the attribute "disability card"
+    /// * income: income in whole units of currency
+    /// * num_assets: attribute "assets" as a whole number
+    /// * num_debts: attribute "debts" as a whole number
+    pub fn check_eligibility(&self, age: u64, attr_class: String, current_time: u64, duration_years: u64, has_class: bool, has_disability_card_1ae62388: bool, income: u64, num_assets: u64, num_debts: u64) -> bool {
+        // current_time: the current time in Unix seconds, UTC
+        if !((if age >= 65 { 5_u64 } else { 0_u64 }) + (if has_disability_card_1ae62388 { 3_u64 } else { 0_u64 }) + (if income <= 10000 { 2_u64 } else { 0_u64 }) >= 5) { return false; }
+        if !(2_u128 * u128::from(num_assets) < u128::from(num_debts) + 3000_u128) { return false; }
+        if !(income != 2000) { return false; }
+        if !(duration_years == 3) { return false; }
+        if !(num_assets <= 1525) { return false; }
+        if !(current_time <= 1962255844) { return false; }
+        if !(current_time >= 1704067200) { return false; }
+        if !(!has_class || (attr_class != "excluded")) { return false; }
+        true
+    }
+}

@@ -6,11 +6,14 @@
 
 use crate::{
     ConversionReport, FormatExporter, FormatImporter, InteropError, InteropResult, LegalFormat,
+    prose,
 };
 use legalis_core::{Effect, EffectType, Statute};
 use serde::{Deserialize, Serialize};
 
-/// MPEG-21 REL license structure (simplified).
+/// A license with grants of a principal, a right, a resource and one
+/// condition. Issuers, grant groups, delegation and `r:` variables are not
+/// read.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Mpeg21RelDocument {
     #[serde(rename = "license")]
@@ -59,7 +62,12 @@ impl Mpeg21RelImporter {
         Self
     }
 
-    fn parse_grant(&self, grant: &Mpeg21Grant, index: usize) -> InteropResult<Statute> {
+    fn parse_grant(
+        &self,
+        grant: &Mpeg21Grant,
+        index: usize,
+        report: &mut ConversionReport,
+    ) -> InteropResult<Statute> {
         let id = grant
             .id
             .as_ref()
@@ -70,10 +78,51 @@ impl Mpeg21RelImporter {
         let title = format!("Grant: {}", grant.right.value);
 
         // Create statute from grant
-        let effect = Effect::new(EffectType::Grant, &grant.right.value);
-        let statute = Statute::new(&id, &title, effect);
+        let mut effect = Effect::new(EffectType::Grant, &grant.right.value);
+        for (name, value) in [
+            ("principal", &grant.principal),
+            ("resource", &grant.resource),
+        ] {
+            if let Some(value) = value {
+                effect = effect.with_parameter(name, value);
+            }
+        }
+        let mut statute = Statute::new(&id, &title, effect);
+        if let Some(condition) = &grant.condition {
+            statute
+                .preconditions
+                .extend(prose::expression(&condition.value, report));
+        }
 
         Ok(statute)
+    }
+
+    /// Reads a part of a document, after a number of records.
+    pub(crate) fn import_from(
+        &self,
+        source: &str,
+        before: usize,
+    ) -> InteropResult<(Vec<Statute>, ConversionReport)> {
+        let mut report = ConversionReport::new(LegalFormat::Mpeg21Rel, LegalFormat::Legalis);
+
+        // Parse XML
+        let doc: Mpeg21RelDocument = quick_xml::de::from_str(source).map_err(|e| {
+            InteropError::ParseError(format!("Failed to parse MPEG-21 REL XML: {}", e))
+        })?;
+
+        let mut statutes = Vec::new();
+
+        for (index, grant) in doc.license.grants.iter().enumerate() {
+            match self.parse_grant(grant, before + index, &mut report) {
+                Ok(statute) => statutes.push(statute),
+                Err(e) => {
+                    report.add_warning(format!("Failed to parse grant {}: {}", before + index, e));
+                }
+            }
+        }
+
+        report.statutes_converted = statutes.len();
+        Ok((statutes, report))
     }
 }
 
@@ -89,32 +138,14 @@ impl FormatImporter for Mpeg21RelImporter {
     }
 
     fn import(&self, source: &str) -> InteropResult<(Vec<Statute>, ConversionReport)> {
-        let mut report = ConversionReport::new(LegalFormat::Mpeg21Rel, LegalFormat::Legalis);
-
-        // Parse XML
-        let doc: Mpeg21RelDocument = quick_xml::de::from_str(source).map_err(|e| {
-            InteropError::ParseError(format!("Failed to parse MPEG-21 REL XML: {}", e))
-        })?;
-
-        let mut statutes = Vec::new();
-
-        for (index, grant) in doc.license.grants.iter().enumerate() {
-            match self.parse_grant(grant, index) {
-                Ok(statute) => statutes.push(statute),
-                Err(e) => {
-                    report.add_warning(format!("Failed to parse grant {}: {}", index, e));
-                }
-            }
-        }
-
-        report.statutes_converted = statutes.len();
-        Ok((statutes, report))
+        self.import_from(source, 0)
     }
 
     fn validate(&self, source: &str) -> bool {
         (source.contains("<license>") || source.contains("r:license"))
             && (source.contains("<grant>") || source.contains("r:grant"))
             || source.contains("MPEG-21")
+            || source.contains("<Mpeg21RelDocument")
     }
 }
 
@@ -130,11 +161,11 @@ impl Mpeg21RelExporter {
     fn statute_to_grant(&self, statute: &Statute) -> Mpeg21Grant {
         Mpeg21Grant {
             id: Some(statute.id.clone()),
-            principal: Some("holder".to_string()),
+            principal: statute.effect.parameters.get("principal").cloned(),
             right: Mpeg21Right {
                 value: statute.effect.description.clone(),
             },
-            resource: Some("content".to_string()),
+            resource: statute.effect.parameters.get("resource").cloned(),
             condition: None,
         }
     }
@@ -146,15 +177,26 @@ impl Default for Mpeg21RelExporter {
     }
 }
 
-impl FormatExporter for Mpeg21RelExporter {
-    fn format(&self) -> LegalFormat {
-        LegalFormat::Mpeg21Rel
-    }
-
-    fn export(&self, statutes: &[Statute]) -> InteropResult<(String, ConversionReport)> {
+impl Mpeg21RelExporter {
+    /// Writes the document. Its report does not name every loss.
+    fn render(&self, statutes: &[Statute]) -> InteropResult<(String, ConversionReport)> {
         let mut report = ConversionReport::new(LegalFormat::Legalis, LegalFormat::Mpeg21Rel);
 
         let grants: Vec<Mpeg21Grant> = statutes.iter().map(|s| self.statute_to_grant(s)).collect();
+
+        for grant in &grants {
+            for (what, value) in [
+                ("principal", &grant.principal),
+                ("resource", &grant.resource),
+            ] {
+                if value.is_none() {
+                    report.add_warning(format!(
+                        "the grant '{}' names no {what}: the effect has no parameter '{what}'",
+                        grant.id.as_deref().unwrap_or_default()
+                    ));
+                }
+            }
+        }
 
         let doc = Mpeg21RelDocument {
             license: Mpeg21License { grants },
@@ -166,17 +208,24 @@ impl FormatExporter for Mpeg21RelExporter {
 
         report.statutes_converted = statutes.len();
         report.add_warning(
-            "MPEG-21 REL is designed for digital rights, legal semantics may be simplified",
+            "MPEG-21 REL is a language for digital rights; other effects are written as rights",
         );
 
         Ok((output, report))
     }
+}
 
-    fn can_represent(&self, _statute: &Statute) -> Vec<String> {
-        vec![
-            "Complex legal preconditions not supported".to_string(),
-            "Designed for digital rights, not general legal rules".to_string(),
-        ]
+impl FormatExporter for Mpeg21RelExporter {
+    fn format(&self) -> LegalFormat {
+        LegalFormat::Mpeg21Rel
+    }
+
+    fn export(&self, statutes: &[Statute]) -> InteropResult<(String, ConversionReport)> {
+        crate::loss::with_report(statutes, self.format(), |s| self.render(s))
+    }
+
+    fn can_represent(&self, statute: &Statute) -> Vec<String> {
+        crate::loss::unrepresented(statute, self.format(), |s| self.render(s))
     }
 }
 
@@ -244,5 +293,31 @@ mod tests {
 
         assert_eq!(imported.len(), 1);
         assert!(imported[0].effect.description.contains("copy"));
+    }
+
+    #[test]
+    fn the_holder_and_the_content_are_those_of_the_statute() {
+        let exporter = Mpeg21RelExporter::new();
+        let bare = Statute::new("s", "S", Effect::new(EffectType::Grant, "print"));
+        let (text, report) = exporter.export(std::slice::from_ref(&bare)).unwrap();
+        assert!(
+            !text.contains("holder") && !text.contains("content"),
+            "{text}"
+        );
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("names no principal"))
+        );
+        let mut full = bare;
+        full.effect = full
+            .effect
+            .with_parameter("principal", "Alice")
+            .with_parameter("resource", "the book");
+        let (text, _) = exporter.export(&[full]).unwrap();
+        let (read, _) = Mpeg21RelImporter::new().import(&text).unwrap();
+        assert_eq!(read[0].effect.parameters["principal"], "Alice");
+        assert_eq!(read[0].effect.parameters["resource"], "the book");
     }
 }

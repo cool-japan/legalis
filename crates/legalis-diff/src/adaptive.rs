@@ -16,10 +16,17 @@
 //! let diff = differ.diff(&old, &new).unwrap();
 //! ```
 
-use crate::{DiffError, StatuteDiff, diff};
+use crate::algorithms::{myers_matches, patience_matches};
+use crate::alignment::classes_of;
+use crate::digests::pair_digest;
+use crate::{DiffError, StatuteDiff, diff_aligned};
 use legalis_core::Statute;
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+/// Timed runs of each algorithm in [`benchmark_algorithms`].
+const BENCHMARK_RUNS: usize = 9;
+/// Capacity of the cache of [`AdaptiveDiffer::with_cache`].
+const CACHE_SIZE: std::num::NonZeroUsize = std::num::NonZeroUsize::MIN.saturating_add(99);
 
 /// Strategy for selecting diff algorithms.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -177,34 +184,44 @@ impl AdaptiveDiffer {
         self
     }
 
-    /// Computes a diff using the adaptive algorithm selection.
+    /// Computes a diff: the preconditions are aligned with the algorithm of
+    /// the strategy, every other field is compared as [`crate::diff`] does.
+    ///
+    /// The algorithms can differ in which of several equal or repeated
+    /// preconditions they keep, so their change lists can differ; what is
+    /// reported is always a true description of the two statutes. A cached
+    /// result is used only for two statutes with the same content.
+    ///
+    /// # Errors
+    ///
+    /// [`DiffError::IdMismatch`] if the statute ids differ.
     pub fn diff(&self, old: &Statute, new: &Statute) -> Result<StatuteDiff, DiffError> {
-        // Check cache first if enabled
-        if let Some(cache) = &self.cache
-            && let Some(cached) = cache.get(old, new)
+        if old.id != new.id {
+            return Err(DiffError::IdMismatch(old.id.clone(), new.id.clone()));
+        }
+        // A pair without a canonical form (say, a NaN) is not cached.
+        let cached = self
+            .cache
+            .as_ref()
+            .and_then(|cache| Some((cache, pair_digest(old, new).ok()?)));
+        if let Some((cache, key)) = &cached
+            && let Some(found) = cache.entries().get(key)
         {
-            return Ok(cached);
+            return Ok(found.clone());
         }
 
-        // Perform the diff
-        let result = match self.strategy {
-            DiffStrategy::Myers => diff(old, new),
-            DiffStrategy::Patience => diff(old, new), // Use standard diff for now
+        let algorithm = match self.strategy {
+            DiffStrategy::Myers => DiffAlgorithm::Myers,
+            DiffStrategy::Patience => DiffAlgorithm::Patience,
             DiffStrategy::Auto | DiffStrategy::Cached => {
-                // Analyze input and select algorithm
-                let characteristics = InputCharacteristics::analyze(old, new);
-                let _algorithm = characteristics.recommend_algorithm();
-
-                // For now, use standard diff (future: implement algorithm-specific versions)
-                diff(old, new)
+                InputCharacteristics::analyze(old, new).recommend_algorithm()
             }
-        }?;
+        };
+        let result = diff_by(algorithm, old, new);
 
-        // Store in cache if enabled
-        if let Some(cache) = &self.cache {
-            cache.insert(old, new, result.clone());
+        if let Some((cache, key)) = cached {
+            cache.entries().put(key, result.clone());
         }
-
         Ok(result)
     }
 
@@ -226,40 +243,32 @@ impl Default for AdaptiveDiffer {
     }
 }
 
-/// Simple cache for diff results.
+/// Diffs by the digest of both statutes.
 struct DiffCache {
-    cache: std::sync::Mutex<lru::LruCache<u64, StatuteDiff>>,
+    cache: Mutex<lru::LruCache<String, StatuteDiff>>,
 }
 
 impl DiffCache {
     fn new() -> Self {
         Self {
-            cache: std::sync::Mutex::new(lru::LruCache::new(
-                std::num::NonZeroUsize::new(100).expect("invariant: 100 is non-zero"),
-            )),
+            cache: Mutex::new(lru::LruCache::new(CACHE_SIZE)),
         }
     }
 
-    fn get(&self, old: &Statute, new: &Statute) -> Option<StatuteDiff> {
-        let key = Self::compute_key(old, new);
-        self.cache
-            .lock()
-            .expect("mutex poisoned")
-            .get(&key)
-            .cloned()
+    fn entries(&self) -> MutexGuard<'_, lru::LruCache<String, StatuteDiff>> {
+        self.cache.lock().unwrap_or_else(PoisonError::into_inner)
     }
+}
 
-    fn insert(&self, old: &Statute, new: &Statute, diff: StatuteDiff) {
-        let key = Self::compute_key(old, new);
-        self.cache.lock().expect("mutex poisoned").put(key, diff);
-    }
-
-    fn compute_key(old: &Statute, new: &Statute) -> u64 {
-        let mut hasher = DefaultHasher::new();
-        old.id.hash(&mut hasher);
-        new.id.hash(&mut hasher);
-        hasher.finish()
-    }
+/// The diff of two statutes of one id, aligned by `algorithm`.
+fn diff_by(algorithm: DiffAlgorithm, old: &Statute, new: &Statute) -> StatuteDiff {
+    let classes = classes_of(&old.preconditions, &new.preconditions);
+    let (before, after) = classes.split_at(old.preconditions.len());
+    let kept = match algorithm {
+        DiffAlgorithm::Myers => myers_matches(before, after),
+        DiffAlgorithm::Patience => patience_matches(before, after),
+    };
+    diff_aligned(old, new, &kept)
 }
 
 /// Performance metrics for algorithm selection.
@@ -275,26 +284,38 @@ pub struct PerformanceMetrics {
     pub characteristics: InputCharacteristics,
 }
 
-/// Benchmarks different algorithms on the given input.
+/// Times the diff of the two statutes with each algorithm: one entry per
+/// algorithm, with the median of nine runs in whole microseconds (rounded up)
+/// and the number of changes that algorithm found. Statutes with different ids
+/// cannot be compared and give no entries.
 pub fn benchmark_algorithms(old: &Statute, new: &Statute) -> Vec<PerformanceMetrics> {
-    let characteristics = InputCharacteristics::analyze(old, new);
-    let mut results = Vec::new();
-
-    // Benchmark Myers
-    let start = std::time::Instant::now();
-    if let Ok(diff_result) = diff(old, new) {
-        let elapsed = start.elapsed().as_micros() as u64;
-        results.push(PerformanceMetrics {
-            algorithm: DiffAlgorithm::Myers,
-            time_us: elapsed,
-            change_count: diff_result.changes.len(),
-            characteristics: characteristics.clone(),
-        });
+    if old.id != new.id {
+        return Vec::new();
     }
-
-    // Could add more algorithms here when implemented
-
-    results
+    let characteristics = InputCharacteristics::analyze(old, new);
+    [DiffAlgorithm::Myers, DiffAlgorithm::Patience]
+        .into_iter()
+        .map(|algorithm| {
+            let mut change_count = 0;
+            let mut times: Vec<u128> = (0..BENCHMARK_RUNS)
+                .map(|_| {
+                    let start = std::time::Instant::now();
+                    let result = std::hint::black_box(diff_by(algorithm, old, new));
+                    let elapsed = start.elapsed();
+                    change_count = result.changes.len();
+                    elapsed.as_nanos()
+                })
+                .collect();
+            times.sort_unstable();
+            let median = times[BENCHMARK_RUNS / 2].div_ceil(1000).max(1);
+            PerformanceMetrics {
+                algorithm,
+                time_us: u64::try_from(median).unwrap_or(u64::MAX),
+                change_count,
+                characteristics: characteristics.clone(),
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]

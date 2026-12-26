@@ -1,0 +1,34 @@
+;; Revocation of Licences
+;; Contract: revocation
+
+;; Define contract owner
+(define-data-var owner principal tx-sender)
+
+;; Define error codes
+(define-constant ERR-NOT-AUTHORIZED (err u100))
+(define-constant ERR-INVALID-PARAM (err u101))
+
+;; Check eligibility based on conditions. Inputs (a text is its UTF-8 bytes):
+;;   age: age in completed years
+;;   income: income in whole units of currency
+(define-read-only (check-eligibility (age uint) (income uint))
+  (begin
+    (ok true)
+  )
+)
+
+;; To whom the owner has applied the effect
+(define-map effect-applied principal bool)
+
+(define-read-only (is-effect-applied (applicant principal))
+  (default-to false (map-get? effect-applied applicant))
+)
+
+;; Apply effect (only owner). Revoke: Licence to let
+(define-public (apply-effect (applicant principal))
+  (begin
+    (asserts! (is-eq contract-caller (var-get owner)) ERR-NOT-AUTHORIZED)
+    (map-set effect-applied applicant true)
+    (ok true)
+  )
+)

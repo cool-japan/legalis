@@ -1,0 +1,159 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+/// @dev Accepts EIP-712 statements of registered signers
+abstract contract AttestedStatements {
+    address public immutable signerAdmin;
+    mapping(address => bool) public isSigner;
+    /// @notice The nonce of the next statement about a subject
+    mapping(bytes32 => uint256) public nonces;
+    bytes32 private immutable _nameHash;
+
+    event SignerSet(address indexed signer, bool accepted);
+
+    constructor(string memory name, address firstSigner) {
+        require(firstSigner != address(0), "Signer required");
+        signerAdmin = msg.sender;
+        _nameHash = keccak256(bytes(name));
+        isSigner[firstSigner] = true;
+        emit SignerSet(firstSigner, true);
+    }
+
+    /// @notice Register or remove a signer
+    function setSigner(address signer, bool accepted) external {
+        require(msg.sender == signerAdmin, "Not authorized");
+        require(signer != address(0), "Signer required");
+        isSigner[signer] = accepted;
+        emit SignerSet(signer, accepted);
+    }
+
+    /// @notice The EIP-712 domain separator
+    function domainSeparator() public view returns (bytes32) {
+        return keccak256(abi.encode(
+            keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"),
+            _nameHash,
+            keccak256("1"),
+            block.chainid,
+            address(this)
+        ));
+    }
+
+    /// @dev Whether a registered signer signed the statement
+    function _isAttested(bytes32 structHash, uint256 deadline, bytes calldata signature)
+        internal view returns (bool)
+    {
+        if (block.timestamp > deadline || signature.length != 65) return false;
+        bytes32 r = bytes32(signature[0:32]);
+        bytes32 s = bytes32(signature[32:64]);
+        uint8 v = uint8(signature[64]);
+        // Of the two signatures (r, s) and (r, -s) only the lower one is accepted.
+        if (uint256(s) > 0x7fffffffffffffffffffffffffffffff5d576e7357a4501ddfe92f46681b20a0) return false;
+        bytes32 digest = keccak256(abi.encodePacked("\x19\x01", domainSeparator(), structHash));
+        address signer = ecrecover(digest, v, r, s);
+        return signer != address(0) && isSigner[signer];
+    }
+
+    /// @dev Requires the statement and uses up the nonce it was signed with
+    function _requireAttested(
+        bytes32 subject,
+        bytes32 structHash,
+        uint256 deadline,
+        bytes calldata signature
+    ) internal {
+        require(_isAttested(structHash, deadline, signature), "Statement not attested");
+        nonces[subject] += 1;
+    }
+}
+
+/// @title AdaptivePayments
+/// @notice A parameter that adapts itself: a quarter of the way to a prediction
+/// @dev Between two adaptations pass at least UPDATE_FREQUENCY blocks
+contract AdaptivePayments is AttestedStatements {
+    string public parameterName = "payments";
+    uint256 public constant INITIAL_VALUE = 500;
+    uint256 public constant MIN_VALUE = 0;
+    uint256 public constant MAX_VALUE = 340282366920938463463374607431768211455;
+    uint256 public constant UPDATE_FREQUENCY = 10;
+
+    uint256 public currentValue = INITIAL_VALUE;
+    uint256 public lastUpdateBlock = block.number;
+
+    struct ParameterHistory {
+        uint256 value;
+        uint256 blockNumber;
+        uint256 timestamp;
+    }
+
+    ParameterHistory[] public history;
+
+    /// @notice The model, which runs off-chain; a registered signer signs its predictions
+    string public modelId = "payments";
+    uint256 public prediction;
+    bool public predictionPending;
+
+    /// @notice Type of the statement a signer signs
+    bytes32 public constant PREDICTION_TYPEHASH = keccak256(
+        "Prediction(string modelId,uint256 value,uint256 nonce,uint256 deadline)"
+    );
+
+    event PredictionSubmitted(uint256 value);
+
+    event ParameterUpdated(uint256 oldValue, uint256 newValue, uint256 blockNumber);
+
+    constructor() 
+        AttestedStatements("AdaptivePayments", 0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed)
+    {
+        history.push(ParameterHistory(INITIAL_VALUE, block.number, block.timestamp));
+    }
+
+    /// @notice Adapt the parameter; anyone can call this when it is due
+    function adaptParameter() external {
+        require(canUpdate(), "Too soon");
+        uint256 newValue = calculateAdaptation();
+        lastUpdateBlock = block.number;
+        predictionPending = false;
+        if (newValue != currentValue) {
+            emit ParameterUpdated(currentValue, newValue, block.number);
+            currentValue = newValue;
+            history.push(ParameterHistory(newValue, block.number, block.timestamp));
+        }
+    }
+
+    /// @notice The value that an adaptation would give now, within the limits
+    function calculateAdaptation() public view returns (uint256 value) {
+        require(predictionPending, "No new prediction");
+        value = _predictedValue();
+        if (value < MIN_VALUE) return MIN_VALUE;
+        if (value > MAX_VALUE) return MAX_VALUE;
+    }
+
+    /// @notice Hand in a signed prediction of the best value; the next adaptation uses it
+    function submitPrediction(uint256 value, uint256 deadline, bytes calldata signature) external {
+        require(value >= MIN_VALUE && value <= MAX_VALUE, "Out of range");
+        bytes32 subject = keccak256(abi.encode(PREDICTION_TYPEHASH));
+        bytes32 statement = keccak256(abi.encode(
+            PREDICTION_TYPEHASH, keccak256(bytes(modelId)), value, nonces[subject], deadline
+        ));
+        _requireAttested(subject, statement, deadline, signature);
+
+        prediction = value;
+        predictionPending = true;
+        emit PredictionSubmitted(value);
+    }
+
+    /// @dev Exponential smoothing with the factor 1/4: a quarter of the way, at least 1
+    function _predictedValue() private view returns (uint256) {
+        if (prediction > currentValue) return currentValue + (prediction - currentValue + 3) / 4;
+        return currentValue - (currentValue - prediction + 3) / 4;
+    }
+
+    /// @notice Get parameter history
+    function getHistory() external view returns (ParameterHistory[] memory) {
+        return history;
+    }
+
+    /// @notice Whether an adaptation is due
+    function canUpdate() public view returns (bool) {
+        return block.number >= lastUpdateBlock + UPDATE_FREQUENCY;
+    }
+}

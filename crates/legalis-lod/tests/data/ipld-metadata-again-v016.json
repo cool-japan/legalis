@@ -1,0 +1,99 @@
+{
+  "dag-json/a29d4f6fab68acc40c55aa27f9e9ba2ac5821b61b280eaa07113e82e78f25ab1": {
+    "cid": {
+      "hash": "a29d4f6fab68acc40c55aa27f9e9ba2ac5821b61b280eaa07113e82e78f25ab1",
+      "codec": "dag-json"
+    },
+    "data": {
+      "type": "Graph",
+      "triples": [
+        {
+          "hash": "9d4be2da4ea9467c389a1c2ca546c5295197c022237182e555eaa309acc8d256",
+          "codec": "dag-json"
+        },
+        {
+          "hash": "567379f2c9e6924b9119a0b638edce8b6b1527f3240ce9c38e7308e1d89fbb6f",
+          "codec": "dag-json"
+        }
+      ]
+    }
+  },
+  "dag-json/567379f2c9e6924b9119a0b638edce8b6b1527f3240ce9c38e7308e1d89fbb6f": {
+    "cid": {
+      "hash": "567379f2c9e6924b9119a0b638edce8b6b1527f3240ce9c38e7308e1d89fbb6f",
+      "codec": "dag-json"
+    },
+    "data": {
+      "type": "Triple",
+      "subject": "_:n",
+      "predicate": "ex:p",
+      "object": {
+        "value_type": "Literal",
+        "value": "_:m",
+        "lang": null
+      }
+    }
+  },
+  "dag-json/9d4be2da4ea9467c389a1c2ca546c5295197c022237182e555eaa309acc8d256": {
+    "cid": {
+      "hash": "9d4be2da4ea9467c389a1c2ca546c5295197c022237182e555eaa309acc8d256",
+      "codec": "dag-json"
+    },
+    "data": {
+      "type": "Triple",
+      "subject": "ex:statute/1",
+      "predicate": "dcterms:title",
+      "object": {
+        "value_type": "Literal",
+        "value": "Civil Code",
+        "lang": null
+      }
+    }
+  },
+  "dag-json/5705a96202a35f73bf60efd90a448c2f798c1e581487f85fea71b91e1c7719a7": {
+    "cid": {
+      "hash": "5705a96202a35f73bf60efd90a448c2f798c1e581487f85fea71b91e1c7719a7",
+      "codec": "dag-json"
+    },
+    "data": {
+      "type": "NamedGraph",
+      "name": "with 9",
+      "graph_cid": {
+        "hash": "a29d4f6fab68acc40c55aa27f9e9ba2ac5821b61b280eaa07113e82e78f25ab1",
+        "codec": "dag-json"
+      },
+      "metadata": {
+        "key0": "value 0",
+        "key7": "value 7",
+        "key5": "value 5",
+        "key4": "value 4",
+        "key8": "value 8",
+        "key1": "value 1",
+        "key3": "value 3",
+        "key2": "value 2",
+        "key6": "value 6"
+      }
+    }
+  },
+  "dag-json/dc85916458c3750b5f19e18c979ce4e559ea7be58d80aabc9d8332ca7a88134b": {
+    "cid": {
+      "hash": "dc85916458c3750b5f19e18c979ce4e559ea7be58d80aabc9d8332ca7a88134b",
+      "codec": "dag-json"
+    },
+    "data": {
+      "type": "NamedGraph",
+      "name": "with 5",
+      "graph_cid": {
+        "hash": "a29d4f6fab68acc40c55aa27f9e9ba2ac5821b61b280eaa07113e82e78f25ab1",
+        "codec": "dag-json"
+      },
+      "metadata": {
+        "key3": "value 3",
+        "key0": "value 0",
+        "key2": "value 2",
+        "key4": "value 4",
+        "key1": "value 1"
+      }
+    }
+  }
+}

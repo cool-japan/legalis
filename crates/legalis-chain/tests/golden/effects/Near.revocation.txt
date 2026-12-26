@@ -1,0 +1,42 @@
+// NEAR Protocol contract (Rust)
+use near_sdk::store::LookupMap;
+use near_sdk::{env, near, require, AccountId, PanicOnDefault};
+
+/// Revocation of Licences
+#[near(contract_state)]
+#[derive(PanicOnDefault)]
+pub struct Revocation {
+    owner: AccountId,
+    record: LookupMap<AccountId, bool>,
+}
+
+#[near]
+impl Revocation {
+    #[init]
+    pub fn new(owner: AccountId) -> Self {
+        Self {
+            owner,
+            record: LookupMap::new(b"r"),
+        }
+    }
+
+    /// Whether the statute applies to the stated facts:
+    ///
+    /// * age: age in completed years
+    /// * income: income in whole units of currency
+    pub fn check_eligibility(&self, age: u64, income: u64) -> bool {
+        true
+    }
+
+    /// Only the owner. Revoke: Licence to let
+    pub fn apply(&mut self, beneficiary: AccountId) -> bool {
+        require!(env::predecessor_account_id() == self.owner, "Only owner");
+        self.record.insert(beneficiary, true);
+        true
+    }
+
+    /// Whether the owner has applied the effect to a beneficiary
+    pub fn is_effect_applied(&self, beneficiary: AccountId) -> bool {
+        self.record.get(&beneficiary).copied().unwrap_or(false)
+    }
+}

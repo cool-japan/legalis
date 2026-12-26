@@ -161,8 +161,14 @@ fn test_quorum_votes_floors() {
 }
 
 #[test]
-fn test_quorum_votes_guards_overflow() {
-    assert_eq!(quorum_votes(u128::MAX, 10_000), 0);
+fn a_quorum_of_a_large_supply_is_exact() {
+    // It was 0 where the product did not fit: no votes would have been enough.
+    assert_eq!(quorum_votes(u128::MAX, 10_000), u128::MAX);
+    assert_eq!(quorum_votes(u128::MAX, 5_000), u128::MAX / 2);
+    assert_eq!(
+        quorum_votes(10_000 * (u128::MAX / 10_000), 1),
+        u128::MAX / 10_000
+    );
 }
 
 // --- Domain math: upgrade governance validation --------------------------------

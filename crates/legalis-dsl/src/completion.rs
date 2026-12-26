@@ -424,6 +424,20 @@ impl CompletionProvider {
                 category: CompletionCategory::EffectType,
                 score: 9.0,
             },
+            CompletionItem {
+                label: "TRANSFER".to_string(),
+                insert_text: "TRANSFER \"${1:description}\" WITH amount = \"${2:0}\", currency = \"${3:EUR}\"".to_string(),
+                description: Some("Pay an amount".to_string()),
+                category: CompletionCategory::EffectType,
+                score: 8.0,
+            },
+            CompletionItem {
+                label: "STATUS_CHANGE".to_string(),
+                insert_text: "STATUS_CHANGE \"${1:description}\"".to_string(),
+                description: Some("Change a status".to_string()),
+                category: CompletionCategory::EffectType,
+                score: 8.0,
+            },
         ]
     }
 

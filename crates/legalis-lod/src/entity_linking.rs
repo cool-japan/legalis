@@ -1,10 +1,18 @@
 //! Entity linking for legal knowledge graphs.
 //!
 //! This module provides functionality for linking entity mentions in text
-//! to entities in a knowledge graph, with support for LLM-based disambiguation.
+//! to entities in a knowledge graph by their names, and an interface for a
+//! language model that chooses between candidates ([`EntityDisambiguator`]).
+//! This crate contains no model.
 
-use crate::{RdfValue, Triple};
-use std::collections::HashMap;
+use crate::{LodError, LodResult, RdfValue, Triple};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::panic::{RefUnwindSafe, UnwindSafe};
+use std::sync::Arc;
+
+mod command;
+
+pub use command::CommandDisambiguator;
 
 /// An entity mention in text.
 #[derive(Debug, Clone, PartialEq)]
@@ -88,7 +96,8 @@ impl EntityLinker {
         }
     }
 
-    /// Sets the confidence threshold.
+    /// Sets the confidence threshold: mentions that can only be linked with
+    /// a lower confidence are not linked.
     pub fn with_threshold(mut self, threshold: f64) -> Self {
         self.confidence_threshold = threshold;
         self
@@ -148,6 +157,11 @@ impl EntityLinker {
     }
 
     fn link_mention(&self, mention: &EntityMention) -> Option<LinkedEntity> {
+        self.match_mention(mention)
+            .filter(|linked| linked.confidence >= self.confidence_threshold)
+    }
+
+    fn match_mention(&self, mention: &EntityMention) -> Option<LinkedEntity> {
         // Try exact match first
         if let Some(entity) = self.exact_match(mention) {
             return Some(LinkedEntity {
@@ -159,11 +173,12 @@ impl EntityLinker {
         }
 
         // Try fuzzy match
-        if let Some(entity) = self.fuzzy_match(mention) {
+        if let Some((entity, similarity)) = self.fuzzy_match(mention) {
             return Some(LinkedEntity {
                 mention: mention.clone(),
                 entity,
-                confidence: 0.7,
+                // Below an exact match by as much as the names differ.
+                confidence: 0.95 * similarity,
                 method: LinkingMethod::FuzzyMatch,
             });
         }
@@ -183,27 +198,32 @@ impl EntityLinker {
         self.entities.get(&mention.text).cloned()
     }
 
-    fn fuzzy_match(&self, mention: &EntityMention) -> Option<EntityCandidate> {
-        let mention_lower = mention.text.to_lowercase();
-
-        // Find best matching entity
-        let mut best_match: Option<(EntityCandidate, f64)> = None;
-
+    /// The entity whose name is most similar, with the similarity, among
+    /// those that are numbered like the mention. Between equal ones the first
+    /// name in alphabetical order decides.
+    fn fuzzy_match(&self, mention: &EntityMention) -> Option<(EntityCandidate, f64)> {
+        let wanted = mention.text.to_lowercase();
+        let mut best: Option<(&str, &EntityCandidate, f64)> = None;
         for (alias, uris) in &self.aliases {
-            let similarity = self.string_similarity(&mention_lower, &alias.to_lowercase());
-
-            if similarity > 0.7 {
-                // Threshold for fuzzy matching
-                if let Some(uri) = uris.first()
-                    && let Some(entity) = self.entities.get(uri)
-                    && (best_match.is_none() || similarity > best_match.as_ref().expect("invariant: best_match is Some in the else branch of is_none check").1)
-                {
-                    best_match = Some((entity.clone(), similarity));
-                }
+            // "Article 6" is not a misspelled "Article 5".
+            if !crate::labels::same_numbers(&wanted, alias) {
+                continue;
+            }
+            let similarity = self.string_similarity(&wanted, &alias.to_lowercase());
+            if similarity <= 0.7 {
+                continue;
+            }
+            let Some(entity) = uris.first().and_then(|uri| self.entities.get(uri)) else {
+                continue;
+            };
+            let better = best.is_none_or(|(name, _, known)| {
+                similarity > known || (similarity == known && alias.as_str() < name)
+            });
+            if better {
+                best = Some((alias, entity, similarity));
             }
         }
-
-        best_match.map(|(entity, _)| entity)
+        best.map(|(_, entity, similarity)| (entity.clone(), similarity))
     }
 
     fn string_similarity(&self, s1: &str, s2: &str) -> f64 {
@@ -212,8 +232,8 @@ impl EntityLinker {
             return 1.0;
         }
 
-        let trigrams1 = self.get_trigrams(s1);
-        let trigrams2 = self.get_trigrams(s2);
+        let set = |s| -> BTreeSet<String> { self.get_trigrams(s).into_iter().collect() };
+        let (trigrams1, trigrams2) = (set(s1), set(s2));
 
         if trigrams1.is_empty() && trigrams2.is_empty() {
             return 1.0;
@@ -223,7 +243,7 @@ impl EntityLinker {
             return 0.0;
         }
 
-        let intersection: usize = trigrams1.iter().filter(|t| trigrams2.contains(t)).count();
+        let intersection: usize = trigrams1.intersection(&trigrams2).count();
         let union = trigrams1.len() + trigrams2.len() - intersection;
 
         intersection as f64 / union as f64
@@ -259,99 +279,222 @@ pub struct EntityLinkerStats {
     pub total_aliases: usize,
 }
 
-/// LLM-based entity linking (placeholder for actual LLM integration).
+/// What an [`EntityDisambiguator`] is asked: which candidate a mention means.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct DisambiguationRequest {
+    /// The mention.
+    pub mention: EntityMention,
+    /// The text around the mention.
+    pub context: String,
+    /// The candidates, the most similar name first.
+    pub candidates: Vec<EntityCandidate>,
+}
+
+/// The answer to a [`DisambiguationRequest`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct EntityChoice {
+    /// The URI of one of the candidates.
+    pub uri: String,
+    /// How sure the model is, from 0 to 1.
+    pub confidence: f64,
+}
+
+/// A language model, or a service with one, that decides which entity a
+/// mention means. [`CommandDisambiguator`] runs one as a program.
+pub trait EntityDisambiguator: Send + Sync + UnwindSafe + RefUnwindSafe {
+    /// Chooses a candidate, or none when no candidate is meant.
+    ///
+    /// # Errors
+    ///
+    /// Whatever keeps the model from answering.
+    fn choose(&self, request: &DisambiguationRequest) -> LodResult<Option<EntityChoice>>;
+}
+
+/// Entity linking in which a language model chooses between the candidates
+/// that a name-based [`EntityLinker`] knows.
 pub struct LLMEntityLinker {
-    /// Base linker for fallback
+    /// The known entities
     base_linker: EntityLinker,
     /// Context window size
     context_window: usize,
+    model: Option<Arc<dyn EntityDisambiguator>>,
 }
 
+/// How many candidates a model is given.
+const MODEL_CANDIDATES: usize = 10;
+
 impl LLMEntityLinker {
-    /// Creates a new LLM-based entity linker.
+    /// Creates a linker without a model; see [`Self::with_model`].
     pub fn new(base_linker: EntityLinker) -> Self {
         Self {
             base_linker,
             context_window: 100,
+            model: None,
         }
     }
 
-    /// Sets the context window size.
+    /// Sets the context window size: how many bytes of the text before and
+    /// after a mention are given to the model.
     pub fn with_context_window(mut self, size: usize) -> Self {
         self.context_window = size;
         self
     }
 
-    /// Links entities using LLM (placeholder - would call actual LLM API).
-    pub fn link_with_llm(&self, text: &str, mentions: &[EntityMention]) -> Vec<LinkedEntity> {
+    /// Sets the model that is asked.
+    #[must_use]
+    pub fn with_model(mut self, model: Arc<dyn EntityDisambiguator>) -> Self {
+        self.model = Some(model);
+        self
+    }
+
+    /// Links entities by name only; no model is asked.
+    #[deprecated(
+        since = "0.1.7",
+        note = "asks no model; use `try_link_with_llm` with a model, or `EntityLinker::link`"
+    )]
+    pub fn link_with_llm(&self, _text: &str, mentions: &[EntityMention]) -> Vec<LinkedEntity> {
+        self.base_linker.link(mentions)
+    }
+
+    /// Links each mention to the candidate the model chooses, with the
+    /// confidence the model gives. Mentions for which it chooses none, or is
+    /// less sure than the threshold of the base linker, are left out.
+    ///
+    /// # Errors
+    ///
+    /// [`LodError::is_not_configured`] without a model; the error of the
+    /// model; [`LodError::SerializationError`] when the model chooses
+    /// something that is not a candidate or gives a confidence outside of
+    /// 0 to 1.
+    pub fn try_link_with_llm(
+        &self,
+        text: &str,
+        mentions: &[EntityMention],
+    ) -> LodResult<Vec<LinkedEntity>> {
+        let model = self
+            .model
+            .as_ref()
+            .ok_or_else(|| LodError::not_configured("a language model for entity linking"))?;
         let mut linked = Vec::new();
-
-        // In a real implementation, this would:
-        // 1. Extract context around each mention
-        // 2. Call LLM API with context and candidates
-        // 3. Parse LLM response to get entity links
-
-        // For now, fall back to base linker
-        linked.extend(self.base_linker.link(mentions));
-
-        // Add LLM-specific post-processing
-        for entity in &mut linked {
-            // Adjust confidence based on context
-            if let Some(context) = self.extract_context(text, &entity.mention) {
-                entity.confidence =
-                    self.adjust_confidence_with_context(entity.confidence, &context);
-                entity.method = LinkingMethod::LLMBased;
+        for mention in mentions {
+            let request = DisambiguationRequest {
+                mention: mention.clone(),
+                context: self.extract_context(text, mention).ok_or_else(|| {
+                    LodError::SerializationError(format!(
+                        "the mention {:?} ends before it starts",
+                        mention.text
+                    ))
+                })?,
+                candidates: self.get_candidates(mention, MODEL_CANDIDATES),
+            };
+            if request.candidates.is_empty() {
+                continue;
+            }
+            let Some(choice) = model.choose(&request)? else {
+                continue;
+            };
+            if !(0.0..=1.0).contains(&choice.confidence) {
+                return Err(LodError::SerializationError(format!(
+                    "the model gave the confidence {}",
+                    choice.confidence
+                )));
+            }
+            let entity = request
+                .candidates
+                .into_iter()
+                .find(|candidate| candidate.uri == choice.uri)
+                .ok_or_else(|| {
+                    LodError::SerializationError(format!(
+                        "the model chose <{}>, which is not a candidate",
+                        choice.uri
+                    ))
+                })?;
+            if choice.confidence >= self.base_linker.confidence_threshold {
+                linked.push(LinkedEntity {
+                    mention: mention.clone(),
+                    entity,
+                    confidence: choice.confidence,
+                    method: LinkingMethod::LLMBased,
+                });
             }
         }
-
-        linked
+        Ok(linked)
     }
 
+    /// The text around a mention, cut between characters.
     fn extract_context(&self, text: &str, mention: &EntityMention) -> Option<String> {
-        let start = mention.start.saturating_sub(self.context_window);
-        let end = (mention.end + self.context_window).min(text.len());
-
-        Some(text[start..end].to_string())
+        let start = text.floor_char_boundary(mention.start.saturating_sub(self.context_window));
+        let end = text.ceil_char_boundary(mention.end.saturating_add(self.context_window));
+        text.get(start..end).map(str::to_string)
     }
 
-    fn adjust_confidence_with_context(&self, base_confidence: f64, _context: &str) -> f64 {
-        // Placeholder: In real implementation, would use LLM to assess context match
-        // For now, slightly boost confidence
-        (base_confidence * 1.1).min(1.0)
-    }
-
-    /// Gets candidates for a mention using LLM ranking.
+    /// The known entities with the names most similar to a mention, the best
+    /// first. Their `similarity` is that of the name to the mention.
     pub fn get_candidates(
         &self,
         mention: &EntityMention,
         max_candidates: usize,
     ) -> Vec<EntityCandidate> {
-        // In real implementation: use LLM to generate and rank candidates
-        // For now: return top candidates from base linker
-
-        let mut candidates: Vec<EntityCandidate> =
-            self.base_linker.entities.values().cloned().collect();
-
-        // Sort by similarity to mention text
-        let mention_lower = mention.text.to_lowercase();
-        candidates.sort_by(|a, b| {
-            let sim_a = self
+        let wanted = mention.text.to_lowercase();
+        let mut best: BTreeMap<&str, f64> = BTreeMap::new();
+        let labels = self
+            .base_linker
+            .entities
+            .values()
+            .map(|entity| (entity.label.as_str(), entity.uri.as_str()));
+        let aliases =
+            self.base_linker.aliases.iter().flat_map(|(alias, uris)| {
+                uris.iter().map(move |uri| (alias.as_str(), uri.as_str()))
+            });
+        for (name, uri) in labels.chain(aliases) {
+            let similarity = self
                 .base_linker
-                .string_similarity(&mention_lower, &a.label.to_lowercase());
-            let sim_b = self
-                .base_linker
-                .string_similarity(&mention_lower, &b.label.to_lowercase());
-            sim_b
-                .partial_cmp(&sim_a)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-
+                .string_similarity(&wanted, &name.to_lowercase());
+            let known = best.entry(uri).or_insert(similarity);
+            *known = known.max(similarity);
+        }
+        let mut candidates: Vec<EntityCandidate> = best
+            .into_iter()
+            .filter_map(|(uri, similarity)| {
+                let mut entity = self.base_linker.entities.get(uri)?.clone();
+                entity.similarity = similarity;
+                Some(entity)
+            })
+            .collect();
+        // The sort is stable, so equal ones stay in the order of their URIs.
+        candidates.sort_by(|a, b| b.similarity.total_cmp(&a.similarity));
         candidates.truncate(max_candidates);
         candidates
     }
 }
 
-/// Extracts entity mentions from text (simple pattern-based).
+/// Most characters of a mention after the word that begins it. Every such
+/// word begins a mention, so without a bound the mentions of a text would
+/// grow with the square of its length.
+const MAX_NAME_CHARS: usize = 100;
+
+/// The bytes of `text` up to its first punctuation mark; when that is too
+/// far away, up to the last space within [`MAX_NAME_CHARS`].
+fn following_name(text: &str) -> usize {
+    let mut last_space = None;
+    for (count, (at, c)) in text.char_indices().enumerate() {
+        if !c.is_alphanumeric() && c != ' ' && c != '-' {
+            return at;
+        }
+        if count == MAX_NAME_CHARS {
+            return last_space.unwrap_or(at);
+        }
+        if c == ' ' {
+            last_space = Some(at);
+        }
+    }
+    text.len()
+}
+
+/// Extracts entity mentions from text (simple pattern-based): the words
+/// `Article`, `Act` and the like with the text that follows them, up to the
+/// next punctuation mark or about 100 characters.
 pub struct MentionExtractor {
     /// Entity type patterns
     patterns: HashMap<String, Vec<String>>,
@@ -406,10 +549,7 @@ impl MentionExtractor {
                     let end = abs_pos + pattern.len();
 
                     // Extract the full entity (pattern + following number/text)
-                    let remaining = &text[end..];
-                    let entity_end = remaining
-                        .find(|c: char| !c.is_alphanumeric() && c != ' ' && c != '-')
-                        .unwrap_or(remaining.len());
+                    let entity_end = following_name(&text[end..]);
 
                     let full_mention = &text[abs_pos..end + entity_end];
 
@@ -426,7 +566,9 @@ impl MentionExtractor {
         }
 
         // Remove duplicates and overlaps
-        mentions.sort_by_key(|m| m.start);
+        mentions.sort_by(|a, b| {
+            (a.start, a.end, &a.entity_type).cmp(&(b.start, b.end, &b.entity_type))
+        });
         mentions.dedup_by(|a, b| a.start == b.start && a.end == b.end);
 
         mentions
@@ -531,6 +673,28 @@ mod tests {
 
         let linked = linker.link(&[mention]);
         assert!(!linked.is_empty());
+    }
+
+    #[test]
+    fn a_repeated_trigram_counts_once() {
+        let mut linker = EntityLinker::new();
+        linker.add_entity(EntityCandidate {
+            uri: "ex:a".to_string(),
+            label: "aaab".to_string(),
+            entity_type: None,
+            similarity: 1.0,
+            context: None,
+        });
+        linker.add_alias("aaab", "ex:a");
+        let mention = EntityMention {
+            text: "aaaaaa".to_string(),
+            start: 0,
+            end: 6,
+            entity_type: None,
+        };
+        for linked in linker.link(&[mention]) {
+            assert!(linked.confidence <= 1.0, "{}", linked.confidence);
+        }
     }
 
     #[test]
@@ -668,5 +832,83 @@ mod tests {
     fn test_confidence_threshold() {
         let linker = EntityLinker::new().with_threshold(0.8);
         assert_eq!(linker.confidence_threshold, 0.8);
+    }
+
+    struct Model(Option<EntityChoice>);
+
+    impl EntityDisambiguator for Model {
+        fn choose(&self, request: &DisambiguationRequest) -> LodResult<Option<EntityChoice>> {
+            assert!(request.context.contains(&request.mention.text));
+            assert!(request.candidates[0].similarity >= request.candidates[1].similarity);
+            Ok(self.0.clone())
+        }
+    }
+
+    #[test]
+    fn a_model_decides_and_is_checked() {
+        let link = |choice: Option<(&str, f64)>| {
+            let mut linker = EntityLinker::new();
+            for (uri, label) in [
+                ("ex:jp", "Civil Code (Japan)"),
+                ("ex:de", "Civil Code (Germany)"),
+            ] {
+                linker.add_entity(EntityCandidate {
+                    uri: uri.to_string(),
+                    label: label.to_string(),
+                    entity_type: None,
+                    similarity: 1.0,
+                    context: None,
+                });
+            }
+            let text = "In Germany the Civil Code applies.";
+            let mention = EntityMention {
+                text: "Civil Code".to_string(),
+                start: 15,
+                end: 25,
+                entity_type: None,
+            };
+            let choice = choice.map(|(uri, confidence)| EntityChoice {
+                uri: uri.to_string(),
+                confidence,
+            });
+            LLMEntityLinker::new(linker)
+                .with_model(Arc::new(Model(choice)))
+                .try_link_with_llm(text, &[mention])
+        };
+        let linked = link(Some(("ex:de", 0.8))).unwrap();
+        assert_eq!(linked[0].entity.uri, "ex:de");
+        assert_eq!(linked[0].confidence, 0.8);
+        assert_eq!(linked[0].method, LinkingMethod::LLMBased);
+        assert!(link(None).unwrap().is_empty());
+        assert!(link(Some(("ex:de", 0.1))).unwrap().is_empty());
+        assert!(link(Some(("ex:other", 0.9))).is_err());
+        assert!(link(Some(("ex:de", 9.0))).is_err());
+        let without = LLMEntityLinker::new(EntityLinker::new());
+        assert!(
+            without
+                .try_link_with_llm("", &[])
+                .unwrap_err()
+                .is_not_configured()
+        );
+    }
+
+    #[test]
+    fn the_confidence_of_a_similar_name_is_its_similarity() {
+        let mut linker = EntityLinker::new();
+        linker.index_from_triples(&[Triple {
+            subject: "ex:court".to_string(),
+            predicate: "rdfs:label".to_string(),
+            object: RdfValue::string("Supreme Court of Justice"),
+        }]);
+        let mention = EntityMention {
+            text: "Supreme Court of Justic".to_string(),
+            start: 0,
+            end: 23,
+            entity_type: None,
+        };
+        let linked = linker.link(std::slice::from_ref(&mention));
+        assert_eq!(linked[0].method, LinkingMethod::FuzzyMatch);
+        assert!(linked[0].confidence > 0.85 && linked[0].confidence < 0.95);
+        assert!(linker.with_threshold(0.95).link(&[mention]).is_empty());
     }
 }

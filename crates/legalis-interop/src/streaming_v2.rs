@@ -1,28 +1,40 @@
 //! Streaming Conversion v2 - Advanced streaming capabilities for large-scale legal document conversion.
 //!
 //! This module provides:
-//! - Chunked conversion for processing large files without loading everything into memory
+//! - Chunked conversion of large files, without the whole text in memory
 //! - Parallel format processing for converting to multiple formats simultaneously
 //! - Incremental conversion updates for efficient re-conversion of modified documents
 //! - Resumable conversion jobs with checkpoint/restore capabilities
 //! - Progress reporting and time estimation for long-running conversions
 
-use crate::{ConversionReport, InteropError, InteropResult, LegalConverter, LegalFormat};
+use crate::record_stream::{self, Importer, Limits};
+use crate::{
+    ConversionReport, InteropError, InteropResult, LegalConverter, LegalFormat, join_reports,
+    new_file, output_names,
+};
 use legalis_core::Statute;
+use legalis_core::clock::{Clock, SystemClock};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Write as _};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
+
+mod incremental;
+
+pub use incremental::{IncrementalUpdate, IncrementalUpdater};
+
+/// The most text of one chunk, in bytes, unless a record is longer.
+const CHUNK_BYTES: usize = 1 << 20;
 
 /// Configuration for chunked conversion
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChunkConfig {
-    /// Maximum number of statutes to process in one chunk
+    /// Maximum number of records - rules, articles, requirements - in one
+    /// chunk
     pub chunk_size: usize,
-    /// Whether to process chunks in parallel (requires 'parallel' feature)
+    /// Has no effect: a chunk is imported after the one before it, because
+    /// ids and numbers continue
     pub parallel: bool,
     /// Buffer size for reading input files
     pub buffer_size: usize,
@@ -61,7 +73,29 @@ impl ChunkedConverter {
         }
     }
 
-    /// Converts a large file in chunks
+    /// Whether files of `format` are read in chunks: Akoma Ntoso,
+    /// LegalDocML, LegalRuleML, LKIF, LegalCite, MetaLex, MPEG-21 REL,
+    /// FORMEX, NIEM, L4, and the JSON formats FinReg, MiFID II, Basel III,
+    /// RegML, XBRL, Salesforce, DocuSign and PDF annotations. The others are
+    /// read as a whole, because their records refer to each other.
+    pub fn reads_in_chunks(format: LegalFormat) -> bool {
+        record_stream::from_file(format)
+    }
+
+    /// Converts a large file; the output is what
+    /// [`LegalConverter::convert`] makes of the whole text.
+    ///
+    /// Where [`Self::reads_in_chunks`], at most `chunk_size` records - rules,
+    /// articles, requirements - and about one megabyte of the text are in
+    /// memory at a time. (A JSON file is read twice, and as a whole when
+    /// there is much text outside of its records.) The statutes, which are
+    /// smaller, are kept until the document is written.
+    ///
+    /// # Errors
+    ///
+    /// Those of the import and the export, and
+    /// [`InteropError::ValidationError`] when the output is the input. The
+    /// output is written in full or not at all.
     pub fn convert_file<P: AsRef<Path>>(
         &mut self,
         input_path: P,
@@ -69,60 +103,19 @@ impl ChunkedConverter {
         target_format: LegalFormat,
         output_path: P,
     ) -> InteropResult<ConversionReport> {
-        let file = File::open(input_path)?;
-        let reader = BufReader::with_capacity(self.config.buffer_size, file);
-
-        let mut output = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(output_path)?;
-
-        let mut combined_report = ConversionReport::new(source_format, target_format);
-        let mut buffer = String::new();
-        let mut line_count = 0;
-
-        for line in reader.lines() {
-            let line = line?;
-            buffer.push_str(&line);
-            buffer.push('\n');
-            line_count += 1;
-
-            // Process when chunk is full
-            if line_count >= self.config.chunk_size {
-                let (chunk_output, chunk_report) =
-                    self.converter
-                        .convert(&buffer, source_format, target_format)?;
-
-                writeln!(output, "{}", chunk_output)?;
-                self.merge_report(&mut combined_report, chunk_report);
-
-                buffer.clear();
-                line_count = 0;
-            }
-        }
-
-        // Process remaining lines
-        if !buffer.is_empty() {
-            let (chunk_output, chunk_report) =
-                self.converter
-                    .convert(&buffer, source_format, target_format)?;
-
-            writeln!(output, "{}", chunk_output)?;
-            self.merge_report(&mut combined_report, chunk_report);
-        }
-
-        Ok(combined_report)
-    }
-
-    /// Merges chunk report into combined report
-    fn merge_report(&self, combined: &mut ConversionReport, chunk: ConversionReport) {
-        combined.statutes_converted += chunk.statutes_converted;
-        combined
-            .unsupported_features
-            .extend(chunk.unsupported_features);
-        combined.warnings.extend(chunk.warnings);
-        combined.confidence = (combined.confidence + chunk.confidence) / 2.0;
+        let (input_path, output_path) = (input_path.as_ref(), output_path.as_ref());
+        new_file::check_distinct(input_path, output_path)?;
+        let limits = Limits {
+            records: self.config.chunk_size,
+            bytes: CHUNK_BYTES,
+        };
+        let parts =
+            record_stream::file_parts(input_path, source_format, limits, self.config.buffer_size)?;
+        let mut importer = Importer::new(parts, source_format);
+        let statutes = importer.collect()?;
+        let (output, exported) = self.converter.export(&statutes, target_format)?;
+        new_file::write(output_path, output.as_bytes())?;
+        Ok(join_reports(importer.report().clone(), exported))
     }
 }
 
@@ -197,7 +190,12 @@ impl ParallelFormatProcessor {
         Ok(results)
     }
 
-    /// Processes a directory of files to multiple formats
+    /// Processes a directory of files to multiple formats.
+    ///
+    /// An output is called `stem.extension`. Where two outputs would have
+    /// the same name (inputs with the same stem, formats with the same
+    /// extension), or an output that of an input, the name of the format or
+    /// the full input name is added.
     pub fn process_directory<P: AsRef<Path>>(
         &mut self,
         input_dir: P,
@@ -210,34 +208,40 @@ impl ParallelFormatProcessor {
 
         std::fs::create_dir_all(output_dir)?;
 
-        let mut results = HashMap::new();
-
+        let mut jobs = Vec::new();
         for entry in std::fs::read_dir(input_dir)? {
-            let entry = entry?;
-            let path = entry.path();
-
+            let path = entry?.path();
             if path.is_file() {
-                let source = std::fs::read_to_string(&path)?;
-                let (statutes, _) = self.converter.import(&source, source_format)?;
-
-                let format_results = self.convert_to_multiple_formats(&statutes, target_formats)?;
-
-                let mut file_results = Vec::new();
-                for (format, output, report) in format_results {
-                    let output_path = output_dir.join(format!(
-                        "{}.{}",
-                        path.file_stem()
-                            .expect("path has a file stem")
-                            .to_string_lossy(),
-                        format.extension()
-                    ));
-
-                    std::fs::write(&output_path, output)?;
-                    file_results.push((format, report));
-                }
-
-                results.insert(path, file_results);
+                jobs.push((path, output_dir.to_path_buf()));
             }
+        }
+        jobs.sort();
+        let outputs = output_names::plan(&jobs, target_formats)?;
+
+        let mut results = HashMap::new();
+        for ((path, _), output_paths) in jobs.into_iter().zip(outputs) {
+            let source = std::fs::read_to_string(&path)?;
+            let (statutes, imported) = self.converter.import(&source, source_format)?;
+            let format_results = self.convert_to_multiple_formats(&statutes, target_formats)?;
+
+            let mut file_results = Vec::new();
+            for ((format, output, mut report), output_path) in
+                format_results.into_iter().zip(output_paths)
+            {
+                // An export that failed has no output; its report says why.
+                if !output.is_empty() {
+                    std::fs::write(&output_path, output)?;
+                }
+                // What the import lost is missing from the file as well.
+                report.source_format = Some(source_format);
+                report
+                    .unsupported_features
+                    .extend(imported.unsupported_features.iter().cloned());
+                report.warnings.extend(imported.warnings.iter().cloned());
+                report.confidence *= imported.confidence;
+                file_results.push((format, report));
+            }
+            results.insert(path, file_results);
         }
 
         Ok(results)
@@ -247,113 +251,6 @@ impl ParallelFormatProcessor {
 impl Default for ParallelFormatProcessor {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-/// Incremental conversion updater for efficient re-conversion
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct IncrementalUpdate {
-    /// Source file path
-    pub source_path: PathBuf,
-    /// Last modification time
-    pub last_modified: std::time::SystemTime,
-    /// Content hash
-    pub content_hash: u64,
-    /// Number of statutes
-    pub statute_count: usize,
-}
-
-pub struct IncrementalUpdater {
-    converter: LegalConverter,
-    state_file: PathBuf,
-    state: HashMap<PathBuf, IncrementalUpdate>,
-}
-
-impl IncrementalUpdater {
-    /// Creates a new incremental updater
-    pub fn new<P: AsRef<Path>>(state_file: P) -> Self {
-        let state_file = state_file.as_ref().to_path_buf();
-        let state = Self::load_state(&state_file).unwrap_or_default();
-
-        Self {
-            converter: LegalConverter::new(),
-            state_file,
-            state,
-        }
-    }
-
-    /// Checks if a file needs re-conversion
-    pub fn needs_update<P: AsRef<Path>>(&self, path: P) -> InteropResult<bool> {
-        let path = path.as_ref();
-        let metadata = std::fs::metadata(path)?;
-        let modified = metadata.modified()?;
-
-        match self.state.get(path) {
-            Some(update) => Ok(update.last_modified != modified),
-            None => Ok(true),
-        }
-    }
-
-    /// Converts a file only if it has been modified
-    pub fn convert_if_modified<P: AsRef<Path>>(
-        &mut self,
-        input_path: P,
-        source_format: LegalFormat,
-        target_format: LegalFormat,
-        output_path: P,
-    ) -> InteropResult<Option<ConversionReport>> {
-        let input_path = input_path.as_ref();
-
-        if !self.needs_update(input_path)? {
-            return Ok(None);
-        }
-
-        let source = std::fs::read_to_string(input_path)?;
-        let (statutes, _) = self.converter.import(&source, source_format)?;
-        let (output, report) = self.converter.export(&statutes, target_format)?;
-
-        std::fs::write(&output_path, output)?;
-
-        let metadata = std::fs::metadata(input_path)?;
-        let update = IncrementalUpdate {
-            source_path: input_path.to_path_buf(),
-            last_modified: metadata.modified()?,
-            content_hash: Self::hash_content(&source),
-            statute_count: statutes.len(),
-        };
-
-        self.state.insert(input_path.to_path_buf(), update);
-        self.save_state()?;
-
-        Ok(Some(report))
-    }
-
-    /// Computes a simple hash of content
-    fn hash_content(content: &str) -> u64 {
-        use std::collections::hash_map::DefaultHasher;
-        use std::hash::{Hash, Hasher};
-
-        let mut hasher = DefaultHasher::new();
-        content.hash(&mut hasher);
-        hasher.finish()
-    }
-
-    /// Loads state from file
-    fn load_state(path: &Path) -> InteropResult<HashMap<PathBuf, IncrementalUpdate>> {
-        if !path.exists() {
-            return Ok(HashMap::new());
-        }
-
-        let content = std::fs::read_to_string(path)?;
-        serde_json::from_str(&content).map_err(|e| InteropError::SerializationError(e.to_string()))
-    }
-
-    /// Saves state to file
-    fn save_state(&self) -> InteropResult<()> {
-        let content = serde_json::to_string_pretty(&self.state)
-            .map_err(|e| InteropError::SerializationError(e.to_string()))?;
-        std::fs::write(&self.state_file, content)?;
-        Ok(())
     }
 }
 
@@ -379,6 +276,7 @@ pub struct ResumableJob {
     checkpoint_file: PathBuf,
     checkpoint: Option<JobCheckpoint>,
     converter: LegalConverter,
+    clock: Arc<dyn Clock>,
 }
 
 impl ResumableJob {
@@ -394,10 +292,23 @@ impl ResumableJob {
             checkpoint_file,
             checkpoint,
             converter: LegalConverter::new(),
+            clock: Arc::new(SystemClock),
         }
     }
 
-    /// Processes a batch of files with checkpointing
+    /// The clock for the times in the checkpoints.
+    #[must_use]
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    /// Processes a batch of files with checkpointing.
+    ///
+    /// A file that an earlier run of the job converted, and whose output is
+    /// still there, is not converted again; the reports are those of the
+    /// files converted now. Outputs are named as by
+    /// [`ParallelFormatProcessor::process_directory`].
     pub fn process_files<P: AsRef<Path>>(
         &mut self,
         input_files: &[PathBuf],
@@ -407,55 +318,60 @@ impl ResumableJob {
     ) -> InteropResult<Vec<ConversionReport>> {
         let output_dir = output_dir.as_ref();
         std::fs::create_dir_all(output_dir)?;
+        // Before the work, not after it, is the time to find out.
+        if let Some(directory) = self.checkpoint_file.parent() {
+            std::fs::create_dir_all(directory)?;
+        }
 
-        let start_index = self
-            .checkpoint
-            .as_ref()
-            .map(|c| c.processed_files.len())
-            .unwrap_or(0);
-
-        let mut processed_files = self
-            .checkpoint
-            .as_ref()
-            .map(|c| c.processed_files.clone())
-            .unwrap_or_default();
-
-        let start_time = self
-            .checkpoint
-            .as_ref()
-            .and_then(|c| c.start_time.elapsed().ok())
-            .map(|_| std::time::SystemTime::now())
-            .unwrap_or_else(std::time::SystemTime::now);
+        let (mut processed_files, start_time) = match &self.checkpoint {
+            Some(c) => (c.processed_files.clone(), c.start_time),
+            None => (Vec::new(), self.clock.now().into()),
+        };
+        // The files of earlier runs keep their output names.
+        let mut all_files = processed_files.clone();
+        let mut known: HashSet<PathBuf> = processed_files.iter().cloned().collect();
+        all_files.extend(
+            input_files
+                .iter()
+                .filter(|f| known.insert((*f).clone()))
+                .cloned(),
+        );
+        let total_files = all_files.len();
+        let jobs: Vec<_> = all_files
+            .into_iter()
+            .map(|f| (f, output_dir.to_path_buf()))
+            .collect();
+        let outputs = output_names::plan(&jobs, &[target_format])?;
+        let done: HashSet<PathBuf> = processed_files.iter().cloned().collect();
+        let wanted: HashSet<&PathBuf> = input_files.iter().collect();
 
         let mut reports = Vec::new();
 
-        for (i, input_path) in input_files.iter().enumerate().skip(start_index) {
+        for ((input_path, _), output_path) in jobs.iter().zip(outputs.iter().flatten()) {
+            // Done means that its output is there, for this format and
+            // directory, not only that a checkpoint names the file.
+            let is_done = done.contains(input_path);
+            if !wanted.contains(input_path) || (is_done && output_path.exists()) {
+                continue;
+            }
             let source = std::fs::read_to_string(input_path)?;
             let (output, report) = self
                 .converter
                 .convert(&source, source_format, target_format)?;
-
-            let output_path = output_dir.join(format!(
-                "{}.{}",
-                input_path
-                    .file_stem()
-                    .expect("path has a file stem")
-                    .to_string_lossy(),
-                target_format.extension()
-            ));
-
             std::fs::write(output_path, output)?;
             reports.push(report);
-            processed_files.push(input_path.clone());
+            if !is_done {
+                processed_files.push(input_path.clone());
+            }
 
             // Save checkpoint every 10 files
-            if (i + 1) % 10 == 0 {
-                self.save_checkpoint(processed_files.clone(), input_files.len(), start_time)?;
+            if reports.len() % 10 == 0 {
+                self.save_checkpoint(processed_files.clone(), total_files, start_time)?;
             }
         }
 
         // Final checkpoint
-        self.save_checkpoint(processed_files, input_files.len(), start_time)?;
+        self.save_checkpoint(processed_files, total_files, start_time)?;
 
         Ok(reports)
     }
@@ -467,7 +383,11 @@ impl ResumableJob {
         total_files: usize,
         start_time: std::time::SystemTime,
     ) -> InteropResult<()> {
-        let progress = processed_files.len() as f64 / total_files as f64;
+        let progress = if total_files == 0 {
+            1.0
+        } else {
+            processed_files.len() as f64 / total_files as f64
+        };
 
         let checkpoint = JobCheckpoint {
             job_id: self.job_id.clone(),
@@ -475,7 +395,7 @@ impl ResumableJob {
             total_files,
             progress,
             start_time,
-            last_checkpoint: std::time::SystemTime::now(),
+            last_checkpoint: self.clock.now().into(),
         };
 
         let content = serde_json::to_string_pretty(&checkpoint)
@@ -516,6 +436,11 @@ pub struct ProgressTracker {
     last_update: Arc<Mutex<Instant>>,
 }
 
+/// The value behind `mutex`; a counter is valid even if a thread panicked.
+fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 impl ProgressTracker {
     /// Creates a new progress tracker
     pub fn new(total_items: usize) -> Self {
@@ -529,14 +454,14 @@ impl ProgressTracker {
 
     /// Increments the processed item count
     pub fn increment(&self) {
-        let mut processed = self.processed_items.lock().expect("mutex poisoned");
+        let mut processed = locked(&self.processed_items);
         *processed += 1;
-        *self.last_update.lock().expect("mutex poisoned") = Instant::now();
+        *locked(&self.last_update) = Instant::now();
     }
 
     /// Returns current progress (0.0 - 1.0)
     pub fn progress(&self) -> f64 {
-        let processed = *self.processed_items.lock().expect("mutex poisoned");
+        let processed = *locked(&self.processed_items);
         if self.total_items == 0 {
             return 1.0;
         }
@@ -545,7 +470,7 @@ impl ProgressTracker {
 
     /// Returns number of items processed
     pub fn processed(&self) -> usize {
-        *self.processed_items.lock().expect("mutex poisoned")
+        *locked(&self.processed_items)
     }
 
     /// Returns total number of items
@@ -560,13 +485,13 @@ impl ProgressTracker {
 
     /// Estimates remaining time
     pub fn estimated_remaining(&self) -> Option<Duration> {
-        let processed = *self.processed_items.lock().expect("mutex poisoned");
+        let processed = *locked(&self.processed_items);
         if processed == 0 {
             return None;
         }
 
         let elapsed = self.elapsed();
-        let remaining = self.total_items - processed;
+        let remaining = self.total_items.saturating_sub(processed);
         let time_per_item = elapsed.as_secs_f64() / processed as f64;
 
         Some(Duration::from_secs_f64(time_per_item * remaining as f64))
@@ -574,7 +499,7 @@ impl ProgressTracker {
 
     /// Returns estimated total time
     pub fn estimated_total(&self) -> Option<Duration> {
-        let processed = *self.processed_items.lock().expect("mutex poisoned");
+        let processed = *locked(&self.processed_items);
         if processed == 0 {
             return None;
         }
@@ -589,7 +514,7 @@ impl ProgressTracker {
 
     /// Returns current throughput (items per second)
     pub fn throughput(&self) -> f64 {
-        let processed = *self.processed_items.lock().expect("mutex poisoned");
+        let processed = *locked(&self.processed_items);
         let elapsed = self.elapsed().as_secs_f64();
 
         if elapsed == 0.0 {
@@ -688,28 +613,6 @@ mod tests {
         assert_eq!(results[1].0, LegalFormat::L4);
         assert!(!results[0].1.is_empty());
         assert!(!results[1].1.is_empty());
-    }
-
-    #[test]
-    fn test_incremental_updater_new() {
-        let temp_dir = TempDir::new().unwrap();
-        let state_file = temp_dir.path().join("state.json");
-
-        let updater = IncrementalUpdater::new(&state_file);
-        assert_eq!(updater.state.len(), 0);
-    }
-
-    #[test]
-    fn test_incremental_updater_needs_update() {
-        let temp_dir = TempDir::new().unwrap();
-        let state_file = temp_dir.path().join("state.json");
-        let test_file = temp_dir.path().join("test.txt");
-
-        std::fs::write(&test_file, "test content").unwrap();
-
-        let updater = IncrementalUpdater::new(&state_file);
-        let needs_update = updater.needs_update(&test_file).unwrap();
-        assert!(needs_update); // Should need update on first check
     }
 
     #[test]
@@ -815,23 +718,6 @@ mod tests {
 
         let throughput = tracker.throughput();
         assert!(throughput >= 0.0);
-    }
-
-    #[test]
-    fn test_incremental_update_serialization() {
-        let update = IncrementalUpdate {
-            source_path: PathBuf::from("/test/path.txt"),
-            last_modified: std::time::SystemTime::now(),
-            content_hash: 12345,
-            statute_count: 10,
-        };
-
-        let json = serde_json::to_string(&update).unwrap();
-        let deserialized: IncrementalUpdate = serde_json::from_str(&json).unwrap();
-
-        assert_eq!(update.source_path, deserialized.source_path);
-        assert_eq!(update.content_hash, deserialized.content_hash);
-        assert_eq!(update.statute_count, deserialized.statute_count);
     }
 
     #[test]

@@ -1,0 +1,46 @@
+{
+  "entries": [
+    {
+      "timestamp": 1798166296,
+      "user": "alice",
+      "action": "view_diff",
+      "diff_id": "diff-123",
+      "signature": [
+        119,
+        179,
+        130,
+        66,
+        206,
+        7,
+        40,
+        123
+      ]
+    },
+    {
+      "timestamp": 1798166296,
+      "user": "bob",
+      "action": "create_diff",
+      "diff_id": "diff-124",
+      "signature": [
+        107,
+        254,
+        109,
+        149,
+        162,
+        119,
+        217,
+        149
+      ]
+    }
+  ],
+  "chain_hash": [
+    109,
+    2,
+    104,
+    153,
+    253,
+    158,
+    141,
+    75
+  ]
+}

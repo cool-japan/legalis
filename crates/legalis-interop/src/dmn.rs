@@ -1,10 +1,40 @@
 //! DMN (Decision Model and Notation) import/export - OMG standard for decision modeling.
+//!
+//! A statute is a decision with a decision table of one rule: its conditions
+//! are the inputs, its effect and the parameters of the effect the outputs.
+//! Conditions are written in FEEL, the expression language of DMN. In the
+//! other direction every rule of a decision table becomes a statute, with
+//! the outputs as parameters of its effect.
+//!
+//! What DMN has no place for - the id, the version, the validity dates and
+//! the like - is in extension elements that the importer reads back and other
+//! tools ignore. Conditions that FEEL cannot say (a described circumstance, a
+//! region, a relationship) are inputs with a yes or no answer and the text of
+//! the condition as their description.
 
-use crate::{
-    ConversionReport, FormatExporter, FormatImporter, InteropError, InteropResult, LegalFormat,
-};
-use legalis_core::{Effect, EffectType, Statute};
+use crate::{ConversionReport, FormatExporter, FormatImporter, InteropResult, LegalFormat, loss};
+use legalis_core::Statute;
 
+mod export;
+mod feel;
+mod import;
+#[cfg(test)]
+mod tests;
+
+/// The namespace of DMN 1.3.
+const MODEL: &str = "https://www.omg.org/spec/DMN/20191111/MODEL/";
+/// The namespace of the extension elements. The number is the version of
+/// their form.
+const EXTENSION: &str = "urn:legalis:dmn:1";
+/// The input that [`legalis_core::Condition::DateRange`] is about.
+const EVALUATION_DATE: &str = "evaluation date";
+/// The input that [`legalis_core::Condition::Duration`] is about.
+const ELAPSED_PERIOD: &str = "elapsed period";
+/// Begins the inputs that [`legalis_core::Condition::Percentage`] is about.
+const PERCENTAGE_OF: &str = "percentage of ";
+
+/// DMN importer: decision tables with FEEL conditions. The report names
+/// everything that is not understood.
 pub struct DmnImporter;
 impl DmnImporter {
     pub fn new() -> Self {
@@ -23,41 +53,7 @@ impl FormatImporter for DmnImporter {
     }
 
     fn import(&self, source: &str) -> InteropResult<(Vec<Statute>, ConversionReport)> {
-        let mut report = ConversionReport::new(LegalFormat::Dmn, LegalFormat::Legalis);
-        let mut statutes = Vec::new();
-
-        if !source.trim_start().starts_with('<')
-            || (!source.contains("dmn") && !source.contains("decision"))
-        {
-            return Err(InteropError::ParseError(
-                "Not a valid DMN document".to_string(),
-            ));
-        }
-
-        let decision_pattern =
-            regex_lite::Regex::new(r#"<decision[^>]*id="([^"]*)"[^>]*name="([^"]*)"[^>]*>"#)
-                .map_err(|e| InteropError::ParseError(e.to_string()))?;
-
-        for cap in decision_pattern.captures_iter(source) {
-            let id = cap.get(1).map(|m| m.as_str()).unwrap_or("unknown");
-            let name = cap.get(2).map(|m| m.as_str()).unwrap_or("Decision");
-            let effect = Effect::new(EffectType::Grant, format!("decide_{}", id));
-            let statute = Statute::new(id, name, effect);
-            statutes.push(statute);
-        }
-
-        if statutes.is_empty() {
-            let statute = Statute::new(
-                "dmn_decision",
-                "DMN Decision",
-                Effect::new(EffectType::Grant, "decision"),
-            );
-            statutes.push(statute);
-            report.add_warning("No explicit DMN decisions found, created default".to_string());
-        }
-
-        report.statutes_converted = statutes.len();
-        Ok((statutes, report))
+        import::read(source)
     }
 
     fn validate(&self, source: &str) -> bool {
@@ -66,6 +62,7 @@ impl FormatImporter for DmnImporter {
     }
 }
 
+/// DMN 1.3 exporter.
 pub struct DmnExporter;
 impl DmnExporter {
     pub fn new() -> Self {
@@ -84,49 +81,10 @@ impl FormatExporter for DmnExporter {
     }
 
     fn export(&self, statutes: &[Statute]) -> InteropResult<(String, ConversionReport)> {
-        let mut report = ConversionReport::new(LegalFormat::Legalis, LegalFormat::Dmn);
-        let mut output = String::from(
-            r#"<?xml version="1.0" encoding="UTF-8"?>
-<definitions xmlns="http://www.omg.org/spec/DMN/20151101/dmn.xsd" id="Definitions_1">
-"#,
-        );
-
-        for statute in statutes {
-            output.push_str(&format!(
-                r#"  <decision id="{}" name="{}">
-    <decisionTable>
-      <output name="result"/>
-    </decisionTable>
-  </decision>
-"#,
-                statute.id, statute.title
-            ));
-        }
-
-        output.push_str("</definitions>\n");
-        report.statutes_converted = statutes.len();
-        Ok((output, report))
+        loss::with_report(statutes, self.format(), export::write)
     }
 
-    fn can_represent(&self, _statute: &Statute) -> Vec<String> {
-        Vec::new()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_dmn_import_export() {
-        let importer = DmnImporter::new();
-        let exporter = DmnExporter::new();
-
-        let dmn = r#"<definitions><decision id="test" name="Test"/></definitions>"#;
-        let (statutes, _) = importer.import(dmn).unwrap();
-        assert_eq!(statutes.len(), 1);
-
-        let (output, _) = exporter.export(&statutes).unwrap();
-        assert!(output.contains("decision"));
+    fn can_represent(&self, statute: &Statute) -> Vec<String> {
+        loss::unrepresented(statute, self.format(), export::write)
     }
 }

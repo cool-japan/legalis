@@ -1,0 +1,102 @@
+#pragma version 8
+// Housing Support Act
+
+// Handle application calls
+txn ApplicationID
+int 0
+==
+bnz create_app
+
+// Check eligibility
+txn OnCompletion
+int NoOp
+==
+bnz check_eligibility
+err
+
+// Application arguments:
+//   0: age (8-byte integer): age in completed years
+//   1: income (8-byte integer): income in whole units of currency
+//   2: unused (the program reads LatestTimestamp)
+//   3: rel_employment (8-byte integer): whether the entity has any relationship employment
+//   4: residency_months (8-byte integer): completed months of residence
+//   5: in_country_JP (8-byte integer): whether the entity is in the country "JP"
+//   6: has_status (8-byte integer): whether the entity has the attribute "status"
+//   7: attr_status (bytes): value of the attribute "status"
+//   8: pct_ownership (8-byte integer): percentage of "ownership"
+check_eligibility:
+    // Not in the required period
+    global LatestTimestamp
+    int 1711929600
+    >=
+    assert
+    // Not in the required period
+    global LatestTimestamp
+    int 2027462400
+    <
+    assert
+    // Age requirement not met
+    txna ApplicationArgs 0
+    btoi
+    int 18
+    >=
+    assert
+    // OR condition not met
+    txna ApplicationArgs 1
+    btoi
+    int 30000
+    <
+    txna ApplicationArgs 1
+    btoi
+    int 45000
+    <
+    txna ApplicationArgs 3
+    btoi
+    int 0
+    ==
+    &&
+    ||
+    assert
+    // Numeric requirement not met
+    txna ApplicationArgs 4
+    btoi
+    int 24
+    >=
+    assert
+    // Required fact not established
+    txna ApplicationArgs 5
+    btoi
+    int 0
+    !=
+    assert
+    // Required fact not established
+    txna ApplicationArgs 6
+    btoi
+    int 0
+    !=
+    assert
+    // Attribute requirement not met
+    txna ApplicationArgs 7
+    byte 0x74656e616e74
+    ==
+    txna ApplicationArgs 7
+    byte 0x686f6d656c657373
+    ==
+    ||
+    assert
+    // Numeric requirement not met
+    txna ApplicationArgs 8
+    btoi
+    int 50
+    <=
+    assert
+    int 1  // Return true
+    return
+
+create_app:
+    // Initialize contract
+    byte "owner"
+    txn Sender
+    app_global_put
+    int 1
+    return

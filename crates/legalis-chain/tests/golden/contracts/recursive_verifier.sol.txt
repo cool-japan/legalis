@@ -1,0 +1,109 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+/// @dev Written by verifiers::groth16_verifier
+interface IGroth16Verifier {
+    function verifyProof(
+        uint256[2] calldata a,
+        uint256[2][2] calldata b,
+        uint256[2] calldata c,
+        uint256[] calldata publicInputs
+    ) external view returns (bool);
+}
+
+/// @title PaymentsRecursiveVerifier - Proof Verifier
+/// @notice Records statements proved for: payments
+/// @dev A statement is keccak256(abi.encode(publicInputs)) of the statement circuit
+contract PaymentsRecursiveVerifier {
+    IGroth16Verifier public immutable statementVerifier;
+    IGroth16Verifier public immutable recursionVerifier;
+    IGroth16Verifier public immutable aggregationVerifier;
+
+    mapping(bytes32 => bool) public verifiedStatements;
+
+    event ProofVerified(bytes32 indexed statement, uint256 depth);
+
+    constructor(address statementVerifierAddress, address recursionVerifierAddress, address aggregationVerifierAddress) {
+        require(statementVerifierAddress.code.length > 0, "Verifier required");
+        statementVerifier = IGroth16Verifier(statementVerifierAddress);
+        require(recursionVerifierAddress.code.length > 0, "Verifier required");
+        recursionVerifier = IGroth16Verifier(recursionVerifierAddress);
+        require(aggregationVerifierAddress.code.length > 0, "Verifier required");
+        aggregationVerifier = IGroth16Verifier(aggregationVerifierAddress);
+    }
+
+    /// @notice Verify a proof of the statement circuit
+    function verifySingleProof(bytes calldata proof, uint256[] calldata publicInputs)
+        external returns (bool)
+    {
+        _accept(proof, publicInputs);
+        return true;
+    }
+
+    uint256 public constant MAX_DEPTH = 10;
+
+    /// @notice Accept a statement by a proof that verifies `depth` nested proofs
+    /// @param statement keccak256(abi.encode(publicInputs)) of the innermost proof
+    /// @dev Public inputs: upper and lower half of the statement, depth
+    function verifyRecursiveProof(bytes32 statement, uint256 depth, bytes calldata proof)
+        external returns (bool)
+    {
+        require(depth > 0 && depth <= MAX_DEPTH, "Invalid depth");
+        uint256[] memory inputs = new uint256[](3);
+        inputs[0] = uint256(statement) >> 128;
+        inputs[1] = uint256(uint128(uint256(statement)));
+        inputs[2] = depth;
+        require(_verify(recursionVerifier, proof, inputs), "Invalid proof");
+        verifiedStatements[statement] = true;
+        emit ProofVerified(statement, depth);
+        return true;
+    }
+
+    event ProofsAggregated(bytes32 indexed aggregatedHash, uint256 count);
+
+    /// @notice Accept several statements by one proof that verifies a proof of each
+    /// @dev Public inputs: upper and lower half of keccak256(abi.encode(statements)), their number
+    function verifyAggregatedProof(bytes32[] calldata statements, bytes calldata proof)
+        external returns (bool)
+    {
+        require(statements.length > 0, "Empty batch");
+        uint256[] memory inputs = new uint256[](3);
+        inputs[0] = uint256(keccak256(abi.encode(statements))) >> 128;
+        inputs[1] = uint256(uint128(uint256(keccak256(abi.encode(statements)))));
+        inputs[2] = statements.length;
+        require(_verify(aggregationVerifier, proof, inputs), "Invalid proof");
+        for (uint256 i = 0; i < statements.length; i++) {
+            verifiedStatements[statements[i]] = true;
+        }
+        emit ProofsAggregated(keccak256(abi.encode(statements)), statements.length);
+        return true;
+    }
+
+    /// @notice Verify several proofs of the statement circuit one by one
+    function verifyBatchProofs(bytes[] calldata proofs, uint256[][] calldata publicInputs)
+        external returns (bool)
+    {
+        require(proofs.length > 0 && proofs.length == publicInputs.length, "Invalid batch");
+        for (uint256 i = 0; i < proofs.length; i++) {
+            _accept(proofs[i], publicInputs[i]);
+        }
+        return true;
+    }
+
+    function _accept(bytes calldata proof, uint256[] calldata publicInputs) internal {
+        require(_verify(statementVerifier, proof, publicInputs), "Invalid proof");
+        bytes32 statement = keccak256(abi.encode(publicInputs));
+        verifiedStatements[statement] = true;
+        emit ProofVerified(statement, 0);
+    }
+
+    /// @dev The proof is abi.encode(uint256[2] a, uint256[2][2] b, uint256[2] c)
+    function _verify(IGroth16Verifier target, bytes calldata proof, uint256[] memory publicInputs)
+        internal view returns (bool)
+    {
+        if (proof.length != 256) return false;
+        (uint256[2] memory a, uint256[2][2] memory b, uint256[2] memory c) =
+            abi.decode(proof, (uint256[2], uint256[2][2], uint256[2]));
+        return target.verifyProof(a, b, c, publicInputs);
+    }
+}

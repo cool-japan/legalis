@@ -1,0 +1,109 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+import "@openzeppelin/contracts/access/Ownable2Step.sol";
+import "@openzeppelin/contracts/token/ERC20/extensions/IERC20Metadata.sol";
+import "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
+import "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
+import "@openzeppelin/contracts/utils/math/Math.sol";
+
+/// @dev The part of the router of Uniswap V2 that is used
+interface IUniswapV2Router {
+    function getAmountsOut(uint256 amountIn, address[] calldata path)
+        external
+        view
+        returns (uint256[] memory amounts);
+
+    function swapExactTokensForTokens(
+        uint256 amountIn,
+        uint256 amountOutMin,
+        address[] calldata path,
+        address to,
+        uint256 deadline
+    ) external returns (uint256[] memory amounts);
+}
+
+/// @title Router
+/// @notice Swaps tokens on an exchange with bounds that other transactions cannot move
+/// @dev Trusts: the router. The bound is taken from the quote of the exchange itself, which a
+/// transaction right before this one can move: only `minAmountOut` protects the trader then.
+contract Router is Ownable2Step, ReentrancyGuard {
+    using SafeERC20 for IERC20;
+
+    struct Order {
+        address tokenIn;
+        address tokenOut;
+        uint256 amountIn;
+        uint256 minAmountOut;
+        uint256 deadline;
+    }
+
+    /// @notice How far below the fair amount `minAmountOut` may be, in 1/10000
+    uint256 public constant MAX_SLIPPAGE_BPS = 100;
+    IUniswapV2Router public immutable router;
+
+    event TradeExecuted(
+        address indexed user,
+        address indexed tokenIn,
+        address indexed tokenOut,
+        uint256 amountIn,
+        uint256 amountOut,
+        uint256 fairAmountOut
+    );
+
+    constructor(IUniswapV2Router exchange) Ownable(msg.sender) {
+        require(address(exchange).code.length > 0, "Router has no code");
+        router = exchange;
+    }
+
+    /// @notice Swap `amountIn` of a token, which the caller has approved, for another
+    function swap(Order calldata order) external nonReentrant returns (uint256 amountOut) {
+        return _executeSwap(order);
+    }
+
+    /// @notice What the order is worth in the other token
+    /// by the quote of the exchange
+    function fairAmountOut(address tokenIn, address tokenOut, uint256 amountIn) public view returns (uint256) {
+        return _quote(tokenIn, tokenOut, amountIn);
+    }
+
+    function _executeSwap(Order calldata order) private returns (uint256 amountOut) {
+        require(block.timestamp <= order.deadline, "Deadline expired");
+        require(order.amountIn > 0 && order.minAmountOut > 0, "Invalid amount");
+        require(order.tokenIn != order.tokenOut, "Same token");
+        uint256 fair = fairAmountOut(order.tokenIn, order.tokenOut, order.amountIn);
+        require(order.minAmountOut >= _least(fair), "Slippage too high");
+
+        IERC20 tokenIn = IERC20(order.tokenIn);
+        uint256 held = tokenIn.balanceOf(address(this));
+        tokenIn.safeTransferFrom(msg.sender, address(this), order.amountIn);
+        require(tokenIn.balanceOf(address(this)) == held + order.amountIn, "The token kept a part");
+        amountOut = IERC20(order.tokenOut).balanceOf(msg.sender);
+        tokenIn.forceApprove(address(router), order.amountIn);
+        router.swapExactTokensForTokens(
+            order.amountIn, order.minAmountOut, _path(order.tokenIn, order.tokenOut), msg.sender, order.deadline
+        );
+        tokenIn.forceApprove(address(router), 0);
+        require(tokenIn.balanceOf(address(this)) == held, "The router did not take the amount");
+        // What arrived counts, not what the router says
+        amountOut = IERC20(order.tokenOut).balanceOf(msg.sender) - amountOut;
+        require(amountOut >= order.minAmountOut, "Insufficient output");
+        emit TradeExecuted(msg.sender, order.tokenIn, order.tokenOut, order.amountIn, amountOut, fair);
+    }
+
+    /// @dev The least of `amount` that the slippage leaves, rounded up
+    function _least(uint256 amount) private pure returns (uint256) {
+        return Math.mulDiv(amount, 10000 - MAX_SLIPPAGE_BPS, 10000, Math.Rounding.Ceil);
+    }
+
+    function _path(address tokenIn, address tokenOut) private pure returns (address[] memory path) {
+        path = new address[](2);
+        path[0] = tokenIn;
+        path[1] = tokenOut;
+    }
+
+    function _quote(address tokenIn, address tokenOut, uint256 amountIn) private view returns (uint256) {
+        return router.getAmountsOut(amountIn, _path(tokenIn, tokenOut))[1];
+    }
+
+}

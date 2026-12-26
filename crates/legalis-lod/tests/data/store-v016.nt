@@ -1,0 +1,6 @@
+<_:b0> <rdf:type> <eli:LegalResource> .
+<https://example.org/a> <ex:creator> _:b0 .
+<https://example.org/a> <ex:part> <_:b1> .
+<_:b1> <dcterms:title> "see <_:b0> \\ \"x\"\n<_:b1>\t." .
+<_:b1> <dcterms:title> "民法"@ja .
+<_:b1> <ex:n> "5"^^<xsd:integer> .

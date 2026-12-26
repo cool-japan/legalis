@@ -45,7 +45,7 @@ async-trait = { workspace = true, optional = true }
 legalis-crypto.workspace = true
 # Every network client of this crate (LDAP, OpenID Connect, SAML, Neo4j,
 # webhooks, SMTP, cloud key services, TLS options for PostgreSQL).
-legalis-net.workspace = true
+legalis-net = { workspace = true, features = ["llm"] }
 # PostgreSQL over TLS (feature `postgres`): oxisql-pool has no TLS
 # constructor, so TLS connections go through oxisql-postgres directly.
 oxisql-postgres = { workspace = true, optional = true }

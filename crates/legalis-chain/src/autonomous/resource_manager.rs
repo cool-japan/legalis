@@ -6,6 +6,7 @@
 //! can predict exactly when a caller will be throttled.
 
 use super::{ResourceManagerConfig, validate_resource_manager};
+use crate::ident::checked_name;
 use crate::tokenization::jurisdiction_compliance_tag;
 use crate::{ChainResult, ContractGenerator, GeneratedContract};
 
@@ -16,6 +17,7 @@ impl ContractGenerator {
         config: &ResourceManagerConfig,
     ) -> ChainResult<GeneratedContract> {
         validate_resource_manager(config)?;
+        checked_name("ResourceManagerConfig.name", &config.name)?;
         let compliance_tag = jurisdiction_compliance_tag(config.jurisdiction);
         let has_budget = config.epoch_budget > 0 && config.epoch_seconds > 0;
         let per_caller = config.per_caller;

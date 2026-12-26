@@ -1,0 +1,75 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+/// @title AdaptivePayments
+/// @notice A parameter that adapts itself: to the value that the governor decided
+/// @dev Between two adaptations pass at least UPDATE_FREQUENCY blocks
+contract AdaptivePayments {
+    string public parameterName = "payments";
+    uint256 public constant INITIAL_VALUE = 500;
+    uint256 public constant MIN_VALUE = 100;
+    uint256 public constant MAX_VALUE = 900;
+    uint256 public constant UPDATE_FREQUENCY = 10;
+
+    uint256 public currentValue = INITIAL_VALUE;
+    uint256 public lastUpdateBlock = block.number;
+
+    struct ParameterHistory {
+        uint256 value;
+        uint256 blockNumber;
+        uint256 timestamp;
+    }
+
+    ParameterHistory[] public history;
+
+    /// @notice Decides about the value: the contract in which votes are counted, or its timelock
+    address public immutable governor;
+    uint256 public decidedValue = INITIAL_VALUE;
+
+    event ValueDecided(uint256 value);
+
+    event ParameterUpdated(uint256 oldValue, uint256 newValue, uint256 blockNumber);
+
+    constructor(address governorAddress) {
+        require(governorAddress != address(0), "Governor required");
+        governor = governorAddress;
+        history.push(ParameterHistory(INITIAL_VALUE, block.number, block.timestamp));
+    }
+
+    /// @notice Adapt the parameter; anyone can call this when it is due
+    function adaptParameter() external {
+        require(canUpdate(), "Too soon");
+        uint256 newValue = calculateAdaptation();
+        lastUpdateBlock = block.number;
+        if (newValue != currentValue) {
+            emit ParameterUpdated(currentValue, newValue, block.number);
+            currentValue = newValue;
+            history.push(ParameterHistory(newValue, block.number, block.timestamp));
+        }
+    }
+
+    /// @notice The value that an adaptation would give now, within the limits
+    function calculateAdaptation() public view returns (uint256 value) {
+        value = decidedValue;
+        if (value < MIN_VALUE) return MIN_VALUE;
+        if (value > MAX_VALUE) return MAX_VALUE;
+    }
+
+    /// @notice Decide about the value; the next adaptation takes it over
+    function decideValue(uint256 value) external {
+        require(msg.sender == governor, "Not authorized");
+        require(value >= MIN_VALUE && value <= MAX_VALUE, "Out of range");
+        decidedValue = value;
+        emit ValueDecided(value);
+    }
+
+    /// @notice Get parameter history
+    function getHistory() external view returns (ParameterHistory[] memory) {
+        return history;
+    }
+
+    /// @notice Whether an adaptation is due
+    function canUpdate() public view returns (bool) {
+        return block.number >= lastUpdateBlock + UPDATE_FREQUENCY;
+    }
+}

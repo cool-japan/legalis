@@ -1,0 +1,36 @@
+// Hardhat deployment script
+const hre = require("hardhat");
+
+async function main() {
+  // Written for the network mainnet
+  console.log(`Deploying Case to ${hre.network.name}...`);
+
+  const [deployer] = await hre.ethers.getSigners();
+  const ContractFactory = await hre.ethers.getContractFactory("Case");
+  const contract = await ContractFactory.deploy({ gasLimit: 5000000, gasPrice: 50n * 10n ** 9n });
+  await contract.waitForDeployment();
+
+  const address = await contract.getAddress();
+  const transaction = contract.deploymentTransaction();
+  console.log(`Contract deployed to: ${address}`);
+  console.log(`Transaction hash: ${transaction.hash}`);
+  console.log(`Deployer: ${deployer.address}`);
+
+  // Verify on Etherscan
+  if (hre.network.name !== "localhost" && hre.network.name !== "hardhat") {
+    console.log("Waiting for block confirmations...");
+    await transaction.wait(6);
+    console.log("Verifying contract...");
+    await hre.run("verify:verify", {
+      address,
+      constructorArguments: [],
+    });
+  }
+}
+
+main()
+  .then(() => process.exit(0))
+  .catch((error) => {
+    console.error(error);
+    process.exit(1);
+  });

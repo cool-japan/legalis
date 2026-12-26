@@ -19,7 +19,7 @@
 //! AST → logic translation lives in exactly one place.
 //!
 //! The export is purely additive and reuses the existing
-//! [`crate::ast`] types without duplication.
+//! `ast` types without duplication.
 
 use crate::DslResult;
 use crate::ast::{

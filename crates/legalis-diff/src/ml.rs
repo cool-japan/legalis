@@ -1,16 +1,15 @@
 //! Machine learning integration for intelligent diff analysis.
 //!
-//! This module provides functionality for:
-//! - ML-based change classification
-//! - Pattern learning from historical diffs
-//! - Anomaly detection for unusual changes
-//! - Predictive models for change impact
-//! - Automated change categorization
-//!
-//! Note: This is a foundational ML module. For production use, integrate
-//! with external ML frameworks like TensorFlow, PyTorch, or ONNX Runtime.
+//! - [`DiffMLModel`]: two logistic regressions (breaking, at least major) over
+//!   features of a diff, fitted to labelled diffs, with the accuracy measured
+//!   on held back examples.
+//! - [`DiffMLModel::detect_anomaly`]: distance of the features from their
+//!   means over the training data.
+//! - [`PatternLearner`]: groups of diffs with similar features.
 
+use crate::service_error::ServiceResult;
 use crate::{ChangeType, StatuteDiff};
+use legalis_core::clock::{Clock, SystemClock};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -53,7 +52,10 @@ impl Default for ClassificationThresholds {
 pub struct ModelMetadata {
     /// Number of training samples.
     pub training_samples: usize,
-    /// Model accuracy on validation set.
+    /// Share of the held back examples the model classified right; NaN (JSON
+    /// null) when there were too few examples to hold any back. 0 before any
+    /// training.
+    #[serde(deserialize_with = "crate::semantic::number_or_null")]
     pub accuracy: f64,
     /// Date the model was trained.
     pub trained_at: String,
@@ -176,21 +178,40 @@ impl DiffMLModel {
         features
     }
 
-    /// Classifies a diff using the trained model.
+    /// Classifies a diff.
+    ///
+    /// A fitted model (see [`Self::train`]) gives the category and the
+    /// probability it estimates for it. Without fitted coefficients nothing is
+    /// estimated and the confidence is NaN. A model that was trained but could
+    /// fit none holds only the means of the features, so the category is the
+    /// rating of [`crate::diff`]. A model that was never trained sorts the
+    /// weighted sum of the features by its hand-set `feature_weights` against
+    /// the thresholds.
     pub fn classify(&self, diff: &StatuteDiff) -> ChangeClassification {
-        let features = self.extract_features(diff);
+        let features = match crate::ml_advanced::classify_fitted(self, self.extract_features(diff))
+        {
+            Ok(classification) => return classification,
+            Err(features) => features,
+        };
 
-        // Simple weighted scoring
-        let mut score = 0.0;
-        for (feature, value) in &features {
-            if let Some(weight) = self.feature_weights.get(feature) {
-                score += value * weight;
-            }
+        if self.metadata.training_samples > 0 {
+            let category = match diff.impact.severity {
+                crate::Severity::Breaking => ChangeCategory::Breaking,
+                crate::Severity::Major => ChangeCategory::Major,
+                _ => ChangeCategory::Minor,
+            };
+            return ChangeClassification {
+                category,
+                confidence: f64::NAN,
+                features,
+            };
         }
-
-        // Normalize score to 0-1 range
-        score = score.max(0.0).min(1.0);
-
+        let ordered: std::collections::BTreeMap<_, _> = features.iter().collect();
+        let score: f64 = ordered
+            .into_iter()
+            .filter_map(|(name, value)| Some(value * self.feature_weights.get(name)?))
+            .sum::<f64>()
+            .clamp(0.0, 1.0);
         let category = if score >= self.thresholds.breaking_change {
             ChangeCategory::Breaking
         } else if score >= self.thresholds.major_change {
@@ -201,7 +222,7 @@ impl DiffMLModel {
 
         ChangeClassification {
             category,
-            confidence: score,
+            confidence: f64::NAN,
             features,
         }
     }
@@ -237,6 +258,14 @@ impl DiffMLModel {
 
     /// Trains the model on historical diffs.
     ///
+    /// The means of the features are kept under the feature names. When the
+    /// data has both breaking and other examples (or both major and other),
+    /// logistic regressions are fitted as described at
+    /// [`crate::ml_advanced::ModelTrainer`]; see [`ModelMetadata::accuracy`]
+    /// for how it is measured. Otherwise no classifier can be fitted and the
+    /// model keeps the means only; [`Self::try_train`] reports that.
+    /// Coefficients of an earlier training are replaced.
+    ///
     /// # Examples
     ///
     /// ```
@@ -259,33 +288,38 @@ impl DiffMLModel {
     /// assert!(model.metadata.training_samples > 0);
     /// ```
     pub fn train(&mut self, training_data: &[LabeledDiff]) {
-        if training_data.is_empty() {
+        if training_data.is_empty() || self.try_train(training_data).is_ok() {
             return;
         }
-
-        // Simple feature weight learning using averages
-        let mut feature_sums: HashMap<String, f64> = HashMap::new();
-        let mut feature_counts: HashMap<String, usize> = HashMap::new();
-
-        for labeled in training_data {
-            let features = self.extract_features(&labeled.diff);
-            for (feature, value) in features {
-                *feature_sums.entry(feature.clone()).or_insert(0.0) += value;
-                *feature_counts.entry(feature).or_insert(0) += 1;
+        let maps: Vec<_> = training_data
+            .iter()
+            .map(|labeled| self.extract_features(&labeled.diff))
+            .collect();
+        self.feature_weights.clear();
+        for map in &maps {
+            for (name, value) in map {
+                *self.feature_weights.entry(name.clone()).or_insert(0.0) +=
+                    value / maps.len() as f64;
             }
         }
-
-        // Calculate average weights
-        for (feature, sum) in feature_sums {
-            if let Some(&count) = feature_counts.get(&feature) {
-                self.feature_weights.insert(feature, sum / count as f64);
-            }
-        }
-
-        // Update metadata
+        self.thresholds = ClassificationThresholds {
+            anomaly: self.thresholds.anomaly,
+            ..ClassificationThresholds::default()
+        };
         self.metadata.training_samples = training_data.len();
-        self.metadata.accuracy = 0.85; // Placeholder
-        self.metadata.trained_at = chrono::Utc::now().to_rfc3339();
+        self.metadata.accuracy = f64::NAN;
+        self.metadata.trained_at = SystemClock.now().to_rfc3339();
+    }
+
+    /// [`Self::train`] that fails, leaving the model unchanged, when no
+    /// classifier can be fitted.
+    ///
+    /// # Errors
+    ///
+    /// [`ServiceError::InvalidInput`](crate::service_error::ServiceError::InvalidInput)
+    /// without examples of both classes, or when the descent diverges.
+    pub fn try_train(&mut self, training_data: &[LabeledDiff]) -> ServiceResult<()> {
+        crate::ml_advanced::train_classifier(self, training_data, &SystemClock)
     }
 }
 
@@ -305,7 +339,9 @@ pub struct LabeledDiff {
 pub struct ChangeClassification {
     /// The predicted category.
     pub category: ChangeCategory,
-    /// Confidence score (0.0 to 1.0).
+    /// Probability of the category (0.0 to 1.0); NaN (JSON null) from a model
+    /// without fitted coefficients.
+    #[serde(deserialize_with = "crate::semantic::number_or_null")]
     pub confidence: f64,
     /// Features used in classification.
     pub features: HashMap<String, f64>,
@@ -386,6 +422,13 @@ impl PatternLearner {
 
         for diff in diffs {
             let features = model.extract_features(diff);
+            let impact = match diff.impact.severity {
+                crate::Severity::None => 0.0,
+                crate::Severity::Minor => 0.2,
+                crate::Severity::Moderate => 0.5,
+                crate::Severity::Major => 0.8,
+                crate::Severity::Breaking => 1.0,
+            };
 
             // Check if matches existing pattern
             let mut matched_index = None;
@@ -397,20 +440,16 @@ impl PatternLearner {
             }
 
             if let Some(index) = matched_index {
-                self.patterns[index].frequency += 1;
+                let pattern = &mut self.patterns[index];
+                pattern.frequency = pattern.frequency.saturating_add(1);
+                pattern.avg_impact += (impact - pattern.avg_impact) / pattern.frequency as f64;
             } else {
                 // Create new pattern if no match
                 self.patterns.push(LearnedPattern {
                     id: format!("pattern_{}", self.patterns.len() + 1),
                     description: format!("Change pattern {}", self.patterns.len() + 1),
                     frequency: 1,
-                    avg_impact: match diff.impact.severity {
-                        crate::Severity::None => 0.0,
-                        crate::Severity::Minor => 0.2,
-                        crate::Severity::Moderate => 0.5,
-                        crate::Severity::Major => 0.8,
-                        crate::Severity::Breaking => 1.0,
-                    },
+                    avg_impact: impact,
                     feature_signature: features,
                 });
             }
@@ -473,7 +512,9 @@ impl PatternLearner {
 pub struct ImpactPrediction {
     /// Predicted severity level.
     pub predicted_severity: crate::Severity,
-    /// Confidence in the prediction (0.0 to 1.0).
+    /// Probability of the model's verdict (0.0 to 1.0); NaN (JSON null)
+    /// without a fitted model.
+    #[serde(deserialize_with = "crate::semantic::number_or_null")]
     pub confidence: f64,
     /// Predicted likelihood of affecting eligibility.
     pub eligibility_impact_probability: f64,
@@ -481,7 +522,14 @@ pub struct ImpactPrediction {
     pub outcome_impact_probability: f64,
 }
 
-/// Predicts the impact of a diff using ML.
+/// Predicts the impact of a diff.
+///
+/// With a fitted model the severity is Breaking or Major when the model says
+/// so (with its probability as the confidence), and otherwise the rating of
+/// [`crate::diff`], at most Moderate. Without one there is no prediction: the
+/// severity is the rating of the diff and the confidence is NaN. The two
+/// `..._impact_probability` fields are 0 or 1: the diff states whether
+/// eligibility or outcome are affected.
 ///
 /// # Examples
 ///
@@ -496,32 +544,33 @@ pub struct ImpactPrediction {
 /// let diff_result = diff(&old, &new).unwrap();
 ///
 /// let prediction = predict_impact(&model, &diff_result);
-/// assert!(prediction.confidence >= 0.0 && prediction.confidence <= 1.0);
+/// assert_eq!(prediction.predicted_severity, diff_result.impact.severity);
+/// assert!(prediction.confidence.is_nan());
 /// ```
 pub fn predict_impact(model: &DiffMLModel, diff: &StatuteDiff) -> ImpactPrediction {
     let features = model.extract_features(diff);
-
-    let severity_score = features.get("severity_score").copied().unwrap_or(0.0);
-    let eligibility_prob = features.get("affects_eligibility").copied().unwrap_or(0.0);
-    let outcome_prob = features.get("affects_outcome").copied().unwrap_or(0.0);
-
-    let predicted_severity = if severity_score >= 0.8 {
-        crate::Severity::Breaking
-    } else if severity_score >= 0.6 {
-        crate::Severity::Major
-    } else if severity_score >= 0.3 {
-        crate::Severity::Moderate
-    } else if severity_score > 0.0 {
-        crate::Severity::Minor
-    } else {
-        crate::Severity::None
-    };
+    let flag = |name: &str| features.get(name).copied().unwrap_or(0.0);
+    let (eligibility_impact_probability, outcome_impact_probability) =
+        (flag("affects_eligibility"), flag("affects_outcome"));
+    let rated = diff.impact.severity;
+    let (predicted_severity, confidence) =
+        match crate::ml_advanced::classify_fitted(model, features) {
+            Ok(classification) => {
+                let severity = match classification.category {
+                    ChangeCategory::Breaking => crate::Severity::Breaking,
+                    ChangeCategory::Major => crate::Severity::Major,
+                    ChangeCategory::Minor => rated.min(crate::Severity::Moderate),
+                };
+                (severity, classification.confidence)
+            }
+            Err(_) => (rated, f64::NAN),
+        };
 
     ImpactPrediction {
         predicted_severity,
-        confidence: severity_score,
-        eligibility_impact_probability: eligibility_prob,
-        outcome_impact_probability: outcome_prob,
+        confidence,
+        eligibility_impact_probability,
+        outcome_impact_probability,
     }
 }
 
@@ -572,8 +621,11 @@ mod tests {
             .insert("affects_outcome".to_string(), 0.5);
 
         let classification = model.classify(&diff_result);
-        assert!(classification.confidence >= 0.0);
-        assert!(classification.confidence <= 1.0);
+        assert_eq!(classification.category, ChangeCategory::Breaking);
+        assert!(classification.confidence.is_nan());
+        let json = serde_json::to_string(&classification).unwrap();
+        let read: ChangeClassification = serde_json::from_str(&json).unwrap();
+        assert!(read.confidence.is_nan());
     }
 
     #[test]
@@ -626,7 +678,76 @@ mod tests {
         let diff_result = diff(&old, &new).unwrap();
 
         let prediction = predict_impact(&model, &diff_result);
-        assert!(prediction.confidence >= 0.0 && prediction.confidence <= 1.0);
+        assert_eq!(prediction.predicted_severity, diff_result.impact.severity);
+        assert!(prediction.confidence.is_nan());
+    }
+
+    /// Ten retitlings and ten revocations, the latter labelled breaking.
+    fn separable() -> Vec<LabeledDiff> {
+        let old = test_statute("Old");
+        (0..20)
+            .map(|i| {
+                let mut new = old.clone();
+                if i % 2 == 0 {
+                    new.title = format!("New {i}");
+                } else {
+                    new.effect = Effect::new(EffectType::Revoke, format!("Revoke {i}"));
+                }
+                LabeledDiff {
+                    diff: diff(&old, &new).unwrap(),
+                    is_breaking: i % 2 == 1,
+                    is_major: i % 2 == 1,
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_fitted_model_gives_probabilities_and_keeps_the_means() {
+        let data = separable();
+        let mut model = DiffMLModel::new("1.0");
+        model.try_train(&data).unwrap();
+        // Four of the twenty are held back and all are classified right.
+        assert_eq!(model.metadata.training_samples, 16);
+        assert_eq!(model.metadata.accuracy, 1.0);
+        for example in &data {
+            let prediction = predict_impact(&model, &example.diff);
+            assert!(prediction.confidence > 0.5 && prediction.confidence < 1.0);
+            let breaking = prediction.predicted_severity == crate::Severity::Breaking;
+            assert_eq!(breaking, example.is_breaking);
+        }
+        // Anomaly detection reads the means under the plain names.
+        assert!((model.feature_weights["change_count"] - 1.0).abs() < 1e-12);
+        assert!((model.feature_weights["affects_outcome"] - 0.5).abs() < 0.2);
+    }
+
+    #[test]
+    fn one_class_fits_no_classifier_and_drops_the_old_one() {
+        let data = separable();
+        let mut model = DiffMLModel::new("1.0");
+        model.train(&data);
+        let one_class: Vec<_> = data.iter().filter(|e| !e.is_breaking).cloned().collect();
+        let before = model.feature_weights.clone();
+        assert!(model.try_train(&one_class).is_err());
+        assert_eq!(model.feature_weights, before);
+        model.train(&one_class);
+        assert!(model.metadata.accuracy.is_nan());
+        assert!(
+            model
+                .feature_weights
+                .keys()
+                .all(|key| !key.starts_with('@'))
+        );
+        // A retitling is not breaking and a revocation is rated Major: the
+        // means are not read as weights.
+        let retitled = model.classify(&data[0].diff);
+        assert_eq!(retitled.category, ChangeCategory::Minor);
+        assert!(retitled.confidence.is_nan());
+        assert_eq!(
+            model.classify(&data[1].diff).category,
+            ChangeCategory::Major
+        );
+        assert_eq!(model.thresholds.breaking_change, 0.8);
     }
 
     #[test]

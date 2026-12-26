@@ -1,0 +1,17 @@
+#!/bin/bash
+# NEAR Protocol deployment script
+# Deploys the package aid to the account $NEAR_ACCOUNT, whose key is in the keychain
+set -euo pipefail
+
+OWNER="${OWNER:-$NEAR_ACCOUNT}"
+
+echo "Deploying aid to $NEAR_ACCOUNT (testnet)..."
+
+# Build the contract, deploy it and call new() in the same transaction: nobody else can
+# make themselves the owner
+cargo near deploy build-non-reproducible-wasm "$NEAR_ACCOUNT" \
+  with-init-call new json-args "{\"owner\": \"$OWNER\"}" \
+  prepaid-gas '30.0 Tgas' attached-deposit '0 NEAR' \
+  network-config testnet sign-with-keychain send
+
+echo "Contract deployed to NEAR!"

@@ -1,0 +1,56 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+
+/// @title payments
+/// @notice Auto-generated from Legalis-RS
+/// @dev Gas-optimized smart contract with comprehensive event logging
+contract Lease {
+    /// @notice Emitted when eligibility is checked
+    /// @param entity The address being checked
+    /// @param result Whether the entity is eligible
+    event EligibilityChecked(address indexed entity, bool result);
+
+    /// @notice Emitted when an effect is applied
+    /// @param beneficiary The address receiving the effect
+    /// @param effectType The type of effect applied
+    event EffectApplied(address indexed beneficiary, string effectType);
+
+    /// @dev Using immutable for gas optimization
+    address public immutable owner;
+    /// @dev Mapping for O(1) eligibility lookup
+    mapping(address => bool) public eligible;
+
+    /// @notice Initialize the contract
+    constructor() {
+        owner = msg.sender;
+    }
+
+    /// @notice Check if an entity meets the preconditions
+    /// @dev Reverts unless every condition of the statute holds for the stated facts
+    /// @param age age in completed years
+    function checkEligibility(
+        uint256 age
+    ) public returns (bool) {
+        require(age >= 18, "Age requirement not met");
+        require(age < 65, "Age requirement not met");
+        emit EligibilityChecked(msg.sender, true);
+        return true;
+    }
+
+    /// @notice Apply the legal effect
+    /// @dev Only owner can call; the state changes before any external call.
+    /// Effect: Grant: payments
+    function applyEffect(address beneficiary) public {
+        require(msg.sender == owner, "Only owner can apply effects");
+        require(beneficiary != address(0), "Invalid beneficiary");
+
+        // State change before external interactions (CEI pattern)
+        eligible[beneficiary] = true;
+        emit EffectApplied(beneficiary, "Grant");
+    }
+
+    /// @notice keccak256 of the text that this contract was made from
+    /// @dev Read by the model payments. Nobody has checked that the contract says what the text
+    /// says; a person has to compare them
+    bytes32 public constant DESCRIPTION_HASH = 0xbe67d0b990c3ddd3b6a1240499a283c618381d713b4af1237f1c9e318e5102a6;
+}

@@ -3,8 +3,10 @@
 //! This module provides functionality for reasoning across different modalities
 //! to infer new knowledge and validate consistency.
 
-use crate::{RdfValue, Triple};
-use std::collections::{HashMap, HashSet};
+use crate::{LodError, LodResult, RdfValue, Triple};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::panic::{RefUnwindSafe, UnwindSafe};
+use std::sync::Arc;
 
 /// A cross-modal inference rule.
 #[derive(Debug, Clone)]
@@ -32,8 +34,24 @@ pub enum RulePattern {
     AudioTextMatch,
     /// If visual element matches text reference, create alignment
     VisualTextAlignment,
-    /// Custom pattern with description
+    /// A rule of the caller, carried out by the [`CustomCrossModalRule`]
+    /// registered under this name
     Custom(String),
+}
+
+/// What carries out a [`RulePattern::Custom`].
+pub trait CustomCrossModalRule: Send + Sync + UnwindSafe + RefUnwindSafe {
+    /// The facts that follow from the entities known per modality. Their
+    /// `source_rule` and confidence are set by the rule, not by the reasoner.
+    ///
+    /// # Errors
+    ///
+    /// Whatever keeps the rule from being applied.
+    fn apply(
+        &self,
+        rule: &CrossModalRule,
+        entities: &HashMap<String, HashSet<String>>,
+    ) -> LodResult<Vec<InferredFact>>;
 }
 
 /// Inferred fact from cross-modal reasoning.
@@ -74,6 +92,8 @@ pub struct CrossModalReasoner {
     confidence_threshold: f64,
     /// Knowledge base (modality -> entities)
     knowledge_base: HashMap<String, HashSet<String>>,
+    /// Custom rules by name
+    custom: BTreeMap<String, Arc<dyn CustomCrossModalRule>>,
 }
 
 impl CrossModalReasoner {
@@ -84,6 +104,7 @@ impl CrossModalReasoner {
             rules: Vec::new(),
             confidence_threshold: 0.5,
             knowledge_base: HashMap::new(),
+            custom: BTreeMap::new(),
         };
         reasoner.add_default_rules();
         reasoner
@@ -141,59 +162,115 @@ impl CrossModalReasoner {
             .extend(entities);
     }
 
-    /// Performs cross-modal reasoning.
-    pub fn reason(&self) -> Vec<InferredFact> {
-        let mut inferences = Vec::new();
-
-        for rule in &self.rules {
-            inferences.extend(self.apply_rule(rule));
-        }
-
-        // Filter by confidence
-        inferences.retain(|inf| inf.confidence >= self.confidence_threshold);
-
-        inferences
+    /// Registers what carries out the rules with the pattern
+    /// [`RulePattern::Custom`] of this name, in place of an earlier one.
+    pub fn register_custom_rule(
+        &mut self,
+        name: impl Into<String>,
+        rule: Arc<dyn CustomCrossModalRule>,
+    ) {
+        self.custom.insert(name.into(), rule);
     }
 
-    fn apply_rule(&self, rule: &CrossModalRule) -> Vec<InferredFact> {
-        let mut inferences = Vec::new();
+    /// Performs cross-modal reasoning, ordered by rule, subject and object.
+    ///
+    /// A rule that fails, such as a custom one that is not registered,
+    /// contributes nothing; [`Self::try_reason`] reports it.
+    pub fn reason(&self) -> Vec<InferredFact> {
+        let facts = self
+            .rules
+            .iter()
+            .filter_map(|rule| self.apply_rule(rule).ok())
+            .flatten()
+            .collect();
+        self.finish(facts)
+    }
 
-        match rule.pattern {
-            RulePattern::TextImageToLayout => {
-                inferences.extend(self.apply_text_image_to_layout(rule));
-            }
-            RulePattern::AudioTextMatch => {
-                inferences.extend(self.apply_audio_text_match(rule));
-            }
-            RulePattern::VisualTextAlignment => {
-                inferences.extend(self.apply_visual_text_alignment(rule));
-            }
-            RulePattern::Custom(_) => {
-                // Custom patterns would be handled by plugins
-            }
+    /// As [`Self::reason`], but every rule has to be carried out.
+    ///
+    /// # Errors
+    ///
+    /// [`LodError::is_not_configured`] for a custom rule that is not
+    /// registered, the error of a custom rule, and
+    /// [`LodError::SerializationError`] when one gives a confidence outside
+    /// of 0 to 1.
+    pub fn try_reason(&self) -> LodResult<Vec<InferredFact>> {
+        let mut facts = Vec::new();
+        for rule in &self.rules {
+            facts.extend(self.apply_rule(rule)?);
         }
+        Ok(self.finish(facts))
+    }
 
-        inferences
+    fn finish(&self, mut facts: Vec<InferredFact>) -> Vec<InferredFact> {
+        facts.retain(|fact| fact.confidence >= self.confidence_threshold);
+        facts.sort_by(|a, b| {
+            (&a.source_rule, &a.subject, &a.predicate, &a.object).cmp(&(
+                &b.source_rule,
+                &b.subject,
+                &b.predicate,
+                &b.object,
+            ))
+        });
+        facts
+    }
+
+    fn apply_rule(&self, rule: &CrossModalRule) -> LodResult<Vec<InferredFact>> {
+        Ok(match &rule.pattern {
+            RulePattern::TextImageToLayout => self.apply_text_image_to_layout(rule),
+            RulePattern::AudioTextMatch => self.apply_audio_text_match(rule),
+            RulePattern::VisualTextAlignment => self.apply_visual_text_alignment(rule),
+            RulePattern::Custom(name) => {
+                let custom = self.custom.get(name).ok_or_else(|| {
+                    LodError::not_configured(format!("the cross-modal rule {name:?}"))
+                })?;
+                let facts = custom.apply(rule, &self.knowledge_base)?;
+                if let Some(fact) = facts.iter().find(|f| !(0.0..=1.0).contains(&f.confidence)) {
+                    return Err(LodError::SerializationError(format!(
+                        "the rule {name:?} gave the confidence {}",
+                        fact.confidence
+                    )));
+                }
+                facts
+            }
+        })
     }
 
     fn apply_text_image_to_layout(&self, rule: &CrossModalRule) -> Vec<InferredFact> {
         let mut inferences = Vec::new();
 
-        // Find entities that appear in both text and image
-        if let (Some(text_entities), Some(image_entities)) = (
+        // Entities that appear in text and image and are known in a layout:
+        // nothing says that there is a layout for any other.
+        if let (Some(text_entities), Some(image_entities), Some(laid_out)) = (
             self.knowledge_base.get("text"),
             self.knowledge_base.get("image"),
+            self.knowledge_base.get("layout"),
         ) {
-            for entity in text_entities.intersection(image_entities) {
+            for entity in text_entities
+                .intersection(image_entities)
+                .filter(|entity| laid_out.contains(*entity))
+            {
                 inferences.push(InferredFact {
                     subject: entity.clone(),
                     predicate: "legalis:hasLayoutRepresentation".to_string(),
-                    object: format!("{}layout/{}", self.base_uri, entity),
+                    object: format!(
+                        "{}layout/{}",
+                        self.base_uri,
+                        crate::iri::encode_segment(entity)
+                    ),
                     confidence: rule.confidence,
                     source_rule: rule.id.clone(),
                     evidence: vec![
-                        format!("{}text/{}", self.base_uri, entity),
-                        format!("{}image/{}", self.base_uri, entity),
+                        format!(
+                            "{}text/{}",
+                            self.base_uri,
+                            crate::iri::encode_segment(entity)
+                        ),
+                        format!(
+                            "{}image/{}",
+                            self.base_uri,
+                            crate::iri::encode_segment(entity)
+                        ),
                     ],
                 });
             }
@@ -212,14 +289,30 @@ impl CrossModalReasoner {
         ) {
             for entity in audio_entities.intersection(text_entities) {
                 inferences.push(InferredFact {
-                    subject: format!("{}audio/{}", self.base_uri, entity),
+                    subject: format!(
+                        "{}audio/{}",
+                        self.base_uri,
+                        crate::iri::encode_segment(entity)
+                    ),
                     predicate: "legalis:correspondsWith".to_string(),
-                    object: format!("{}text/{}", self.base_uri, entity),
+                    object: format!(
+                        "{}text/{}",
+                        self.base_uri,
+                        crate::iri::encode_segment(entity)
+                    ),
                     confidence: rule.confidence,
                     source_rule: rule.id.clone(),
                     evidence: vec![
-                        format!("{}audio/{}", self.base_uri, entity),
-                        format!("{}text/{}", self.base_uri, entity),
+                        format!(
+                            "{}audio/{}",
+                            self.base_uri,
+                            crate::iri::encode_segment(entity)
+                        ),
+                        format!(
+                            "{}text/{}",
+                            self.base_uri,
+                            crate::iri::encode_segment(entity)
+                        ),
                     ],
                 });
             }
@@ -238,14 +331,30 @@ impl CrossModalReasoner {
         ) {
             for entity in image_entities.intersection(text_entities) {
                 inferences.push(InferredFact {
-                    subject: format!("{}image/{}", self.base_uri, entity),
+                    subject: format!(
+                        "{}image/{}",
+                        self.base_uri,
+                        crate::iri::encode_segment(entity)
+                    ),
                     predicate: "legalis:alignedWith".to_string(),
-                    object: format!("{}text/{}", self.base_uri, entity),
+                    object: format!(
+                        "{}text/{}",
+                        self.base_uri,
+                        crate::iri::encode_segment(entity)
+                    ),
                     confidence: rule.confidence,
                     source_rule: rule.id.clone(),
                     evidence: vec![
-                        format!("{}image/{}", self.base_uri, entity),
-                        format!("{}text/{}", self.base_uri, entity),
+                        format!(
+                            "{}image/{}",
+                            self.base_uri,
+                            crate::iri::encode_segment(entity)
+                        ),
+                        format!(
+                            "{}text/{}",
+                            self.base_uri,
+                            crate::iri::encode_segment(entity)
+                        ),
                     ],
                 });
             }
@@ -262,7 +371,7 @@ impl CrossModalReasoner {
             let inference_uri = format!(
                 "{}inference/{}",
                 self.base_uri,
-                self.generate_inference_id(inference)
+                crate::iri::encode_segment(&self.generate_inference_id(inference))
             );
 
             // Main triple
@@ -322,12 +431,8 @@ impl CrossModalReasoner {
     }
 
     fn generate_inference_id(&self, inference: &InferredFact) -> String {
-        // Simple hash-like ID generation
-        format!(
-            "{}_{}",
-            inference.source_rule,
-            inference.subject.chars().take(8).collect::<String>()
-        )
+        // The whole subject: two that begin alike are still two
+        format!("{}_{}", inference.source_rule, inference.subject)
     }
 
     /// Gets statistics about reasoning.
@@ -391,6 +496,8 @@ mod tests {
 
         reasoner.add_entities("text", vec!["Article5".to_string()]);
         reasoner.add_entities("image", vec!["Article5".to_string()]);
+
+        reasoner.add_entities("layout", vec!["Article5".to_string()]);
 
         let inferences = reasoner.reason();
 
@@ -506,6 +613,66 @@ mod tests {
         assert!(stats.avg_confidence > 0.0);
         assert!(!stats.by_rule.is_empty());
         assert!(stats.total_rules > 0);
+    }
+
+    struct Pairs;
+
+    impl CustomCrossModalRule for Pairs {
+        fn apply(
+            &self,
+            rule: &CrossModalRule,
+            entities: &HashMap<String, HashSet<String>>,
+        ) -> LodResult<Vec<InferredFact>> {
+            Ok(entities
+                .get("video")
+                .into_iter()
+                .flatten()
+                .map(|entity| InferredFact {
+                    subject: entity.clone(),
+                    predicate: "ex:shownIn".to_string(),
+                    object: "ex:video".to_string(),
+                    confidence: rule.confidence,
+                    source_rule: rule.id.clone(),
+                    evidence: vec![entity.clone()],
+                })
+                .collect())
+        }
+    }
+
+    #[test]
+    fn a_custom_rule_is_carried_out_or_reported() {
+        let mut reasoner = CrossModalReasoner::new("http://example.org/");
+        reasoner.add_rule(CrossModalRule {
+            id: "custom".to_string(),
+            name: "Video".to_string(),
+            source_modalities: vec!["video".to_string()],
+            target_modality: "alignment".to_string(),
+            pattern: RulePattern::Custom("video".to_string()),
+            confidence: 0.9,
+        });
+        reasoner.add_entities("video", vec!["ex:a".to_string()]);
+        assert!(reasoner.try_reason().is_err_and(|e| e.is_not_configured()));
+        assert!(reasoner.reason().is_empty());
+        reasoner.register_custom_rule("video", Arc::new(Pairs));
+        let facts = reasoner.try_reason().expect("facts");
+        assert_eq!(facts.len(), 1);
+        assert_eq!(facts[0].subject, "ex:a");
+    }
+
+    #[test]
+    fn a_layout_is_linked_only_where_one_is_known() {
+        let mut reasoner = CrossModalReasoner::new("http://example.org/");
+        for modality in ["text", "image"] {
+            reasoner.add_entities(modality, vec!["a".to_string(), "b".to_string()]);
+        }
+        reasoner.add_entities("layout", vec!["b".to_string()]);
+        let linked: Vec<_> = reasoner
+            .reason()
+            .into_iter()
+            .filter(|f| f.predicate == "legalis:hasLayoutRepresentation")
+            .map(|f| f.subject)
+            .collect();
+        assert_eq!(linked, ["b"]);
     }
 
     #[test]

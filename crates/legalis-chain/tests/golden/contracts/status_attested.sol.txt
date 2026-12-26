@@ -1,0 +1,145 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+/// @title Sample - Portable Legal Status Contract
+/// @notice Manages Residency status
+/// @dev The contract records what the trusted authorities say; it does not examine it
+contract Sample {
+    /// @notice Legal status record
+    struct LegalStatus {
+        bytes32 statusHash;
+        address holder;
+        uint256 issuedAt;
+        uint256 expiresAt;
+        string jurisdiction;
+        bool active;
+    }
+
+    mapping(address => LegalStatus) public statuses;
+    address public immutable admin;
+    mapping(address => bool) public trustedAuthorities;
+    /// @notice How often a status was issued to a holder; an attestation counts for one issue
+    mapping(address => uint256) public issueCount;
+    mapping(bytes32 => mapping(address => bool)) public hasAttested;
+    mapping(bytes32 => address[]) private _attesters;
+    mapping(address => bytes32) private _issuedKey;
+    uint256 public constant MIN_ATTESTATIONS = 2;
+    /// @notice From which jurisdiction to which a status is recognised
+    mapping(string => mapping(string => bool)) public recognitionRegistry;
+    event StatusIssued(address indexed holder, bytes32 indexed statusHash, string jurisdiction);
+    event StatusRevoked(address indexed holder);
+    event AuthoritySet(address indexed authority, bool trusted);
+    event AttestationAdded(address indexed holder, address indexed authority, bytes32 indexed key);
+    event CrossBorderRecognitionSet(string fromJurisdiction, string toJurisdiction, bool recognized);
+    modifier onlyAdmin() {
+        require(msg.sender == admin, "Not authorized");
+        _;
+    }
+
+    constructor() {
+        admin = msg.sender;
+    }
+
+    /// @notice Set whether attestations of an authority count
+    function setTrustedAuthority(address authority, bool trusted) external onlyAdmin {
+        require(authority != address(0), "Authority required");
+        trustedAuthorities[authority] = trusted;
+        emit AuthoritySet(authority, trusted);
+    }
+
+    /// @notice What the authorities attest: exactly this status, for the next issue to the holder
+    function attestationKey(
+        address holder,
+        bytes32 statusHash,
+        uint256 validityPeriod,
+        string calldata jurisdiction
+    ) public view returns (bytes32) {
+        return keccak256(
+            abi.encode(holder, statusHash, validityPeriod, jurisdiction, issueCount[holder])
+        );
+    }
+
+    /// @notice Attest a status that is to be issued, once per authority
+    function addAttestation(
+        address holder,
+        bytes32 statusHash,
+        uint256 validityPeriod,
+        string calldata jurisdiction
+    ) external {
+        require(trustedAuthorities[msg.sender], "Not a trusted authority");
+        bytes32 key = attestationKey(holder, statusHash, validityPeriod, jurisdiction);
+        require(!hasAttested[key][msg.sender], "Already attested");
+        hasAttested[key][msg.sender] = true;
+        _attesters[key].push(msg.sender);
+        emit AttestationAdded(holder, msg.sender, key);
+    }
+
+    /// @notice How many authorities that are still trusted attested the status
+    function attestationCount(bytes32 key) public view returns (uint256 count) {
+        address[] storage attesters = _attesters[key];
+        for (uint256 i = 0; i < attesters.length; i++) {
+            if (trustedAuthorities[attesters[i]]) count++;
+        }
+    }
+
+    /// @notice Issue legal status that enough authorities attested
+    /// @param validityPeriod Seconds from the issue to the expiry
+    function issueStatus(
+        address holder,
+        bytes32 statusHash,
+        uint256 validityPeriod,
+        string calldata jurisdiction
+    ) external {
+        require(holder != address(0), "Holder required");
+        require(validityPeriod > 0, "Validity required");
+        require(!isValid(holder), "Status already exists");
+        bytes32 key = attestationKey(holder, statusHash, validityPeriod, jurisdiction);
+        require(attestationCount(key) >= MIN_ATTESTATIONS, "Insufficient attestations");
+        issueCount[holder] += 1;
+        _issuedKey[holder] = key;
+        statuses[holder] = LegalStatus({
+            statusHash: statusHash,
+            holder: holder,
+            issuedAt: block.timestamp,
+            expiresAt: block.timestamp + validityPeriod,
+            jurisdiction: jurisdiction,
+            active: true
+        });
+        emit StatusIssued(holder, statusHash, jurisdiction);
+    }
+
+    /// @notice Revoke a status: the admin or a trusted authority that attested it
+    function revokeStatus(address holder) external {
+        require(
+            msg.sender == admin
+                || (trustedAuthorities[msg.sender] && hasAttested[_issuedKey[holder]][msg.sender]),
+            "Not authorized"
+        );
+        require(isValid(holder), "No valid status");
+        statuses[holder].active = false;
+        emit StatusRevoked(holder);
+    }
+
+    /// @notice Whether the holder has a status that is neither revoked nor expired
+    function isValid(address holder) public view returns (bool) {
+        return statuses[holder].active && block.timestamp < statuses[holder].expiresAt;
+    }
+
+    /// @notice Set whether one jurisdiction recognises a status from another
+    function setCrossBorderRecognition(
+        string calldata fromJurisdiction,
+        string calldata toJurisdiction,
+        bool recognized
+    ) external onlyAdmin {
+        recognitionRegistry[fromJurisdiction][toJurisdiction] = recognized;
+        emit CrossBorderRecognitionSet(fromJurisdiction, toJurisdiction, recognized);
+    }
+
+    /// @notice Whether the holder has a valid status that the jurisdiction recognises
+    function isRecognizedIn(address holder, string calldata targetJurisdiction)
+        external view returns (bool)
+    {
+        return isValid(holder)
+            && recognitionRegistry[statuses[holder].jurisdiction][targetJurisdiction];
+    }
+}

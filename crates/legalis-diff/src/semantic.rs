@@ -27,9 +27,39 @@
 //! // Detects that this is a scope expansion
 //! assert!(semantic.semantic_impact.eligibility_broadened);
 //! ```
+//!
+//! # What is decided and what is a rule
+//!
+//! Whether a change of a condition widens or narrows the group of persons it
+//! covers is decided by looking at the conditions themselves
+//! ([`compare_requirement`]); [`compare_eligibility`] and [`check_equivalence`]
+//! do the same for whole statutes. A change that cannot be decided is reported
+//! as [`SemanticChangeType::IntentChange`], so that nobody takes it for a
+//! rewording. Severity levels, scores and confidences are fixed weights of the
+//! rules of this module; they are not measured.
+//!
+//! How many people a change affects needs data: see
+//! [`measure_population_change`].
 
+mod effects;
+mod eligibility;
+mod population;
+#[cfg(test)]
+mod tests;
+
+pub use eligibility::{
+    EligibilityChange, Equivalence, check_equivalence, compare_eligibility, compare_requirement,
+};
+pub use population::{
+    PopulationChange, analyze_semantic_diff_with_population, measure_population_change,
+};
+
+use crate::debug_text;
+use crate::fields::{MetadataField, metadata_decides_applicability, metadata_field};
 use crate::{Change, ChangeTarget, ChangeType, StatuteDiff};
-use legalis_core::{Condition, Effect, Statute};
+use effects::{EffectChange, effect_change, same_wording};
+use eligibility::{Literal, compare};
+use legalis_core::{Condition, Statute, StatuteException};
 use serde::{Deserialize, Serialize};
 
 /// Semantic change classification.
@@ -41,7 +71,8 @@ pub enum SemanticChangeType {
     ScopeExpansion,
     /// Changes that narrow eligibility or scope.
     ScopeReduction,
-    /// Changes that fundamentally alter the legal intent.
+    /// Changes that alter the legal intent: another consequence, other persons
+    /// instead of more or fewer, or a change that could not be decided.
     IntentChange,
     /// Changes that clarify ambiguous language without changing meaning.
     Clarification,
@@ -77,7 +108,9 @@ pub struct SemanticChange {
     pub semantic_type: SemanticChangeType,
     /// Explanation of the semantic meaning.
     pub explanation: String,
-    /// Confidence in the classification (0.0 to 1.0).
+    /// How much the rule behind the classification leaves open: 1.0 where it
+    /// was decided from the conditions, otherwise a fixed value per rule. Not
+    /// a measured frequency.
     pub confidence: f64,
 }
 
@@ -125,9 +158,16 @@ pub struct RelaxationMetrics {
 pub struct ConditionImpact {
     /// Index of the condition.
     pub index: usize,
-    /// Relaxation score for this condition (-1.0 to +1.0).
+    /// The direction: 1.0 when more persons can meet the condition, -1.0 when
+    /// fewer can, 0.0 when the same can, when some gain and others lose, or
+    /// when it was not decided. It says nothing about how many.
     pub relaxation_score: f64,
-    /// Estimated percentage change in eligible population.
+    /// By how many percent the number of persons who meet this condition, taken
+    /// on its own, changes in a given population
+    /// ([`analyze_semantic_diff_with_population`]). Not a number (NaN) when
+    /// there is no population, or when nobody in it met the old condition.
+    /// JSON has no NaN: it is written, and read back, as `null`.
+    #[serde(deserialize_with = "number_or_null")]
     pub estimated_population_change: f64,
     /// Description of the impact.
     pub description: String,
@@ -249,7 +289,7 @@ pub fn analyze_semantic_diff(diff: &StatuteDiff) -> SemanticDiff {
     let semantic_impact = compute_semantic_impact(&semantic_changes);
 
     // Compute relaxation metrics
-    let relaxation_metrics = compute_relaxation_metrics(&diff.changes);
+    let relaxation_metrics = compute_relaxation_metrics(&semantic_changes);
 
     // Compute scope metrics
     let scope_metrics = compute_scope_metrics(&diff.changes, &semantic_changes);
@@ -269,7 +309,7 @@ pub fn analyze_semantic_diff(diff: &StatuteDiff) -> SemanticDiff {
 }
 
 /// Analyzes the semantic meaning of a single change.
-fn analyze_semantic_change(change: &Change) -> SemanticChange {
+pub(crate) fn analyze_semantic_change(change: &Change) -> SemanticChange {
     match &change.target {
         ChangeTarget::Title => {
             // Title changes are usually clarifications or technical corrections
@@ -298,29 +338,41 @@ fn analyze_semantic_change(change: &Change) -> SemanticChange {
             }
         }
 
-        ChangeTarget::Precondition { .. } => analyze_precondition_semantic(change),
+        ChangeTarget::Precondition { .. } => analyze_literal_change(change),
 
         ChangeTarget::Effect => {
-            // Effect changes are fundamental intent changes
-            let changed_type = change.old_value.as_ref().zip(change.new_value.as_ref())
-                .map(|(old, new)| old.contains("Grant") != new.contains("Grant") ||
-                                  old.contains("Revoke") != new.contains("Revoke"))
-                .unwrap_or(true);
-
-            if changed_type {
-                SemanticChange {
-                    structural_change: change.clone(),
-                    semantic_type: SemanticChangeType::IntentChange,
-                    explanation: "Effect type changed, fundamentally altering the statute's purpose".to_string(),
-                    confidence: 0.98,
-                }
-            } else {
-                SemanticChange {
-                    structural_change: change.clone(),
-                    semantic_type: SemanticChangeType::Clarification,
-                    explanation: "Effect description updated without changing outcome type".to_string(),
-                    confidence: 0.8,
-                }
+            let (semantic_type, explanation, confidence) = match effect_change(change) {
+                EffectChange::Type => (
+                    SemanticChangeType::IntentChange,
+                    "Effect type changed, fundamentally altering the statute's purpose",
+                    1.0,
+                ),
+                EffectChange::Terms => (
+                    SemanticChangeType::IntentChange,
+                    "Effect parameters or figures changed, altering what the statute provides",
+                    1.0,
+                ),
+                EffectChange::Same => (
+                    SemanticChangeType::MeaningPreserving,
+                    "Effect is the same apart from capitals and spaces in its description",
+                    1.0,
+                ),
+                EffectChange::Wording => (
+                    SemanticChangeType::IntentChange,
+                    "Effect described in other words; whether they mean the same was not decided",
+                    0.5,
+                ),
+                EffectChange::Unknown => (
+                    SemanticChangeType::IntentChange,
+                    "Effect changed; the change does not state it in a readable form",
+                    0.5,
+                ),
+            };
+            SemanticChange {
+                structural_change: change.clone(),
+                semantic_type,
+                explanation: explanation.to_string(),
+                confidence,
             }
         }
 
@@ -338,12 +390,29 @@ fn analyze_semantic_change(change: &Change) -> SemanticChange {
                     explanation: "Removed human discretion, making the statute fully deterministic".to_string(),
                     confidence: 0.95,
                 },
-                ChangeType::Modified => SemanticChange {
-                    structural_change: change.clone(),
-                    semantic_type: SemanticChangeType::Clarification,
-                    explanation: "Discretion criteria updated, adjusting judgment guidelines".to_string(),
-                    confidence: 0.75,
-                },
+                ChangeType::Modified => {
+                    let texts = change.old_value.as_deref().zip(change.new_value.as_deref());
+                    let (semantic_type, explanation, confidence) =
+                        if texts.is_some_and(|(old, new)| same_wording(old, new)) {
+                            (
+                                SemanticChangeType::MeaningPreserving,
+                                "Discretion criteria are the same apart from capitals and spaces",
+                                1.0,
+                            )
+                        } else {
+                            (
+                                SemanticChangeType::IntentChange,
+                                "Discretion criteria changed; whether they mean the same was not decided",
+                                0.5,
+                            )
+                        };
+                    SemanticChange {
+                        structural_change: change.clone(),
+                        semantic_type,
+                        explanation: explanation.to_string(),
+                        confidence,
+                    }
+                }
                 ChangeType::Reordered => SemanticChange {
                     structural_change: change.clone(),
                     semantic_type: SemanticChangeType::TechnicalCorrection,
@@ -353,29 +422,19 @@ fn analyze_semantic_change(change: &Change) -> SemanticChange {
             }
         }
 
-        target if crate::exceptions::is_exception(target) => {
-            let (semantic_type, explanation, confidence) = match change.change_type {
-                ChangeType::Added => (
-                    SemanticChangeType::ScopeReduction,
-                    "New exception added, taking cases out of the statute",
-                    0.9,
-                ),
-                ChangeType::Removed => (
-                    SemanticChangeType::ScopeExpansion,
-                    "Exception removed, bringing its cases under the statute",
-                    0.9,
-                ),
-                ChangeType::Modified | ChangeType::Reordered => (
-                    SemanticChangeType::Clarification,
-                    "Exception modified, impact depends on specific changes",
-                    0.5,
-                ),
-            };
+        target if metadata_field(target) == Some(MetadataField::Exception) => {
+            analyze_literal_change(change)
+        }
+
+        target
+            if metadata_decides_applicability(target)
+                && change.change_type != ChangeType::Reordered =>
+        {
             SemanticChange {
                 structural_change: change.clone(),
-                semantic_type,
-                explanation: explanation.to_string(),
-                confidence,
+                semantic_type: SemanticChangeType::IntentChange,
+                explanation: "Changes when, where or to whom the statute applies".to_string(),
+                confidence: 0.9,
             }
         }
 
@@ -388,103 +447,116 @@ fn analyze_semantic_change(change: &Change) -> SemanticChange {
     }
 }
 
-/// Analyzes semantic meaning of precondition changes.
-fn analyze_precondition_semantic(change: &Change) -> SemanticChange {
-    match change.change_type {
-        ChangeType::Added => SemanticChange {
-            structural_change: change.clone(),
-            semantic_type: SemanticChangeType::ScopeReduction,
-            explanation: "New precondition added, reducing eligible population".to_string(),
-            confidence: 0.9,
-        },
-
-        ChangeType::Removed => SemanticChange {
-            structural_change: change.clone(),
-            semantic_type: SemanticChangeType::ScopeExpansion,
-            explanation: "Precondition removed, expanding eligible population".to_string(),
-            confidence: 0.9,
-        },
-
-        ChangeType::Modified => {
-            // Try to detect if this is a threshold change
-            if let (Some(old), Some(new)) = (&change.old_value, &change.new_value) {
-                if let Some((old_val, new_val, is_relaxed)) = detect_threshold_change(old, new) {
-                    if is_relaxed {
-                        SemanticChange {
-                            structural_change: change.clone(),
-                            semantic_type: SemanticChangeType::ScopeExpansion,
-                            explanation: format!(
-                                "Threshold relaxed from {} to {}, broadening eligibility",
-                                old_val, new_val
-                            ),
-                            confidence: 0.85,
-                        }
-                    } else {
-                        SemanticChange {
-                            structural_change: change.clone(),
-                            semantic_type: SemanticChangeType::ScopeReduction,
-                            explanation: format!(
-                                "Threshold tightened from {} to {}, narrowing eligibility",
-                                old_val, new_val
-                            ),
-                            confidence: 0.85,
-                        }
-                    }
-                } else {
-                    SemanticChange {
-                        structural_change: change.clone(),
-                        semantic_type: SemanticChangeType::Clarification,
-                        explanation: "Precondition modified, impact depends on specific changes"
-                            .to_string(),
-                        confidence: 0.5,
-                    }
-                }
-            } else {
-                SemanticChange {
-                    structural_change: change.clone(),
-                    semantic_type: SemanticChangeType::Clarification,
-                    explanation: "Precondition changed".to_string(),
-                    confidence: 0.4,
-                }
-            }
-        }
-
-        ChangeType::Reordered => SemanticChange {
-            structural_change: change.clone(),
-            semantic_type: SemanticChangeType::MeaningPreserving,
-            explanation: "Precondition order changed without affecting logic".to_string(),
-            confidence: 0.8,
-        },
-    }
-}
-
-/// Detects if a change represents a threshold modification.
-fn detect_threshold_change(old: &str, new: &str) -> Option<(String, String, bool)> {
-    // Look for numeric values in the strings
-    let old_num = extract_number(old);
-    let new_num = extract_number(new);
-
-    if let (Some(old_val), Some(new_val)) = (old_num, new_num) {
-        // Determine if this is a relaxation or tightening
-        // For age: lower age = relaxation (GreaterOrEqual)
-        // For income: higher income = relaxation (LessOrEqual)
-        let is_upper_bound = old.contains("LessOrEqual") || old.contains("Less");
-        let is_relaxed = if is_upper_bound {
-            new_val > old_val // Higher upper bound = relaxed
-        } else {
-            new_val < old_val // Lower lower bound = relaxed
-        };
-
-        Some((old_val.to_string(), new_val.to_string(), is_relaxed))
+/// Reads a number that may be NaN: JSON writes that as `null`.
+pub(crate) fn number_or_null<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<f64, D::Error> {
+    if deserializer.is_human_readable() {
+        Option::<f64>::deserialize(deserializer).map(|number| number.unwrap_or(f64::NAN))
     } else {
-        None
+        f64::deserialize(deserializer)
     }
 }
 
-/// Extracts a numeric value from a string.
-fn extract_number(s: &str) -> Option<i64> {
-    s.split_whitespace()
-        .find_map(|word| word.parse::<i64>().ok())
+/// What a change of a precondition or an exception demands before and after,
+/// if its texts can be read.
+fn literals_of(change: &Change) -> Option<(Vec<Literal>, Vec<Literal>)> {
+    let is_exception = metadata_field(&change.target) == Some(MetadataField::Exception);
+    let read = |text: &Option<String>| {
+        let Some(text) = text else {
+            return Some(Vec::new());
+        };
+        Some(vec![if is_exception {
+            Literal::exception(&debug_text::read::<StatuteException>(text)?.condition)
+        } else {
+            Literal::requirement(&debug_text::read::<Condition>(text)?)
+        }])
+    };
+    let (old, new) = (read(&change.old_value)?, read(&change.new_value)?);
+    let complete = match change.change_type {
+        ChangeType::Added => old.is_empty() && !new.is_empty(),
+        ChangeType::Removed => !old.is_empty() && new.is_empty(),
+        ChangeType::Modified | ChangeType::Reordered => !old.is_empty() && !new.is_empty(),
+    };
+    complete.then_some((old, new))
+}
+
+/// How a change of a precondition or an exception moves the group of persons
+/// it covers, taken on its own.
+///
+/// This reads the values out of the texts of the change; texts that are not
+/// those of [`crate::diff`] are undecided.
+pub(crate) fn direction_of(change: &Change) -> EligibilityChange {
+    match literals_of(change) {
+        Some((old, new)) => compare(&old, &new),
+        None => EligibilityChange::Undecided {
+            reason: "the change does not state its values in a readable form".to_string(),
+        },
+    }
+}
+
+/// Classifies a change of a precondition or an exception.
+fn analyze_literal_change(change: &Change) -> SemanticChange {
+    let is_exception = metadata_field(&change.target) == Some(MetadataField::Exception);
+    let name = if is_exception {
+        "Exception"
+    } else {
+        "Precondition"
+    };
+    let (semantic_type, explanation, confidence) = match (change.change_type, direction_of(change))
+    {
+        (ChangeType::Reordered, _) => (
+            SemanticChangeType::MeaningPreserving,
+            format!("{name} order changed without affecting logic"),
+            1.0,
+        ),
+        (_, EligibilityChange::Unchanged) => (
+            SemanticChangeType::MeaningPreserving,
+            format!("{name} changed, but it covers the same persons as before"),
+            1.0,
+        ),
+        // Whatever it says, one more demand cannot let anybody in, and one
+        // less cannot keep anybody out.
+        (ChangeType::Added, _) => (
+            SemanticChangeType::ScopeReduction,
+            format!(
+                "New {} added, reducing eligible population",
+                name.to_lowercase()
+            ),
+            0.9,
+        ),
+        (ChangeType::Removed, _) => (
+            SemanticChangeType::ScopeExpansion,
+            format!("{name} removed, expanding eligible population"),
+            0.9,
+        ),
+        (_, EligibilityChange::Broadened { example }) => (
+            SemanticChangeType::ScopeExpansion,
+            format!("{name} relaxed, broadening eligibility; newly covered: {example}"),
+            1.0,
+        ),
+        (_, EligibilityChange::Narrowed { example }) => (
+            SemanticChangeType::ScopeReduction,
+            format!("{name} tightened, narrowing eligibility; no longer covered: {example}"),
+            1.0,
+        ),
+        (_, EligibilityChange::Shifted { gained, lost }) => (
+            SemanticChangeType::IntentChange,
+            format!("{name} now covers other persons; gained: {gained}; lost: {lost}"),
+            1.0,
+        ),
+        (_, EligibilityChange::Undecided { reason }) => (
+            SemanticChangeType::IntentChange,
+            format!("{name} modified; whom this affects was not decided: {reason}"),
+            0.5,
+        ),
+    };
+    SemanticChange {
+        structural_change: change.clone(),
+        semantic_type,
+        explanation,
+        confidence,
+    }
 }
 
 /// Detects eligibility expansion/reduction patterns.
@@ -624,7 +696,9 @@ fn compute_semantic_impact(changes: &[SemanticChange]) -> SemanticImpact {
 /// Checks if two statutes are semantically equivalent.
 ///
 /// Two statutes are considered semantically equivalent if they have the same
-/// legal effect despite potential differences in wording or titles.
+/// legal effect despite potential differences in form or titles. The answer is
+/// `true` only when that was decided; [`check_equivalence`] tells "no" from
+/// "not decided" and gives the reason.
 ///
 /// # Examples
 ///
@@ -639,153 +713,41 @@ fn compute_semantic_impact(changes: &[SemanticChange]) -> SemanticImpact {
 /// assert!(are_semantically_equivalent(&statute1, &statute2));
 /// ```
 pub fn are_semantically_equivalent(old: &Statute, new: &Statute) -> bool {
-    // Check if statutes have the same ID
-    if old.id != new.id {
-        return false;
-    }
-
-    // Check if effects are semantically equivalent
-    if !effects_equivalent(&old.effect, &new.effect) {
-        return false;
-    }
-
-    // Check if preconditions are semantically equivalent
-    if !preconditions_equivalent(&old.preconditions, &new.preconditions) {
-        return false;
-    }
-
-    // Check if exceptions are the same (order independent)
-    if old.exceptions.len() != new.exceptions.len()
-        || !old.exceptions.iter().all(|e| new.exceptions.contains(e))
-        || !new.exceptions.iter().all(|e| old.exceptions.contains(e))
-    {
-        return false;
-    }
-
-    // Check discretion
-    if old.discretion_logic != new.discretion_logic {
-        return false;
-    }
-
-    true
-}
-
-/// Checks if two effects are semantically equivalent.
-fn effects_equivalent(old: &Effect, new: &Effect) -> bool {
-    // Effects are equivalent if they have the same type
-    // (description differences are considered semantic preserving)
-    old.effect_type == new.effect_type
-}
-
-/// Checks if two sets of preconditions are semantically equivalent.
-fn preconditions_equivalent(old: &[Condition], new: &[Condition]) -> bool {
-    // For now, we do structural equivalence
-    // Future: could detect logically equivalent reformulations
-    if old.len() != new.len() {
-        return false;
-    }
-
-    // Check if all conditions match (order independent)
-    for old_cond in old {
-        if !new.contains(old_cond) {
-            return false;
-        }
-    }
-
-    true
+    check_equivalence(old, new) == Equivalence::Equivalent
 }
 
 /// Computes relaxation/tightening metrics for condition changes.
-fn compute_relaxation_metrics(changes: &[Change]) -> RelaxationMetrics {
+fn compute_relaxation_metrics(semantic_changes: &[SemanticChange]) -> RelaxationMetrics {
     let mut relaxed_count = 0;
     let mut tightened_count = 0;
     let mut per_condition_impact = Vec::new();
 
-    for change in changes.iter() {
-        if let ChangeTarget::Precondition { index } = &change.target {
-            let impact = match change.change_type {
-                ChangeType::Added => {
-                    tightened_count += 1;
-                    ConditionImpact {
-                        index: *index,
-                        relaxation_score: -0.5, // Adding conditions tightens
-                        estimated_population_change: -10.0, // Rough estimate
-                        description: "New condition added, reducing eligible population"
-                            .to_string(),
-                    }
-                }
-                ChangeType::Removed => {
-                    relaxed_count += 1;
-                    ConditionImpact {
-                        index: *index,
-                        relaxation_score: 0.5, // Removing conditions relaxes
-                        estimated_population_change: 15.0, // Rough estimate
-                        description: "Condition removed, expanding eligible population".to_string(),
-                    }
-                }
-                ChangeType::Modified => {
-                    // Analyze the modification to determine if it's relaxation or tightening
-                    if let (Some(old), Some(new)) = (&change.old_value, &change.new_value) {
-                        if let Some((old_val, new_val, is_relaxed)) =
-                            detect_threshold_change(old, new)
-                        {
-                            if is_relaxed {
-                                relaxed_count += 1;
-                                let pop_change = estimate_population_change(&old_val, &new_val);
-                                ConditionImpact {
-                                    index: *index,
-                                    relaxation_score: 0.3,
-                                    estimated_population_change: pop_change,
-                                    description: format!(
-                                        "Threshold relaxed from {} to {}, increasing eligibility",
-                                        old_val, new_val
-                                    ),
-                                }
-                            } else {
-                                tightened_count += 1;
-                                let pop_change = estimate_population_change(&old_val, &new_val);
-                                ConditionImpact {
-                                    index: *index,
-                                    relaxation_score: -0.3,
-                                    estimated_population_change: -pop_change,
-                                    description: format!(
-                                        "Threshold tightened from {} to {}, decreasing eligibility",
-                                        old_val, new_val
-                                    ),
-                                }
-                            }
-                        } else {
-                            ConditionImpact {
-                                index: *index,
-                                relaxation_score: 0.0,
-                                estimated_population_change: 0.0,
-                                description: "Condition modified, impact unclear".to_string(),
-                            }
-                        }
-                    } else {
-                        ConditionImpact {
-                            index: *index,
-                            relaxation_score: 0.0,
-                            estimated_population_change: 0.0,
-                            description: "Condition modified".to_string(),
-                        }
-                    }
-                }
-                ChangeType::Reordered => ConditionImpact {
-                    index: *index,
-                    relaxation_score: 0.0,
-                    estimated_population_change: 0.0,
-                    description: "Condition reordered, no impact on eligibility".to_string(),
-                },
-            };
-            per_condition_impact.push(impact);
-        }
+    for semantic in semantic_changes {
+        let ChangeTarget::Precondition { index } = semantic.structural_change.target else {
+            continue;
+        };
+        let relaxation_score = match semantic.semantic_type {
+            SemanticChangeType::ScopeExpansion => {
+                relaxed_count += 1;
+                1.0
+            }
+            SemanticChangeType::ScopeReduction => {
+                tightened_count += 1;
+                -1.0
+            }
+            _ => 0.0,
+        };
+        per_condition_impact.push(ConditionImpact {
+            index,
+            relaxation_score,
+            estimated_population_change: f64::NAN,
+            description: semantic.explanation.clone(),
+        });
     }
 
-    // Calculate net score
-    let total_changes = relaxed_count + tightened_count;
-    let net_score = if total_changes > 0 {
-        (relaxed_count as f64 - tightened_count as f64) / total_changes as f64
+    let directed = relaxed_count + tightened_count;
+    let net_score = if directed > 0 {
+        (relaxed_count as f64 - tightened_count as f64) / directed as f64
     } else {
         0.0
     };
@@ -795,20 +757,6 @@ fn compute_relaxation_metrics(changes: &[Change]) -> RelaxationMetrics {
         tightened_count,
         net_score,
         per_condition_impact,
-    }
-}
-
-/// Estimates the percentage change in eligible population.
-fn estimate_population_change(old_val: &str, new_val: &str) -> f64 {
-    // Simple heuristic based on the magnitude of change
-    if let (Ok(old_num), Ok(new_num)) = (old_val.parse::<f64>(), new_val.parse::<f64>()) {
-        if old_num != 0.0 {
-            ((new_num - old_num) / old_num).abs() * 10.0 // Rough estimate
-        } else {
-            5.0
-        }
-    } else {
-        5.0 // Default estimate
     }
 }
 
@@ -883,16 +831,17 @@ fn classify_breaking_changes(
     for change in &diff.changes {
         if matches!(change.target, ChangeTarget::Effect)
             && change.change_type == ChangeType::Modified
-            && let (Some(old), Some(new)) = (&change.old_value, &change.new_value)
         {
-            if old.contains("Grant") != new.contains("Grant")
-                || old.contains("Revoke") != new.contains("Revoke")
-            {
-                breaking_types.push(BreakingType::EffectTypeChange);
-                severity_score += 1.0;
-            } else {
-                breaking_types.push(BreakingType::OutcomeChange);
-                severity_score += 0.6;
+            match effect_change(change) {
+                EffectChange::Type | EffectChange::Unknown => {
+                    breaking_types.push(BreakingType::EffectTypeChange);
+                    severity_score += 1.0;
+                }
+                EffectChange::Terms | EffectChange::Wording => {
+                    breaking_types.push(BreakingType::OutcomeChange);
+                    severity_score += 0.6;
+                }
+                EffectChange::Same => {}
             }
         }
     }
@@ -912,15 +861,15 @@ fn classify_breaking_changes(
         severity_score += 0.7 * new_conditions as f64;
     }
 
-    // Check for tightened conditions
+    // Whatever else shuts somebody out: a tightened precondition, or an
+    // exception that is new or wider.
     let tightened = semantic_changes
         .iter()
         .filter(|sc| {
-            matches!(
-                sc.structural_change.target,
-                ChangeTarget::Precondition { .. }
-            ) && sc.structural_change.change_type == ChangeType::Modified
-                && sc.explanation.contains("tightened")
+            let change = &sc.structural_change;
+            sc.semantic_type == SemanticChangeType::ScopeReduction
+                && !(matches!(change.target, ChangeTarget::Precondition { .. })
+                    && change.change_type == ChangeType::Added)
         })
         .count();
 
@@ -1022,140 +971,4 @@ pub fn is_intent_preserving_refactoring(diff: &StatuteDiff) -> bool {
     let intent_preserved = !semantic.semantic_impact.intent_changed;
 
     all_preserving && no_breaking && intent_preserved
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::diff;
-    use legalis_core::{ComparisonOp, Condition, EffectType};
-
-    fn test_statute() -> Statute {
-        Statute::new(
-            "test-statute",
-            "Test Statute",
-            Effect::new(EffectType::Grant, "Test benefit"),
-        )
-        .with_precondition(Condition::Age {
-            operator: ComparisonOp::GreaterOrEqual,
-            value: 18,
-        })
-    }
-
-    #[test]
-    fn test_title_change_semantic() {
-        let old = test_statute();
-        let mut new = old.clone();
-        new.title = "Updated Test Statute".to_string();
-
-        let structural_diff = diff(&old, &new).unwrap();
-        let semantic_diff = analyze_semantic_diff(&structural_diff);
-
-        assert_eq!(semantic_diff.semantic_changes.len(), 1);
-        assert!(matches!(
-            semantic_diff.semantic_changes[0].semantic_type,
-            SemanticChangeType::Clarification | SemanticChangeType::TechnicalCorrection
-        ));
-    }
-
-    #[test]
-    fn test_scope_expansion() {
-        let old = test_statute();
-        let mut new = old.clone();
-        // Remove the precondition means scope expansion
-        new.preconditions.clear();
-
-        let structural_diff = diff(&old, &new).unwrap();
-        let semantic_diff = analyze_semantic_diff(&structural_diff);
-
-        assert!(semantic_diff.semantic_impact.eligibility_broadened);
-    }
-
-    #[test]
-    fn test_scope_reduction() {
-        let old = test_statute();
-        let new = old.clone().with_precondition(Condition::Income {
-            operator: ComparisonOp::LessOrEqual,
-            value: 5000000,
-        });
-
-        let structural_diff = diff(&old, &new).unwrap();
-        let semantic_diff = analyze_semantic_diff(&structural_diff);
-
-        assert!(semantic_diff.semantic_impact.eligibility_narrowed);
-    }
-
-    #[test]
-    fn test_intent_change() {
-        let old = test_statute();
-        let mut new = old.clone();
-        new.effect = Effect::new(EffectType::Revoke, "Revoke benefit");
-
-        let structural_diff = diff(&old, &new).unwrap();
-        let semantic_diff = analyze_semantic_diff(&structural_diff);
-
-        assert!(semantic_diff.semantic_impact.intent_changed);
-    }
-
-    #[test]
-    fn test_semantically_equivalent() {
-        let statute1 = test_statute();
-        let mut statute2 = statute1.clone();
-        statute2.title = "Different Title".to_string();
-
-        // Different titles but same legal logic ARE semantically equivalent
-        // (titles are just labels, not legal substance)
-        assert!(are_semantically_equivalent(&statute1, &statute2));
-
-        // But different preconditions are NOT equivalent
-        let mut statute3 = statute1.clone();
-        statute3.preconditions.clear();
-        assert!(!are_semantically_equivalent(&statute1, &statute3));
-    }
-
-    #[test]
-    fn test_pattern_detection() {
-        let old = test_statute();
-        let mut new = old.clone();
-        new.preconditions.clear(); // Remove all preconditions = scope expansion
-        new.title = "New Title".to_string();
-
-        let structural_diff = diff(&old, &new).unwrap();
-        let semantic_diff = analyze_semantic_diff(&structural_diff);
-
-        // Should detect some patterns
-        assert!(!semantic_diff.patterns.is_empty() || !semantic_diff.semantic_changes.is_empty());
-    }
-
-    #[test]
-    fn test_threshold_detection() {
-        let old_str = "Age: GreaterOrEqual 18";
-        let new_str = "Age: GreaterOrEqual 21";
-
-        let result = detect_threshold_change(old_str, new_str);
-        assert!(result.is_some());
-
-        let (old_val, new_val, is_relaxed) = result.unwrap();
-        assert_eq!(old_val, "18");
-        assert_eq!(new_val, "21");
-        assert!(!is_relaxed); // Higher age threshold is tighter
-    }
-
-    #[test]
-    fn test_confidence_scores() {
-        let old = test_statute();
-        let mut new = old.clone();
-        new.title = "New Title".to_string();
-
-        let structural_diff = diff(&old, &new).unwrap();
-        let semantic_diff = analyze_semantic_diff(&structural_diff);
-
-        // All semantic changes should have confidence scores
-        for change in &semantic_diff.semantic_changes {
-            assert!(change.confidence > 0.0 && change.confidence <= 1.0);
-        }
-
-        assert!(semantic_diff.semantic_impact.overall_confidence > 0.0);
-        assert!(semantic_diff.semantic_impact.overall_confidence <= 1.0);
-    }
 }

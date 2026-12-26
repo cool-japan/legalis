@@ -1,0 +1,12 @@
+{
+ "about": "Tests of groth16.t.sol that passed in Foundry with solc 0.8.30 (via IR, optimizer, Cancun). To renew: as for lifecycle_evm.json.",
+ "test": "0xe7afd0fb60660a5a12d7283413df84cc2c5f0cc88e65e105b183643dbb00ca74",
+ "sources": {
+  "groth16_verifier.sol": "0xbd977ceb3a66f75c406da5f99bca6da4f497ba4ac916213ec9b69da99908f934",
+  "rollup_verifier.sol": "0x87ec2f921caacd73cb22f341271b26897764d3a715b867bf9c342aededc5fc24"
+ },
+ "passed": [
+  "test_ARefusedProofOfARollupDoesNotTakeTheForwardedGas",
+  "test_ARefusedProofOfAStatuteDoesNotTakeTheForwardedGas"
+ ]
+}

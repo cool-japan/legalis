@@ -22,8 +22,10 @@
 //!
 //! **This is not a standardized, audited PQ scheme** (it omits the WOTS+ /
 //! few-time-signature optimisations of XMSS and SPHINCS+). It is a real,
-//! correct hash-based OTS suitable for long-term archival integrity; lattice
-//! schemes are deferred (see [`super::agility`]).
+//! correct hash-based OTS, kept for the archives that are signed with it. For
+//! new archives use [`super::signed::SignedArchive`]: it signs with the
+//! standardized schemes (ML-DSA, SLH-DSA, or a hybrid with Ed25519), whose
+//! keys need no record of what they signed.
 
 use super::{constant_time_eq, from_hex_array, sha256, tagged_hash, to_hex};
 use crate::{InteropError, InteropResult};
@@ -382,12 +384,17 @@ impl MerkleSigner {
 }
 
 /// Verifies a Merkle signature against a public key.
+///
+/// The answer says that the holder of `public_key` signed `message`; take the
+/// key from where you trust it, not from the document with the signature. A
+/// height over [`MAX_MERKLE_HEIGHT`] is no signature of this scheme.
 pub fn merkle_verify(
     message: &[u8],
     signature: &MerkleSignature,
     public_key: &MerklePublicKey,
 ) -> bool {
-    if signature.height != public_key.height
+    if signature.height > MAX_MERKLE_HEIGHT
+        || signature.height != public_key.height
         || signature.auth_path.len() != signature.height as usize
         || signature.index >= (1u32 << signature.height)
     {

@@ -243,7 +243,7 @@ fn test_commodity_token_with_proof_of_reserves() {
         .expect("commodity generation");
     let src = &contract.source;
     assert!(src.contains("AggregatorV3Interface"));
-    assert!(src.contains("constructor(address reserveFeed_)"));
+    assert!(src.contains("constructor(address reserveFeed_, uint256 maxReserveAge_)"));
     assert!(src.contains("insufficient reserves"));
     // Both redemption paths enabled.
     assert!(src.contains("function requestPhysicalRedemption"));

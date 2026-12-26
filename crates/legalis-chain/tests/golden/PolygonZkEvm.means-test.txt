@@ -1,0 +1,42 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+
+/// @title Means Test
+/// @notice Auto-generated for Polygon zkEVM (zkEVM L2)
+/// @dev Plain Solidity for Polygon zkEVM
+contract MeansTest {
+    event EligibilityChecked(address indexed entity, bool result);
+    event EffectApplied(address indexed beneficiary, string effectType);
+
+    address public immutable owner;
+    mapping(address => bool) public eligible;
+
+    constructor() {
+        owner = msg.sender;
+    }
+
+    function checkEligibility(uint256 age, uint256 income, bool has_disability_card_1ae62388, uint256 num_assets, uint256 num_debts, uint256 duration_years, string memory attr_class, bool has_class) public returns (bool) {
+        require(((age >= 65) ? uint256(5) : uint256(0)) + ((has_disability_card_1ae62388) ? uint256(3) : uint256(0)) + ((income <= 10000) ? uint256(2) : uint256(0)) >= 5, "Score requirement not met");
+        require(2 * num_assets < num_debts + 3000, "Numeric requirement not met");
+        require(income != 2000, "Income requirement not met");
+        require(duration_years == 3, "Numeric requirement not met");
+        require(num_assets <= 1525, "Numeric requirement not met");
+        require(block.timestamp <= 1962255844, "Not in the required period");
+        require(block.timestamp >= 1704067200, "Not in the required period");
+        require(!has_class || (keccak256(bytes(attr_class)) != 0xf73fdb35152ce6e1f5faa0cb05256df9b576f1f2bdb022521bf224a1bcb3a991), "OR condition not met");
+        emit EligibilityChecked(msg.sender, true);
+        return true;
+    }
+
+    /// @dev Only owner can call; the state changes before any external call.
+    /// Effect: Grant: Relief
+    function applyEffect(address beneficiary) public returns (bool) {
+        require(msg.sender == owner, "Only owner can apply effects");
+        require(beneficiary != address(0), "Invalid beneficiary");
+
+        // State change before external interactions (CEI pattern)
+        eligible[beneficiary] = true;
+        emit EffectApplied(beneficiary, "Grant");
+        return true;
+    }
+}

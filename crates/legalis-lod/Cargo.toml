@@ -18,7 +18,57 @@ serde_json.workspace = true
 chrono.workspace = true
 thiserror.workspace = true
 uuid.workspace = true
-rand.workspace = true
 ordered-float.workspace = true
-sha2.workspace = true
-hex.workspace = true
+regex.workspace = true
+# Hashes, Merkle trees, signatures, selective disclosure, CIDs and did:key.
+legalis-crypto.workspace = true
+# Everything that uses the network, see the features.
+legalis-net = { workspace = true, optional = true }
+# Compressed backups.
+oxiarc-zstd.workspace = true
+# RDF terms, syntaxes, canonicalization and the SPARQL grammar.
+oxixml-canon.workspace = true
+oxixml-iri.workspace = true
+oxixml-jsonld.workspace = true
+oxixml-model.workspace = true
+oxixml-rdfxml.workspace = true
+oxixml-sparql-syntax.workspace = true
+oxixml-turtle.workspace = true
+oxixml-xsd.workspace = true
+# Planar geometry and well-known text.
+geo.workspace = true
+wkt.workspace = true
+
+[dev-dependencies]
+legalis-crypto = { workspace = true, features = ["test-util"] }
+# `ipfs`: its CAR and DAG-CBOR readers check what this crate writes.
+legalis-net = { workspace = true, features = ["ipfs", "test-util"] }
+proptest.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+
+[features]
+default = []
+# Credential proofs made with the key of an X.509 certificate, checked with
+# the path validation of legalis-net against anchors the caller configures.
+x509 = ["dep:legalis-net"]
+# Resolving did:web identifiers over HTTPS.
+did-web = ["dep:legalis-net"]
+# Backups of a graph in an object store: S3, Azure Blob Storage, Google Cloud
+# Storage. Those in a directory need no feature.
+backup-s3 = ["dep:legalis-net", "legalis-net?/blob-s3"]
+backup-azure = ["dep:legalis-net", "legalis-net?/blob-azure"]
+backup-gcs = ["dep:legalis-net", "legalis-net?/blob-gcs"]
+# Linked Data Notifications: finding inboxes, delivering to them and reading
+# them.
+ldn = ["dep:legalis-net"]
+# Asking servers whether links are dead.
+link-check = ["dep:legalis-net"]
+# Running a knowledge graph on a Kubernetes cluster.
+kubernetes = ["dep:legalis-net"]
+# Recording digests on an Ethereum chain, and checking time stamps, anchors
+# and provenance chains against one.
+ethereum = ["dep:legalis-net"]
+# Publishing RDF documents to an IPFS node, and reading them back with every
+# byte checked against the content identifier.
+ipfs = ["dep:legalis-net", "legalis-net?/ipfs"]

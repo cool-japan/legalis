@@ -1,0 +1,148 @@
+{
+  "difficulty": 2,
+  "blocks": [
+    {
+      "index": 0,
+      "timestamp": 1798166296,
+      "previous_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "merkle_root": "0000000000000000000000000000000000000000000000000000000000000000",
+      "nonce": 0,
+      "hash": "e63160576ca6bef9e7e4e61dd4db492b2581f5c5639ad9255ce4627e251174b2",
+      "records": []
+    },
+    {
+      "index": 1,
+      "timestamp": 1798166296,
+      "previous_hash": "e63160576ca6bef9e7e4e61dd4db492b2581f5c5639ad9255ce4627e251174b2",
+      "merkle_root": "a73dbfcd0e83bb9600765a1b3bba6326ab496480152834431a37dae75257e236",
+      "nonce": 50,
+      "hash": "00dce716e4b78e2daa2c0ead46465a12031d028e15bc14f763baf4a61b630e1a",
+      "records": [
+        {
+          "statute_id": "law-1",
+          "diff_hash": "f4ebcaf82d3c08c4cd83d02f3cc2b345d25d0af54ab1128e3d15acb25bd066dd",
+          "severity": "Major",
+          "change_count": 2,
+          "recorder": "registrar",
+          "timestamp": 1798166296,
+          "diff": {
+            "statute_id": "law-1",
+            "version_info": null,
+            "changes": [
+              {
+                "change_type": "Modified",
+                "target": "Title",
+                "description": "Title was modified",
+                "old_value": "Old title",
+                "new_value": "New title"
+              },
+              {
+                "change_type": "Added",
+                "target": {
+                  "Precondition": {
+                    "index": 0
+                  }
+                },
+                "description": "New precondition added at position 1",
+                "old_value": null,
+                "new_value": "Age { operator: GreaterOrEqual, value: 18 }"
+              }
+            ],
+            "impact": {
+              "severity": "Major",
+              "affects_eligibility": true,
+              "affects_outcome": false,
+              "discretion_changed": false,
+              "notes": [
+                "New eligibility conditions added"
+              ]
+            }
+          }
+        },
+        {
+          "statute_id": "law-1",
+          "diff_hash": "f4ebcaf82d3c08c4cd83d02f3cc2b345d25d0af54ab1128e3d15acb25bd066dd",
+          "severity": "Major",
+          "change_count": 2,
+          "recorder": "clerk",
+          "timestamp": 1798166296,
+          "diff": {
+            "statute_id": "law-1",
+            "version_info": null,
+            "changes": [
+              {
+                "change_type": "Modified",
+                "target": "Title",
+                "description": "Title was modified",
+                "old_value": "Old title",
+                "new_value": "New title"
+              },
+              {
+                "change_type": "Added",
+                "target": {
+                  "Precondition": {
+                    "index": 0
+                  }
+                },
+                "description": "New precondition added at position 1",
+                "old_value": null,
+                "new_value": "Age { operator: GreaterOrEqual, value: 18 }"
+              }
+            ],
+            "impact": {
+              "severity": "Major",
+              "affects_eligibility": true,
+              "affects_outcome": false,
+              "discretion_changed": false,
+              "notes": [
+                "New eligibility conditions added"
+              ]
+            }
+          }
+        },
+        {
+          "statute_id": "law-1",
+          "diff_hash": "f4ebcaf82d3c08c4cd83d02f3cc2b345d25d0af54ab1128e3d15acb25bd066dd",
+          "severity": "Major",
+          "change_count": 2,
+          "recorder": "judge",
+          "timestamp": 1798166296,
+          "diff": {
+            "statute_id": "law-1",
+            "version_info": null,
+            "changes": [
+              {
+                "change_type": "Modified",
+                "target": "Title",
+                "description": "Title was modified",
+                "old_value": "Old title",
+                "new_value": "New title"
+              },
+              {
+                "change_type": "Added",
+                "target": {
+                  "Precondition": {
+                    "index": 0
+                  }
+                },
+                "description": "New precondition added at position 1",
+                "old_value": null,
+                "new_value": "Age { operator: GreaterOrEqual, value: 18 }"
+              }
+            ],
+            "impact": {
+              "severity": "Major",
+              "affects_eligibility": true,
+              "affects_outcome": false,
+              "discretion_changed": false,
+              "notes": [
+                "New eligibility conditions added"
+              ]
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "pending": []
+}

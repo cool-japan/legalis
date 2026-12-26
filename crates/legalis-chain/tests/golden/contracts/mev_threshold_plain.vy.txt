@@ -1,0 +1,219 @@
+# @version ^0.3.10
+# @title MevProtectedIntentPlain
+# @notice The deposit is returned
+# @dev An intent: a solver brings the outcome about, and is paid when it is there.
+# The execution is encrypted until its place in the chain is fixed
+# Wishes for the solver, not checked here: network default, protection against reordering, other chains allowed
+
+# Carries out intents: brings about the outcome of one, with the ether that comes along
+interface IntentSolver:
+    def solve(intent_id: bytes32, instructions: Bytes[4096]): payable
+enum IntentStatus:
+    PENDING
+    COMPLETED
+    CANCELLED
+
+struct Intent:
+    id: String[64]
+    outcome: String[256]
+    deadline: uint256
+    status: IntentStatus
+    solver: address
+    solver_fee: uint256
+
+intent: public(Intent)
+owner: public(immutable(address))
+# The name of the intent for solvers
+intent_id: public(immutable(bytes32))
+# Most that a solver is paid, in basis points of the ether it is given
+MAX_FEE_BPS: public(constant(uint256)) = 1000
+
+event IntentCreated:
+    id: String[64]
+    outcome: String[256]
+    deadline: uint256
+
+event IntentCompleted:
+    id: String[64]
+    solver: indexed(address)
+    fee: uint256
+    timestamp: uint256
+
+event IntentCancelled:
+    id: String[64]
+
+# Key holders that have to release their share before the execution
+key_threshold: public(immutable(uint256))
+is_key_holder: public(HashMap[address, bool])
+# Number of the current ciphertext
+round: public(uint256)
+ciphertext: public(Bytes[8192])
+# What commitment_of gives for the plaintext
+commitment: public(bytes32)
+encrypted_at: public(uint256)
+released_shares: public(uint256)
+has_released: public(HashMap[uint256, HashMap[address, bool]])
+
+event IntentEncrypted:
+    round: indexed(uint256)
+    ciphertext: Bytes[8192]
+    commitment: bytes32
+
+event ShareReleased:
+    round: indexed(uint256)
+    key_holder: indexed(address)
+    share: Bytes[1024]
+
+@external
+@payable
+def __init__(key_holders: DynArray[address, 64], threshold: uint256):
+    """State the intent. The ether for it comes along or later"""
+    owner = msg.sender
+    intent_id = keccak256(_abi_encode(chain.id, self, keccak256("plain")))
+    self.intent = Intent({
+        id: "plain",
+        outcome: "The deposit is returned",
+        deadline: 4000000000,
+        status: IntentStatus.PENDING,
+        solver: empty(address),
+        solver_fee: 0
+    })
+    assert threshold > 0 and threshold <= len(key_holders), "Invalid threshold"
+    for holder in key_holders:
+        assert holder != empty(address) and not self.is_key_holder[holder], "Invalid key holder"
+        self.is_key_holder[holder] = True
+    key_threshold = threshold
+    log IntentCreated(self.intent.id, self.intent.outcome, self.intent.deadline)
+
+@external
+@payable
+def __default__():
+    pass
+
+@internal
+@view
+def _preconditions() -> bool:
+    return True
+
+@internal
+@view
+def _postconditions() -> bool:
+    if not (0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed.balance >= 1000):
+        return False
+    return True
+
+@external
+@view
+def check_preconditions() -> bool:
+    """Whether all preconditions hold now"""
+    return self._preconditions()
+
+@external
+@view
+def check_postconditions() -> bool:
+    """Whether all postconditions hold now"""
+    return self._postconditions()
+
+@internal
+@view
+def _available() -> uint256:
+    return self.balance
+
+@internal
+@view
+def _require_ready(amount: uint256, fee: uint256):
+    assert self.intent.status == IntentStatus.PENDING, "Intent not pending"
+    assert block.timestamp <= self.intent.deadline, "Intent expired"
+    assert fee <= amount * MAX_FEE_BPS / 10000, "Fee too high"
+    assert self._available() >= amount + fee, "Not enough ether"
+    assert self._preconditions(), "Preconditions not met"
+    # Nobody is paid for what is there already.
+    assert not self._postconditions(), "Outcome already there"
+
+@internal
+def _send(to: address, amount: uint256):
+    if amount > 0:
+        raw_call(to, b"", value=amount)
+
+@internal
+def _execute(solver: address, amount: uint256, fee: uint256, instructions: Bytes[4096]):
+    self._require_ready(amount, fee)
+    assert solver.is_contract, "Solver has no code"
+    self.intent.status = IntentStatus.COMPLETED
+    self.intent.solver = solver
+    self.intent.solver_fee = fee
+    IntentSolver(solver).solve(intent_id, instructions, value=amount)
+    self._send(solver, fee)
+    assert self._postconditions(), "Postconditions not met"
+    log IntentCompleted(self.intent.id, solver, fee, block.timestamp)
+
+@internal
+@view
+def _commitment_of(sender: address, solver: address, amount: uint256, fee: uint256, instructions: Bytes[4096], salt: bytes32) -> bytes32:
+    return keccak256(_abi_encode(chain.id, self, sender, solver, amount, fee, keccak256(instructions), salt))
+
+@external
+@view
+def commitment_of(sender: address, solver: address, amount: uint256, fee: uint256, instructions: Bytes[4096], salt: bytes32) -> bytes32:
+    """The commitment of an execution. Calculate it off-chain: a node that is asked learns what it hides"""
+    return self._commitment_of(sender, solver, amount, fee, instructions, salt)
+
+@external
+def submit_encrypted_intent(encrypted: Bytes[8192], new_commitment: bytes32):
+    """
+    Submit an execution that nobody can read yet; replaces an earlier one.
+    It is encrypted off-chain for the key holders; the commitment is that of the plaintext
+    """
+    assert msg.sender == owner, "Not authorized"
+    assert self.intent.status == IntentStatus.PENDING, "Intent not pending"
+    assert len(encrypted) > 0, "Invalid ciphertext"
+    assert new_commitment != empty(bytes32), "Empty commitment"
+    self.round += 1
+    self.ciphertext = encrypted
+    self.commitment = new_commitment
+    self.encrypted_at = block.number
+    self.released_shares = 0
+    log IntentEncrypted(self.round, encrypted, new_commitment)
+
+@external
+def release_share(of_round: uint256, share: Bytes[1024]):
+    """
+    Publish a share of the decryption, now that the ciphertext is in the chain.
+    The share is used off-chain; a wrong one shows when it does not decrypt
+    """
+    assert self.is_key_holder[msg.sender], "Not a key holder"
+    assert of_round == self.round and self.commitment != empty(bytes32), "Not the current round"
+    assert block.number > self.encrypted_at, "Too early"
+    assert not self.has_released[of_round][msg.sender], "Already released"
+    self.has_released[of_round][msg.sender] = True
+    self.released_shares += 1
+    log ShareReleased(of_round, msg.sender, share)
+
+@external
+@nonreentrant("intent")
+def execute_decrypted(solver: address, amount: uint256, fee: uint256, instructions: Bytes[4096], salt: bytes32):
+    """Execute what was decrypted. Anybody may: only the plaintext fits the commitment"""
+    assert self.commitment != empty(bytes32), "Nothing submitted"
+    assert self.released_shares >= key_threshold, "Too few shares"
+    revealed: bytes32 = self._commitment_of(owner, solver, amount, fee, instructions, salt)
+    assert revealed == self.commitment, "Not what was encrypted"
+    self.commitment = empty(bytes32)
+    self._execute(solver, amount, fee, instructions)
+
+@external
+@nonreentrant("intent")
+def cancel_intent():
+    """Give up the intent, and take back the ether"""
+    assert msg.sender == owner, "Not authorized"
+    assert self.intent.status == IntentStatus.PENDING, "Cannot cancel"
+    self.intent.status = IntentStatus.CANCELLED
+    log IntentCancelled(self.intent.id)
+    self._send(owner, self._available())
+
+@external
+@nonreentrant("intent")
+def withdraw():
+    """Take the ether that is left when the intent is completed or cancelled"""
+    assert msg.sender == owner, "Not authorized"
+    assert self.intent.status != IntentStatus.PENDING, "Intent pending"
+    self._send(owner, self._available())

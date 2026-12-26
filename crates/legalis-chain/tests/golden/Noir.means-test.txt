@@ -1,0 +1,53 @@
+// Means Test
+// Contract: means_test
+//
+// Inputs (a text is the first 31 bytes of the Keccak-256 digest of its UTF-8 bytes, big-endian):
+//   age: age in completed years
+//   income: income in whole units of currency
+//   has_disability_card_1ae62388: whether the entity has the attribute "disability card"
+//   num_assets: attribute "assets" as a whole number
+//   num_debts: attribute "debts" as a whole number
+//   duration_years: duration in completed years
+//   attr_class: value of the attribute "class"
+//   has_class: whether the entity has the attribute "class"
+
+// Check eligibility based on private inputs
+fn check_eligibility(
+    age: u64,
+    income: u64,
+    has_disability_card_1ae62388: bool,
+    num_assets: u64,
+    num_debts: u64,
+    duration_years: u64,
+    current_time: u64,
+    attr_class: Field,
+    has_class: bool,
+) -> bool {
+    let mut eligible = true;
+    eligible = eligible & (((age >= 65) as u64) * 5 + ((has_disability_card_1ae62388) as u64) * 3 + ((income <= 10000) as u64) * 2 >= 5);
+    eligible = eligible & (((2 * (num_assets as Field)) as u128) < (((num_debts as Field) + 3000) as u128));
+    eligible = eligible & (income != 2000);
+    eligible = eligible & (duration_years == 3);
+    eligible = eligible & (num_assets <= 1525);
+    eligible = eligible & (current_time <= 1962255844);
+    eligible = eligible & (current_time >= 1704067200);
+    eligible = eligible & (!has_class | (attr_class != 0xf73fdb35152ce6e1f5faa0cb05256df9b576f1f2bdb022521bf224a1bcb3a9));
+    eligible
+}
+
+// Main circuit: proves whether the statute applies to inputs the prover knows
+fn main(
+    age: u64,
+    income: u64,
+    has_disability_card_1ae62388: bool,
+    num_assets: u64,
+    num_debts: u64,
+    duration_years: u64,
+    current_time: pub u64,
+    attr_class: Field,
+    has_class: bool,
+    result: pub bool,
+) {
+    let eligible = check_eligibility(age, income, has_disability_card_1ae62388, num_assets, num_debts, duration_years, current_time, attr_class, has_class);
+    assert(eligible == result);
+}

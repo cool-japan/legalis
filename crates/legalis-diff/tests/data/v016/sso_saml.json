@@ -1,0 +1,24 @@
+{
+  "issuer": "https://idp.example",
+  "subject": "alice",
+  "audience": "legalis-diff",
+  "not_before": "2026-01-02T03:04:05Z",
+  "not_on_or_after": "2026-01-02T04:04:05Z",
+  "session_index": "87f9f5c4df4f5c1c147eb6ed5be75bb940965a9c8b52e6f3a4c93d86b5325c6f",
+  "attributes": {
+    "dept": [
+      "tax"
+    ],
+    "displayName": [
+      "Alice Counsel"
+    ],
+    "groups": [
+      "legal-editors",
+      "all"
+    ],
+    "mail": [
+      "alice@example.com"
+    ]
+  },
+  "signature": "38f1c7e06d90da27997f18b6e6b097428a068947d71c69fc90e2bdba40b220c2"
+}

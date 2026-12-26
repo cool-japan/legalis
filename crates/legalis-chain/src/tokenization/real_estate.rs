@@ -3,7 +3,49 @@
 //! 🤖 Part of the `tokenization` module.
 
 use super::{RealEstateToken, jurisdiction_compliance_tag, price_per_share};
+use crate::ident::{checked_address, checked_name, comment, quoted};
 use crate::{ChainError, ChainResult, ContractGenerator, GeneratedContract};
+
+/// What an account acquired stays locked on its own, so that nobody can extend
+/// the lock-up of shares that are free already. The number of entries per
+/// account is fixed, so that small gifts cannot make a transfer expensive.
+const LOCKUP_STORAGE: &str = r#"    /// @dev Entries per account: acquisitions within a sixteenth of the lock-up share one.
+    uint256 private constant LOCK_PERIODS = 16;
+    uint256 private constant LOCK_PERIOD = (TRANSFER_LOCKUP + LOCK_PERIODS - 1) / LOCK_PERIODS;
+    struct Lock {
+        uint64 period;
+        uint64 until;
+        uint128 amount;
+    }
+    mapping(address => Lock[LOCK_PERIODS + 1]) private _locks;
+"#;
+
+const LOCKUP_FUNCTIONS: &str = r#"    /// @notice Shares of an account that are still in their lock-up.
+    function lockedBalanceOf(address account) public view returns (uint256 locked) {
+        for (uint256 i = 0; i <= LOCK_PERIODS; i++) {
+            Lock storage lock = _locks[account][i];
+            if (block.timestamp < lock.until) locked += lock.amount;
+        }
+    }
+
+    /// @notice Shares that an account can transfer now.
+    function transferableBalanceOf(address account) public view returns (uint256) {
+        return balanceOf(account) - lockedBalanceOf(account);
+    }
+
+    /// @dev Locks acquired shares for TRANSFER_LOCKUP. Those acquired in the same period, at most a
+    /// sixteenth of the lock-up earlier, wait for the same date. An entry that is used again belongs
+    /// to a period whose shares are free: LOCK_PERIODS + 1 periods last longer than the lock-up.
+    function _lock(address account, uint256 value) private {
+        uint256 period = block.timestamp / LOCK_PERIOD;
+        Lock storage lock = _locks[account][period % (LOCK_PERIODS + 1)];
+        uint256 amount = lock.period == period ? lock.amount + value : value;
+        lock.period = uint64(period);
+        lock.until = uint64(block.timestamp + TRANSFER_LOCKUP);
+        lock.amount = amount.toUint128();
+    }
+
+"#;
 
 impl ContractGenerator {
     /// Emits the Solidity source for a fractional real-estate security token.
@@ -16,6 +58,7 @@ impl ContractGenerator {
         &self,
         config: &RealEstateToken,
     ) -> ChainResult<GeneratedContract> {
+        checked_name("RealEstateToken.name", &config.name)?;
         if config.total_shares == 0 {
             return Err(ChainError::GenerationError(
                 "RealEstateToken.total_shares must be greater than zero".to_string(),
@@ -45,7 +88,7 @@ impl ContractGenerator {
         source.push_str(&format!(
             "/// @notice Fractional ownership security token for a {} property ({}).\n",
             config.property_type.label(),
-            config.property_identifier
+            comment(&config.property_identifier)
         ));
         source.push_str(&format!(
             "/// @notice Appraised value: {} (reference units); {} total shares; {} per share.\n",
@@ -88,7 +131,7 @@ impl ContractGenerator {
         source.push_str("    uint256 internal constant MAGNITUDE = 2**128;\n\n");
         source.push_str(&format!(
             "    /// @notice Legal identifier of the underlying property.\n    string public constant PROPERTY_IDENTIFIER = \"{}\";\n",
-            config.property_identifier
+            quoted(&config.property_identifier)
         ));
         source.push_str(&format!(
             "    /// @notice Appraised property value in reference units.\n    uint256 public constant APPRAISED_VALUE = {};\n",
@@ -108,7 +151,7 @@ impl ContractGenerator {
         if let Some(token) = &config.dividend_token {
             source.push_str(&format!(
                 "    /// @notice ERC-20 token used to pay rental dividends.\n    IERC20 public immutable dividendToken = IERC20({});\n\n",
-                token
+                checked_address("RealEstateToken.dividend_token", token)?
             ));
         }
         source.push_str("    uint256 internal magnifiedDividendPerShare;\n");
@@ -121,8 +164,7 @@ impl ContractGenerator {
             source.push_str("    mapping(address => bool) public kycApproved;\n");
         }
         if lockup_seconds > 0 {
-            source.push_str("    /// @notice Timestamp until which an address may not transfer.\n");
-            source.push_str("    mapping(address => uint256) public lockupExpiry;\n");
+            source.push_str(LOCKUP_STORAGE);
         }
         source.push('\n');
 
@@ -138,7 +180,8 @@ impl ContractGenerator {
         // -- Constructor -------------------------------------------------------
         source.push_str(&format!(
             "    constructor() ERC20(\"{}\", \"{}\") Ownable(msg.sender) {{\n",
-            config.name, config.symbol
+            config.name,
+            quoted(&config.symbol)
         ));
         if config.kyc_required {
             source.push_str("        kycApproved[msg.sender] = true;\n");
@@ -174,6 +217,9 @@ impl ContractGenerator {
 
         // -- Rental income distribution (pull payments) ------------------------
         self.push_real_estate_dividends(&mut source, config);
+        if lockup_seconds > 0 {
+            source.push_str(LOCKUP_FUNCTIONS);
+        }
 
         // -- Transfer hook (compliance + dividend bookkeeping) -----------------
         source.push_str(
@@ -185,7 +231,7 @@ impl ContractGenerator {
         source.push_str("        if (from != address(0) && to != address(0)) {\n");
         if lockup_seconds > 0 {
             source.push_str(
-                "            require(block.timestamp >= lockupExpiry[from], \"RealEstate: sender in lock-up\");\n",
+                "            require(value <= transferableBalanceOf(from), \"RealEstate: sender in lock-up\");\n",
             );
         }
         if config.kyc_required {
@@ -207,7 +253,7 @@ impl ContractGenerator {
         source.push_str("        if (to != address(0)) {\n");
         source.push_str("            magnifiedDividendCorrections[to] -= magCorrection;\n");
         if lockup_seconds > 0 {
-            source.push_str("            lockupExpiry[to] = block.timestamp + TRANSFER_LOCKUP;\n");
+            source.push_str("            if (value > 0 && from != to) _lock(to, value);\n");
         }
         source.push_str("        }\n");
         source.push_str("    }\n");
@@ -236,12 +282,12 @@ impl ContractGenerator {
             source.push_str("        require(totalSupply() > 0, \"RealEstate: no shares\");\n");
             source.push_str("        require(amount > 0, \"RealEstate: zero amount\");\n");
             source.push_str(
-                "        dividendToken.safeTransferFrom(msg.sender, address(this), amount);\n",
-            );
-            source.push_str(
                 "        magnifiedDividendPerShare += (amount * MAGNITUDE) / totalSupply();\n",
             );
             source.push_str("        totalDividendsDistributed += amount;\n");
+            source.push_str(
+                "        dividendToken.safeTransferFrom(msg.sender, address(this), amount);\n",
+            );
             source.push_str("        emit RentalIncomeDistributed(amount);\n");
             source.push_str("    }\n\n");
         } else {

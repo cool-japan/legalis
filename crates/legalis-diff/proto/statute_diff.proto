@@ -1,0 +1,39 @@
+// The wire format of legalis_diff::machine_readable::encode_protobuf.
+syntax = "proto3";
+
+package legalis.diff.v1;
+
+message StatuteDiff {
+  string statute_id = 1;
+  VersionInfo version_info = 2;
+  repeated Change changes = 3;
+  Impact impact = 4;
+}
+
+message VersionInfo {
+  optional uint32 old_version = 1;
+  optional uint32 new_version = 2;
+}
+
+message Change {
+  // 0 added, 1 removed, 2 modified, 3 reordered.
+  uint32 change_type = 1;
+  // 0 title, 1 precondition, 2 effect, 3 discretion logic, 4 metadata.
+  uint32 target = 2;
+  // The position of a precondition.
+  uint64 index = 3;
+  // The key of a metadata change.
+  optional string metadata_key = 4;
+  string description = 5;
+  optional string old_value = 6;
+  optional string new_value = 7;
+}
+
+message Impact {
+  // 0 none, 1 minor, 2 moderate, 3 major, 4 breaking.
+  uint32 severity = 1;
+  bool affects_eligibility = 2;
+  bool affects_outcome = 3;
+  bool discretion_changed = 4;
+  repeated string notes = 5;
+}

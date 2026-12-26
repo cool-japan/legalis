@@ -4,7 +4,7 @@
 //! for the exported legal statute data, following the VOID vocabulary.
 
 use crate::{Namespaces, RdfValue, Triple};
-use chrono::Utc;
+use chrono::NaiveDate;
 
 /// VOID dataset descriptor.
 #[derive(Debug, Clone)]
@@ -114,7 +114,28 @@ impl VoidDataset {
         self
     }
 
+    /// Converts this VOID dataset to RDF triples, with `dcterms:created` set
+    /// to the day the dataset was created.
+    ///
+    /// The date is that of the dataset, not of the description, so it is the
+    /// caller's to give.
+    pub fn to_triples_created(&self, created: NaiveDate) -> Vec<Triple> {
+        let mut triples = self.to_triples();
+        triples.push(Triple {
+            subject: self.uri.clone(),
+            predicate: "dcterms:created".to_string(),
+            object: RdfValue::TypedLiteral(
+                created.format("%Y-%m-%d").to_string(),
+                "xsd:date".to_string(),
+            ),
+        });
+        triples
+    }
+
     /// Converts this VOID dataset to RDF triples.
+    ///
+    /// The creation date of the dataset is not known here, so there is no
+    /// `dcterms:created`; see [`Self::to_triples_created`].
     pub fn to_triples(&self) -> Vec<Triple> {
         let mut triples = Vec::new();
         let subject = &self.uri;
@@ -229,67 +250,31 @@ impl VoidDataset {
             });
         }
 
-        // Creation date
-        let now = Utc::now();
-        triples.push(Triple {
-            subject: subject.clone(),
-            predicate: "dcterms:created".to_string(),
-            object: RdfValue::date_from_datetime(now),
-        });
-
         triples
     }
 
     /// Exports the VOID description as Turtle.
+    ///
+    /// Characters that no IRI can hold are percent-encoded;
+    /// [`Self::try_to_turtle`] refuses them instead.
     pub fn to_turtle(&self) -> String {
-        let triples = self.to_triples();
-        let mut output = String::new();
-
-        // Prefixes
-        for (prefix, uri) in Namespaces::standard_prefixes() {
-            output.push_str(&format!("@prefix {}: <{}> .\n", prefix, uri));
-        }
-        output.push('\n');
-
-        // Dataset triples
-        output.push_str(&format!("<{}>\n", self.uri));
-        for (i, triple) in triples.iter().enumerate() {
-            if i > 0 {
-                output.push_str(" ;\n");
-            }
-            output.push_str(&format!("    {} ", triple.predicate));
-            output.push_str(&value_to_turtle(&triple.object));
-        }
-        output.push_str(" .\n");
-
-        output
+        self.try_to_turtle()
+            .unwrap_or_else(|_| crate::rdf_io::sanitized_turtle(&self.to_triples()))
     }
-}
 
-/// Helper function to convert RdfValue to Turtle representation.
-fn value_to_turtle(value: &RdfValue) -> String {
-    match value {
-        RdfValue::Uri(uri) => format!("<{}>", uri),
-        RdfValue::Literal(s, None) => format!("\"{}\"", escape_string(s)),
-        RdfValue::Literal(s, Some(lang)) => format!("\"{}\"@{}", escape_string(s), lang),
-        RdfValue::TypedLiteral(s, dtype) => {
-            if dtype == "xsd:integer" || dtype == "xsd:boolean" {
-                s.clone()
-            } else {
-                format!("\"{}\"^^{}", escape_string(s), dtype)
-            }
-        }
-        RdfValue::BlankNode(id) => format!("_:{}", id),
+    /// Exports the VOID description as Turtle.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::LodError::InvalidUri`] when a field that is written as an
+    /// IRI is not one.
+    pub fn try_to_turtle(&self) -> crate::LodResult<String> {
+        crate::rdf_io::write(
+            crate::RdfFormat::Turtle,
+            &self.to_triples(),
+            &Namespaces::default(),
+        )
     }
-}
-
-/// Escapes a string for Turtle.
-fn escape_string(s: &str) -> String {
-    s.replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('\n', "\\n")
-        .replace('\r', "\\r")
-        .replace('\t', "\\t")
 }
 
 /// Creates a default VOID dataset for Legalis.
@@ -350,6 +335,16 @@ mod tests {
         assert!(turtle.contains("@prefix void:"));
         assert!(turtle.contains("void:Dataset"));
         assert!(turtle.contains("Test Dataset"));
+    }
+
+    #[test]
+    fn the_creation_date_is_the_one_given() {
+        let dataset = VoidDataset::new("https://example.org/dataset", "Test");
+        let day = NaiveDate::from_ymd_opt(2024, 2, 29).expect("a date");
+        let triples = dataset.to_triples_created(day);
+        assert!(triples.iter().any(|t| t.predicate == "dcterms:created"
+            && matches!(&t.object, RdfValue::TypedLiteral(d, _) if d == "2024-02-29")));
+        assert_eq!(triples.len(), dataset.to_triples().len() + 1);
     }
 
     #[test]

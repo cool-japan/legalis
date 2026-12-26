@@ -27,7 +27,10 @@ pub enum AlignmentRelation {
 }
 
 impl AlignmentRelation {
-    /// Returns the OWL/RDFS property for this relation.
+    /// Returns the OWL/RDFS property path for this relation: `^` stands for
+    /// the property read from the target to the source.
+    /// [`EntityAlignment::to_triples`] writes such a statement about the
+    /// target.
     pub fn to_property(&self) -> &'static str {
         match self {
             AlignmentRelation::Equivalent => "owl:equivalentClass",
@@ -77,20 +80,38 @@ impl EntityAlignment {
         self
     }
 
-    /// Converts the alignment to RDF triples.
+    /// The alignment as one statement.
+    fn statement(&self) -> (&str, &'static str, &str) {
+        let path = self.relation.to_property();
+        match path.strip_prefix('^') {
+            Some(property) => (&self.target_uri, property, &self.source_uri),
+            None => (&self.source_uri, path, &self.target_uri),
+        }
+    }
+
+    /// Converts the alignment to RDF triples: the statement and, with a
+    /// confidence below 1, an `rdf:Statement` that holds the confidence.
     pub fn to_triples(&self) -> Vec<Triple> {
         let mut triples = Vec::new();
+        let (subject, predicate, object) = self.statement();
 
         triples.push(Triple {
-            subject: self.source_uri.clone(),
-            predicate: self.relation.to_property().to_string(),
-            object: RdfValue::Uri(self.target_uri.clone()),
+            subject: subject.to_string(),
+            predicate: predicate.to_string(),
+            object: RdfValue::Uri(object.to_string()),
         });
 
         // Add confidence as annotation if less than 1.0
         if self.confidence < 1.0 {
             // Use RDF reification to add confidence
-            let statement_uri = format!("{}#alignment", self.source_uri);
+            // An entity can have several alignments, so the name of the
+            // statement is a digest of its content.
+            let digest = legalis_crypto::hash::sha256(
+                format!("{:?}", (subject, predicate, object)).as_bytes(),
+            )
+            .to_hex();
+            let statement_uri =
+                format!("{}#alignment-{digest}", without_fragment(&self.source_uri));
             triples.push(Triple {
                 subject: statement_uri.clone(),
                 predicate: "rdf:type".to_string(),
@@ -99,17 +120,17 @@ impl EntityAlignment {
             triples.push(Triple {
                 subject: statement_uri.clone(),
                 predicate: "rdf:subject".to_string(),
-                object: RdfValue::Uri(self.source_uri.clone()),
+                object: RdfValue::Uri(subject.to_string()),
             });
             triples.push(Triple {
                 subject: statement_uri.clone(),
                 predicate: "rdf:predicate".to_string(),
-                object: RdfValue::Uri(self.relation.to_property().to_string()),
+                object: RdfValue::Uri(predicate.to_string()),
             });
             triples.push(Triple {
                 subject: statement_uri.clone(),
                 predicate: "rdf:object".to_string(),
-                object: RdfValue::Uri(self.target_uri.clone()),
+                object: RdfValue::Uri(object.to_string()),
             });
             triples.push(Triple {
                 subject: statement_uri,
@@ -123,6 +144,11 @@ impl EntityAlignment {
 
         triples
     }
+}
+
+/// An IRI has one fragment at most.
+fn without_fragment(iri: &str) -> &str {
+    iri.split_once('#').map_or(iri, |(before, _)| before)
 }
 
 /// A complete alignment between two ontologies.
@@ -186,8 +212,8 @@ impl OntologyAlignment {
         // Add ontology-level metadata
         let alignment_uri = format!(
             "{}#alignment-to-{}",
-            self.source_ontology,
-            self.target_ontology.replace(['/', ':'], "-")
+            without_fragment(&self.source_ontology),
+            crate::iri::encode_segment(&self.target_ontology.replace(['/', ':'], "-"))
         );
 
         triples.push(Triple {
@@ -405,6 +431,37 @@ pub struct ValidationResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_alignment_can_be_written_and_has_its_own_statement() {
+        let mut alignment = OntologyAlignment::new("https://a.example/o#", "https://b.example/o#");
+        for (target, relation) in [
+            ("https://b.example/o#X", AlignmentRelation::Subsumes),
+            ("https://b.example/o#Y", AlignmentRelation::SubsumedBy),
+            ("https://b.example/o#X", AlignmentRelation::Related),
+        ] {
+            let source = "https://a.example/o#A";
+            alignment.add_alignment(EntityAlignment::new(source, target, relation, 0.5));
+        }
+        let triples = alignment.to_triples();
+        let namespaces = crate::Namespaces::with_base("https://a.example/");
+        let turtle = crate::rdf_io::write(crate::RdfFormat::Turtle, &triples, &namespaces).unwrap();
+        assert!(!turtle.contains("^rdfs"));
+        let of = |predicate: &str| -> Vec<_> {
+            triples
+                .iter()
+                .filter(|t| t.predicate == predicate)
+                .map(|t| (t.subject.clone(), t.object.clone()))
+                .collect()
+        };
+        let statements: std::collections::HashSet<_> =
+            of("rdf:subject").into_iter().map(|(s, _)| s).collect();
+        assert_eq!(statements.len(), 3);
+        // The reified statement is the asserted one.
+        let subject = RdfValue::Uri("https://b.example/o#X".to_string());
+        assert_eq!(of("rdf:subject")[0].1, subject);
+        assert_eq!(of("rdfs:subClassOf")[0].0, "https://b.example/o#X");
+    }
 
     #[test]
     fn test_label_similarity() {

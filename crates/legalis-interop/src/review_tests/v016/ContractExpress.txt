@@ -1,0 +1,33 @@
+TEMPLATE: Adult Rights
+
+CONDITIONS:
+IF age >= 18:
+  Age requirement is satisfied.
+
+SECTION: Main Provision
+
+The party MAY Right to sign.
+
+
+TEMPLATE: Tax Duty
+
+CONDITIONS:
+IF custom_condition:
+  Custom condition is satisfied.
+IF custom_condition:
+  Custom condition is satisfied.
+
+SECTION: Main Provision
+
+The party SHALL Pay the tax.
+
+
+TEMPLATE: Ban
+
+CONDITIONS:
+IF age < 20:
+  Age requirement is satisfied.
+
+SECTION: Main Provision
+
+The party SHALL NOT Sell alcohol.

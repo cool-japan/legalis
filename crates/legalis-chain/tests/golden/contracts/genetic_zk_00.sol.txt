@@ -1,0 +1,125 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+/// @dev Written by verifiers::groth16_verifier
+interface IGroth16Verifier {
+    function verifyProof(
+        uint256[2] calldata a,
+        uint256[2][2] calldata b,
+        uint256[2] calldata c,
+        uint256[] calldata publicInputs
+    ) external view returns (bool);
+}
+/// @title Genes
+/// @notice Register of genetic records (controlled access, and zero-knowledge proofs about them), by the hash of each file
+/// @dev Each person enters the own records, so that everybody sees that an account has some.
+/// What a record says about a statement is shown by a zero-knowledge proof, not by the file.
+/// A deleted record is gone from the state of the contract, not from the history of the chain:
+/// hashes of data that can be guessed need a salt, which is deleted with the file.
+contract Genes {
+    struct GeneticRecord {
+        bytes32 dataHash;
+        uint256 createdAt;
+        uint256 scheduledDeletion;
+    }
+
+    uint256 public constant RETENTION_PERIOD = 30 days;
+    uint256 public constant MAX_RECORDS = 50;
+    mapping(address => GeneticRecord[]) private records;
+    /// @notice Until when an account may get the files
+    mapping(address => mapping(address accessor => uint256)) public accessUntil;
+
+    /// @notice Verifier of the circuit that proves statements about a record
+    IGroth16Verifier public immutable statementVerifier;
+    /// @notice Statements that were proved about a record
+    mapping(bytes32 dataHash => mapping(uint256 statement => bool)) public proved;
+
+    event StatementProved(address indexed subject, bytes32 indexed dataHash, uint256 indexed statement);
+
+    event GeneticDataStored(address indexed subject, bytes32 dataHash);
+    event DataDeleted(address indexed subject, uint256 recordCount);
+    event AccessSet(address indexed subject, address indexed accessor, uint256 until);
+
+    constructor(address verifier) {
+        require(verifier.code.length > 0, "Verifier required");
+        statementVerifier = IGroth16Verifier(verifier);
+    }
+
+    /// @notice Store the hash of a file
+    function storeGeneticData(bytes32 dataHash) external {
+        require(dataHash != bytes32(0), "Invalid data hash");
+        require(records[msg.sender].length < MAX_RECORDS, "Too many records");
+        records[msg.sender].push(GeneticRecord(dataHash, block.timestamp, block.timestamp + RETENTION_PERIOD));
+        emit GeneticDataStored(msg.sender, dataHash);
+    }
+
+    /// @notice Delete a record before its time. The last one takes its number.
+    function deleteRecord(uint256 index) external {
+        require(index < records[msg.sender].length, "No such record");
+        _remove(msg.sender, index);
+        emit DataDeleted(msg.sender, 1);
+    }
+
+    /// @notice Delete the records whose retention period is over. Anybody may do it.
+    function deleteExpiredData(address subject) external returns (uint256 count) {
+        uint256 i = records[subject].length;
+        while (i > 0) {
+            i--;
+            if (block.timestamp >= records[subject][i].scheduledDeletion) {
+                _remove(subject, i);
+                count++;
+            }
+        }
+        emit DataDeleted(subject, count);
+    }
+
+    /// @notice Let an account get the files until a point in time, or no longer with 0
+    function setAccess(address accessor, uint256 until) external {
+        accessUntil[msg.sender][accessor] = until;
+        emit AccessSet(msg.sender, accessor, until);
+    }
+
+    /// @notice Whether an account may get the files now
+    function mayAccess(address subject, address accessor) public view returns (bool) {
+        return block.timestamp < accessUntil[subject][accessor];
+    }
+
+    /// @notice Prove a statement about a record of the caller without showing the file
+    /// @dev Public inputs: the two halves of the hash, the account, and the number of the
+    /// statement, whose meaning the circuit defines
+    function proveStatement(uint256 index, uint256 statement, bytes calldata proof) external {
+        require(index < records[msg.sender].length, "No such record");
+        bytes32 dataHash = records[msg.sender][index].dataHash;
+        uint256[] memory inputs = new uint256[](4);
+        inputs[0] = uint256(dataHash) >> 128;
+        inputs[1] = uint256(uint128(uint256(dataHash)));
+        inputs[2] = uint256(uint160(msg.sender));
+        inputs[3] = statement;
+        require(_verify(statementVerifier, proof, inputs), "Invalid proof");
+        proved[dataHash][statement] = true;
+        emit StatementProved(msg.sender, dataHash, statement);
+    }
+
+    /// @dev The proof is abi.encode(uint256[2] a, uint256[2][2] b, uint256[2] c)
+    function _verify(IGroth16Verifier target, bytes calldata proof, uint256[] memory publicInputs)
+        internal view returns (bool)
+    {
+        if (proof.length != 256) return false;
+        (uint256[2] memory a, uint256[2][2] memory b, uint256[2] memory c) =
+            abi.decode(proof, (uint256[2], uint256[2][2], uint256[2]));
+        return target.verifyProof(a, b, c, publicInputs);
+    }
+    function getRecordCount(address subject) external view returns (uint256) {
+        return records[subject].length;
+    }
+
+    function getRecord(address subject, uint256 index) external view returns (GeneticRecord memory) {
+        return records[subject][index];
+    }
+
+    function _remove(address subject, uint256 index) private {
+        GeneticRecord[] storage list = records[subject];
+        list[index] = list[list.length - 1];
+        list.pop();
+    }
+}

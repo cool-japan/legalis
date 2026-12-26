@@ -824,9 +824,15 @@ pub fn handle_validate(
                 if let Some(fmt) = format {
                     let legal_format: LegalFormat = fmt.clone().into();
                     match converter.import(&content, legal_format) {
-                        Ok((statutes, _report)) => {
+                        Ok((statutes, report)) => {
                             if !statutes.is_empty() {
                                 println!("  {} Valid {:?} format", "✓".green(), fmt);
+                                // What the importer could not take over.
+                                let notes = report.warnings.iter();
+                                for note in notes.chain(&report.unsupported_features) {
+                                    println!("  {} {}", "⚠".yellow(), note);
+                                    total_warnings += 1;
+                                }
                             } else {
                                 println!("  {} Invalid {:?} format", "✗".red(), fmt);
                                 all_valid = false;

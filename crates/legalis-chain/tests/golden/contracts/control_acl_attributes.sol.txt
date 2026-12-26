@@ -1,0 +1,135 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+/// @title Access
+/// @notice Decides who may do what
+/// @dev The deployer is the first admin. Nobody else grants, revokes or changes a policy
+contract Access {
+    /// @notice The role of those who administer this contract
+    bytes32 public constant DEFAULT_ADMIN_ROLE = 0x00;
+
+    mapping(address => bool) private admins;
+    uint256 public adminCount;
+
+    event RoleGranted(bytes32 indexed role, address indexed account);
+    event RoleRevoked(bytes32 indexed role, address indexed account);
+
+    enum Comparison { Equal, NotEqual, AtLeast, AtMost }
+
+    /// @dev What an attribute has to be, as a number or 32 bytes
+    struct Requirement {
+        bytes32 attribute;
+        Comparison comparison;
+        bytes32 value;
+    }
+
+    /// @notice Most requirements of a policy
+    uint256 public constant MAX_REQUIREMENTS = 16;
+
+    mapping(address => mapping(bytes32 => bytes32)) private attributes;
+    mapping(address => mapping(bytes32 => bool)) private stated;
+    mapping(bytes32 => Requirement[]) private policies;
+
+    event AttributeSet(address indexed account, bytes32 indexed attribute, bytes32 value);
+    event AttributeCleared(address indexed account, bytes32 indexed attribute);
+    event PolicySet(bytes32 indexed action, uint256 requirements);
+
+    modifier onlyAdmin() {
+        require(admins[msg.sender], "Only an admin");
+        _;
+    }
+
+    constructor() {
+        admins[msg.sender] = true;
+        adminCount = 1;
+        emit RoleGranted(DEFAULT_ADMIN_ROLE, msg.sender);
+    }
+
+    /// @notice Make another admin
+    function addAdmin(address account) external onlyAdmin {
+        require(account != address(0), "Invalid account");
+        _addAdmin(account);
+    }
+
+    /// @notice Remove an admin, but not the last one
+    function removeAdmin(address account) external onlyAdmin {
+        _removeAdmin(account);
+    }
+
+    /// @notice State a fact about an account
+    function setAttribute(address account, bytes32 attribute, bytes32 value) external onlyAdmin {
+        attributes[account][attribute] = value;
+        stated[account][attribute] = true;
+        emit AttributeSet(account, attribute, value);
+    }
+
+    /// @notice Withdraw a fact: no requirement about it is met any more
+    function clearAttribute(address account, bytes32 attribute) external onlyAdmin {
+        delete attributes[account][attribute];
+        delete stated[account][attribute];
+        emit AttributeCleared(account, attribute);
+    }
+
+    /// @notice What is stated about an account
+    function attributeOf(address account, bytes32 attribute) external view returns (bool known, bytes32 value) {
+        return (stated[account][attribute], attributes[account][attribute]);
+    }
+
+    /// @notice Set what an action requires; without requirements nobody may do it
+    function setPolicy(bytes32 action, Requirement[] calldata requirements) external onlyAdmin {
+        require(requirements.length <= MAX_REQUIREMENTS, "Too many requirements");
+        delete policies[action];
+        for (uint256 i = 0; i < requirements.length; i++) {
+            policies[action].push(requirements[i]);
+        }
+        emit PolicySet(action, requirements.length);
+    }
+
+    /// @notice The requirements of an action
+    function policyOf(bytes32 action) external view returns (Requirement[] memory) {
+        return policies[action];
+    }
+
+    /// @notice Whether the attributes of an account meet every requirement of an action
+    /// @dev False for an action without a policy, and for an attribute that nobody stated
+    function isAllowed(address account, bytes32 action) external view returns (bool) {
+        Requirement[] storage requirements = policies[action];
+        uint256 count = requirements.length;
+        for (uint256 i = 0; i < count; i++) {
+            Requirement memory r = requirements[i];
+            if (!stated[account][r.attribute]) {
+                return false;
+            }
+            bytes32 value = attributes[account][r.attribute];
+            bool met;
+            if (r.comparison == Comparison.Equal) {
+                met = value == r.value;
+            } else if (r.comparison == Comparison.NotEqual) {
+                met = value != r.value;
+            } else if (r.comparison == Comparison.AtLeast) {
+                met = uint256(value) >= uint256(r.value);
+            } else {
+                met = uint256(value) <= uint256(r.value);
+            }
+            if (!met) {
+                return false;
+            }
+        }
+        return count > 0;
+    }
+
+    function _addAdmin(address account) private {
+        require(!admins[account], "Already an admin");
+        admins[account] = true;
+        adminCount++;
+        emit RoleGranted(DEFAULT_ADMIN_ROLE, account);
+    }
+
+    function _removeAdmin(address account) private {
+        require(admins[account], "Not an admin");
+        require(adminCount > 1, "The last admin stays");
+        admins[account] = false;
+        adminCount--;
+        emit RoleRevoked(DEFAULT_ADMIN_ROLE, account);
+    }
+}

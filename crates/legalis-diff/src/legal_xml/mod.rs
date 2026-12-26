@@ -24,7 +24,7 @@
 //!
 //! Parsing uses the workspace `quick-xml` reader (correct entity / attribute
 //! handling); emission uses a small, dependency-free indented writer in
-//! [`writer`] so the produced documents are human-readable.
+//! `writer` so the produced documents are human-readable.
 //!
 //! # Example
 //!

@@ -3,6 +3,7 @@
 //! This module provides tools for tracking how statutes evolve over time
 //! through a series of amendments, and visualizing that evolution.
 
+use crate::alignment::origins;
 use crate::{StatuteDiff, diff};
 use legalis_core::Statute;
 use serde::{Deserialize, Serialize};
@@ -305,73 +306,46 @@ pub struct ComponentBlame {
 impl BlameAnnotation {
     /// Generates blame annotations for a statute by analyzing its amendment chain.
     pub fn from_chain(chain: &AmendmentChain) -> Self {
-        let mut annotations = Vec::new();
-
-        if chain.versions.is_empty() {
+        let Some((last, earlier)) = chain.versions.split_last() else {
             return Self {
                 statute_id: chain.statute_id.clone(),
-                annotations,
+                annotations: Vec::new(),
             };
+        };
+        let current = &last.statute;
+        // The version since which a part has been as it is now.
+        let since = |same: &dyn Fn(&Statute) -> bool| {
+            earlier
+                .iter()
+                .rev()
+                .take_while(|version| same(&version.statute))
+                .last()
+                .unwrap_or(last)
+        };
+        let annotate = |component: String, version: &StatuteVersion| ComponentBlame {
+            component,
+            introduced_in_version: version.version,
+            introduced_at: version.enacted_at,
+            change_description: version.change_description.clone(),
+            amending_act: version.amending_act.clone(),
+        };
+
+        let mut annotations = vec![annotate(
+            "Title".to_string(),
+            since(&|statute| statute.title == current.title),
+        )];
+        for (i, version) in Self::precondition_origins(last, earlier).iter().enumerate() {
+            annotations.push(annotate(format!("Precondition #{}", i + 1), version));
         }
-
-        let current = &chain
-            .versions
-            .last()
-            .expect("invariant: versions is non-empty, checked above")
-            .statute;
-
-        // Track title
-        let title_version = Self::find_component_origin(chain, |s| s.title.clone());
-        if let Some((version, version_data)) = title_version {
-            annotations.push(ComponentBlame {
-                component: "Title".to_string(),
-                introduced_in_version: version,
-                introduced_at: version_data.enacted_at,
-                change_description: version_data.change_description.clone(),
-                amending_act: version_data.amending_act.clone(),
-            });
-        }
-
-        // Track each precondition
-        for (i, _precond) in current.preconditions.iter().enumerate() {
-            let precond_version =
-                Self::find_component_origin(chain, |s| format!("{:?}", s.preconditions.get(i)));
-            if let Some((version, version_data)) = precond_version {
-                annotations.push(ComponentBlame {
-                    component: format!("Precondition #{}", i + 1),
-                    introduced_in_version: version,
-                    introduced_at: version_data.enacted_at,
-                    change_description: version_data.change_description.clone(),
-                    amending_act: version_data.amending_act.clone(),
-                });
-            }
-        }
-
-        // Track effect
-        let effect_version = Self::find_component_origin(chain, |s| format!("{:?}", s.effect));
-        if let Some((version, version_data)) = effect_version {
-            annotations.push(ComponentBlame {
-                component: "Effect".to_string(),
-                introduced_in_version: version,
-                introduced_at: version_data.enacted_at,
-                change_description: version_data.change_description.clone(),
-                amending_act: version_data.amending_act.clone(),
-            });
-        }
-
-        // Track discretion logic
+        annotations.push(annotate(
+            "Effect".to_string(),
+            since(&|statute| statute.effect == current.effect),
+        ));
         if current.discretion_logic.is_some() {
-            let disc_version =
-                Self::find_component_origin(chain, |s| format!("{:?}", s.discretion_logic));
-            if let Some((version, version_data)) = disc_version {
-                annotations.push(ComponentBlame {
-                    component: "Discretion Logic".to_string(),
-                    introduced_in_version: version,
-                    introduced_at: version_data.enacted_at,
-                    change_description: version_data.change_description.clone(),
-                    amending_act: version_data.amending_act.clone(),
-                });
-            }
+            annotations.push(annotate(
+                "Discretion Logic".to_string(),
+                since(&|statute| statute.discretion_logic == current.discretion_logic),
+            ));
         }
 
         Self {
@@ -380,29 +354,28 @@ impl BlameAnnotation {
         }
     }
 
-    fn find_component_origin<F>(
-        chain: &AmendmentChain,
-        extractor: F,
-    ) -> Option<(u32, &StatuteVersion)>
-    where
-        F: Fn(&Statute) -> String,
-    {
-        let current_value = extractor(&chain.versions.last()?.statute);
-
-        // Walk backwards to find when this value was introduced
-        for i in (0..chain.versions.len()).rev() {
-            let version = &chain.versions[i];
-            if extractor(&version.statute) != current_value {
-                // Changed in next version
-                if i + 1 < chain.versions.len() {
-                    let next = &chain.versions[i + 1];
-                    return Some((next.version, next));
+    /// For each precondition of the last version the version that brought it.
+    /// A precondition is followed when others are put before it, taken away or
+    /// moved.
+    fn precondition_origins<'a>(
+        last: &'a StatuteVersion,
+        earlier: &'a [StatuteVersion],
+    ) -> Vec<&'a StatuteVersion> {
+        let count = last.statute.preconditions.len();
+        let mut places: Vec<Option<usize>> = (0..count).map(Some).collect();
+        let mut brought = vec![last; count];
+        let mut newer = &last.statute;
+        for version in earlier.iter().rev() {
+            let origin = origins(&version.statute.preconditions, &newer.preconditions);
+            for (place, brought) in places.iter_mut().zip(&mut brought) {
+                *place = place.and_then(|at| origin[at]);
+                if place.is_some() {
+                    *brought = version;
                 }
             }
+            newer = &version.statute;
         }
-
-        // Unchanged since first version
-        Some((chain.versions[0].version, &chain.versions[0]))
+        brought
     }
 
     /// Generates a blame report showing which version introduced each component.

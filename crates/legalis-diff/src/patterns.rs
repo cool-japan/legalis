@@ -7,9 +7,16 @@
 //! - Best practice recommendations
 //! - Historical pattern learning
 
-use crate::{ChangeType, Severity, StatuteDiff};
+use crate::compliance::classify_breaking_change;
+use crate::fields::{AMENDED_AT, EFFECTIVE_DATE, ENACTED_AT, MetadataField, metadata_field};
+use crate::semantic::{EligibilityChange, direction_of};
+use crate::{Change, ChangeTarget, ChangeType, StatuteDiff, debug_text};
+use chrono::{DateTime, NaiveDate};
+use legalis_core::{ComparisonOp, Condition, Effect, EffectType, Statute, StatuteException};
+use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::LazyLock;
 
 /// Amendment pattern with detailed metadata.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -490,96 +497,47 @@ impl PatternLibrary {
 
     /// Detects age threshold adjustments.
     fn detect_age_adjustment(&self, diff: &StatuteDiff) -> f64 {
-        let age_changes = diff
-            .changes
-            .iter()
-            .filter(|c| {
-                matches!(c.change_type, ChangeType::Modified)
-                    && c.old_value.as_ref().is_some_and(|v| v.contains("Age"))
-                    && c.new_value.as_ref().is_some_and(|v| v.contains("Age"))
-            })
-            .count();
-
-        if age_changes > 0 { 0.9 } else { 0.0 }
+        certainty(adjusts(diff, |condition| {
+            matches!(condition, Condition::Age { .. })
+        }))
     }
 
     /// Detects income limit adjustments.
     fn detect_income_adjustment(&self, diff: &StatuteDiff) -> f64 {
-        let income_changes = diff
-            .changes
-            .iter()
-            .filter(|c| {
-                matches!(c.change_type, ChangeType::Modified)
-                    && c.old_value.as_ref().is_some_and(|v| v.contains("Income"))
-                    && c.new_value.as_ref().is_some_and(|v| v.contains("Income"))
-            })
-            .count();
-
-        if income_changes > 0 { 0.9 } else { 0.0 }
+        certainty(adjusts(diff, |condition| {
+            matches!(condition, Condition::Income { .. })
+        }))
     }
 
-    /// Detects eligibility expansion.
+    /// Detects eligibility expansion: a removed precondition, or a change of a
+    /// requirement that lets somebody in and keeps nobody out.
     fn detect_eligibility_expansion(&self, diff: &StatuteDiff) -> f64 {
-        if !diff.impact.affects_eligibility {
-            return 0.0;
-        }
-
-        let removed_preconditions = diff
-            .changes
-            .iter()
-            .filter(|c| {
-                matches!(c.change_type, ChangeType::Removed)
-                    && matches!(c.target, crate::ChangeTarget::Precondition { .. })
-            })
-            .count();
-
-        if removed_preconditions > 0 { 0.85 } else { 0.0 }
+        certainty(requirements(diff).any(|change| match direction_of(change) {
+            EligibilityChange::Broadened { .. } => true,
+            EligibilityChange::Undecided { .. } => {
+                change.change_type == ChangeType::Removed
+                    && matches!(change.target, ChangeTarget::Precondition { .. })
+            }
+            _ => false,
+        }))
     }
 
-    /// Detects eligibility restriction.
+    /// Detects eligibility restriction: a change of a requirement that shuts
+    /// somebody out.
     fn detect_eligibility_restriction(&self, diff: &StatuteDiff) -> f64 {
-        if !diff.impact.affects_eligibility {
-            return 0.0;
-        }
-
-        let added_preconditions = diff
-            .changes
-            .iter()
-            .filter(|c| {
-                matches!(c.change_type, ChangeType::Added)
-                    && matches!(c.target, crate::ChangeTarget::Precondition { .. })
-            })
-            .count();
-
-        if added_preconditions > 0 { 0.85 } else { 0.0 }
+        certainty(requirements(diff).any(|change| {
+            classify_breaking_change(change).is_some_and(|found| found.severity >= 8)
+        }))
     }
 
     /// Detects discretion introduction.
     fn detect_discretion_introduction(&self, diff: &StatuteDiff) -> f64 {
-        if diff.impact.discretion_changed {
-            let has_discretion_added = diff.changes.iter().any(|c| {
-                matches!(c.change_type, ChangeType::Added)
-                    && matches!(c.target, crate::ChangeTarget::DiscretionLogic)
-            });
-
-            if has_discretion_added { 0.95 } else { 0.0 }
-        } else {
-            0.0
-        }
+        changes_discretion(diff, ChangeType::Added)
     }
 
     /// Detects discretion removal.
     fn detect_discretion_removal(&self, diff: &StatuteDiff) -> f64 {
-        if diff.impact.discretion_changed {
-            let has_discretion_removed = diff.changes.iter().any(|c| {
-                matches!(c.change_type, ChangeType::Removed)
-                    && matches!(c.target, crate::ChangeTarget::DiscretionLogic)
-            });
-
-            if has_discretion_removed { 0.95 } else { 0.0 }
-        } else {
-            0.0
-        }
+        changes_discretion(diff, ChangeType::Removed)
     }
 
     /// Checks if an anti-pattern matches.
@@ -587,31 +545,20 @@ impl PatternLibrary {
         match anti_pattern.id.as_str() {
             "excessive-changes" => diff.changes.len() > 10,
             "breaking-without-transition" => {
-                diff.impact.severity >= Severity::Breaking && !diff.changes.is_empty()
+                !diff.changes.iter().any(sets_effective_date) && restricts(diff)
             }
             "vague-discretion" => {
                 diff.impact.discretion_changed
                     && diff.changes.iter().any(|c| {
                         matches!(c.target, crate::ChangeTarget::DiscretionLogic)
-                            && c.new_value.as_ref().is_some_and(|v| v.len() < 50)
+                            && VAGUE.as_ref().is_some_and(|vague| {
+                                c.new_value.as_ref().is_some_and(|v| vague.is_match(v))
+                            })
                     })
             }
-            "retroactive-restriction" => {
-                // This would require more context; for now, assume false
-                false
-            }
-            "benefit-cliff" => {
-                // This would require semantic analysis; for now, check for threshold changes
-                diff.changes.iter().any(|c| {
-                    c.old_value
-                        .as_ref()
-                        .is_some_and(|v| v.contains("threshold") || v.contains("limit"))
-                })
-            }
-            "ambiguous-wording" => {
-                // This would require NLP; for now, assume false
-                false
-            }
+            "retroactive-restriction" => is_retroactive(diff, None),
+            "benefit-cliff" => has_cliff(diff, None),
+            "ambiguous-wording" => adds_vague_wording(diff),
             _ => false,
         }
     }
@@ -696,6 +643,211 @@ pub fn analyze_patterns(diff: &StatuteDiff) -> PatternDetectionResult {
     library.detect_patterns(diff)
 }
 
+/// [`analyze_patterns`] with the statutes the diff was computed from, so that
+/// what did not change is known as well: the date of the amendment or
+/// enactment (for a retroactive restriction) and the effect of the new version
+/// (a benefit cliff needs a granted benefit without a phase-out).
+///
+/// # Errors
+///
+/// [`crate::DiffError::IdMismatch`] if the statute ids differ.
+pub fn analyze_patterns_between(
+    old: &Statute,
+    new: &Statute,
+) -> crate::DiffResult<PatternDetectionResult> {
+    let diff = crate::diff(old, new)?;
+    let library = PatternLibrary::new();
+    let mut result = library.detect_patterns(&diff);
+    result
+        .anti_patterns
+        .retain(|p| p.id != "retroactive-restriction" && p.id != "benefit-cliff");
+    let dated = new
+        .temporal_validity
+        .amended_at
+        .or(new.temporal_validity.enacted_at)
+        .map(|time| time.date_naive());
+    let found = [
+        ("retroactive-restriction", is_retroactive(&diff, dated)),
+        ("benefit-cliff", has_cliff(&diff, Some(new))),
+    ];
+    for (id, detected) in found {
+        if detected {
+            result
+                .anti_patterns
+                .extend(library.anti_patterns.iter().find(|p| p.id == id).cloned());
+        }
+    }
+    result.pattern_score = library.calculate_pattern_score(&result.patterns, &result.anti_patterns);
+    Ok(result)
+}
+
+/// Whether some change shuts somebody out (see [`crate::compliance`]).
+fn restricts(diff: &StatuteDiff) -> bool {
+    diff.changes
+        .iter()
+        .any(|change| classify_breaking_change(change).is_some())
+}
+
+fn metadata_value<'a>(diff: &'a StatuteDiff, key: &str) -> Option<&'a str> {
+    diff.changes.iter().find_map(|change| match &change.target {
+        ChangeTarget::Metadata { key: found } if found == key => change.new_value.as_deref(),
+        _ => None,
+    })
+}
+
+fn sets_effective_date(change: &Change) -> bool {
+    matches!(&change.target, ChangeTarget::Metadata { key } if key == EFFECTIVE_DATE)
+        && change.new_value.is_some()
+}
+
+/// A restriction whose new effective date lies before the day the new version
+/// was made (amended, else enacted). That day is taken from `dated` or from
+/// the changes; without it nothing can be said.
+fn is_retroactive(diff: &StatuteDiff, dated: Option<NaiveDate>) -> bool {
+    let effective = metadata_value(diff, EFFECTIVE_DATE).and_then(|v| v.parse::<NaiveDate>().ok());
+    let made = dated.or_else(|| {
+        metadata_value(diff, AMENDED_AT)
+            .or_else(|| metadata_value(diff, ENACTED_AT))
+            .and_then(|v| DateTime::parse_from_rfc3339(v).ok())
+            .map(|time| time.date_naive())
+    });
+    matches!((effective, made), (Some(effective), Some(made)) if effective < made)
+        && restricts(diff)
+}
+
+/// Whether an effect says how a benefit is withdrawn gradually: a parameter
+/// whose name contains `phase` or `taper`.
+fn phases_out(effect: &Effect) -> bool {
+    effect.parameters.keys().any(|key| {
+        let key = key.to_lowercase();
+        key.contains("phase") || key.contains("taper")
+    })
+}
+
+/// A new or changed hard upper limit on income, or a numeric threshold, without
+/// a phase-out. With the new statute: only for a granted benefit.
+fn has_cliff(diff: &StatuteDiff, new: Option<&Statute>) -> bool {
+    let effect = match new {
+        Some(statute) if statute.effect.effect_type != EffectType::Grant => return false,
+        Some(statute) => Some(statute.effect.clone()),
+        None => diff
+            .changes
+            .iter()
+            .filter(|c| c.target == ChangeTarget::Effect)
+            .find_map(|c| debug_text::read::<Effect>(c.new_value.as_ref()?)),
+    };
+    let not_granted = effect
+        .as_ref()
+        .is_some_and(|effect| effect.effect_type != EffectType::Grant);
+    if not_granted || effect.as_ref().is_some_and(phases_out) {
+        return false;
+    }
+    diff.changes
+        .iter()
+        .filter(|c| matches!(c.target, ChangeTarget::Precondition { .. }))
+        .filter(|c| matches!(c.change_type, ChangeType::Added | ChangeType::Modified))
+        .filter_map(|c| debug_text::read::<Condition>(c.new_value.as_ref()?))
+        .any(|condition| is_hard_limit(&condition))
+}
+
+fn is_hard_limit(condition: &Condition) -> bool {
+    match condition {
+        Condition::Income { operator, .. } => {
+            matches!(operator, ComparisonOp::LessThan | ComparisonOp::LessOrEqual)
+        }
+        Condition::Threshold { .. } => true,
+        Condition::And(a, b) | Condition::Or(a, b) => is_hard_limit(a) || is_hard_limit(b),
+        _ => false,
+    }
+}
+
+/// English words and phrases that leave the meaning of a rule open.
+static VAGUE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\b(reasonabl[ey]|appropriate|as deemed|deemed fit|adequate(ly)?|substantial(ly)?|significant(ly)?|sufficient(ly)?|promptly|timely|as soon as practicable|where practicable|may or may not|and/or|etc\.|and so on|unduly|good cause|satisfactory)",
+    )
+    .ok()
+});
+
+/// The prose of one value of a change.
+fn prose(change: &Change, value: Option<&String>) -> String {
+    let Some(value) = value else {
+        return String::new();
+    };
+    let described = |condition: Condition| match condition {
+        Condition::Custom { description } => description,
+        _ => String::new(),
+    };
+    match &change.target {
+        ChangeTarget::Title | ChangeTarget::DiscretionLogic => value.clone(),
+        ChangeTarget::Effect => debug_text::read::<Effect>(value)
+            .map(|effect| effect.description)
+            .unwrap_or_default(),
+        ChangeTarget::Precondition { .. } => debug_text::read::<Condition>(value)
+            .map(described)
+            .unwrap_or_default(),
+        ChangeTarget::Metadata { .. } => debug_text::read::<StatuteException>(value)
+            .map(|exception| {
+                format!(
+                    "{} {}",
+                    exception.description,
+                    described(exception.condition)
+                )
+            })
+            .unwrap_or_default(),
+    }
+}
+
+/// Whether a change brings in a vague term that the old text did not have.
+fn adds_vague_wording(diff: &StatuteDiff) -> bool {
+    let Some(vague) = VAGUE.as_ref() else {
+        return false;
+    };
+    let terms = |text: &str| -> BTreeSet<String> {
+        vague
+            .find_iter(text)
+            .map(|found| found.as_str().to_lowercase())
+            .collect()
+    };
+    diff.changes.iter().any(|change| {
+        let before = terms(&prose(change, change.old_value.as_ref()));
+        !terms(&prose(change, change.new_value.as_ref())).is_subset(&before)
+    })
+}
+
+/// The confidence of a detector that reads typed values: it is sure or silent.
+fn certainty(detected: bool) -> f64 {
+    if detected { 1.0 } else { 0.0 }
+}
+
+fn changes_discretion(diff: &StatuteDiff, how: ChangeType) -> f64 {
+    certainty(diff.changes.iter().any(|change| {
+        change.change_type == how && matches!(change.target, ChangeTarget::DiscretionLogic)
+    }))
+}
+
+/// The changes of preconditions and exceptions.
+fn requirements(diff: &StatuteDiff) -> impl Iterator<Item = &Change> {
+    diff.changes.iter().filter(|change| {
+        matches!(change.target, ChangeTarget::Precondition { .. })
+            || metadata_field(&change.target) == Some(MetadataField::Exception)
+    })
+}
+
+/// Whether a condition of one kind was replaced by another of that kind.
+fn adjusts(diff: &StatuteDiff, kind: impl Fn(&Condition) -> bool) -> bool {
+    let is_kind = |text: &Option<String>| {
+        text.as_ref()
+            .and_then(|text| debug_text::read::<Condition>(text))
+            .is_some_and(|condition| kind(&condition))
+    };
+    requirements(diff).any(|change| {
+        change.change_type == ChangeType::Modified
+            && is_kind(&change.old_value)
+            && is_kind(&change.new_value)
+    })
+}
+
 /// Historical pattern tracker for learning from past amendments.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HistoricalPatternTracker {
@@ -741,21 +893,22 @@ impl HistoricalPatternTracker {
             .or_insert(0) += 1;
     }
 
-    /// Gets success rate for a pattern.
+    /// Gets success rate for a pattern: NaN when no outcome was recorded, see
+    /// [`Self::observed_success_rate`].
     pub fn success_rate(&self, pattern_id: &str) -> f64 {
-        let successes = self
-            .successful_patterns
-            .get(pattern_id)
-            .copied()
-            .unwrap_or(0);
-        let failures = self.failed_patterns.get(pattern_id).copied().unwrap_or(0);
-        let total = successes + failures;
+        self.observed_success_rate(pattern_id).unwrap_or(f64::NAN)
+    }
 
-        if total == 0 {
-            0.5 // Unknown
-        } else {
-            successes as f64 / total as f64
-        }
+    /// The share of successes among the recorded outcomes of a pattern; `None`
+    /// when there are none.
+    #[must_use]
+    pub fn observed_success_rate(&self, pattern_id: &str) -> Option<f64> {
+        let count = |outcomes: &HashMap<String, usize>| {
+            outcomes.get(pattern_id).copied().unwrap_or(0) as f64
+        };
+        let successes = count(&self.successful_patterns);
+        let total = successes + count(&self.failed_patterns);
+        (total > 0.0).then(|| successes / total)
     }
 
     /// Gets pattern frequency.
@@ -784,6 +937,7 @@ impl Default for HistoricalPatternTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Severity;
     use crate::{Change, ChangeTarget, ImpactAssessment};
 
     fn create_test_diff() -> StatuteDiff {
@@ -794,8 +948,14 @@ mod tests {
                 change_type: ChangeType::Modified,
                 target: ChangeTarget::Precondition { index: 0 },
                 description: "Age threshold changed".to_string(),
-                old_value: Some("Age >= 65".to_string()),
-                new_value: Some("Age >= 67".to_string()),
+                old_value: Some(format!(
+                    "{:?}",
+                    Condition::age(ComparisonOp::GreaterOrEqual, 65)
+                )),
+                new_value: Some(format!(
+                    "{:?}",
+                    Condition::age(ComparisonOp::GreaterOrEqual, 67)
+                )),
             }],
             impact: ImpactAssessment {
                 severity: Severity::Moderate,
@@ -831,6 +991,62 @@ mod tests {
     }
 
     #[test]
+    fn cliffs_and_retroactivity_are_judged_on_typed_values() {
+        let limit = |value| Condition::income(ComparisonOp::LessThan, value);
+        let mut old = Statute::new("law", "Threshold", Effect::new(EffectType::Grant, "Limit"))
+            .with_precondition(limit(500));
+        old.temporal_validity.amended_at = DateTime::from_timestamp(0, 0);
+        let mut new = old.clone();
+        new.preconditions = vec![limit(300)];
+        new.temporal_validity.effective_date = NaiveDate::from_ymd_opt(1969, 1, 1);
+        let ids = |result: PatternDetectionResult| -> Vec<String> {
+            result.anti_patterns.into_iter().map(|p| p.id).collect()
+        };
+        let found = ids(analyze_patterns_between(&old, &new).unwrap());
+        assert!(found.contains(&"benefit-cliff".to_string()));
+        assert!(found.contains(&"retroactive-restriction".to_string()));
+        // The diff alone does not say when the amendment was made.
+        let alone = ids(analyze_patterns(&crate::diff(&old, &new).unwrap()));
+        assert!(!alone.contains(&"retroactive-restriction".to_string()));
+
+        let mut tapered = new.clone();
+        tapered.effect = tapered.effect.with_parameter("phase_out_rate", "0.5");
+        tapered.temporal_validity.effective_date = NaiveDate::from_ymd_opt(1999, 1, 1);
+        let found = ids(analyze_patterns_between(&old, &tapered).unwrap());
+        assert!(!found.contains(&"benefit-cliff".to_string()));
+        assert!(!found.contains(&"retroactive-restriction".to_string()));
+        assert!(!found.contains(&"breaking-without-transition".to_string()));
+        // A title that only says "Threshold" or "Limit" is no cliff.
+        let mut retitled = old.clone();
+        retitled.title = "Threshold limit".to_string();
+        let found = ids(analyze_patterns_between(&old, &retitled).unwrap());
+        assert!(found.is_empty(), "{found:?}");
+    }
+
+    #[test]
+    fn a_lowered_age_limit_is_an_expansion() {
+        let aged = |value| {
+            Statute::new("law", "Law", Effect::new(EffectType::Grant, "Benefit"))
+                .with_precondition(Condition::age(ComparisonOp::GreaterOrEqual, value))
+        };
+        let ids = |old, new| -> Vec<String> {
+            analyze_patterns(&crate::diff(&aged(old), &aged(new)).unwrap())
+                .patterns
+                .into_iter()
+                .map(|p| p.id)
+                .collect()
+        };
+        assert_eq!(
+            ids(21, 18),
+            ["age-threshold-adjustment", "eligibility-expansion"]
+        );
+        assert_eq!(
+            ids(18, 21),
+            ["age-threshold-adjustment", "eligibility-restriction"]
+        );
+    }
+
+    #[test]
     fn test_analyze_patterns() {
         let diff = create_test_diff();
         let result = analyze_patterns(&diff);
@@ -848,7 +1064,8 @@ mod tests {
         tracker.record_success("age-threshold-adjustment");
 
         assert_eq!(tracker.frequency("age-threshold-adjustment"), 2);
-        assert!(tracker.success_rate("age-threshold-adjustment") > 0.0);
+        assert_eq!(tracker.success_rate("age-threshold-adjustment"), 1.0);
+        assert_eq!(tracker.observed_success_rate("never seen"), None);
     }
 
     #[test]

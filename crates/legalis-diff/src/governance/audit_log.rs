@@ -1,10 +1,14 @@
 //! Enterprise audit logs with retention policies.
 //!
 //! An [`EnterpriseAuditLog`] is an append-only, **SHA-256 hash-chained** log:
-//! each [`EnterpriseAuditEntry`] embeds the hash of the previous entry, so any
+//! each [`EnterpriseAuditEntry`] embeds the hash of the previous entry, so a
 //! modification, reordering or deletion of an interior entry is detectable via
-//! [`EnterpriseAuditLog::verify_integrity`]. On top of that it adds enterprise
-//! retention features:
+//! [`EnterpriseAuditLog::verify_integrity`]. Whoever can write the log can also
+//! compute the hashes anew or cut off its end: keep [`EnterpriseAuditLog::head`]
+//! where they cannot write and check with
+//! [`EnterpriseAuditLog::verify_against`], or use [`crate::security::AuditTrail`],
+//! whose entries are signed. On top of that it adds enterprise retention
+//! features:
 //!
 //! - [`RetentionPolicy`] — purge by maximum age and/or maximum entry count,
 //!   with a minimum-retention floor and a global freeze.
@@ -16,8 +20,7 @@
 //!   time range and export to CSV.
 //!
 //! This is intentionally distinct from [`crate::enterprise::AuditTrail`] (a
-//! simple unchained list), [`crate::security::AuditTrail`] (a non-cryptographic
-//! `DefaultHasher` chain) and [`crate::audit`] (change lifecycle/attribution).
+//! simple unchained list), [`crate::security::AuditTrail`] (signed entries) and [`crate::audit`] (change lifecycle/attribution).
 //!
 //! # Example
 //!
@@ -33,6 +36,8 @@
 //! assert_eq!(log.len(), 2);
 //! ```
 
+use crate::crypto_contexts::ENTERPRISE_AUDIT_ENTRY;
+use crate::formats::csv_escape;
 use crate::governance::{glob_match, sha256_parts};
 use crate::{DiffError, DiffResult};
 use chrono::{DateTime, Duration, Utc};
@@ -174,12 +179,49 @@ pub struct EnterpriseAuditEntry {
     pub metadata: BTreeMap<String, String>,
     /// Hash of the previous entry (or the checkpoint/genesis hash).
     pub prev_hash: String,
-    /// This entry's hash.
+    /// This entry's hash: `v2:` and hex digits, over every other field.
+    /// Entries of 0.1.6 have no prefix; their hash leaves out fractions of a
+    /// second and does not separate the metadata unambiguously.
     pub entry_hash: String,
 }
 
+/// Marks a hash of the present format.
+const HASH_PREFIX: &str = "v2:";
+
 impl EnterpriseAuditEntry {
     fn digest(seq: u64, timestamp: DateTime<Utc>, event: &AuditEvent, prev_hash: &str) -> String {
+        let seq = seq.to_le_bytes();
+        let seconds = timestamp.timestamp().to_le_bytes();
+        let nanos = timestamp.timestamp_subsec_nanos().to_le_bytes();
+        // `sha256_parts` separates the parts by their lengths; everything but
+        // the metadata has a fixed position.
+        let mut parts: Vec<&[u8]> = vec![
+            ENTERPRISE_AUDIT_ENTRY.as_bytes(),
+            &seq,
+            &seconds,
+            &nanos,
+            event.actor.as_bytes(),
+            event.action.as_bytes(),
+            event.resource.as_bytes(),
+            event.outcome.label().as_bytes(),
+            event.severity.label().as_bytes(),
+            event.message.as_bytes(),
+            prev_hash.as_bytes(),
+        ];
+        for (key, value) in &event.metadata {
+            parts.push(key.as_bytes());
+            parts.push(value.as_bytes());
+        }
+        format!("{HASH_PREFIX}{}", sha256_parts(&parts))
+    }
+
+    /// The hash of 0.1.6.
+    fn legacy_digest(
+        seq: u64,
+        timestamp: DateTime<Utc>,
+        event: &AuditEvent,
+        prev_hash: &str,
+    ) -> String {
         let mut meta = String::new();
         for (k, v) in &event.metadata {
             meta.push_str(k);
@@ -211,7 +253,18 @@ impl EnterpriseAuditEntry {
             message: self.message.clone(),
             metadata: self.metadata.clone(),
         };
-        Self::digest(self.seq, self.timestamp, &event, &self.prev_hash)
+        let digest = if self.entry_hash.starts_with(HASH_PREFIX) {
+            Self::digest
+        } else {
+            Self::legacy_digest
+        };
+        digest(self.seq, self.timestamp, &event, &self.prev_hash)
+    }
+
+    /// Whether the hash is one of 0.1.6.
+    #[must_use]
+    pub fn is_legacy(&self) -> bool {
+        !self.entry_hash.starts_with(HASH_PREFIX)
     }
 }
 
@@ -266,12 +319,23 @@ impl RetentionPolicy {
     }
 
     fn max_age(&self) -> Option<Duration> {
-        self.max_age_seconds.map(Duration::seconds)
+        self.max_age_seconds.map(duration_of)
     }
 
     fn min_retention(&self) -> Option<Duration> {
-        self.min_retention_seconds.map(Duration::seconds)
+        self.min_retention_seconds.map(duration_of)
     }
+}
+
+/// These seconds, or the longest time there is in their direction when they are
+/// more than that.
+fn duration_of(seconds: i64) -> Duration {
+    let longest = if seconds < 0 {
+        Duration::MIN
+    } else {
+        Duration::MAX
+    };
+    Duration::try_seconds(seconds).unwrap_or(longest)
 }
 
 /// The result of [`EnterpriseAuditLog::verify_integrity`].
@@ -398,7 +462,39 @@ impl AuditQuery {
     }
 }
 
-/// A tamper-evident, hash-chained enterprise audit log.
+/// Checks that entries, for example ones read from [`EnterpriseAuditLog::to_json`],
+/// are a chain that continues `checkpoint` ([`EnterpriseAuditLog::checkpoint`];
+/// 64 zeros for a log that was never purged). An entry of 0.1.6 after one of
+/// this version breaks the chain.
+#[must_use]
+pub fn verify_entries(entries: &[EnterpriseAuditEntry], checkpoint: &str) -> IntegrityReport {
+    let mut previous: Option<&EnterpriseAuditEntry> = None;
+    for entry in entries {
+        let continues = match previous {
+            Some(previous) => {
+                entry.prev_hash == previous.entry_hash
+                    && previous.seq.checked_add(1) == Some(entry.seq)
+                    && (previous.is_legacy() || !entry.is_legacy())
+            }
+            None => entry.prev_hash == checkpoint,
+        };
+        if !continues || entry.recompute() != entry.entry_hash {
+            return IntegrityReport {
+                ok: false,
+                checked: entries.len(),
+                first_broken_seq: Some(entry.seq),
+            };
+        }
+        previous = Some(entry);
+    }
+    IntegrityReport {
+        ok: true,
+        checked: entries.len(),
+        first_broken_seq: None,
+    }
+}
+
+/// A hash-chained enterprise audit log.
 #[derive(Debug, Clone)]
 pub struct EnterpriseAuditLog {
     entries: Vec<EnterpriseAuditEntry>,
@@ -504,24 +600,36 @@ impl EnterpriseAuditLog {
         self.legal_holds.contains(resource)
     }
 
+    /// The hash of the latest entry (of the purged or empty log: where the next
+    /// entry continues). Keep it elsewhere for [`Self::verify_against`].
+    #[must_use]
+    pub fn head(&self) -> &str {
+        &self.last_hash
+    }
+
+    /// The hash that the first retained entry continues.
+    #[must_use]
+    pub fn checkpoint(&self) -> &str {
+        &self.checkpoint_hash
+    }
+
     /// Verifies the integrity of the hash chain from the checkpoint forward.
     pub fn verify_integrity(&self) -> IntegrityReport {
-        let mut prev = self.checkpoint_hash.clone();
-        for entry in &self.entries {
-            if entry.prev_hash != prev || entry.recompute() != entry.entry_hash {
-                return IntegrityReport {
-                    ok: false,
-                    checked: self.entries.len(),
-                    first_broken_seq: Some(entry.seq),
-                };
-            }
-            prev = entry.entry_hash.clone();
-        }
-        IntegrityReport {
-            ok: true,
-            checked: self.entries.len(),
-            first_broken_seq: None,
-        }
+        let mut report = verify_entries(&self.entries, &self.checkpoint_hash);
+        let last = self.entries.last().map(|entry| &entry.entry_hash);
+        report.ok &= *last.unwrap_or(&self.checkpoint_hash) == self.last_hash;
+        report
+    }
+
+    /// [`Self::verify_integrity`], and the log contains the entry with the
+    /// hash `head` that the caller kept: nobody computed the log anew up to
+    /// there or cut it off before it. False when that entry was purged, unless
+    /// it is the checkpoint.
+    #[must_use]
+    pub fn verify_against(&self, head: &str) -> bool {
+        self.verify_integrity().ok
+            && (self.checkpoint_hash == head
+                || self.entries.iter().any(|entry| entry.entry_hash == head))
     }
 
     /// Enforces the retention policy at time `now`, purging a contiguous prefix
@@ -629,18 +737,37 @@ impl EnterpriseAuditLog {
     }
 }
 
-/// Escapes a CSV field, quoting when it contains a comma, quote or newline.
-fn csv_escape(field: &str) -> String {
-    if field.contains(',') || field.contains('"') || field.contains('\n') {
-        format!("\"{}\"", field.replace('"', "\"\""))
-    } else {
-        field.to_string()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_field_is_covered_and_a_rewritten_log_is_noticed() {
+        let at = DateTime::from_timestamp(1_700_000_000, 5).unwrap();
+        let event = AuditEvent::new("a", "b", "c", AuditOutcome::Success).with_metadata("k", "v");
+        let mut log = EnterpriseAuditLog::new();
+        log.append_at(event.clone(), at);
+        log.append_at(event.clone(), at);
+        let head = log.head().to_string();
+        assert!(log.verify_against(&head));
+
+        // 0.1.6 noticed neither of these.
+        let mut later = log.clone();
+        later.entries[1].timestamp = DateTime::from_timestamp(1_700_000_000, 6).unwrap();
+        assert_eq!(later.verify_integrity().first_broken_seq, Some(1));
+        let mut merged = log.clone();
+        merged.entries[1].metadata = BTreeMap::from([("k=v\u{1e}x".to_string(), String::new())]);
+        assert!(!merged.verify_integrity().ok);
+
+        let mut rewritten = EnterpriseAuditLog::new();
+        rewritten.append_at(event.clone(), at);
+        rewritten.append_at(event.with_message("other"), at);
+        assert!(rewritten.verify_integrity().ok);
+        assert!(!rewritten.verify_against(&head));
+        let mut cut = log.clone();
+        cut.entries.pop();
+        assert!(!cut.verify_integrity().ok);
+    }
 
     fn event(actor: &str, action: &str, resource: &str, outcome: AuditOutcome) -> AuditEvent {
         AuditEvent::new(actor, action, resource, outcome)

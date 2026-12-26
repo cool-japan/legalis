@@ -1,0 +1,33 @@
+// Compilation test suite for AdultGrant, derived from its source.
+// Needs: npm install --save-dev hardhat@2 @nomicfoundation/hardhat-toolbox@hh2
+// Run with: npx hardhat test
+const { expect } = require("chai");
+const { artifacts, ethers } = require("hardhat");
+
+describe("AdultGrant Compilation Tests", function () {
+
+  it("should compile to code that a chain accepts", async function () {
+    const artifact = await artifacts.readArtifact("AdultGrant");
+    const size = (artifact.deployedBytecode.length - 2) / 2;
+    expect(size).to.be.greaterThan(0);
+    // EIP-170 limits the code of a contract
+    expect(size).to.be.at.most(24576);
+  });
+
+  it("should have the functions of the source", async function () {
+    const artifact = await artifacts.readArtifact("AdultGrant");
+    const abi = new ethers.Interface(artifact.abi);
+    const wanted = [
+      "checkEligibility(uint256,bool)",
+      "applyEffect(address)",
+      "owner()",
+      "eligible(address)",
+    ];
+    for (const signature of wanted) {
+      expect(abi.getFunction(signature), signature).to.not.equal(null);
+    }
+    // and no others
+    const found = artifact.abi.filter((entry) => entry.type === "function");
+    expect(found.length).to.equal(wanted.length);
+  });
+});

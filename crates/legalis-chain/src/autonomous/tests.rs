@@ -400,9 +400,9 @@ fn test_self_healing_checkpoint_and_reward_structure() {
     assert!(src.contains("uint256 public constant KEEPER_REWARD = 1000000000000000 wei;"));
     assert!(src.contains("band[INV_COLLATERAL_RATIO_BPS] = Band(11000, 1000000, true);"));
     // Reentrancy-guarded, checkpoint-restoring report path.
-    assert!(
-        src.contains("function reportHealth(bytes32 key, uint256 value) external nonReentrant {")
-    );
+    assert!(src.contains(
+        "function reportHealth(bytes32 key, uint256 value) external onlyReporter nonReentrant {"
+    ));
     assert!(src.contains("_restoreCheckpoint();"));
     assert!(src.contains("function setParam(bytes32 key, uint256 value) external onlyOwner {"));
     // Keeper reward + funding sink.
@@ -426,7 +426,9 @@ fn test_self_healing_minimal_structure() {
     assert!(!src.contains("_restoreCheckpoint"));
     assert!(!src.contains("function setParam"));
     assert!(!src.contains("receive() external payable"));
-    assert!(src.contains("function reportHealth(bytes32 key, uint256 value) external {"));
+    assert!(
+        src.contains("function reportHealth(bytes32 key, uint256 value) external onlyReporter {")
+    );
 }
 
 // --- Auto-optimizer generator --------------------------------------------------

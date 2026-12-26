@@ -1,0 +1,191 @@
+# @version ^0.3.10
+# @title MevProtectedIntentPlain
+# @notice The deposit is returned
+# @dev An intent: a solver brings the outcome about, and is paid when it is there.
+# Its owner signs orders for a relay that keeps them to itself
+# Wishes for the solver, not checked here: network default, protection against reordering, other chains allowed
+
+# Carries out intents: brings about the outcome of one, with the ether that comes along
+interface IntentSolver:
+    def solve(intent_id: bytes32, instructions: Bytes[4096]): payable
+enum IntentStatus:
+    PENDING
+    COMPLETED
+    CANCELLED
+
+struct Intent:
+    id: String[64]
+    outcome: String[256]
+    deadline: uint256
+    status: IntentStatus
+    solver: address
+    solver_fee: uint256
+
+intent: public(Intent)
+owner: public(immutable(address))
+# The name of the intent for solvers
+intent_id: public(immutable(bytes32))
+# Most that a solver is paid, in basis points of the ether it is given
+MAX_FEE_BPS: public(constant(uint256)) = 1000
+
+event IntentCreated:
+    id: String[64]
+    outcome: String[256]
+    deadline: uint256
+
+event IntentCompleted:
+    id: String[64]
+    solver: indexed(address)
+    fee: uint256
+    timestamp: uint256
+
+event IntentCancelled:
+    id: String[64]
+
+# Who hands in the orders; the owner gives them to nobody else
+private_relay: public(address)
+# The nonce of the next order
+order_nonce: public(uint256)
+EXECUTION_TYPEHASH: public(constant(bytes32)) = keccak256("Execution(address solver,uint256 value,uint256 fee,bytes instructions,uint256 nonce,uint256 deadline)")
+
+event RelaySet:
+    relay: indexed(address)
+
+@external
+@payable
+def __init__(relay: address):
+    """State the intent. The ether for it comes along or later"""
+    owner = msg.sender
+    intent_id = keccak256(_abi_encode(chain.id, self, keccak256("plain")))
+    self.intent = Intent({
+        id: "plain",
+        outcome: "The deposit is returned",
+        deadline: 4000000000,
+        status: IntentStatus.PENDING,
+        solver: empty(address),
+        solver_fee: 0
+    })
+    assert relay != empty(address), "Relay required"
+    self.private_relay = relay
+    log IntentCreated(self.intent.id, self.intent.outcome, self.intent.deadline)
+
+@external
+@payable
+def __default__():
+    pass
+
+@internal
+@view
+def _preconditions() -> bool:
+    return True
+
+@internal
+@view
+def _postconditions() -> bool:
+    if not (0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed.balance >= 1000):
+        return False
+    return True
+
+@external
+@view
+def check_preconditions() -> bool:
+    """Whether all preconditions hold now"""
+    return self._preconditions()
+
+@external
+@view
+def check_postconditions() -> bool:
+    """Whether all postconditions hold now"""
+    return self._postconditions()
+
+@internal
+@view
+def _available() -> uint256:
+    return self.balance
+
+@internal
+@view
+def _require_ready(amount: uint256, fee: uint256):
+    assert self.intent.status == IntentStatus.PENDING, "Intent not pending"
+    assert block.timestamp <= self.intent.deadline, "Intent expired"
+    assert fee <= amount * MAX_FEE_BPS / 10000, "Fee too high"
+    assert self._available() >= amount + fee, "Not enough ether"
+    assert self._preconditions(), "Preconditions not met"
+    # Nobody is paid for what is there already.
+    assert not self._postconditions(), "Outcome already there"
+
+@internal
+def _send(to: address, amount: uint256):
+    if amount > 0:
+        raw_call(to, b"", value=amount)
+
+@internal
+def _execute(solver: address, amount: uint256, fee: uint256, instructions: Bytes[4096]):
+    self._require_ready(amount, fee)
+    assert solver.is_contract, "Solver has no code"
+    self.intent.status = IntentStatus.COMPLETED
+    self.intent.solver = solver
+    self.intent.solver_fee = fee
+    IntentSolver(solver).solve(intent_id, instructions, value=amount)
+    self._send(solver, fee)
+    assert self._postconditions(), "Postconditions not met"
+    log IntentCompleted(self.intent.id, solver, fee, block.timestamp)
+
+@internal
+@view
+def _domain_separator() -> bytes32:
+    return keccak256(_abi_encode(
+        keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"),
+        keccak256("MevProtectedIntentPlain"),
+        keccak256("1"),
+        chain.id,
+        self
+    ))
+
+@external
+@view
+def domain_separator() -> bytes32:
+    """The EIP-712 domain separator"""
+    return self._domain_separator()
+
+@external
+def set_relay(relay: address):
+    """Name another relay"""
+    assert msg.sender == owner, "Not authorized"
+    assert relay != empty(address), "Relay required"
+    self.private_relay = relay
+    log RelaySet(relay)
+
+@external
+@nonreentrant("intent")
+def execute_order(solver: address, amount: uint256, fee: uint256, instructions: Bytes[4096], deadline: uint256, v: uint8, r: bytes32, s: bytes32):
+    """Execute what the owner signed and gave to the relay"""
+    assert msg.sender == self.private_relay, "Use the private relay"
+    assert block.timestamp <= deadline, "Order expired"
+    statement: bytes32 = keccak256(_abi_encode(
+        EXECUTION_TYPEHASH, solver, amount, fee, keccak256(instructions), self.order_nonce, deadline
+    ))
+    digest: bytes32 = keccak256(concat(b"\x19\x01", self._domain_separator(), statement))
+    # Of the two signatures (r, s) and (r, -s) only the lower one is accepted.
+    assert convert(s, uint256) <= 57896044618658097711785492504343953926418782139537452191302581570759080747168, "Not signed"
+    assert ecrecover(digest, v, r, s) == owner, "Not signed"
+    self.order_nonce += 1
+    self._execute(solver, amount, fee, instructions)
+
+@external
+@nonreentrant("intent")
+def cancel_intent():
+    """Give up the intent, and take back the ether"""
+    assert msg.sender == owner, "Not authorized"
+    assert self.intent.status == IntentStatus.PENDING, "Cannot cancel"
+    self.intent.status = IntentStatus.CANCELLED
+    log IntentCancelled(self.intent.id)
+    self._send(owner, self._available())
+
+@external
+@nonreentrant("intent")
+def withdraw():
+    """Take the ether that is left when the intent is completed or cancelled"""
+    assert msg.sender == owner, "Not authorized"
+    assert self.intent.status != IntentStatus.PENDING, "Intent pending"
+    self._send(owner, self._available())

@@ -1,0 +1,35 @@
+# Contract Audit Report
+
+**Contract:** Bank
+**Platform:** Solidity
+**Date:** 2026-04-01
+**Minimum severity:** Info
+
+## Findings
+
+- **High** pay writes total after an external call [WRITE\_AFTER\_CALL] (line 30): the transferFrom in line 25 can call back while total still has its old value. Remedy: write the state before the call, or use a reentrancy guard
+- **High** sweep writes accounts after an external call [WRITE\_AFTER\_CALL] (line 36): the call in line 34 can call back while accounts still has its old value. Remedy: write the state before the call, or use a reentrancy guard
+- **Medium** UncheckedExternalCall (line 25): Nobody looks at the answer of a call, so its failure goes unnoticed. Remedy: Require that the call succeeded
+- **Low** Reentrancy (line 9): pay writes spent after transferFrom in line 25, which can call back while the old value stands. Remedy: Write the state before the call, or use a reentrancy guard
+
+**Score of the rules:** 33 of 100. It starts at 100 and loses 40, 25, 12 or 5 for each
+line with a critical, high, medium or low finding, listed or not.
+
+## Practices
+
+Documented functions that can be called from outside: 0 of 6.
+
+- line 2: `^0.8.20` allows several compilers; deploy with one tested version
+- line 3: transferFrom has no documentation (NatSpec)
+- line 20: receive has no documentation (NatSpec)
+- line 21: pay has no documentation (NatSpec)
+- line 31: shadow has no documentation (NatSpec)
+- line 32: scoped has no documentation (NatSpec)
+- line 33: sweep has no documentation (NatSpec)
+- line 35: a `require` in sweep gives no reason
+- line 33: sweep changes the state without an event
+
+## Limits
+
+The rules look for known patterns. Their findings need a person's judgment, and the absence of
+findings does not show that the contract is safe. This report does not replace an audit by people.

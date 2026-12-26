@@ -3,12 +3,18 @@
 //! This module provides streaming serializers that write RDF data incrementally,
 //! allowing for efficient processing of large statute collections without loading
 //! everything into memory at once.
+//!
+//! Every batch is checked and written by [`crate::rdf_io`], so a batch that
+//! cannot be expressed is refused before any of it reaches the writer.
 
-use crate::{LodError, LodResult, Namespaces, RdfFormat, RdfValue, Triple};
-use std::collections::HashMap;
+use crate::rdf_io::{self, PrefixMap};
+use crate::{LodError, LodResult, Namespaces, RdfFormat, Triple};
 use std::io::Write;
 
 /// A streaming RDF serializer.
+///
+/// Subjects are grouped within a batch, not across batches: a subject whose
+/// statements arrive in two batches appears twice, which means the same.
 pub struct StreamingSerializer<W: Write> {
     writer: W,
     format: RdfFormat,
@@ -29,403 +35,126 @@ impl<W: Write> StreamingSerializer<W> {
         }
     }
 
+    fn put(&mut self, text: &str) -> LodResult<()> {
+        self.writer
+            .write_all(text.as_bytes())
+            .map_err(|e| LodError::SerializationError(e.to_string()))
+    }
+
     /// Writes the RDF header (prefixes, etc.).
+    ///
+    /// # Errors
+    ///
+    /// [`LodError::InvalidUri`] for a base or custom prefix that is not
+    /// valid, and [`LodError::SerializationError`] when the writer fails.
     pub fn write_header(&mut self) -> LodResult<()> {
         if self.header_written {
             return Ok(());
         }
-
-        match self.format {
-            RdfFormat::Turtle | RdfFormat::TriG => {
-                self.write_turtle_header()?;
-            }
-            RdfFormat::RdfXml => {
-                self.write_rdf_xml_header()?;
-            }
-            RdfFormat::JsonLd => {
-                writeln!(self.writer, "{{")
-                    .map_err(|e| LodError::SerializationError(e.to_string()))?;
-                writeln!(self.writer, "  \"@context\": {{")
-                    .map_err(|e| LodError::SerializationError(e.to_string()))?;
-                for (i, (prefix, uri)) in Namespaces::standard_prefixes().iter().enumerate() {
-                    let comma = if i < Namespaces::standard_prefixes().len() - 1 {
-                        ","
-                    } else {
-                        ""
-                    };
-                    writeln!(self.writer, "    \"{}\": \"{}\"{}", prefix, uri, comma)
-                        .map_err(|e| LodError::SerializationError(e.to_string()))?;
-                }
-                writeln!(self.writer, "  }},")
-                    .map_err(|e| LodError::SerializationError(e.to_string()))?;
-                writeln!(self.writer, "  \"@graph\": [")
-                    .map_err(|e| LodError::SerializationError(e.to_string()))?;
-            }
-            RdfFormat::NTriples => {
-                // N-Triples has no header
-            }
-        }
-
+        let prefixes = PrefixMap::new(&self.namespaces)?;
+        let header = match self.format {
+            RdfFormat::Turtle | RdfFormat::TriG => rdf_io::turtle_header(&prefixes),
+            RdfFormat::RdfXml => rdf_io::xml_header(&prefixes),
+            RdfFormat::JsonLd => format!(
+                "{{\n\"@context\": {},\n\"@graph\": [\n",
+                rdf_io::json_ld_context(&prefixes)
+            ),
+            RdfFormat::NTriples => String::new(),
+        };
+        self.put(&header)?;
         self.header_written = true;
         Ok(())
     }
 
-    fn write_turtle_header(&mut self) -> LodResult<()> {
-        for (prefix, uri) in Namespaces::standard_prefixes() {
-            writeln!(self.writer, "@prefix {}: <{}> .", prefix, uri)
-                .map_err(|e| LodError::SerializationError(e.to_string()))?;
-        }
-        writeln!(self.writer, "@base <{}> .", self.namespaces.base)
-            .map_err(|e| LodError::SerializationError(e.to_string()))?;
-        for (prefix, uri) in &self.namespaces.custom {
-            writeln!(self.writer, "@prefix {}: <{}> .", prefix, uri)
-                .map_err(|e| LodError::SerializationError(e.to_string()))?;
-        }
-        writeln!(self.writer).map_err(|e| LodError::SerializationError(e.to_string()))?;
-        Ok(())
-    }
-
-    fn write_rdf_xml_header(&mut self) -> LodResult<()> {
-        writeln!(self.writer, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>")
-            .map_err(|e| LodError::SerializationError(e.to_string()))?;
-        write!(self.writer, "<rdf:RDF").map_err(|e| LodError::SerializationError(e.to_string()))?;
-        for (prefix, uri) in Namespaces::standard_prefixes() {
-            write!(self.writer, "\n    xmlns:{}=\"{}\"", prefix, uri)
-                .map_err(|e| LodError::SerializationError(e.to_string()))?;
-        }
-        writeln!(self.writer, "\n    xml:base=\"{}\">", self.namespaces.base)
-            .map_err(|e| LodError::SerializationError(e.to_string()))?;
-        writeln!(self.writer).map_err(|e| LodError::SerializationError(e.to_string()))?;
-        Ok(())
-    }
-
     /// Writes a batch of triples.
+    ///
+    /// In TriG they go into the default graph; [`Self::write_graph`] names
+    /// one.
+    ///
+    /// # Errors
+    ///
+    /// As [`crate::rdf_io::write`], and [`LodError::SerializationError`]
+    /// when the writer fails.
     pub fn write_triples(&mut self, triples: &[Triple]) -> LodResult<()> {
-        if !self.header_written {
-            self.write_header()?;
-        }
-
-        match self.format {
-            RdfFormat::Turtle => self.write_triples_turtle(triples)?,
-            RdfFormat::NTriples => self.write_triples_ntriples(triples)?,
-            RdfFormat::RdfXml => self.write_triples_rdf_xml(triples)?,
-            RdfFormat::JsonLd => self.write_triples_json_ld(triples)?,
-            RdfFormat::TriG => self.write_triples_turtle(triples)?, // Same as Turtle for now
-        }
-
-        Ok(())
+        self.write_batch(None, triples)
     }
 
-    fn write_triples_turtle(&mut self, triples: &[Triple]) -> LodResult<()> {
-        // Group by subject for prettier output
-        let mut by_subject: HashMap<&str, Vec<&Triple>> = HashMap::new();
-        for triple in triples {
-            by_subject.entry(&triple.subject).or_default().push(triple);
+    /// Writes a batch of triples into the graph called `graph`. The same
+    /// graph may be written in several batches.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::write_triples`]; also [`LodError::unsupported`] when the
+    /// format has no named graphs (only TriG and JSON-LD do).
+    pub fn write_graph(&mut self, graph: &str, triples: &[Triple]) -> LodResult<()> {
+        self.write_batch(Some(graph), triples)
+    }
+
+    fn write_batch(&mut self, graph: Option<&str>, triples: &[Triple]) -> LodResult<()> {
+        self.write_header()?;
+        let prefixes = PrefixMap::new(&self.namespaces)?;
+        if graph.is_some() && !matches!(self.format, RdfFormat::TriG | RdfFormat::JsonLd) {
+            return Err(LodError::unsupported(format!(
+                "named graphs in {}",
+                self.format.mime_type()
+            )));
         }
-
-        for (subject, subject_triples) in by_subject {
-            let subject_str = if subject.starts_with(&self.namespaces.base) {
-                format!("<{}>", subject)
-            } else if let Some(prefixed) = try_prefix(subject) {
-                prefixed
-            } else {
-                format!("<{}>", subject)
-            };
-
-            write!(self.writer, "{}", subject_str)
-                .map_err(|e| LodError::SerializationError(e.to_string()))?;
-
-            for (i, triple) in subject_triples.iter().enumerate() {
-                let sep = if i == 0 { "\n    " } else { " ;\n    " };
-                write!(
-                    self.writer,
-                    "{}{} {}",
-                    sep,
-                    triple.predicate,
-                    self.value_to_turtle(&triple.object)
-                )
-                .map_err(|e| LodError::SerializationError(e.to_string()))?;
+        let mut objects = 0;
+        let text = match self.format {
+            RdfFormat::Turtle => {
+                rdf_io::turtle_subjects(&rdf_io::group(triples, &prefixes)?, &prefixes, "")
             }
-            writeln!(self.writer, " .").map_err(|e| LodError::SerializationError(e.to_string()))?;
-            writeln!(self.writer).map_err(|e| LodError::SerializationError(e.to_string()))?;
-        }
-
-        Ok(())
-    }
-
-    fn write_triples_ntriples(&mut self, triples: &[Triple]) -> LodResult<()> {
-        for triple in triples {
-            let subject = expand_uri(&triple.subject, &self.namespaces);
-            let predicate = expand_uri(&triple.predicate, &self.namespaces);
-            let object = self.value_to_ntriples(&triple.object);
-
-            writeln!(self.writer, "<{}> <{}> {} .", subject, predicate, object)
-                .map_err(|e| LodError::SerializationError(e.to_string()))?;
-        }
-        Ok(())
-    }
-
-    fn write_triples_rdf_xml(&mut self, triples: &[Triple]) -> LodResult<()> {
-        // Group by subject
-        let mut by_subject: HashMap<&str, Vec<&Triple>> = HashMap::new();
-        for triple in triples {
-            by_subject.entry(&triple.subject).or_default().push(triple);
-        }
-
-        for (subject, subject_triples) in by_subject {
-            // Find the primary type
-            let rdf_type = subject_triples
-                .iter()
-                .find(|t| t.predicate == "rdf:type")
-                .and_then(|t| match &t.object {
-                    RdfValue::Uri(u) => Some(u.clone()),
-                    _ => None,
-                })
-                .unwrap_or_else(|| "rdf:Description".to_string());
-
-            writeln!(self.writer, "  <{} rdf:about=\"{}\">", rdf_type, subject)
-                .map_err(|e| LodError::SerializationError(e.to_string()))?;
-
-            for triple in subject_triples {
-                if triple.predicate == "rdf:type" {
-                    continue; // Already handled
-                }
-                writeln!(
-                    self.writer,
-                    "    {}",
-                    self.triple_to_rdf_xml_element(triple)
-                )
-                .map_err(|e| LodError::SerializationError(e.to_string()))?;
-            }
-
-            writeln!(self.writer, "  </{}>\n", rdf_type)
-                .map_err(|e| LodError::SerializationError(e.to_string()))?;
-        }
-
-        Ok(())
-    }
-
-    fn write_triples_json_ld(&mut self, triples: &[Triple]) -> LodResult<()> {
-        // Group by subject
-        let mut by_subject: HashMap<&str, Vec<&Triple>> = HashMap::new();
-        for triple in triples {
-            by_subject.entry(&triple.subject).or_default().push(triple);
-        }
-
-        for (idx, (subject, subject_triples)) in by_subject.iter().enumerate() {
-            if idx > 0 || self.subject_count > 0 {
-                writeln!(self.writer, "    ,")
-                    .map_err(|e| LodError::SerializationError(e.to_string()))?;
-            }
-
-            writeln!(self.writer, "    {{")
-                .map_err(|e| LodError::SerializationError(e.to_string()))?;
-            writeln!(self.writer, "      \"@id\": \"{}\",", subject)
-                .map_err(|e| LodError::SerializationError(e.to_string()))?;
-
-            // Write properties
-            for (i, triple) in subject_triples.iter().enumerate() {
-                let value = match &triple.object {
-                    RdfValue::Uri(uri) => format!("{{\"@id\": \"{}\"}}", uri),
-                    RdfValue::Literal(s, None) => format!("\"{}\"", escape_json(s)),
-                    RdfValue::Literal(s, Some(lang)) => {
-                        format!(
-                            "{{\"@value\": \"{}\", \"@language\": \"{}\"}}",
-                            escape_json(s),
-                            lang
-                        )
-                    }
-                    RdfValue::TypedLiteral(s, dtype) => {
-                        format!(
-                            "{{\"@value\": \"{}\", \"@type\": \"{}\"}}",
-                            escape_json(s),
-                            dtype
-                        )
-                    }
-                    RdfValue::BlankNode(id) => format!("{{\"@id\": \"_:{}\"}}", id),
-                };
-
-                let comma = if i < subject_triples.len() - 1 {
-                    ","
-                } else {
-                    ""
-                };
-                writeln!(
-                    self.writer,
-                    "      \"{}\": {}{}",
-                    triple.predicate, value, comma
-                )
-                .map_err(|e| LodError::SerializationError(e.to_string()))?;
-            }
-
-            write!(self.writer, "    }}")
-                .map_err(|e| LodError::SerializationError(e.to_string()))?;
-        }
-
-        self.subject_count += by_subject.len();
-        Ok(())
-    }
-
-    /// Writes the RDF footer and finalizes the output.
-    pub fn finalize(mut self) -> LodResult<W> {
-        match self.format {
+            RdfFormat::TriG => rdf_io::trig_block(graph, triples, &prefixes)?,
+            RdfFormat::NTriples => rdf_io::n_triples(triples, &prefixes)?,
             RdfFormat::RdfXml => {
-                writeln!(self.writer, "</rdf:RDF>")
-                    .map_err(|e| LodError::SerializationError(e.to_string()))?;
+                rdf_io::xml_subjects(&rdf_io::group(triples, &prefixes)?, &prefixes)?
             }
             RdfFormat::JsonLd => {
-                writeln!(self.writer).map_err(|e| LodError::SerializationError(e.to_string()))?;
-                writeln!(self.writer, "  ]")
-                    .map_err(|e| LodError::SerializationError(e.to_string()))?;
-                writeln!(self.writer, "}}")
-                    .map_err(|e| LodError::SerializationError(e.to_string()))?;
+                let nodes = rdf_io::json_ld_nodes(&rdf_io::group(triples, &prefixes)?, &prefixes)?;
+                let nodes: Vec<serde_json::Value> = match graph {
+                    None => nodes.into_iter().map(serde_json::Value::Object).collect(),
+                    Some(name) => vec![rdf_io::json_ld_graph(name, nodes, &prefixes)?],
+                };
+                let mut text = String::new();
+                for node in &nodes {
+                    if self.subject_count + objects > 0 {
+                        text.push_str(",\n");
+                    }
+                    text.push_str(&node.to_string());
+                    objects += 1;
+                }
+                text
             }
-            _ => {
-                // Turtle, N-Triples, TriG have no footer
-            }
-        }
+        };
+        self.put(&text)?;
+        self.subject_count += objects;
+        Ok(())
+    }
 
+    /// Writes the RDF footer and finalizes the output. A header that was not
+    /// written yet is written first, so an empty export is a valid document.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::write_header`].
+    pub fn finalize(mut self) -> LodResult<W> {
+        self.write_header()?;
+        match self.format {
+            RdfFormat::RdfXml => self.put("</rdf:RDF>\n")?,
+            RdfFormat::JsonLd => self.put("\n]\n}\n")?,
+            RdfFormat::Turtle | RdfFormat::NTriples | RdfFormat::TriG => {}
+        }
         self.writer
             .flush()
             .map_err(|e| LodError::SerializationError(e.to_string()))?;
         Ok(self.writer)
     }
-
-    fn value_to_turtle(&self, value: &RdfValue) -> String {
-        match value {
-            RdfValue::Uri(uri) => {
-                if let Some(prefixed) = try_prefix(uri) {
-                    prefixed
-                } else {
-                    format!("<{}>", uri)
-                }
-            }
-            RdfValue::Literal(s, None) => format!("\"{}\"", escape_string(s)),
-            RdfValue::Literal(s, Some(lang)) => format!("\"{}\"@{}", escape_string(s), lang),
-            RdfValue::TypedLiteral(s, dtype) => {
-                if dtype == "xsd:integer" || dtype == "xsd:boolean" {
-                    s.clone()
-                } else {
-                    format!("\"{}\"^^{}", escape_string(s), dtype)
-                }
-            }
-            RdfValue::BlankNode(id) => format!("_:{}", id),
-        }
-    }
-
-    fn value_to_ntriples(&self, value: &RdfValue) -> String {
-        match value {
-            RdfValue::Uri(uri) => format!("<{}>", expand_uri(uri, &self.namespaces)),
-            RdfValue::Literal(s, None) => format!("\"{}\"", escape_string(s)),
-            RdfValue::Literal(s, Some(lang)) => format!("\"{}\"@{}", escape_string(s), lang),
-            RdfValue::TypedLiteral(s, dtype) => {
-                let full_type = expand_uri(dtype, &self.namespaces);
-                format!("\"{}\"^^<{}>", escape_string(s), full_type)
-            }
-            RdfValue::BlankNode(id) => format!("_:{}", id),
-        }
-    }
-
-    fn triple_to_rdf_xml_element(&self, triple: &Triple) -> String {
-        match &triple.object {
-            RdfValue::Uri(uri) => {
-                format!("<{} rdf:resource=\"{}\"/>", triple.predicate, uri)
-            }
-            RdfValue::Literal(s, None) => {
-                format!(
-                    "<{}>{}</{}>",
-                    triple.predicate,
-                    escape_xml(s),
-                    triple.predicate
-                )
-            }
-            RdfValue::Literal(s, Some(lang)) => {
-                format!(
-                    "<{} xml:lang=\"{}\">{}</{}>",
-                    triple.predicate,
-                    lang,
-                    escape_xml(s),
-                    triple.predicate
-                )
-            }
-            RdfValue::TypedLiteral(s, dtype) => {
-                format!(
-                    "<{} rdf:datatype=\"{}\">{}</{}>",
-                    triple.predicate,
-                    expand_uri(dtype, &self.namespaces),
-                    escape_xml(s),
-                    triple.predicate
-                )
-            }
-            RdfValue::BlankNode(id) => {
-                format!("<{} rdf:nodeID=\"{}\"/>", triple.predicate, id)
-            }
-        }
-    }
-}
-
-/// Tries to convert a URI to prefixed form.
-fn try_prefix(uri: &str) -> Option<String> {
-    for (prefix, ns) in Namespaces::standard_prefixes() {
-        if let Some(suffix) = uri.strip_prefix(ns) {
-            return Some(format!("{}:{}", prefix, suffix));
-        }
-        let prefix_colon = format!("{}:", prefix);
-        if uri.starts_with(&prefix_colon) {
-            return Some(uri.to_string());
-        }
-    }
-    None
-}
-
-/// Expands a prefixed URI to full form.
-fn expand_uri(uri: &str, namespaces: &Namespaces) -> String {
-    for (prefix, ns) in Namespaces::standard_prefixes() {
-        let prefix_colon = format!("{}:", prefix);
-        if uri.starts_with(&prefix_colon) {
-            return format!("{}{}", ns, &uri[prefix_colon.len()..]);
-        }
-    }
-    for (prefix, ns) in &namespaces.custom {
-        let prefix_colon = format!("{}:", prefix);
-        if uri.starts_with(&prefix_colon) {
-            return format!("{}{}", ns, &uri[prefix_colon.len()..]);
-        }
-    }
-    uri.to_string()
-}
-
-/// Escapes a string for Turtle/N-Triples.
-fn escape_string(s: &str) -> String {
-    s.replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('\n', "\\n")
-        .replace('\r', "\\r")
-        .replace('\t', "\\t")
-}
-
-/// Escapes a string for XML.
-fn escape_xml(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
-}
-
-/// Escapes a string for JSON.
-fn escape_json(s: &str) -> String {
-    s.replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('\n', "\\n")
-        .replace('\r', "\\r")
-        .replace('\t', "\\t")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::RdfFormat;
+    use crate::{RdfFormat, RdfValue};
 
     #[test]
     fn test_streaming_turtle() {
@@ -499,5 +228,59 @@ mod tests {
         let output = String::from_utf8(buffer).unwrap();
         assert!(output.contains("test1"));
         assert!(output.contains("test2"));
+    }
+
+    #[test]
+    fn batches_in_every_format_read_back() {
+        let triple = |s: &str, text: &str| Triple {
+            subject: format!("https://example.org/{s}"),
+            predicate: "rdfs:label".to_string(),
+            object: RdfValue::string(text),
+        };
+        let batches = [
+            vec![triple("a", "one"), triple("a", "two")],
+            vec![triple("b", "\"three\"\n"), triple("a", "four")],
+        ];
+        for format in RdfFormat::all_formats() {
+            let mut out = StreamingSerializer::new(Vec::new(), format, Namespaces::default());
+            for batch in &batches {
+                out.write_triples(batch).unwrap();
+            }
+            let text = String::from_utf8(out.finalize().unwrap()).unwrap();
+            let back = rdf_io::parse(format, &text, None).unwrap();
+            assert_eq!(back.len(), 4, "{format:?}\n{text}");
+            let empty = StreamingSerializer::new(Vec::new(), format, Namespaces::default());
+            let text = String::from_utf8(empty.finalize().unwrap()).unwrap();
+            assert_eq!(rdf_io::parse(format, &text, None).unwrap(), Vec::new());
+        }
+    }
+
+    #[test]
+    fn named_graphs_are_kept() {
+        let triple = Triple {
+            subject: "https://example.org/a".to_string(),
+            predicate: "rdfs:label".to_string(),
+            object: RdfValue::string("x"),
+        };
+        let batch = std::slice::from_ref(&triple);
+        for format in RdfFormat::all_formats() {
+            let mut out = StreamingSerializer::new(Vec::new(), format, Namespaces::default());
+            let written = out.write_graph("https://example.org/g", batch);
+            if !matches!(format, RdfFormat::TriG | RdfFormat::JsonLd) {
+                assert!(written.unwrap_err().is_unsupported());
+                continue;
+            }
+            written.unwrap();
+            out.write_triples(batch).unwrap();
+            let text = String::from_utf8(out.finalize().unwrap()).unwrap();
+            let graphs: Vec<_> = rdf_io::parse_quads(format, &text, None)
+                .unwrap()
+                .into_iter()
+                .map(|quad| quad.graph)
+                .collect();
+            assert_eq!(graphs.len(), 2);
+            assert!(graphs.contains(&None));
+            assert!(graphs.contains(&Some("https://example.org/g".to_string())));
+        }
     }
 }

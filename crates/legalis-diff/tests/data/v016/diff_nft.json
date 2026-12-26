@@ -1,0 +1,44 @@
+{
+  "token_id": "nft-4d478d3ed1e0b80f91e67cd0728829da8a5e7f2a",
+  "owner": "0x81b637d8fcd2c6da6359e6963113a1170de795e4",
+  "metadata": {
+    "name": "Statute Diff: law-1",
+    "description": "Tokenised Major-severity change set (2 change(s)) for statute 'law-1'",
+    "statute_id": "law-1",
+    "diff_hash": "f4ebcaf82d3c08c4cd83d02f3cc2b345d25d0af54ab1128e3d15acb25bd066dd",
+    "severity": "Major",
+    "change_count": 2,
+    "attributes": [
+      {
+        "trait_type": "severity",
+        "value": "Major"
+      },
+      {
+        "trait_type": "change_count",
+        "value": "2"
+      },
+      {
+        "trait_type": "statute_id",
+        "value": "law-1"
+      }
+    ],
+    "created_at": 1798166296
+  },
+  "minted_at": 1798166296,
+  "provenance": [
+    {
+      "from": null,
+      "to": "0x2bd806c97f0e00af1a1fc3328fa763a9269723c8",
+      "timestamp": 1798166296,
+      "previous_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "entry_hash": "aa4549ded2e529ed89432b8366ba2cec84ab040634440340070c036a8e8f03c9"
+    },
+    {
+      "from": "0x2bd806c97f0e00af1a1fc3328fa763a9269723c8",
+      "to": "0x81b637d8fcd2c6da6359e6963113a1170de795e4",
+      "timestamp": 1798166296,
+      "previous_hash": "aa4549ded2e529ed89432b8366ba2cec84ab040634440340070c036a8e8f03c9",
+      "entry_hash": "6a9d692d58a44e3fe5b53385f795aaa6ab18a61dd0dc4eb924cdf2f55b915d2f"
+    }
+  ]
+}

@@ -1,0 +1,49 @@
+# Invariants of Revocation
+
+Derived from the source of the contract. This list proves nothing: the tools that check
+the properties do.
+
+## INV1
+
+Only the owner can call `applyEffect(address)`
+
+```solidity
+msg.sender == owner
+```
+
+Checked by `Revocation.spec`, `Revocation_scribble.sol`, the tests of `generate_property_tests`.
+
+## INV2
+
+No call changes the owner
+
+```solidity
+owner() == old(owner())
+```
+
+Checked by `Revocation.spec`, the tests of `generate_property_tests`.
+
+## INV3
+
+`applyEffect` records the effect
+
+```solidity
+effectApplied(beneficiary)
+```
+
+Checked by `Revocation.spec`, `Revocation_scribble.sol`, the tests of `generate_property_tests`.
+
+## INV4
+
+Nobody but the owner changes `effectApplied`
+
+```solidity
+effectApplied(who) == old(effectApplied(who)) || msg.sender == owner
+```
+
+Checked by `Revocation.spec`, the tests of `generate_property_tests`.
+
+## Not an Invariant
+
+`applyEffect` does not ask `checkEligibility`. The owner answers for whom the effect is
+applied to; nothing in the contract makes sure that this account was eligible.

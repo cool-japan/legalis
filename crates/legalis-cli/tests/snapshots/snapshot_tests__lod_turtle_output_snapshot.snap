@@ -1,0 +1,55 @@
+---
+source: crates/legalis-cli/tests/snapshot_tests.rs
+expression: turtle
+---
+@prefix akn: <http://docs.oasis-open.org/legaldocml/ns/akn/3.0/> .
+@prefix cc: <http://creativecommons.org/ns#> .
+@prefix dc: <http://purl.org/dc/elements/1.1/> .
+@prefix dcat: <http://www.w3.org/ns/dcat#> .
+@prefix dcterms: <http://purl.org/dc/terms/> .
+@prefix dqv: <http://www.w3.org/ns/dqv#> .
+@prefix eli: <http://data.europa.eu/eli/ontology#> .
+@prefix fabio: <http://purl.org/spar/fabio/> .
+@prefix foaf: <http://xmlns.com/foaf/0.1/> .
+@prefix frbr: <http://purl.org/vocab/frbr/core#> .
+@prefix geo: <http://www.opengis.net/ont/geosparql#> .
+@prefix legalis: <https://legalis.dev/ontology#> .
+@prefix lkif: <http://www.estrellaproject.org/lkif-core/> .
+@prefix lrml: <http://docs.oasis-open.org/legalruleml/ns/v1.0/> .
+@prefix owl: <http://www.w3.org/2002/07/owl#> .
+@prefix prov: <http://www.w3.org/ns/prov#> .
+@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix sf: <http://www.opengis.net/ont/sf#> .
+@prefix sh: <http://www.w3.org/ns/shacl#> .
+@prefix skos: <http://www.w3.org/2004/02/skos/core#> .
+@prefix temporal: <https://legalis.dev/temporal#> .
+@prefix time: <http://www.w3.org/2006/time#> .
+@prefix vcard: <http://www.w3.org/2006/vcard/ns#> .
+@prefix void: <http://rdfs.org/ns/void#> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+@base <https://example.org/legalis/> .
+
+<https://example.org/legalis/statute/snapshot-test>
+    rdf:type eli:LegalResource ;
+    rdf:type legalis:Statute ;
+    dcterms:subject <https://example.org/legalis/concept/statute-type/snapshot-test> ;
+    eli:title "Snapshot Test Act" ;
+    dcterms:title "Snapshot Test Act" ;
+    dcterms:identifier "snapshot-test" ;
+    legalis:hasEffect <https://example.org/legalis/effect/snapshot-test> ;
+    legalis:hasPrecondition <https://example.org/legalis/condition/snapshot-test/0> ;
+    eli:jurisdiction "US" ;
+    eli:version 1 .
+
+<https://example.org/legalis/effect/snapshot-test>
+    rdf:type legalis:Effect ;
+    legalis:effectType legalis:GrantEffect ;
+    rdfs:label "Test right" .
+
+<https://example.org/legalis/condition/snapshot-test/0>
+    rdf:type legalis:Condition ;
+    rdf:type legalis:AgeCondition ;
+    legalis:operator legalis:GreaterOrEqual ;
+    legalis:value 18 ;
+    legalis:index 0 .

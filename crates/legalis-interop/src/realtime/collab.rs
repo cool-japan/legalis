@@ -410,22 +410,14 @@ impl CrdtDocument {
     /// visible document. Two replicas converge iff their digests match.
     pub fn state_digest(&self) -> InteropResult<String> {
         let canon = self.to_canonical()?;
-        let mut acc: Vec<u8> = Vec::new();
+        let mut acc: Vec<u8> = b"legalis.realtime.crdt.digest.v1".to_vec();
         for region in canon.regions() {
             acc.extend_from_slice(region.id.as_bytes());
             acc.push(0x1f);
             acc.extend_from_slice(&region.fingerprint);
             acc.push(0x1e);
         }
-        let mut hasher = <sha2::Sha256 as sha2::Digest>::new();
-        sha2::Digest::update(&mut hasher, b"legalis.realtime.crdt.digest.v1");
-        sha2::Digest::update(&mut hasher, &acc);
-        let digest = sha2::Digest::finalize(hasher);
-        Ok(super::fingerprint_hex(&{
-            let mut out = [0u8; 32];
-            out.copy_from_slice(&digest);
-            out
-        }))
+        Ok(legalis_crypto::hash::sha256(&acc).to_hex())
     }
 
     /// Exports the full causal history (all applied operations are recoverable

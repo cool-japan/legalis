@@ -12,6 +12,8 @@ use std::fs;
 #[cfg(feature = "batch")]
 use std::path::{Path, PathBuf};
 #[cfg(feature = "batch")]
+use std::sync::Mutex;
+#[cfg(feature = "batch")]
 use std::sync::mpsc::{Receiver, channel};
 
 #[cfg(feature = "batch")]
@@ -25,7 +27,10 @@ use serde::{Deserialize, Serialize};
 #[cfg(feature = "batch")]
 use walkdir::WalkDir;
 
-use crate::{ConversionReport, InteropError, InteropResult, LegalConverter, LegalFormat, Statute};
+use crate::{
+    ConversionReport, InteropError, InteropResult, LegalConverter, LegalFormat, Statute,
+    output_names,
+};
 
 /// Configuration for batch conversion.
 #[cfg(feature = "batch")]
@@ -305,6 +310,96 @@ pub enum ConversionStatus {
     Skipped,
 }
 
+/// What a batch writes itself. In the source directory, where the default
+/// configuration has its output directory, it is no source.
+#[cfg(feature = "batch")]
+struct OwnFiles {
+    /// The output directory, unless the sources are in it or below it.
+    directory: Option<PathBuf>,
+    checkpoint: Option<PathBuf>,
+}
+
+#[cfg(feature = "batch")]
+impl OwnFiles {
+    fn of(config: &BatchConfig) -> Self {
+        let source = fs::canonicalize(&config.source_dir).ok();
+        Self {
+            directory: fs::canonicalize(&config.output_dir)
+                .ok()
+                .filter(|output| source.is_some_and(|source| !source.starts_with(output))),
+            checkpoint: config
+                .checkpoint_file
+                .as_ref()
+                .and_then(|file| fs::canonicalize(file).ok()),
+        }
+    }
+
+    fn contains(&self, path: &Path) -> bool {
+        let Ok(path) = fs::canonicalize(path) else {
+            return false;
+        };
+        self.checkpoint.as_ref() == Some(&path)
+            || self
+                .directory
+                .as_ref()
+                .is_some_and(|output| path.starts_with(output))
+    }
+}
+
+/// The planned output files of each source file.
+#[cfg(feature = "batch")]
+type OutputPaths = std::collections::HashMap<PathBuf, Vec<PathBuf>>;
+
+/// Puts the outcome of a file into the checkpoint and saves it.
+#[cfg(feature = "batch")]
+fn record(
+    checkpoint: Option<&mut BatchCheckpoint>,
+    config: &BatchConfig,
+    result: &FileConversionResult,
+) {
+    let Some(checkpoint) = checkpoint else {
+        return;
+    };
+    match &result.status {
+        ConversionStatus::Success | ConversionStatus::Skipped => {
+            checkpoint.mark_completed(result.source_file.clone());
+        }
+        ConversionStatus::Failed(error) => {
+            checkpoint.mark_failed(result.source_file.clone(), error.clone());
+        }
+    }
+    if let Some(ref checkpoint_file) = config.checkpoint_file {
+        // A checkpoint that cannot be written costs the resumption, not the
+        // conversions.
+        let _ = checkpoint.save(checkpoint_file);
+    }
+}
+
+#[cfg(feature = "batch")]
+fn failed(file: &Path, error: &InteropError) -> FileConversionResult {
+    FileConversionResult {
+        source_file: file.to_path_buf(),
+        output_files: Vec::new(),
+        status: ConversionStatus::Failed(error.to_string()),
+        reports: Vec::new(),
+    }
+}
+
+/// `work` on every item, on at most `threads` threads at a time; the results
+/// are in the order of the items.
+#[cfg(feature = "batch")]
+fn bounded<T: Sync, R: Send>(
+    threads: usize,
+    items: &[T],
+    work: impl Fn(&T) -> R + Send + Sync,
+) -> InteropResult<Vec<R>> {
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .build()
+        .map_err(|e| InteropError::IoError(std::io::Error::other(e)))?;
+    Ok(pool.install(|| items.par_iter().map(work).collect()))
+}
+
 /// Batch processor for converting multiple files.
 #[cfg(feature = "batch")]
 pub struct BatchProcessor {
@@ -347,6 +442,7 @@ impl BatchProcessor {
 
         // Collect files to process
         let files = self.collect_files()?;
+        let outputs = Self::output_paths(&files, &self.config)?;
 
         // Initialize checkpoint if enabled
         if self.config.enable_checkpoints && self.checkpoint.is_none() {
@@ -356,8 +452,8 @@ impl BatchProcessor {
         let mut result = BatchResult::new();
 
         // Process files (in parallel if configured)
-        if self.config.max_parallel > 1 {
-            result = self.process_parallel(&files)?;
+        if self.config.max_parallel != 1 {
+            result = self.process_parallel(&files, &outputs)?;
         } else {
             for file in &files {
                 // Skip if already processed (resume capability)
@@ -368,25 +464,13 @@ impl BatchProcessor {
                     continue;
                 }
 
-                let file_result = self.process_file(file)?;
-                result.add_result(file_result.clone());
-
-                // Update checkpoint
-                if let Some(ref mut checkpoint) = self.checkpoint {
-                    match &file_result.status {
-                        ConversionStatus::Success | ConversionStatus::Skipped => {
-                            checkpoint.mark_completed(file.clone());
-                        }
-                        ConversionStatus::Failed(err) => {
-                            checkpoint.mark_failed(file.clone(), err.clone());
-                        }
-                    }
-
-                    // Save checkpoint periodically
-                    if let Some(ref checkpoint_file) = self.config.checkpoint_file {
-                        let _ = checkpoint.save(checkpoint_file);
-                    }
-                }
+                // A file that fails is a failed file, not the end of the
+                // batch.
+                let file_result = self
+                    .process_file(file, &outputs)
+                    .unwrap_or_else(|e| failed(file, &e));
+                record(self.checkpoint.as_mut(), &self.config, &file_result);
+                result.add_result(file_result);
             }
         }
 
@@ -394,7 +478,11 @@ impl BatchProcessor {
     }
 
     /// Processes files in parallel.
-    fn process_parallel(&mut self, files: &[PathBuf]) -> InteropResult<BatchResult> {
+    fn process_parallel(
+        &mut self,
+        files: &[PathBuf],
+        outputs: &OutputPaths,
+    ) -> InteropResult<BatchResult> {
         let config = self.config.clone();
         let checkpoint = self.checkpoint.clone();
 
@@ -411,25 +499,26 @@ impl BatchProcessor {
             .cloned()
             .collect();
 
-        let results: Vec<FileConversionResult> = files_to_process
-            .par_iter()
-            .map(|file| {
-                // Create a new converter for each thread
-                let mut converter = LegalConverter::new();
-                if config.enable_cache {
-                    converter.enable_cache(config.cache_size);
-                }
+        // Each file is recorded when it is done, so that a batch that is
+        // stopped half way can be resumed.
+        let progress = Mutex::new(self.checkpoint.take());
+        let results = bounded(config.max_parallel, &files_to_process, |file| {
+            // Create a new converter for each thread
+            let mut converter = LegalConverter::new();
+            if config.enable_cache {
+                converter.enable_cache(config.cache_size);
+            }
 
-                Self::process_file_static(file, &config, &mut converter).unwrap_or_else(|e| {
-                    FileConversionResult {
-                        source_file: file.clone(),
-                        output_files: Vec::new(),
-                        status: ConversionStatus::Failed(e.to_string()),
-                        reports: Vec::new(),
-                    }
-                })
-            })
-            .collect();
+            let result = Self::process_file_static(file, &config, outputs, &mut converter)
+                .unwrap_or_else(|e| failed(file, &e));
+            // A poisoned lock means that another file panicked.
+            if let Ok(mut progress) = progress.lock() {
+                record(progress.as_mut(), &config, &result);
+            }
+            result
+        });
+        self.checkpoint = progress.into_inner().unwrap_or_else(|p| p.into_inner());
+        let results = results?;
 
         let mut batch_result = BatchResult::new();
         for result in results {
@@ -445,18 +534,25 @@ impl BatchProcessor {
     }
 
     /// Processes a single file.
-    fn process_file(&mut self, file: &Path) -> InteropResult<FileConversionResult> {
-        Self::process_file_static(file, &self.config, &mut self.converter)
+    fn process_file(
+        &mut self,
+        file: &Path,
+        outputs: &OutputPaths,
+    ) -> InteropResult<FileConversionResult> {
+        Self::process_file_static(file, &self.config, outputs, &mut self.converter)
     }
 
     /// Static version of process_file for parallel processing.
     fn process_file_static(
         file: &Path,
         config: &BatchConfig,
+        outputs: &OutputPaths,
         converter: &mut LegalConverter,
     ) -> InteropResult<FileConversionResult> {
         let mut output_files = Vec::new();
         let mut reports = Vec::new();
+        // The targets that are left as they are.
+        let mut existing = Vec::new();
 
         // Read source file
         let source_content = fs::read_to_string(file)?;
@@ -473,18 +569,16 @@ impl BatchProcessor {
         };
 
         // Convert to each target format
-        for &target_format in &config.target_formats {
-            // Generate output filename
-            let output_file = Self::generate_output_path(file, config, target_format);
+        let outputs = outputs.get(file).ok_or_else(|| {
+            InteropError::ConversionError(format!("no output is planned for '{}'", file.display()))
+        })?;
+        for (&target_format, output_file) in config.target_formats.iter().zip(outputs) {
+            let output_file = output_file.clone();
 
             // Check if output already exists and skip_existing is enabled
             if config.skip_existing && output_file.exists() {
-                return Ok(FileConversionResult {
-                    source_file: file.to_path_buf(),
-                    output_files: vec![output_file],
-                    status: ConversionStatus::Skipped,
-                    reports: Vec::new(),
-                });
+                existing.push(output_file);
+                continue;
             }
 
             // Create output directory if needed
@@ -503,32 +597,43 @@ impl BatchProcessor {
             reports.push(report);
         }
 
+        // Skipped is a file with nothing left to convert.
+        let skipped = output_files.is_empty() && !existing.is_empty();
         Ok(FileConversionResult {
             source_file: file.to_path_buf(),
-            output_files,
-            status: ConversionStatus::Success,
+            output_files: if skipped { existing } else { output_files },
+            status: if skipped {
+                ConversionStatus::Skipped
+            } else {
+                ConversionStatus::Success
+            },
             reports,
         })
     }
 
     /// Collects files to process based on configuration.
     fn collect_files(&self) -> InteropResult<Vec<PathBuf>> {
-        let mut files = Vec::new();
+        Self::collect_files_of(&self.config)
+    }
 
-        let walker = if self.config.recursive {
-            WalkDir::new(&self.config.source_dir)
+    fn collect_files_of(config: &BatchConfig) -> InteropResult<Vec<PathBuf>> {
+        let mut files = Vec::new();
+        let own = OwnFiles::of(config);
+
+        let walker = if config.recursive {
+            WalkDir::new(&config.source_dir)
         } else {
-            WalkDir::new(&self.config.source_dir).max_depth(1)
+            WalkDir::new(&config.source_dir).max_depth(1)
         };
 
         for entry in walker.into_iter().filter_map(|e| e.ok()) {
             let path = entry.path();
-            if !path.is_file() {
+            if !path.is_file() || own.contains(path) {
                 continue;
             }
 
             // Check pattern if specified
-            if let Some(ref pattern) = self.config.pattern
+            if let Some(ref pattern) = config.pattern
                 && let Some(filename) = path.file_name().and_then(|n| n.to_str())
                 && !Self::matches_pattern(filename, pattern)
             {
@@ -552,31 +657,27 @@ impl BatchProcessor {
         filename == pattern
     }
 
-    /// Generates output file path based on configuration.
-    fn generate_output_path(
-        source_file: &Path,
-        config: &BatchConfig,
-        target_format: LegalFormat,
-    ) -> PathBuf {
-        let filename = source_file
-            .file_stem()
-            .and_then(|n| n.to_str())
-            .unwrap_or("output");
-
-        let extension = target_format.extension();
-
-        // Preserve directory structure if processing recursively
-        if config.recursive
-            && let Ok(relative) = source_file.strip_prefix(&config.source_dir)
-        {
-            let mut output_path = config.output_dir.join(relative);
-            output_path.set_file_name(format!("{}.{}", filename, extension));
-            return output_path;
-        }
-
-        config
-            .output_dir
-            .join(format!("{}.{}", filename, extension))
+    /// The output files for every source file, one per target format. No two
+    /// are the same, and none is a source file.
+    fn output_paths(files: &[PathBuf], config: &BatchConfig) -> InteropResult<OutputPaths> {
+        let jobs: Vec<output_names::Job> = files
+            .iter()
+            .map(|file| {
+                // Preserve directory structure if processing recursively
+                let below = file
+                    .strip_prefix(&config.source_dir)
+                    .ok()
+                    .and_then(Path::parent)
+                    .filter(|_| config.recursive);
+                let directory = match below {
+                    Some(relative) => config.output_dir.join(relative),
+                    None => config.output_dir.clone(),
+                };
+                (file.clone(), directory)
+            })
+            .collect();
+        let paths = output_names::plan(&jobs, &config.target_formats)?;
+        Ok(files.iter().cloned().zip(paths).collect())
     }
 
     /// Returns the current checkpoint (if enabled).
@@ -642,8 +743,9 @@ impl WatchProcessor {
                 continue;
             }
 
+            let own = OwnFiles::of(&self.config);
             for path in event.paths {
-                if !path.is_file() {
+                if !path.is_file() || own.contains(&path) {
                     continue;
                 }
 
@@ -656,8 +758,31 @@ impl WatchProcessor {
                 }
 
                 // Process file
-                match BatchProcessor::process_file_static(&path, &self.config, &mut self.converter)
-                {
+                // The name of the output depends on the other source files.
+                let mut path = path;
+                let result = BatchProcessor::collect_files_of(&self.config)
+                    .and_then(|mut files| {
+                        // The event may spell the path in another way, as
+                        // with a link in the source directory.
+                        let real = fs::canonicalize(&path).ok();
+                        let same = |file: &&PathBuf| {
+                            **file == path || real.is_some() && fs::canonicalize(file).ok() == real
+                        };
+                        match files.iter().find(same).cloned() {
+                            Some(known) => path = known,
+                            None => files.push(path.clone()),
+                        }
+                        BatchProcessor::output_paths(&files, &self.config)
+                    })
+                    .and_then(|outputs| {
+                        BatchProcessor::process_file_static(
+                            &path,
+                            &self.config,
+                            &outputs,
+                            &mut self.converter,
+                        )
+                    });
+                match result {
                     Ok(result) => callback(result),
                     Err(e) => {
                         let result = FileConversionResult {
@@ -918,9 +1043,10 @@ mod tests {
 
         let source_file = source.join("test.catala");
         let output_path =
-            BatchProcessor::generate_output_path(&source_file, &config, LegalFormat::L4);
+            &BatchProcessor::output_paths(std::slice::from_ref(&source_file), &config).unwrap()
+                [&source_file][0];
 
-        assert_eq!(output_path, output.join("test.l4"));
+        assert_eq!(output_path, &output.join("test.l4"));
     }
 
     #[test]
@@ -933,12 +1059,48 @@ mod tests {
 
         let source_file = source.join("subdir/test.catala");
         let output_path =
-            BatchProcessor::generate_output_path(&source_file, &config, LegalFormat::L4);
+            &BatchProcessor::output_paths(std::slice::from_ref(&source_file), &config).unwrap()
+                [&source_file][0];
 
-        assert_eq!(output_path, output.join("subdir/test.l4"));
+        assert_eq!(output_path, &output.join("subdir/test.l4"));
+    }
+
+    /// The watched directory holds the output directory and the checkpoint.
+    #[cfg(feature = "batch")]
+    #[test]
+    fn the_watcher_leaves_its_own_files_alone() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let out = dir.path().join("output");
+        fs::create_dir(&out).expect("a directory");
+        let rule = "RULE a WHEN age >= 18 THEN P MAY vote";
+        let source = dir.path().join("a.l4");
+        let checkpoint = dir.path().join("state.l4");
+        for path in [&source, &checkpoint, &out.join("a.l4")] {
+            fs::write(path, rule).expect("a file");
+        }
+        let mut config = BatchConfig::new(dir.path(), &out)
+            .with_source_format(LegalFormat::L4)
+            .with_target_format(LegalFormat::L4);
+        config.checkpoint_file = Some(checkpoint.clone());
+        // The system may report another spelling of the directory.
+        let real = fs::canonicalize(dir.path()).expect("a path");
+        let (events, received) = channel();
+        for path in [real.join("a.l4"), checkpoint, out.join("a.l4")] {
+            let kind = EventKind::Modify(notify::event::ModifyKind::Any);
+            events.send(Event::new(kind).add_path(path)).expect("open");
+        }
+        drop(events);
+        let mut results = Vec::new();
+        WatchProcessor::new(config)
+            .process_events(received, |result| results.push(result))
+            .expect("the events");
+        let results: Vec<_> = results
+            .into_iter()
+            .map(|r| (r.source_file, r.output_files, format!("{:?}", r.status)))
+            .collect();
+        assert_eq!(
+            results,
+            [(source, vec![out.join("a.l4")], "Success".to_string())]
+        );
     }
 }
-
-#[cfg(test)]
-#[path = "batch_collect_tests.rs"]
-mod collect_tests;

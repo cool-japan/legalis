@@ -115,8 +115,10 @@ pub(crate) fn statute_to_dsl(statute: &Statute) -> String {
     }
 
     dsl.push_str(&format!(
-        "    THEN {:?} \"{}\"\n",
-        statute.effect.effect_type, statute.effect.description
+        "    THEN {} \"{}\"{}\n",
+        legalis_dsl::effect_keyword(&statute.effect.effect_type),
+        statute.effect.description,
+        legalis_dsl::format_effect_parameters(&statute.effect),
     ));
 
     for exception in &statute.exceptions {
@@ -204,6 +206,7 @@ mod tests {
             .expect("round trip");
         assert_eq!(first.preconditions, second.preconditions);
         assert_eq!(first.exceptions, second.exceptions);
+        assert_eq!(first.effect, second.effect);
         assert_eq!(first.discretion_logic, second.discretion_logic);
     }
 }

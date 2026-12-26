@@ -1,0 +1,112 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+import {Test} from "forge-std/Test.sol";
+import {TokenPayment} from "../src/TokenPayment.sol";
+
+// Test suite for TokenPayment, derived from its source.
+// Run with: forge test --match-contract TokenPaymentTest
+
+address constant OWNER = address(0xA11CE);
+address constant STRANGER = address(0xBAD);
+
+contract TestToken {
+    uint8 public constant decimals = 18;
+    mapping(address => uint256) public balanceOf;
+    mapping(address => mapping(address => uint256)) public allowance;
+
+    constructor(address holder) {
+        balanceOf[holder] = type(uint256).max;
+    }
+
+    function approve(address spender, uint256 amount) external returns (bool) {
+        allowance[msg.sender][spender] = amount;
+        return true;
+    }
+
+    function transferFrom(address from, address to, uint256 amount) external returns (bool) {
+        allowance[from][msg.sender] -= amount;
+        balanceOf[from] -= amount;
+        balanceOf[to] += amount;
+        return true;
+    }
+}
+
+contract TokenPaymentTest is Test {
+    TokenPayment internal target;
+    address internal owner;
+    TestToken internal token;
+
+    function setUp() public {
+        vm.startPrank(OWNER);
+        target = new TokenPayment();
+        vm.stopPrank();
+        owner = target.owner();
+        token = new TestToken(owner);
+        vm.startPrank(owner);
+        target.setPaymentToken(address(token));
+        token.approve(address(target), type(uint256).max);
+        vm.stopPrank();
+    }
+
+    /// The contract is there, and belongs to who deployed it
+    function testDeployment() public view {
+        assertEq(owner, OWNER);
+    }
+
+    /// Facts that meet every condition of the statute
+    function testEligibilityValid() public {
+        (bool success, bytes memory answer) = address(target).call(
+            abi.encodeWithSignature("checkEligibility()")
+        );
+        assertTrue(success && abi.decode(answer, (bool)), "refused");
+    }
+
+    /// Nobody but the owner can call applyEffect(address)
+    function testOnlyOwner_applyEffect() public {
+        vm.prank(STRANGER);
+        (bool success, ) = address(target).call(
+            abi.encodeWithSignature("applyEffect(address)", address(uint160(0xB0B00 + 1)))
+        );
+        assertFalse(success, "a stranger was let in");
+    }
+
+    /// Nobody but the owner can call setPaymentToken(address)
+    function testOnlyOwner_setPaymentToken() public {
+        vm.prank(STRANGER);
+        (bool success, ) = address(target).call(
+            abi.encodeWithSignature("setPaymentToken(address)", address(uint160(0xB0B00 + 1)))
+        );
+        assertFalse(success, "a stranger was let in");
+    }
+
+    /// The owner applies the effect, and the contract records it
+    function testFullWorkflow_applyEffect_records() public {
+        address who = address(0xBE0001);
+        vm.prank(owner);
+        target.applyEffect(who);
+        assertEq(target.paid(who), target.paymentAmount(), "not recorded");
+        assertEq(token.balanceOf(who), target.paymentAmount(), "not paid");
+    }
+
+    /// checkEligibility accepts exactly the facts that meet the rule
+    function testFuzzEligibility() public {
+        vm.record();
+        bool wanted;
+        try this.expected() returns (bool answer) {
+            wanted = answer;
+        } catch {}
+        (bool accepted, bytes memory result) = address(target).call(
+            abi.encodeWithSignature("checkEligibility()")
+        );
+        accepted = accepted && abi.decode(result, (bool));
+        assertEq(accepted, wanted, "checkEligibility does not follow the rule");
+        (, bytes32[] memory writes) = vm.accesses(address(target));
+        assertEq(writes.length, 0, "checkEligibility writes to the storage");
+    }
+
+    /// The rule of the statute
+    function expected() external pure returns (bool) {
+        return true;
+    }
+}

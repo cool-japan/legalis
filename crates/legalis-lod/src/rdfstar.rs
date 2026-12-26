@@ -8,7 +8,8 @@
 //! << :Paris :capitalOf :France >> :saidBy :John .
 //! ```
 
-use crate::{LodResult, RdfValue, Triple};
+use crate::rdf_io::PrefixMap;
+use crate::{LodResult, Namespaces, RdfValue, Triple};
 use std::fmt;
 
 /// A quoted triple (also called embedded triple) that can be used as subject or object.
@@ -132,60 +133,58 @@ impl RdfStarTriple {
 pub struct RdfStarSerializer;
 
 impl RdfStarSerializer {
-    /// Serializes an RDF-star triple to Turtle-star format.
+    /// Serializes an RDF-star triple to Turtle-star format, with every IRI
+    /// in full, so that the line needs no prefix declaration.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::LodError::InvalidUri`] when a term is not valid RDF.
     pub fn to_turtle_star(triple: &RdfStarTriple) -> LodResult<String> {
-        let subject_str = Self::serialize_node(&triple.subject)?;
-        let object_str = Self::serialize_node(&triple.object)?;
+        Self::serialize_triple(triple, &PrefixMap::new(&Namespaces::default())?)
+    }
 
+    fn serialize_triple(triple: &RdfStarTriple, prefixes: &PrefixMap) -> LodResult<String> {
         Ok(format!(
             "{} {} {} .",
-            subject_str, triple.predicate, object_str
+            Self::serialize_node(&triple.subject, prefixes)?,
+            prefixes.expand(&triple.predicate)?,
+            Self::serialize_node(&triple.object, prefixes)?
         ))
     }
 
     /// Serializes a node (can be regular value or quoted triple).
-    fn serialize_node(node: &RdfStarNode) -> LodResult<String> {
+    fn serialize_node(node: &RdfStarNode, prefixes: &PrefixMap) -> LodResult<String> {
         match node {
-            RdfStarNode::Value(value) => Ok(Self::serialize_value(value)),
-            RdfStarNode::Quoted(quoted) => Ok(format!(
-                "<< {} {} {} >>",
-                quoted.subject,
-                quoted.predicate,
-                Self::serialize_value(&quoted.object)
-            )),
+            RdfStarNode::Value(value) => Ok(prefixes.term(value)?.to_string()),
+            RdfStarNode::Quoted(quoted) => {
+                Ok(format!("<< {} >>", prefixes.to_model(&quoted.to_triple())?))
+            }
         }
     }
 
-    /// Serializes an RDF value.
-    fn serialize_value(value: &RdfValue) -> String {
-        match value {
-            RdfValue::Uri(uri) => format!("<{}>", uri),
-            RdfValue::Literal(s, None) => format!("\"{}\"", escape_string(s)),
-            RdfValue::Literal(s, Some(lang)) => format!("\"{}\"@{}", escape_string(s), lang),
-            RdfValue::TypedLiteral(s, dtype) => format!("\"{}\"^^{}", escape_string(s), dtype),
-            RdfValue::BlankNode(id) => format!("_:{}", id),
-        }
-    }
-
-    /// Serializes multiple RDF-star triples to Turtle-star format with prefixes.
+    /// Serializes multiple RDF-star triples to Turtle-star format.
+    /// `prefixes` are declared at the top and may be used in the triples.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::LodError::InvalidUri`] when a prefix or a term is not valid.
     pub fn to_turtle_star_document(
         triples: &[RdfStarTriple],
         prefixes: &[(String, String)],
     ) -> LodResult<String> {
+        let mut namespaces = Namespaces::default();
         let mut output = String::new();
-
-        // Write prefixes
         for (prefix, uri) in prefixes {
-            output.push_str(&format!("@prefix {}: <{}> .\n", prefix, uri));
+            namespaces.add(prefix.clone(), uri.clone());
+            output.push_str(&format!("@prefix {prefix}: <{uri}> .\n"));
         }
+        // Checks what was just written.
+        let map = PrefixMap::new(&namespaces)?;
         output.push('\n');
-
-        // Write triples
         for triple in triples {
-            output.push_str(&Self::to_turtle_star(triple)?);
+            output.push_str(&Self::serialize_triple(triple, &map)?);
             output.push('\n');
         }
-
         Ok(output)
     }
 }
@@ -250,15 +249,6 @@ impl ReificationBuilder {
     }
 }
 
-/// Escapes a string for Turtle format.
-fn escape_string(s: &str) -> String {
-    s.replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('\n', "\\n")
-        .replace('\r', "\\r")
-        .replace('\t', "\\t")
-}
-
 /// Provenance tracking for legal statements using RDF-star.
 pub struct ProvenanceTracker;
 
@@ -320,6 +310,7 @@ impl ProvenanceTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::iri::escape_string;
     use chrono::Utc;
 
     fn sample_triple() -> Triple {
@@ -536,5 +527,27 @@ mod tests {
         for st in &star_triples {
             assert!(st.is_meta_statement());
         }
+    }
+
+    #[test]
+    fn a_term_cannot_end_the_statement() {
+        let mut triple = sample_triple();
+        triple.subject = "ex:a> <ex:b> <ex:c".to_string();
+        let star = RdfStarTriple::annotate_triple(
+            &triple,
+            "ex:saidBy".to_string(),
+            RdfValue::string("\" . <ex:x> <ex:y> \""),
+        );
+        assert!(RdfStarSerializer::to_turtle_star(&star).is_err());
+        triple.subject = "ex:a".to_string();
+        let star = RdfStarTriple::annotate_triple(
+            &triple,
+            "ex:saidBy".to_string(),
+            RdfValue::string("\" . <ex:x> <ex:y> \""),
+        );
+        let text = RdfStarSerializer::to_turtle_star(&star).unwrap();
+        assert!(text.ends_with(r#""\" . <ex:x> <ex:y> \"" ."#), "{text}");
+        let bad = [("x> <y".to_string(), "http://example.org/".to_string())];
+        assert!(RdfStarSerializer::to_turtle_star_document(&[star], &bad).is_err());
     }
 }

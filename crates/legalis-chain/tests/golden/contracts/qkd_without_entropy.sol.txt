@@ -1,0 +1,146 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+/// @dev Accepts EIP-712 statements of registered signers
+abstract contract AttestedStatements {
+    address public immutable signerAdmin;
+    mapping(address => bool) public isSigner;
+    /// @notice The nonce of the next statement about a subject
+    mapping(bytes32 => uint256) public nonces;
+    bytes32 private immutable _nameHash;
+
+    event SignerSet(address indexed signer, bool accepted);
+
+    constructor(string memory name, address firstSigner) {
+        require(firstSigner != address(0), "Signer required");
+        signerAdmin = msg.sender;
+        _nameHash = keccak256(bytes(name));
+        isSigner[firstSigner] = true;
+        emit SignerSet(firstSigner, true);
+    }
+
+    /// @notice Register or remove a signer
+    function setSigner(address signer, bool accepted) external {
+        require(msg.sender == signerAdmin, "Not authorized");
+        require(signer != address(0), "Signer required");
+        isSigner[signer] = accepted;
+        emit SignerSet(signer, accepted);
+    }
+
+    /// @notice The EIP-712 domain separator
+    function domainSeparator() public view returns (bytes32) {
+        return keccak256(abi.encode(
+            keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"),
+            _nameHash,
+            keccak256("1"),
+            block.chainid,
+            address(this)
+        ));
+    }
+
+    /// @dev Whether a registered signer signed the statement
+    function _isAttested(bytes32 structHash, uint256 deadline, bytes calldata signature)
+        internal view returns (bool)
+    {
+        if (block.timestamp > deadline || signature.length != 65) return false;
+        bytes32 r = bytes32(signature[0:32]);
+        bytes32 s = bytes32(signature[32:64]);
+        uint8 v = uint8(signature[64]);
+        // Of the two signatures (r, s) and (r, -s) only the lower one is accepted.
+        if (uint256(s) > 0x7fffffffffffffffffffffffffffffff5d576e7357a4501ddfe92f46681b20a0) return false;
+        bytes32 digest = keccak256(abi.encodePacked("\x19\x01", domainSeparator(), structHash));
+        address signer = ecrecover(digest, v, r, s);
+        return signer != address(0) && isSigner[signer];
+    }
+
+    /// @dev Requires the statement and uses up the nonce it was signed with
+    function _requireAttested(
+        bytes32 subject,
+        bytes32 structHash,
+        uint256 deadline,
+        bytes calldata signature
+    ) internal {
+        require(_isAttested(structHash, deadline, signature), "Statement not attested");
+        nonces[subject] += 1;
+    }
+}
+
+/// @title Sample - Quantum Key Distribution Contract
+/// @notice Follows the keys that a BB84 link distributes, by their hashes
+/// @dev The keys stay with the two ends of the link. The system that manages it signs, as a
+/// registered signer, a report about every new key; the contract believes the report
+contract Sample is AttestedStatements {
+    string public constant PROTOCOL = "BB84";
+    /// @notice Blocks between two keys
+    uint256 public constant REFRESH_INTERVAL = 1000;
+
+    /// @notice Hash of the key in use; the key itself never goes on the chain
+    bytes32 public currentKeyHash;
+    uint256 public lastRefreshBlock;
+    /// @notice Number of the key in use, 0 before the first one
+    uint256 public keyVersion;
+    /// @notice Hash of every key by its number
+    mapping(uint256 => bytes32) public keyHistory;
+    mapping(bytes32 => bool) public keyKnown;
+    /// @notice Who may hand in reports
+    mapping(address => bool) public authorizedParties;
+
+    /// @notice Type of the statement a signer signs
+    bytes32 public constant QKD_KEY_TYPEHASH = keccak256(
+        "QkdKey(string protocol,bytes32 newKeyHash,uint256 nonce,uint256 deadline)"
+    );
+
+    event KeyRefreshed(bytes32 indexed newKeyHash, uint256 indexed version, uint256 timestamp);
+    event PartyAuthorized(address indexed party);
+    event PartyRevoked(address indexed party);
+
+    constructor() AttestedStatements("Sample", 0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed) {
+        authorizedParties[msg.sender] = true;
+        emit PartyAuthorized(msg.sender);
+    }
+
+    /// @notice Take over a new key with the signed report about it
+    /// @param newKeyHash Hash of the new key
+    function refreshKey(
+        bytes32 newKeyHash,
+        uint256 deadline,
+        bytes calldata signature
+    ) external {
+        require(authorizedParties[msg.sender], "Not authorized");
+        require(needsRefresh(), "Too soon to refresh");
+        require(newKeyHash != bytes32(0), "Invalid key hash");
+        require(!keyKnown[newKeyHash], "Key used before");
+        bytes32 subject = keccak256(abi.encode(QKD_KEY_TYPEHASH));
+        bytes32 statement = keccak256(abi.encode(
+            QKD_KEY_TYPEHASH, keccak256(bytes(PROTOCOL)), newKeyHash, nonces[subject], deadline
+        ));
+        _requireAttested(subject, statement, deadline, signature);
+
+        keyVersion += 1;
+        currentKeyHash = newKeyHash;
+        keyKnown[newKeyHash] = true;
+        keyHistory[keyVersion] = newKeyHash;
+        lastRefreshBlock = block.number;
+        emit KeyRefreshed(newKeyHash, keyVersion, block.timestamp);
+    }
+
+    /// @notice Let a party hand in reports
+    function authorizeParty(address party) external {
+        require(msg.sender == signerAdmin, "Not authorized");
+        require(party != address(0), "Invalid address");
+        authorizedParties[party] = true;
+        emit PartyAuthorized(party);
+    }
+
+    /// @notice Revoke party authorization
+    function revokeParty(address party) external {
+        require(msg.sender == signerAdmin, "Not authorized");
+        authorizedParties[party] = false;
+        emit PartyRevoked(party);
+    }
+
+    /// @notice Whether a new key is due
+    function needsRefresh() public view returns (bool) {
+        return keyVersion == 0 || block.number >= lastRefreshBlock + REFRESH_INTERVAL;
+    }
+}

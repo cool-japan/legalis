@@ -1,0 +1,36 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+/// @title Persona
+/// @notice Avatars and the rights in them, one avatar per account
+contract Persona {
+    struct Avatar {
+        address owner;
+        uint256 createdAt;
+    }
+
+    address public immutable admin;
+    mapping(uint256 => Avatar) public avatars;
+    mapping(address => uint256) public ownerToAvatar;
+    uint256 public avatarCount;
+
+    event AvatarCreated(uint256 indexed avatarId, address indexed owner);
+
+    modifier onlyAvatarOwner(uint256 avatarId) {
+        require(avatars[avatarId].owner == msg.sender, "Not owner");
+        _;
+    }
+
+    constructor() {
+        admin = msg.sender;
+    }
+
+    /// @notice Create the avatar of the caller
+    function createAvatar() external returns (uint256 avatarId) {
+        require(ownerToAvatar[msg.sender] == 0, "Avatar already exists");
+        avatarId = ++avatarCount;
+        avatars[avatarId] = Avatar(msg.sender, block.timestamp);
+        ownerToAvatar[msg.sender] = avatarId;
+        emit AvatarCreated(avatarId, msg.sender);
+    }
+}

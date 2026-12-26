@@ -1,0 +1,100 @@
+# @version ^0.3.0
+# @title AdaptivePayments
+# @notice A parameter that adapts itself: a quarter of the way to a prediction
+# @dev Between two adaptations pass at least UPDATE_FREQUENCY blocks
+
+struct ParameterHistory:
+    value: uint256
+    block_number: uint256
+    timestamp: uint256
+
+parameter_name: public(String[64])
+INITIAL_VALUE: public(constant(uint256)) = 500
+MIN_VALUE: public(constant(uint256)) = 0
+MAX_VALUE: public(constant(uint256)) = 340282366920938463463374607431768211455
+UPDATE_FREQUENCY: public(constant(uint256)) = 10
+
+current_value: public(uint256)
+last_update_block: public(uint256)
+history: public(HashMap[uint256, ParameterHistory])
+history_length: public(uint256)
+
+model_id: public(String[64])
+# Sends the predictions of the model, which runs off-chain
+model_oracle: public(immutable(address))
+prediction: public(uint256)
+prediction_pending: public(bool)
+
+event PredictionSubmitted:
+    predicted: uint256
+
+event ParameterUpdated:
+    old_value: uint256
+    new_value: uint256
+    block_number: uint256
+
+@external
+def __init__():
+    first_oracle: address = 0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed
+    assert first_oracle != empty(address), "Oracle required"
+    model_oracle = first_oracle
+    self.model_id = "payments"
+    self.parameter_name = "payments"
+    self.current_value = INITIAL_VALUE
+    self.last_update_block = block.number
+    self.history[0] = ParameterHistory({
+        value: INITIAL_VALUE, block_number: block.number, timestamp: block.timestamp
+    })
+    self.history_length = 1
+
+@external
+def submit_prediction(predicted: uint256):
+    """Hand in a prediction of the best value; the next adaptation uses it"""
+    assert msg.sender == model_oracle, "Not authorized"
+    assert predicted >= MIN_VALUE and predicted <= MAX_VALUE, "Out of range"
+    self.prediction = predicted
+    self.prediction_pending = True
+    log PredictionSubmitted(predicted)
+
+@internal
+@view
+def _predicted_value() -> uint256:
+    """Exponential smoothing with the factor 1/4: a quarter of the way, at least 1"""
+    if self.prediction > self.current_value:
+        return self.current_value + (self.prediction - self.current_value + 3) / 4
+    return self.current_value - (self.current_value - self.prediction + 3) / 4
+
+@internal
+@view
+def _calculate_adaptation() -> uint256:
+    value: uint256 = 0
+    assert self.prediction_pending, "No new prediction"
+    value = self._predicted_value()
+    return min(max(value, MIN_VALUE), MAX_VALUE)
+
+@external
+@view
+def calculate_adaptation() -> uint256:
+    """The value that an adaptation would give now, within the limits"""
+    return self._calculate_adaptation()
+
+@external
+@view
+def can_update() -> bool:
+    """Whether an adaptation is due"""
+    return block.number >= self.last_update_block + UPDATE_FREQUENCY
+
+@external
+def adapt_parameter():
+    """Adapt the parameter; anyone can call this when it is due"""
+    assert block.number >= self.last_update_block + UPDATE_FREQUENCY, "Too soon"
+    adapted: uint256 = self._calculate_adaptation()
+    self.last_update_block = block.number
+    self.prediction_pending = False
+    if adapted != self.current_value:
+        log ParameterUpdated(self.current_value, adapted, block.number)
+        self.current_value = adapted
+        self.history[self.history_length] = ParameterHistory({
+            value: adapted, block_number: block.number, timestamp: block.timestamp
+        })
+        self.history_length += 1

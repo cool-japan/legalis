@@ -117,7 +117,10 @@ pub struct AuditFilter {
     pub user_id: Option<String>,
     /// Filter by action type
     pub action: Option<AuditAction>,
-    /// Filter by resource URI pattern
+    /// Filter by resource URI pattern: the whole URI, in which `*` stands for
+    /// any text. Other spellings of an address match as well, as described at
+    /// [`crate::rbac::RbacManager::add_deny_policy`]. An event without a
+    /// resource matches no pattern.
     pub resource_pattern: Option<String>,
     /// Start time
     pub start_time: Option<DateTime<Utc>>,
@@ -145,6 +148,13 @@ impl AuditFilter {
         self
     }
 
+    /// Filters by a pattern of the resource, see
+    /// [`AuditFilter::resource_pattern`].
+    pub fn for_resource(mut self, pattern: impl Into<String>) -> Self {
+        self.resource_pattern = Some(pattern.into());
+        self
+    }
+
     /// Filters by time range.
     pub fn between(mut self, start: DateTime<Utc>, end: DateTime<Utc>) -> Self {
         self.start_time = Some(start);
@@ -162,6 +172,15 @@ impl AuditFilter {
 
         if let Some(action) = self.action
             && event.action != action
+        {
+            return false;
+        }
+
+        if let Some(ref pattern) = self.resource_pattern
+            && !event
+                .resource_uri
+                .as_deref()
+                .is_some_and(|resource| crate::rbac::concerns(pattern, resource))
         {
             return false;
         }
@@ -365,6 +384,18 @@ mod tests {
         let results = logger.query(&filter);
 
         assert_eq!(results.len(), 2);
+
+        let of = |pattern: &str, event: &AuditEvent| {
+            AuditFilter::new().for_resource(pattern).matches(event)
+        };
+        let read = |uri: &str| AuditEvent::new("u", AuditAction::Read).with_resource(uri);
+        assert!(of("https://e.org/a/*", &read("https://e.org/b/../a/1")));
+        assert!(!of(
+            "https://e.org/a/*",
+            &read("https://x.test/?https://e.org/a/1")
+        ));
+        assert!(!of("https://e.org/a", &read("https://e.org/a/1")));
+        assert!(!of("*", &AuditEvent::new("u", AuditAction::Read)));
 
         let filter2 = AuditFilter::new().for_action(AuditAction::Read);
         let results2 = logger.query(&filter2);

@@ -1,0 +1,66 @@
+# SMTChecker
+
+Contract: CoinPayment
+
+## Assertions
+
+Save this as `src/CoinPaymentChecks.sol`:
+
+```solidity
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+import {CoinPayment} from "./CoinPayment.sol";
+
+contract CoinPaymentChecks is CoinPayment {
+    function only_owner_applyEffect(address a0) public payable {
+        applyEffect(a0);
+        assert(msg.sender == owner);
+    }
+
+    /// What checkEligibility accepts meets its rule
+    function eligibility() public {
+        if (checkEligibility()) assert(true);
+    }
+}
+```
+
+## solc
+
+```bash
+solc --model-checker-engine chc --model-checker-targets assert,divByZero,popEmptyArray,outOfBounds \
+     --model-checker-contracts src/CoinPaymentChecks.sol:CoinPaymentChecks --model-checker-timeout 20000 \
+     --model-checker-show-proved-safe --model-checker-show-unproved src/CoinPaymentChecks.sol
+```
+
+## Foundry
+
+```toml
+[profile.default.model_checker]
+contracts = { 'src/CoinPaymentChecks.sol' = ['CoinPaymentChecks'] }
+engine = 'chc'
+timeout = 20000
+targets = ['assert', 'divByZero', 'popEmptyArray', 'outOfBounds']
+show_proved_safe = true
+```
+
+## Hardhat
+
+```javascript
+module.exports = {
+  solidity: {
+    settings: {
+      modelChecker: {
+        contracts: { 'src/CoinPaymentChecks.sol': ['CoinPaymentChecks'] },
+        engine: 'chc',
+        timeout: 20000,
+        targets: ['assert', 'divByZero', 'popEmptyArray', 'outOfBounds'],
+        showProvedSafe: true,
+      },
+    },
+  },
+};
+```
+
+solc needs Z3 or another solver of Horn clauses on the machine; without one it warns and
+proves nothing. What it proves it reports as `check is safe`.

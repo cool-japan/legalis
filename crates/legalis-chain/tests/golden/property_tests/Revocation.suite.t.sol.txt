@@ -1,0 +1,74 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+import {Test} from "forge-std/Test.sol";
+import {Revocation} from "../src/Revocation.sol";
+
+// Test suite for Revocation, derived from its source.
+// Run with: forge test --match-contract RevocationTest
+
+address constant OWNER = address(0xA11CE);
+address constant STRANGER = address(0xBAD);
+
+contract RevocationTest is Test {
+    Revocation internal target;
+    address internal owner;
+
+    function setUp() public {
+        vm.startPrank(OWNER);
+        target = new Revocation();
+        vm.stopPrank();
+        owner = target.owner();
+    }
+
+    /// The contract is there, and belongs to who deployed it
+    function testDeployment() public view {
+        assertEq(owner, OWNER);
+    }
+
+    /// Facts that meet every condition of the statute
+    function testEligibilityValid() public {
+        (bool success, bytes memory answer) = address(target).call(
+            abi.encodeWithSignature("checkEligibility()")
+        );
+        assertTrue(success && abi.decode(answer, (bool)), "refused");
+    }
+
+    /// Nobody but the owner can call applyEffect(address)
+    function testOnlyOwner_applyEffect() public {
+        vm.prank(STRANGER);
+        (bool success, ) = address(target).call(
+            abi.encodeWithSignature("applyEffect(address)", address(uint160(0xB0B00 + 1)))
+        );
+        assertFalse(success, "a stranger was let in");
+    }
+
+    /// The owner applies the effect, and the contract records it
+    function testFullWorkflow_applyEffect_records() public {
+        address who = address(0xBE0001);
+        vm.prank(owner);
+        target.applyEffect(who);
+        assertTrue(target.effectApplied(who), "not recorded");
+    }
+
+    /// checkEligibility accepts exactly the facts that meet the rule
+    function testFuzzEligibility() public {
+        vm.record();
+        bool wanted;
+        try this.expected() returns (bool answer) {
+            wanted = answer;
+        } catch {}
+        (bool accepted, bytes memory result) = address(target).call(
+            abi.encodeWithSignature("checkEligibility()")
+        );
+        accepted = accepted && abi.decode(result, (bool));
+        assertEq(accepted, wanted, "checkEligibility does not follow the rule");
+        (, bytes32[] memory writes) = vm.accesses(address(target));
+        assertEq(writes.length, 0, "checkEligibility writes to the storage");
+    }
+
+    /// The rule of the statute
+    function expected() external pure returns (bool) {
+        return true;
+    }
+}

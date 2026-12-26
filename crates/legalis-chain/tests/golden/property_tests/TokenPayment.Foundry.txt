@@ -1,0 +1,181 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+import {Test} from "forge-std/Test.sol";
+import {TokenPayment} from "../src/TokenPayment.sol";
+
+// Fuzz and invariant tests for TokenPayment, derived from its source.
+// Run with: forge test --match-contract TokenPayment
+
+address constant OWNER = address(0xA11CE);
+address constant STRANGER = address(0xBAD);
+
+contract TestToken {
+    uint8 public constant decimals = 18;
+    mapping(address => uint256) public balanceOf;
+    mapping(address => mapping(address => uint256)) public allowance;
+
+    constructor(address holder) {
+        balanceOf[holder] = type(uint256).max;
+    }
+
+    function approve(address spender, uint256 amount) external returns (bool) {
+        allowance[msg.sender][spender] = amount;
+        return true;
+    }
+
+    function transferFrom(address from, address to, uint256 amount) external returns (bool) {
+        allowance[from][msg.sender] -= amount;
+        balanceOf[from] -= amount;
+        balanceOf[to] += amount;
+        return true;
+    }
+}
+
+contract TokenPaymentTest is Test {
+    TokenPayment internal target;
+    address internal owner;
+    TestToken internal token;
+
+    function setUp() public {
+        vm.startPrank(OWNER);
+        target = new TokenPayment();
+        vm.stopPrank();
+        owner = target.owner();
+        token = new TestToken(owner);
+        vm.startPrank(owner);
+        target.setPaymentToken(address(token));
+        token.approve(address(target), type(uint256).max);
+        vm.stopPrank();
+    }
+
+    /// Nobody but the owner can call applyEffect(address)
+    function testFuzz_onlyOwner_applyEffect(address caller, address a0) public {
+        vm.assume(caller != owner);
+        vm.prank(caller);
+        (bool accepted, bytes memory answer) = address(target).call(
+            abi.encodeWithSignature("applyEffect(address)", a0)
+        );
+        assertFalse(accepted, "only the owner may call applyEffect(address)");
+        assertTrue(_isRefusal(answer, "Only owner can apply effects"), "refused for another reason");
+    }
+
+    /// Nobody but the owner can call setPaymentToken(address)
+    function testFuzz_onlyOwner_setPaymentToken(address caller, address a0) public {
+        vm.assume(caller != owner);
+        vm.prank(caller);
+        (bool accepted, bytes memory answer) = address(target).call(
+            abi.encodeWithSignature("setPaymentToken(address)", a0)
+        );
+        assertFalse(accepted, "only the owner may call setPaymentToken(address)");
+        assertTrue(_isRefusal(answer, "Only owner can set the token"), "refused for another reason");
+    }
+
+    /// The owner applies the effect, and the contract records it
+    function testFuzz_applyEffect_records(address who) public {
+        vm.assume(who.code.length == 0 && uint160(who) > 0xffff);
+        vm.assume(who != owner);
+        vm.prank(owner);
+        target.applyEffect(who);
+        assertEq(target.paid(who), target.paymentAmount(), "not recorded");
+        assertEq(token.balanceOf(who), target.paymentAmount(), "not paid");
+    }
+
+    /// checkEligibility accepts exactly the facts that meet the rule
+    function test_checkEligibility_followsTheRule() public {
+        vm.record();
+        bool wanted;
+        try this.expected() returns (bool answer) {
+            wanted = answer;
+        } catch {}
+        (bool accepted, bytes memory result) = address(target).call(
+            abi.encodeWithSignature("checkEligibility()")
+        );
+        accepted = accepted && abi.decode(result, (bool));
+        assertEq(accepted, wanted, "checkEligibility does not follow the rule");
+        (, bytes32[] memory writes) = vm.accesses(address(target));
+        assertEq(writes.length, 0, "checkEligibility writes to the storage");
+    }
+
+    /// The rule of the source of the contract
+    function expected() external pure returns (bool) {
+        return true;
+    }
+
+    function _isRefusal(bytes memory answer, string memory text) private pure returns (bool) {
+        return keccak256(answer) == keccak256(abi.encodeWithSignature("Error(string)", text));
+    }
+}
+
+/// Calls that Foundry puts together at random
+contract TokenPaymentHandler is Test {
+    TokenPayment internal immutable target;
+    /// How often the owner applied the effect to each beneficiary
+    mapping(address => uint256) public applied;
+
+    constructor(TokenPayment contractUnderTest) {
+        target = contractUnderTest;
+    }
+
+    function beneficiary(uint256 seed) public pure returns (address) {
+        return address(uint160(0xBE0000 + seed % 4));
+    }
+
+    function stranger_applyEffect(address a0) public {
+        vm.prank(STRANGER);
+        (bool accepted, ) = address(target).call(
+            abi.encodeWithSignature("applyEffect(address)", beneficiary(uint160(a0)))
+        );
+        accepted;
+    }
+
+    function stranger_setPaymentToken(address a0) public {
+        vm.prank(STRANGER);
+        (bool accepted, ) = address(target).call(
+            abi.encodeWithSignature("setPaymentToken(address)", beneficiary(uint160(a0)))
+        );
+        accepted;
+    }
+
+    function owner_applyEffect(uint256 seed) public {
+        address who = beneficiary(seed);
+        address owner = target.owner();
+        vm.prank(owner);
+        target.applyEffect(who);
+        applied[who]++;
+    }
+}
+
+contract TokenPaymentInvariantTest is Test {
+    TokenPaymentHandler internal handler;
+    TokenPayment internal target;
+    address internal owner;
+    TestToken internal token;
+
+    function setUp() public {
+        vm.startPrank(OWNER);
+        target = new TokenPayment();
+        vm.stopPrank();
+        owner = target.owner();
+        token = new TestToken(owner);
+        vm.startPrank(owner);
+        target.setPaymentToken(address(token));
+        token.approve(address(target), type(uint256).max);
+        vm.stopPrank();
+        handler = new TokenPaymentHandler(target);
+        targetContract(address(handler));
+    }
+
+    /// No call changes the owner
+    function invariant_ownerStays() public view {
+        assertEq(target.owner(), owner);
+    }
+
+    /// The record holds what the owner applied, and nothing else
+    function invariant_recordIsOfTheOwner() public view {
+        for (uint256 i = 0; i < 4; i++) {
+            address who = handler.beneficiary(i);
+            assertEq(target.paid(who), handler.applied(who) * target.paymentAmount());
+        }
+    }
+}

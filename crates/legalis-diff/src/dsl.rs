@@ -19,8 +19,10 @@
 //!     .build();
 //! ```
 
-use crate::plugins::{AnalysisResult, Finding, FindingSeverity};
-use crate::{ChangeType, StatuteDiff};
+use crate::plugins::{AnalysisResult, Finding, FindingSeverity, PluginError};
+use crate::{Change, ChangeType, Severity, StatuteDiff};
+use legalis_core::{AttributeBasedContext, EvaluationContext};
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -72,6 +74,8 @@ pub enum Operator {
     GreaterThan,
     LessThan,
     Contains,
+    /// The value is a regular expression (syntax of the `regex` crate,
+    /// unanchored) that the field has to match.
     Matches,
 }
 
@@ -158,6 +162,8 @@ type CallbackFn = Box<dyn Fn(&StatuteDiff) -> AnalysisResult + Send + Sync>;
 pub struct RuleEngine {
     rules: Vec<Rule>,
     callbacks: HashMap<String, CallbackFn>,
+    /// The compiled expressions of the `Matches` predicates of `rules`.
+    patterns: HashMap<String, Regex>,
 }
 
 impl RuleEngine {
@@ -167,12 +173,44 @@ impl RuleEngine {
         Self {
             rules: Vec::new(),
             callbacks: HashMap::new(),
+            patterns: HashMap::new(),
         }
     }
 
-    /// Adds a rule to the engine.
+    /// Adds a rule to the engine. A rule that cannot be evaluated (an invalid
+    /// pattern, an unknown field) is kept: [`Self::evaluate`] reports it as a
+    /// finding, [`Self::try_evaluate`] as an error. [`Self::try_add_rule`]
+    /// refuses it at once.
     pub fn add_rule(&mut self, rule: Rule) {
+        for condition in &rule.conditions {
+            compile_patterns(condition, &mut self.patterns);
+        }
         self.rules.push(rule);
+    }
+
+    /// [`Self::add_rule`] after checking the patterns and field names of the
+    /// rule.
+    ///
+    /// # Errors
+    ///
+    /// [`PluginError::InitializationFailed`] for an invalid regular
+    /// expression, an unknown field or severity name, or a comparison of a
+    /// number with something else.
+    pub fn try_add_rule(&mut self, rule: Rule) -> Result<(), PluginError> {
+        for condition in &rule.conditions {
+            check_condition(condition).map_err(|reason| {
+                PluginError::InitializationFailed(format!("rule {}: {reason}", rule.id))
+            })?;
+        }
+        for action in &rule.actions {
+            if let Action::Flag { severity, .. } = action {
+                finding_severity(severity).map_err(|reason| {
+                    PluginError::InitializationFailed(format!("rule {}: {reason}", rule.id))
+                })?;
+            }
+        }
+        self.add_rule(rule);
+        Ok(())
     }
 
     /// Registers a callback function.
@@ -183,142 +221,173 @@ impl RuleEngine {
         self.callbacks.insert(name, Box::new(callback));
     }
 
-    /// Evaluates all rules against a diff.
+    /// Evaluates all rules against a diff. A rule that cannot be evaluated
+    /// gives a result with one critical finding that says why, so that it is
+    /// not mistaken for a rule that did not apply.
     pub fn evaluate(&self, diff: &StatuteDiff) -> Vec<AnalysisResult> {
-        let mut results = Vec::new();
-
-        for rule in &self.rules {
-            if self.matches_conditions(diff, &rule.conditions, rule.match_all)
-                && let Some(result) = self.execute_actions(diff, rule)
-            {
-                results.push(result);
-            }
-        }
-
-        results
+        self.rules
+            .iter()
+            .filter_map(|rule| {
+                self.evaluate_rule(diff, rule).unwrap_or_else(|reason| {
+                    Some(AnalysisResult {
+                        plugin_name: format!("dsl-rule:{}", rule.id),
+                        findings: vec![Finding {
+                            severity: FindingSeverity::Critical,
+                            category: rule.id.clone(),
+                            message: format!("rule could not be evaluated: {reason}"),
+                            location: None,
+                            suggestion: None,
+                        }],
+                        confidence: 1.0,
+                        metadata: HashMap::new(),
+                    })
+                })
+            })
+            .collect()
     }
 
-    /// Checks if conditions match the diff.
+    /// [`Self::evaluate`] that fails at the first rule that cannot be
+    /// evaluated.
+    ///
+    /// # Errors
+    ///
+    /// [`PluginError::ExecutionFailed`] for an invalid pattern or formula, an
+    /// unknown field or variable, or a callback that is not registered.
+    pub fn try_evaluate(&self, diff: &StatuteDiff) -> Result<Vec<AnalysisResult>, PluginError> {
+        self.rules
+            .iter()
+            .filter_map(|rule| {
+                self.evaluate_rule(diff, rule)
+                    .map_err(|reason| {
+                        PluginError::ExecutionFailed(format!("rule {}: {reason}", rule.id))
+                    })
+                    .transpose()
+            })
+            .collect()
+    }
+
+    fn evaluate_rule(
+        &self,
+        diff: &StatuteDiff,
+        rule: &Rule,
+    ) -> Result<Option<AnalysisResult>, String> {
+        if !self.matches_conditions(diff, &rule.conditions, rule.match_all)? {
+            return Ok(None);
+        }
+        self.execute_actions(diff, rule)
+    }
+
+    /// Checks if conditions match the diff. Every condition is evaluated, so
+    /// that an invalid one is noticed whatever the others say.
     fn matches_conditions(
         &self,
         diff: &StatuteDiff,
         conditions: &[Condition],
         match_all: bool,
-    ) -> bool {
+    ) -> Result<bool, String> {
         if conditions.is_empty() {
-            return true;
+            return Ok(true);
         }
-
-        if match_all {
-            conditions
-                .iter()
-                .all(|cond| self.evaluate_condition(diff, cond))
+        let verdicts = conditions
+            .iter()
+            .map(|condition| self.evaluate_condition(diff, condition))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(if match_all {
+            verdicts.iter().all(|&v| v)
         } else {
-            conditions
-                .iter()
-                .any(|cond| self.evaluate_condition(diff, cond))
-        }
+            verdicts.iter().any(|&v| v)
+        })
     }
 
     /// Evaluates a single condition.
-    fn evaluate_condition(&self, diff: &StatuteDiff, condition: &Condition) -> bool {
-        match condition {
+    fn evaluate_condition(
+        &self,
+        diff: &StatuteDiff,
+        condition: &Condition,
+    ) -> Result<bool, String> {
+        Ok(match condition {
             Condition::FieldChanged(field) => {
-                // Check if any change involves this field
-                diff.changes.iter().any(|change| {
-                    change
-                        .description
-                        .to_lowercase()
-                        .contains(&field.to_lowercase())
-                })
+                diff.changes.iter().any(|change| concerns(change, field))
             }
-            Condition::ChangeType(change_type) => {
-                diff.changes.iter().any(|change| match change_type {
-                    ChangeType::Added => matches!(change.change_type, ChangeType::Added),
-                    ChangeType::Removed => matches!(change.change_type, ChangeType::Removed),
-                    ChangeType::Modified => matches!(change.change_type, ChangeType::Modified),
-                    ChangeType::Reordered => matches!(change.change_type, ChangeType::Reordered),
-                })
-            }
+            Condition::ChangeType(change_type) => diff
+                .changes
+                .iter()
+                .any(|change| change.change_type == *change_type),
             Condition::ChangeCountGreaterThan(threshold) => diff.changes.len() > *threshold,
-            Condition::ImpactSeverity(severity) => {
-                format!("{:?}", diff.impact.severity).to_lowercase() == severity.to_lowercase()
-            }
+            Condition::ImpactSeverity(severity) => diff.impact.severity == severity_of(severity)?,
             Condition::CustomPredicate {
                 field,
                 operator,
                 value,
-            } => self.evaluate_predicate(diff, field, operator, value),
-            Condition::And(conditions) => self.matches_conditions(diff, conditions, true),
-            Condition::Or(conditions) => self.matches_conditions(diff, conditions, false),
-            Condition::Not(condition) => !self.evaluate_condition(diff, condition),
-        }
+            } => self.evaluate_predicate(diff, field, operator, value)?,
+            Condition::And(conditions) => self.matches_conditions(diff, conditions, true)?,
+            Condition::Or(conditions) => self.matches_conditions(diff, conditions, false)?,
+            Condition::Not(condition) => !self.evaluate_condition(diff, condition)?,
+        })
     }
 
-    /// Evaluates a custom predicate.
+    /// Evaluates a custom predicate. A version that the diff does not state
+    /// (the two versions are equal) satisfies no predicate.
     fn evaluate_predicate(
         &self,
         diff: &StatuteDiff,
         field: &str,
         operator: &Operator,
         value: &str,
-    ) -> bool {
-        // Extract field value from diff
+    ) -> Result<bool, String> {
+        let versions = diff.version_info.as_ref();
         let field_value = match field {
             "change_count" => Some(diff.changes.len().to_string()),
             "statute_id" => Some(diff.statute_id.clone()),
-            "old_version" => diff
-                .version_info
-                .as_ref()
-                .and_then(|v| v.old_version.map(|ver| ver.to_string())),
-            "new_version" => diff
-                .version_info
-                .as_ref()
-                .and_then(|v| v.new_version.map(|ver| ver.to_string())),
+            "old_version" => versions.and_then(|v| v.old_version.map(|n| n.to_string())),
+            "new_version" => versions.and_then(|v| v.new_version.map(|n| n.to_string())),
+            _ => return Err(format!("unknown field {field}")),
+        };
+        let pattern = match operator {
+            Operator::Matches => Some(
+                self.patterns
+                    .get(value)
+                    .ok_or_else(|| format!("invalid pattern {value}"))?,
+            ),
             _ => None,
         };
-
-        if let Some(field_value) = field_value {
-            match operator {
-                Operator::Equals => field_value == value,
-                Operator::NotEquals => field_value != value,
-                Operator::GreaterThan => field_value
-                    .parse::<f64>()
-                    .and_then(|fv| value.parse::<f64>().map(|v| fv > v))
-                    .unwrap_or(false),
-                Operator::LessThan => field_value
-                    .parse::<f64>()
-                    .and_then(|fv| value.parse::<f64>().map(|v| fv < v))
-                    .unwrap_or(false),
-                Operator::Contains => field_value.contains(value),
-                Operator::Matches => {
-                    // Simple pattern matching (could be enhanced with regex)
-                    field_value.contains(value)
-                }
-            }
-        } else {
-            false
-        }
+        let Some(field_value) = field_value else {
+            return Ok(false);
+        };
+        let number = |text: &str| {
+            text.trim()
+                .parse::<f64>()
+                .map_err(|_| format!("not a number: {text}"))
+        };
+        Ok(match operator {
+            Operator::Equals => field_value == value,
+            Operator::NotEquals => field_value != value,
+            Operator::GreaterThan => number(&field_value)? > number(value)?,
+            Operator::LessThan => number(&field_value)? < number(value)?,
+            Operator::Contains => field_value.contains(value),
+            Operator::Matches => pattern.is_some_and(|regex| regex.is_match(&field_value)),
+        })
     }
 
-    /// Executes rule actions.
-    fn execute_actions(&self, diff: &StatuteDiff, rule: &Rule) -> Option<AnalysisResult> {
+    /// Executes the actions of a rule in their order. The findings and metadata
+    /// of a callback are added to those of the other actions, and the lowest
+    /// confidence counts; the result of a rule that is only a callback is that
+    /// of the callback.
+    fn execute_actions(
+        &self,
+        diff: &StatuteDiff,
+        rule: &Rule,
+    ) -> Result<Option<AnalysisResult>, String> {
         let mut findings = Vec::new();
         let mut metadata = HashMap::new();
+        let mut confidence = 1.0_f64;
+        let mut called = false;
 
         for action in &rule.actions {
             match action {
                 Action::Flag { severity, message } => {
-                    let finding_severity = match severity.to_lowercase().as_str() {
-                        "critical" => FindingSeverity::Critical,
-                        "high" => FindingSeverity::High,
-                        "medium" => FindingSeverity::Medium,
-                        "low" => FindingSeverity::Low,
-                        _ => FindingSeverity::Info,
-                    };
-
                     findings.push(Finding {
-                        severity: finding_severity,
+                        severity: finding_severity(severity)?,
                         category: rule.id.clone(),
                         message: message.clone(),
                         location: None,
@@ -329,57 +398,167 @@ impl RuleEngine {
                     metadata.insert(key.clone(), value.clone());
                 }
                 Action::ComputeMetric { name, formula } => {
-                    // Basic formula evaluation (could be enhanced)
-                    let computed_value = self.evaluate_formula(diff, formula);
-                    metadata.insert(name.clone(), computed_value);
+                    metadata.insert(name.clone(), evaluate_formula(diff, formula)?);
                 }
                 Action::Callback(name) => {
-                    if let Some(callback) = self.callbacks.get(name) {
-                        return Some(callback(diff));
+                    let callback = self
+                        .callbacks
+                        .get(name)
+                        .ok_or_else(|| format!("no callback named {name}"))?;
+                    let result = callback(diff);
+                    if rule.actions.len() == 1 {
+                        return Ok(Some(result));
                     }
+                    called = true;
+                    findings.extend(result.findings);
+                    metadata.extend(result.metadata);
+                    confidence = confidence.min(result.confidence);
                 }
             }
         }
 
-        if !findings.is_empty() || !metadata.is_empty() {
-            Some(AnalysisResult {
+        Ok(
+            (called || !findings.is_empty() || !metadata.is_empty()).then(|| AnalysisResult {
                 plugin_name: format!("dsl-rule:{}", rule.id),
                 findings,
-                confidence: 0.9,
+                confidence,
                 metadata,
-            })
-        } else {
-            None
-        }
+            }),
+        )
     }
+}
 
-    /// Evaluates a formula (basic implementation).
-    #[allow(dead_code)]
-    fn evaluate_formula(&self, diff: &StatuteDiff, formula: &str) -> String {
-        // Basic formula evaluation - could be enhanced with a proper expression parser
-        match formula {
-            "change_count" => diff.changes.len().to_string(),
-            "added_count" => diff
-                .changes
-                .iter()
-                .filter(|c| matches!(c.change_type, ChangeType::Added))
-                .count()
-                .to_string(),
-            "removed_count" => diff
-                .changes
-                .iter()
-                .filter(|c| matches!(c.change_type, ChangeType::Removed))
-                .count()
-                .to_string(),
-            "modified_count" => diff
-                .changes
-                .iter()
-                .filter(|c| matches!(c.change_type, ChangeType::Modified))
-                .count()
-                .to_string(),
-            _ => "0".to_string(),
+/// Whether a change concerns the named field: its description or target
+/// mentions it, or one of its values is a condition of that kind (`age`,
+/// `income`, ...). Capitals are not distinguished.
+fn concerns(change: &Change, field: &str) -> bool {
+    let field = field.to_lowercase();
+    let mentions = |text: &str| text.to_lowercase().contains(&field);
+    let is_kind = |value: &Option<String>| {
+        value.as_deref().is_some_and(|text| {
+            let name = text
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .next()
+                .unwrap_or_default();
+            name.eq_ignore_ascii_case(&field)
+        })
+    };
+    mentions(&change.description)
+        || mentions(&change.target.to_string())
+        || is_kind(&change.old_value)
+        || is_kind(&change.new_value)
+}
+
+fn severity_of(name: &str) -> Result<Severity, String> {
+    [
+        Severity::None,
+        Severity::Minor,
+        Severity::Moderate,
+        Severity::Major,
+        Severity::Breaking,
+    ]
+    .into_iter()
+    .find(|severity| format!("{severity:?}").eq_ignore_ascii_case(name))
+    .ok_or_else(|| format!("unknown severity {name}"))
+}
+
+fn finding_severity(name: &str) -> Result<FindingSeverity, String> {
+    [
+        FindingSeverity::Critical,
+        FindingSeverity::High,
+        FindingSeverity::Medium,
+        FindingSeverity::Low,
+        FindingSeverity::Info,
+    ]
+    .into_iter()
+    .find(|severity| format!("{severity:?}").eq_ignore_ascii_case(name))
+    .ok_or_else(|| format!("unknown severity {name}: critical, high, medium, low or info"))
+}
+
+fn compile(pattern: &str) -> Result<Regex, String> {
+    Regex::new(pattern).map_err(|error| format!("invalid pattern {pattern}: {error}"))
+}
+
+/// Compiles the patterns under a condition; an invalid one is left out and
+/// reported when the rule is evaluated.
+fn compile_patterns(condition: &Condition, patterns: &mut HashMap<String, Regex>) {
+    match condition {
+        Condition::CustomPredicate {
+            operator: Operator::Matches,
+            value,
+            ..
+        } => {
+            if let Ok(regex) = compile(value) {
+                patterns.insert(value.clone(), regex);
+            }
         }
+        Condition::And(conditions) | Condition::Or(conditions) => {
+            for condition in conditions {
+                compile_patterns(condition, patterns);
+            }
+        }
+        Condition::Not(condition) => compile_patterns(condition, patterns),
+        _ => {}
     }
+}
+
+/// What can be known about a condition without a diff.
+fn check_condition(condition: &Condition) -> Result<(), String> {
+    match condition {
+        Condition::ImpactSeverity(name) => severity_of(name).map(|_| ()),
+        Condition::CustomPredicate {
+            field,
+            operator,
+            value,
+        } => {
+            if !["change_count", "statute_id", "old_version", "new_version"]
+                .contains(&field.as_str())
+            {
+                return Err(format!("unknown field {field}"));
+            }
+            match operator {
+                Operator::Matches => compile(value).map(|_| ()),
+                Operator::GreaterThan | Operator::LessThan => value
+                    .trim()
+                    .parse::<f64>()
+                    .map(|_| ())
+                    .map_err(|_| format!("not a number: {value}")),
+                _ => Ok(()),
+            }
+        }
+        Condition::And(conditions) | Condition::Or(conditions) => {
+            conditions.iter().try_for_each(check_condition)
+        }
+        Condition::Not(condition) => check_condition(condition),
+        _ => Ok(()),
+    }
+}
+
+/// The value of an arithmetic formula over the counts of a diff
+/// (`change_count`, `added_count`, `removed_count`, `modified_count`,
+/// `reordered_count`), with `+ - * /`, parentheses and comparisons, computed
+/// by the formula evaluator of legalis-core.
+fn evaluate_formula(diff: &StatuteDiff, formula: &str) -> Result<String, String> {
+    let count = |wanted: ChangeType| {
+        diff.changes
+            .iter()
+            .filter(|c| c.change_type == wanted)
+            .count()
+    };
+    let variables = [
+        ("change_count", diff.changes.len()),
+        ("added_count", count(ChangeType::Added)),
+        ("removed_count", count(ChangeType::Removed)),
+        ("modified_count", count(ChangeType::Modified)),
+        ("reordered_count", count(ChangeType::Reordered)),
+    ]
+    .into_iter()
+    .map(|(name, n)| (name.to_string(), n.to_string()))
+    .collect();
+    AttributeBasedContext::new(variables)
+        .try_evaluate_formula(formula)
+        .map(|value| value.to_string())
+        .map_err(|reason| format!("formula {formula}: {reason}"))
 }
 
 impl Default for RuleEngine {
@@ -398,44 +577,44 @@ impl Default for RuleEngine {
 /// WHEN FieldChanged("field_name")
 /// THEN Flag(severity="high", message="Message")
 /// ```
+///
+/// One `WHEN` or `THEN` per line; all conditions have to hold. Conditions:
+/// `FieldChanged("name")`, `ChangeType("Added")` (`Removed`, `Modified`,
+/// `Reordered`), `ChangeCountGreaterThan(n)`, `ImpactSeverity("Major")`,
+/// `Predicate("field", Matches, "regex")` (operators `Equals`, `NotEquals`,
+/// `GreaterThan`, `LessThan`, `Contains`, `Matches`) and `Not(condition)`.
+/// Actions: `Flag(severity="..", message="..")`,
+/// `AddMetadata(key="..", value="..")`,
+/// `ComputeMetric(name="..", formula="..")` and `Callback("name")`. A quoted
+/// text may contain commas, and `\"` for a quote.
+///
+/// # Errors
+///
+/// A message naming the line that cannot be read: nothing is skipped.
 pub fn parse_rule(text: &str) -> Result<Rule, String> {
     let mut id = String::new();
     let mut description = String::new();
     let mut conditions = Vec::new();
     let mut actions = Vec::new();
 
-    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+    for (number, line) in text.lines().enumerate() {
         let line = line.trim();
-
-        if line.starts_with("RULE ") {
-            id = line
-                .strip_prefix("RULE ")
-                .expect("invariant: starts_with checked")
-                .trim()
-                .to_string();
-        } else if line.starts_with("DESCRIPTION ") {
-            description = line
-                .strip_prefix("DESCRIPTION ")
-                .expect("invariant: starts_with checked")
-                .trim()
-                .trim_matches('"')
-                .to_string();
-        } else if line.starts_with("WHEN ") {
-            let condition_str = line
-                .strip_prefix("WHEN ")
-                .expect("invariant: starts_with checked")
-                .trim();
-            if let Some(cond) = parse_condition(condition_str) {
-                conditions.push(cond);
+        if line.is_empty() {
+            continue;
+        }
+        let (keyword, rest) = line.split_once(' ').unwrap_or((line, ""));
+        let rest = rest.trim();
+        let at = |reason: String| format!("line {}: {reason}", number + 1);
+        match keyword {
+            "RULE" => id = rest.to_string(),
+            "DESCRIPTION" => description = rest.trim_matches('"').to_string(),
+            "WHEN" => {
+                let condition = parse_condition(rest, 0).map_err(at)?;
+                check_condition(&condition).map_err(at)?;
+                conditions.push(condition);
             }
-        } else if line.starts_with("THEN ") {
-            let action_str = line
-                .strip_prefix("THEN ")
-                .expect("invariant: starts_with checked")
-                .trim();
-            if let Some(action) = parse_action(action_str) {
-                actions.push(action);
-            }
+            "THEN" => actions.push(parse_action(rest).map_err(at)?),
+            other => return Err(at(format!("unknown keyword {other}"))),
         }
     }
 
@@ -452,80 +631,142 @@ pub fn parse_rule(text: &str) -> Result<Rule, String> {
     })
 }
 
+/// Deepest nesting of `Not` that is read.
+const MAX_NOT: usize = 64;
+
+/// The name and the arguments of `Name(a, b)`; quotes are removed, commas
+/// inside quotes do not separate.
+fn call(text: &str) -> Result<(&str, &str), String> {
+    text.strip_suffix(')')
+        .and_then(|body| body.split_once('('))
+        .ok_or_else(|| format!("not of the form Name(...): {text}"))
+}
+
+fn arguments(content: &str) -> Result<Vec<String>, String> {
+    let mut parts = vec![String::new()];
+    let mut quoted = false;
+    let mut chars = content.chars();
+    while let Some(c) = chars.next() {
+        let last = parts.len() - 1;
+        match c {
+            '"' => quoted = !quoted,
+            '\\' if quoted => match chars.next() {
+                Some(escaped @ ('"' | '\\')) => parts[last].push(escaped),
+                Some(other) => parts[last].extend(['\\', other]),
+                None => return Err("unfinished escape".to_string()),
+            },
+            ',' if !quoted => parts.push(String::new()),
+            c if c.is_whitespace() && !quoted => {}
+            c => parts[last].push(c),
+        }
+    }
+    if quoted {
+        return Err("unterminated quote".to_string());
+    }
+    Ok(parts)
+}
+
 /// Parses a condition from text.
-fn parse_condition(text: &str) -> Option<Condition> {
-    if text.starts_with("FieldChanged(") {
-        let field = text
-            .strip_prefix("FieldChanged(")?
-            .strip_suffix(')')?
-            .trim_matches('"');
-        Some(Condition::FieldChanged(field.to_string()))
-    } else if text.starts_with("ChangeType(") {
-        let change_type_str = text
-            .strip_prefix("ChangeType(")?
-            .strip_suffix(')')?
-            .trim_matches('"');
-        let change_type = match change_type_str {
+fn parse_condition(text: &str, depth: usize) -> Result<Condition, String> {
+    let (name, content) = call(text)?;
+    if name == "Not" {
+        if depth >= MAX_NOT {
+            return Err("nested too deeply".to_string());
+        }
+        let inner = parse_condition(content.trim(), depth + 1)?;
+        return Ok(Condition::Not(Box::new(inner)));
+    }
+    let mut parts = arguments(content)?;
+    let wrong = || format!("wrong arguments: {text}");
+    if name == "Predicate" {
+        let [field, operator, value] = <[String; 3]>::try_from(parts).map_err(|_| wrong())?;
+        let operator = match operator.as_str() {
+            "Equals" => Operator::Equals,
+            "NotEquals" => Operator::NotEquals,
+            "GreaterThan" => Operator::GreaterThan,
+            "LessThan" => Operator::LessThan,
+            "Contains" => Operator::Contains,
+            "Matches" => Operator::Matches,
+            _ => return Err(wrong()),
+        };
+        return Ok(Condition::CustomPredicate {
+            field,
+            operator,
+            value,
+        });
+    }
+    if parts.len() != 1 {
+        return Err(wrong());
+    }
+    let argument = parts.remove(0);
+    Ok(match name {
+        "FieldChanged" => Condition::FieldChanged(argument),
+        "ImpactSeverity" => Condition::ImpactSeverity(argument),
+        "ChangeType" => Condition::ChangeType(match argument.as_str() {
             "Added" => ChangeType::Added,
             "Removed" => ChangeType::Removed,
             "Modified" => ChangeType::Modified,
-            _ => return None,
+            "Reordered" => ChangeType::Reordered,
+            _ => return Err(wrong()),
+        }),
+        "ChangeCountGreaterThan" => {
+            Condition::ChangeCountGreaterThan(argument.parse().map_err(|_| wrong())?)
+        }
+        _ => return Err(format!("unknown condition {name}")),
+    })
+}
+
+/// `key=value` arguments, exactly the two named.
+fn pair(content: &str, first: &str, second: &str) -> Result<(String, String), String> {
+    let wrong = || format!("expected {first}=.. and {second}=..");
+    let mut found = [None, None];
+    for part in arguments(content)? {
+        let (key, value) = part.split_once('=').ok_or_else(wrong)?;
+        let slot = match key {
+            key if key == first => 0,
+            key if key == second => 1,
+            _ => return Err(wrong()),
         };
-        Some(Condition::ChangeType(change_type))
-    } else if text.starts_with("ChangeCountGreaterThan(") {
-        let count = text
-            .strip_prefix("ChangeCountGreaterThan(")?
-            .strip_suffix(')')?
-            .parse()
-            .ok()?;
-        Some(Condition::ChangeCountGreaterThan(count))
-    } else {
-        None
+        if found[slot].replace(value.to_string()).is_some() {
+            return Err(wrong());
+        }
+    }
+    match found {
+        [Some(a), Some(b)] => Ok((a, b)),
+        _ => Err(wrong()),
     }
 }
 
 /// Parses an action from text.
-fn parse_action(text: &str) -> Option<Action> {
-    if text.starts_with("Flag(") {
-        // Parse Flag(severity="high", message="Message")
-        let content = text.strip_prefix("Flag(")?.strip_suffix(')')?;
-        let mut severity = String::new();
-        let mut message = String::new();
-
-        for part in content.split(',') {
-            let part = part.trim();
-            if let Some(value) = part.strip_prefix("severity=") {
-                severity = value.trim_matches('"').to_string();
-            } else if let Some(value) = part.strip_prefix("message=") {
-                message = value.trim_matches('"').to_string();
-            }
+fn parse_action(text: &str) -> Result<Action, String> {
+    let (name, content) = call(text)?;
+    Ok(match name {
+        "Flag" => {
+            let (severity, message) = pair(content, "severity", "message")?;
+            finding_severity(&severity)?;
+            Action::Flag { severity, message }
         }
-
-        Some(Action::Flag { severity, message })
-    } else if text.starts_with("AddMetadata(") {
-        let content = text.strip_prefix("AddMetadata(")?.strip_suffix(')')?;
-        let mut key = String::new();
-        let mut value = String::new();
-
-        for part in content.split(',') {
-            let part = part.trim();
-            if let Some(k) = part.strip_prefix("key=") {
-                key = k.trim_matches('"').to_string();
-            } else if let Some(v) = part.strip_prefix("value=") {
-                value = v.trim_matches('"').to_string();
-            }
+        "AddMetadata" => {
+            let (key, value) = pair(content, "key", "value")?;
+            Action::AddMetadata { key, value }
         }
-
-        Some(Action::AddMetadata { key, value })
-    } else {
-        None
-    }
+        "ComputeMetric" => {
+            let (name, formula) = pair(content, "name", "formula")?;
+            Action::ComputeMetric { name, formula }
+        }
+        "Callback" => {
+            let [name] = <[String; 1]>::try_from(arguments(content)?)
+                .map_err(|_| "Callback takes one name".to_string())?;
+            Action::Callback(name)
+        }
+        _ => return Err(format!("unknown action {name}")),
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Change, ChangeTarget, ImpactAssessment, Severity};
+    use crate::{ChangeTarget, ImpactAssessment};
 
     #[test]
     fn test_rule_builder() {
@@ -582,6 +823,97 @@ mod tests {
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].findings.len(), 1);
         assert_eq!(results[0].findings[0].message, "Age requirement changed");
+    }
+
+    #[test]
+    fn a_rule_that_cannot_be_evaluated_says_so() {
+        let text = "RULE r\nWHEN Predicate(\"statute_id\", Matches, \"(\")\nTHEN Callback(\"x\")";
+        assert!(
+            parse_rule(text)
+                .unwrap_err()
+                .starts_with("line 2: invalid pattern")
+        );
+        let bad = RuleBuilder::new("r")
+            .when(Condition::Not(Box::new(Condition::CustomPredicate {
+                field: "colour".into(),
+                operator: Operator::Equals,
+                value: "red".into(),
+            })))
+            .then(Action::Callback("x".into()))
+            .build();
+        assert!(RuleEngine::new().try_add_rule(bad.clone()).is_err());
+        let mut engine = RuleEngine::new();
+        engine.add_rule(bad);
+        let diff = StatuteDiff {
+            statute_id: "law".into(),
+            version_info: None,
+            changes: Vec::new(),
+            impact: ImpactAssessment::default(),
+        };
+        assert!(engine.try_evaluate(&diff).is_err());
+        let results = engine.evaluate(&diff);
+        assert_eq!(results[0].findings[0].severity, FindingSeverity::Critical);
+        for formula in ["colour + 1", "1 / added_count", "1 +"] {
+            assert!(evaluate_formula(&diff, formula).is_err(), "{formula}");
+        }
+        assert_eq!(evaluate_formula(&diff, "(1 + 2) / 2").unwrap(), "1.5");
+    }
+
+    #[test]
+    fn every_form_of_the_text_is_read() {
+        let rule = parse_rule(
+            "RULE r\n\
+             WHEN Not(Predicate(\"change_count\", GreaterThan, \"0\"))\n\
+             WHEN ImpactSeverity(\"none\")\n\
+             THEN Flag(severity=\"low\", message=\"a, \\\"b\\\"\")\n\
+             THEN ComputeMetric(name=\"n\", formula=\"change_count*2\")\n",
+        )
+        .unwrap();
+        let mut engine = RuleEngine::new();
+        engine.try_add_rule(rule).unwrap();
+        let diff = StatuteDiff {
+            statute_id: "law".into(),
+            version_info: None,
+            changes: Vec::new(),
+            impact: ImpactAssessment::default(),
+        };
+        let results = engine.try_evaluate(&diff).unwrap();
+        assert_eq!(results[0].findings[0].message, "a, \"b\"");
+        assert_eq!(results[0].metadata["n"], "0");
+        for bad in [
+            "THEN Flag(severity=\"low\")",
+            "WHEN ChangeType(\"Moved\")",
+            "ELSE x",
+            "WHEN FieldChanged(\"a)",
+        ] {
+            assert!(parse_rule(&format!("RULE r\n{bad}")).is_err(), "{bad}");
+        }
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn a_changed_rule_text_is_read_or_refused(
+            at in proptest::prelude::any::<proptest::sample::Index>(),
+            put in proptest::sample::select(vec![
+                "", "\"", "\\", "(", ")", ",", "=", "\n", "Not(", "é法",
+            ]),
+            cut in 0usize..5,
+        ) {
+            let text: Vec<char> = "RULE r\nDESCRIPTION \"d\"\n\
+                 WHEN Not(Predicate(\"statute_id\", Matches, \"^a\"))\n\
+                 THEN Flag(severity=\"low\", message=\"m\")\n\
+                 THEN Callback(\"c\")"
+                .chars()
+                .collect();
+            let at = at.index(text.len());
+            let changed: String = text[..at]
+                .iter()
+                .copied()
+                .chain(put.chars())
+                .chain(text[(at + cut).min(text.len())..].iter().copied())
+                .collect();
+            let _ = parse_rule(&changed);
+        }
     }
 
     #[test]

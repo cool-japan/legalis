@@ -1,0 +1,58 @@
+// NEAR Protocol contract (Rust)
+use near_sdk::store::LookupMap;
+use near_sdk::{env, near, require, AccountId, PanicOnDefault};
+
+/// Housing Support Act
+#[near(contract_state)]
+#[derive(PanicOnDefault)]
+pub struct HousingSupport {
+    owner: AccountId,
+    record: LookupMap<AccountId, bool>,
+}
+
+#[near]
+impl HousingSupport {
+    #[init]
+    pub fn new(owner: AccountId) -> Self {
+        Self {
+            owner,
+            record: LookupMap::new(b"r"),
+        }
+    }
+
+    /// Whether the statute applies to the stated facts:
+    ///
+    /// * age: age in completed years
+    /// * income: income in whole units of currency
+    /// * rel_employment: whether the entity has any relationship employment
+    /// * residency_months: completed months of residence
+    /// * in_country_JP: whether the entity is in the country "JP"
+    /// * has_status: whether the entity has the attribute "status"
+    /// * attr_status: value of the attribute "status"
+    /// * pct_ownership: percentage of "ownership"
+    pub fn check_eligibility(&self, age: u64, income: u64, rel_employment: bool, residency_months: u64, in_country_JP: bool, has_status: bool, attr_status: String, pct_ownership: u64) -> bool {
+        let current_time: u64 = env::block_timestamp() / 1_000_000_000;
+        if !(current_time >= 1711929600) { return false; }
+        if !(current_time < 2027462400) { return false; }
+        if !(age >= 18) { return false; }
+        if !((income < 30000) || ((income < 45000) && !rel_employment)) { return false; }
+        if !(residency_months >= 24) { return false; }
+        if !(in_country_JP) { return false; }
+        if !(has_status) { return false; }
+        if !((attr_status == "tenant") || (attr_status == "homeless")) { return false; }
+        if !(pct_ownership <= 50) { return false; }
+        true
+    }
+
+    /// Only the owner. Grant: Support
+    pub fn apply(&mut self, beneficiary: AccountId) -> bool {
+        require!(env::predecessor_account_id() == self.owner, "Only owner");
+        self.record.insert(beneficiary, true);
+        true
+    }
+
+    /// Whether the owner has applied the effect to a beneficiary
+    pub fn is_eligible(&self, beneficiary: AccountId) -> bool {
+        self.record.get(&beneficiary).copied().unwrap_or(false)
+    }
+}

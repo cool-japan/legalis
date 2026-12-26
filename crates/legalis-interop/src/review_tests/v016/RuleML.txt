@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<RuleML xmlns="http://ruleml.org/spec">
+  <Implies>
+    <head><Atom><Rel>Adult Rights</Rel></Atom></head>
+    <body><Atom><Rel>precondition</Rel></Atom></body>
+  </Implies>
+  <Implies>
+    <head><Atom><Rel>Tax Duty</Rel></Atom></head>
+    <body><Atom><Rel>precondition</Rel></Atom></body>
+  </Implies>
+  <Implies>
+    <head><Atom><Rel>Ban</Rel></Atom></head>
+    <body><Atom><Rel>precondition</Rel></Atom></body>
+  </Implies>
+</RuleML>

@@ -1,12 +1,12 @@
 //! Autonomous contract-management generators.
 //!
-//! This module extends [`ContractGenerator`] with production-grade generators for
-//! contracts that *manage themselves* at runtime — the "Autonomous Management"
-//! toolkit. Unlike the domain-specific compliance/environmental monitors elsewhere
+//! This module extends [`ContractGenerator`] with generators for contracts that
+//! *manage themselves* at runtime — the "Autonomous Management" toolkit. Unlike the domain-specific compliance/environmental monitors elsewhere
 //! in the crate (which watch *legal* state) and unlike the guardian-triggered
 //! [`crate::EmergencyPauseConfig`] (which needs a human to pause *and* unpause),
-//! every generator here closes an *operational* feedback loop with no privileged
-//! operator in the hot path:
+//! every generator here closes an *operational* feedback loop. Nobody has to decide
+//! about each step, but somebody is trusted: the owner of a contract names the
+//! accounts that report its metrics, and can change its limits:
 //!
 //! * **Self-healing** — a finite state machine that autonomously detects a health
 //!   invariant breach, restores the last-known-good checkpoint, and *auto-resumes*
@@ -133,8 +133,8 @@ pub struct SelfHealingConfig {
     pub checkpoint_enabled: bool,
     /// Seconds the metric must stay in band before the contract auto-resumes.
     pub recover_after_seconds: u64,
-    /// Wei paid to whoever reports the health update that triggers a state change
-    /// (a keeper incentive). `0` disables the reward.
+    /// Wei paid to the reporter whose update ends a recovery, out of what the
+    /// contract holds. `0` disables the reward.
     pub keeper_reward_wei: u64,
     /// Governing jurisdiction for compliance hooks.
     pub jurisdiction: Jurisdiction,

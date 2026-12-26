@@ -6,9 +6,13 @@
 //! - Retention policy compliance
 //! - Regulatory reporting
 
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Duration, Months, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+
+mod evaluate;
+
+pub use evaluate::{ResourceRecord, TripleEvaluation};
 
 /// Compliance framework type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -85,7 +89,10 @@ impl RetentionPolicy {
 
         let now = Utc::now();
         let age = now.signed_duration_since(created_at);
-        age > Duration::days(self.retention_days as i64)
+        i64::try_from(self.retention_days)
+            .ok()
+            .and_then(Duration::try_days)
+            .is_some_and(|period| age > period)
     }
 }
 
@@ -139,11 +146,25 @@ pub enum RequestStatus {
 }
 
 impl SubjectRightsRequest {
-    /// Creates a new subject rights request.
+    /// Creates a new subject rights request, received now.
     pub fn new(subject_id: impl Into<String>, request_type: SubjectRightType) -> Self {
-        let requested_at = Utc::now();
-        // GDPR requires response within 30 days
-        let deadline = requested_at + Duration::days(30);
+        Self::received_at(subject_id, request_type, Utc::now())
+    }
+
+    /// Creates a subject rights request received at a given time.
+    ///
+    /// It is to be answered within one month (Article 12(3) GDPR): by the same
+    /// day of the next month, or by its last day when it has no such day. The
+    /// extension by two months that the article allows has to be entered in
+    /// `deadline`.
+    pub fn received_at(
+        subject_id: impl Into<String>,
+        request_type: SubjectRightType,
+        requested_at: DateTime<Utc>,
+    ) -> Self {
+        let deadline = requested_at
+            .checked_add_months(Months::new(1))
+            .unwrap_or(DateTime::<Utc>::MAX_UTC);
 
         Self {
             id: uuid::Uuid::new_v4().to_string(),
@@ -162,9 +183,19 @@ impl SubjectRightsRequest {
         self.completed_at = Some(Utc::now());
     }
 
-    /// Checks if the request is overdue.
+    /// Checks if the request is overdue now, see [`Self::is_overdue_at`].
     pub fn is_overdue(&self) -> bool {
-        self.status != RequestStatus::Completed && Utc::now() > self.deadline
+        self.is_overdue_at(Utc::now())
+    }
+
+    /// Whether the request is unanswered after its deadline. One that was
+    /// completed or refused is answered.
+    #[must_use]
+    pub fn is_overdue_at(&self, now: DateTime<Utc>) -> bool {
+        match self.status {
+            RequestStatus::Completed | RequestStatus::Rejected => false,
+            RequestStatus::Pending | RequestStatus::InProgress => now > self.deadline,
+        }
     }
 }
 
@@ -268,13 +299,23 @@ impl ComplianceReport {
         }
     }
 
-    /// Calculates compliance rate.
+    /// The compliant share of the triples in percent; 0 when no triple was
+    /// audited, which [`Self::audited_compliance_rate`] tells apart.
     pub fn compliance_rate(&self) -> f64 {
+        self.audited_compliance_rate().unwrap_or(0.0)
+    }
+
+    /// The compliant share of the audited triples in percent, `None` when
+    /// none was audited. With an unresolved violation it is less than 100,
+    /// whatever `compliant_triples` says.
+    #[must_use]
+    pub fn audited_compliance_rate(&self) -> Option<f64> {
         if self.total_triples == 0 {
-            100.0
-        } else {
-            (self.compliant_triples as f64 / self.total_triples as f64) * 100.0
+            return None;
         }
+        let violated = usize::from(self.violations.iter().any(|v| !v.remediated));
+        let compliant = self.compliant_triples.min(self.total_triples - violated);
+        Some(compliant as f64 / self.total_triples as f64 * 100.0)
     }
 
     /// Gets violations by severity.
@@ -353,7 +394,16 @@ impl ComplianceManager {
         &self.violations
     }
 
-    /// Generates a compliance report.
+    /// The violations and requests of a period, for a graph of `total_triples`
+    /// triples.
+    ///
+    /// A number tells nothing about the triples, so none is reported as
+    /// compliant: `compliant_triples` is 0. [`Self::evaluate_triples`] looks
+    /// at them.
+    #[deprecated(
+        since = "0.1.7",
+        note = "sees no triple and reports none as compliant; use `evaluate_triples`"
+    )]
     pub fn generate_report(
         &self,
         framework: ComplianceFramework,
@@ -377,19 +427,7 @@ impl ComplianceManager {
             .collect();
 
         report.violations = period_violations;
-        report.compliant_triples = total_triples.saturating_sub(report.violations.len());
-
-        // Count completed requests
-        report.rights_requests_processed = self
-            .requests
-            .values()
-            .filter(|r| {
-                r.status == RequestStatus::Completed
-                    && r.completed_at
-                        .map(|c| c >= period_start && c <= period_end)
-                        .unwrap_or(false)
-            })
-            .count();
+        report.rights_requests_processed = self.completed_requests(period_start, period_end);
 
         report
     }
@@ -404,6 +442,52 @@ impl Default for ComplianceManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::TimeZone;
+
+    #[test]
+    fn a_request_is_answered_within_one_month() {
+        let at = |month, day| Utc.with_ymd_and_hms(2026, month, day, 9, 30, 0).unwrap();
+        for (received, deadline) in [
+            (at(2, 1), at(3, 1)),
+            (at(1, 31), at(2, 28)),
+            (at(7, 15), at(8, 15)),
+        ] {
+            let mut request =
+                SubjectRightsRequest::received_at("s", SubjectRightType::Access, received);
+            assert_eq!(request.deadline, deadline);
+            assert!(!request.is_overdue_at(deadline));
+            let late = deadline + Duration::seconds(1);
+            for (status, overdue) in [
+                (RequestStatus::Pending, true),
+                (RequestStatus::InProgress, true),
+                (RequestStatus::Completed, false),
+                (RequestStatus::Rejected, false),
+            ] {
+                request.status = status;
+                assert_eq!(request.is_overdue_at(late), overdue, "{status:?}");
+            }
+        }
+        let last = DateTime::<Utc>::MAX_UTC;
+        let request = SubjectRightsRequest::received_at("s", SubjectRightType::Access, last);
+        assert_eq!(request.deadline, last);
+    }
+
+    #[test]
+    fn a_rate_needs_audited_triples_and_no_open_violation() {
+        let start = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let mut report = ComplianceReport::new(ComplianceFramework::GDPR, start, start);
+        assert_eq!(report.audited_compliance_rate(), None);
+        assert_eq!(report.compliance_rate(), 0.0);
+        report.total_triples = 4;
+        report.compliant_triples = 4;
+        assert_eq!(report.audited_compliance_rate(), Some(100.0));
+        let violation =
+            ComplianceViolation::new(ComplianceFramework::GDPR, ViolationSeverity::Low, "v");
+        report.violations.push(violation);
+        assert_eq!(report.audited_compliance_rate(), Some(75.0));
+        report.violations[0].remediated = true;
+        assert_eq!(report.audited_compliance_rate(), Some(100.0));
+    }
 
     #[test]
     fn test_retention_policy() {
@@ -522,6 +606,7 @@ mod tests {
 
         let start = Utc::now() - Duration::days(30);
         let end = Utc::now();
+        #[allow(deprecated)]
         let report = manager.generate_report(ComplianceFramework::GDPR, start, end, 1000);
 
         assert_eq!(report.framework, ComplianceFramework::GDPR);

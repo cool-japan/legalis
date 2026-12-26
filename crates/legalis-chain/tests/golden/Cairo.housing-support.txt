@@ -1,0 +1,73 @@
+#[starknet::contract]
+mod housing_support {
+    use starknet::ContractAddress;
+    use starknet::get_caller_address;
+    use starknet::storage::{
+        Map, StorageMapReadAccess, StorageMapWriteAccess, StoragePointerReadAccess,
+        StoragePointerWriteAccess,
+    };
+    use core::num::traits::Zero;
+
+    #[storage]
+    struct Storage {
+        owner: ContractAddress,
+        record: Map<ContractAddress, bool>,
+    }
+
+    #[event]
+    #[derive(Drop, starknet::Event)]
+    enum Event {
+        EffectApplied: EffectApplied,
+    }
+
+    #[derive(Drop, starknet::Event)]
+    struct EffectApplied {
+        beneficiary: ContractAddress,
+    }
+
+    #[constructor]
+    fn constructor(ref self: ContractState, owner: ContractAddress) {
+        assert(owner.is_non_zero(), 'No owner');
+        self.owner.write(owner);
+    }
+
+    /// Housing Support Act
+    ///
+    /// Inputs:
+    ///   age: age in completed years
+    ///   attr_status: value of the attribute "status"
+    ///   has_status: whether the entity has the attribute "status"
+    ///   in_country_JP: whether the entity is in the country "JP"
+    ///   income: income in whole units of currency
+    ///   pct_ownership: percentage of "ownership"
+    ///   rel_employment: whether the entity has any relationship employment
+    ///   residency_months: completed months of residence
+    #[external(v0)]
+    fn check_eligibility(self: @ContractState, age: u64, attr_status: ByteArray, has_status: bool, in_country_JP: bool, income: u64, pct_ownership: u64, rel_employment: bool, residency_months: u64) -> bool {
+        let current_time: u64 = starknet::get_block_timestamp();
+        assert(current_time >= 1711929600, 'Not in the required period');
+        assert(current_time < 2027462400, 'Not in the required period');
+        assert(age >= 18, 'Age requirement not met');
+        assert((income < 30000) || ((income < 45000) && !rel_employment), 'OR condition not met');
+        assert(residency_months >= 24, 'Numeric requirement not met');
+        assert(in_country_JP, 'Required fact not established');
+        assert(has_status, 'Required fact not established');
+        assert((@attr_status == @"tenant") || (@attr_status == @"homeless"), 'Attribute requirement not met');
+        assert(pct_ownership <= 50, 'Numeric requirement not met');
+        true
+    }
+
+    /// Only the owner. Grant: Support
+    #[external(v0)]
+    fn apply_effect(ref self: ContractState, beneficiary: ContractAddress) {
+        assert(get_caller_address() == self.owner.read(), 'Only owner');
+        assert(beneficiary.is_non_zero(), 'No beneficiary');
+        self.record.write(beneficiary, true);
+        self.emit(EffectApplied { beneficiary });
+    }
+
+    #[external(v0)]
+    fn is_eligible(self: @ContractState, beneficiary: ContractAddress) -> bool {
+        self.record.read(beneficiary)
+    }
+}

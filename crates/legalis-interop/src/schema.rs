@@ -3,10 +3,25 @@
 //! Provides XML Schema (XSD) and JSON Schema validation capabilities,
 //! custom schema extension points, schema migration utilities, and
 //! schema compatibility checking.
+//!
+//! The validators and the compatibility checker need the feature `schema`
+//! (on by default). Without it they return an error for which
+//! [`InteropError::is_unsupported_by_build`] is true.
 
 use crate::{InteropError, InteropResult, LegalFormat};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+
+mod compat;
+#[cfg(feature = "schema")]
+mod json;
+mod migration;
+#[cfg(feature = "schema")]
+mod model;
+#[cfg(feature = "schema")]
+mod xsd;
+pub use compat::{Compatibility, SchemaComparison, SchemaCompatibilityChecker};
+pub use migration::{MigrationReport, SchemaMigrator};
 
 /// Schema validation result.
 #[derive(Debug, Clone)]
@@ -52,7 +67,7 @@ pub enum SchemaType {
     Xsd,
     /// JSON Schema
     JsonSchema,
-    /// Custom schema
+    /// Custom schema. For XML: RELAX NG, in the XML or the compact syntax
     Custom,
 }
 
@@ -67,9 +82,91 @@ pub struct Schema {
     pub version: String,
 }
 
+#[cfg(not(feature = "schema"))]
+fn without_schema_support() -> InteropError {
+    legalis_core::backend::BackendError::unsupported("schema validation (feature `schema`)").into()
+}
+
+#[cfg(not(feature = "schema"))]
+mod xsd {
+    //! In the place of the validators, in a build without them.
+    use super::{InteropResult, Schema};
+
+    pub(super) fn validate(
+        _: &Schema,
+        _: &std::collections::HashMap<String, String>,
+        _: &str,
+    ) -> InteropResult<Vec<String>> {
+        Err(super::without_schema_support())
+    }
+
+    pub(super) fn root(xml: &str) -> Result<super::Root, String> {
+        let tree = crate::xml_tree::read(xml).map_err(|e| e.to_string())?;
+        let mut elements = tree.elements();
+        match (elements.next(), elements.next()) {
+            (Some(root), None) if tree.raw_text().trim().is_empty() => Ok(super::Root {
+                name: root.name.clone(),
+                namespace: None,
+            }),
+            (None, _) => Err("the document has no document element".to_string()),
+            _ => Err("content outside of the document element".to_string()),
+        }
+    }
+}
+#[cfg(not(feature = "schema"))]
+use xsd as json;
+
+/// The document element of an XML document.
+pub(crate) struct Root {
+    pub(crate) name: String,
+    /// Empty when it is in none; `None` when this build does not read them.
+    pub(crate) namespace: Option<String>,
+}
+
+/// The document element of `xml`, or why it is not well-formed.
+pub(crate) fn root(xml: &str) -> Result<Root, String> {
+    xsd::root(xml)
+}
+
+fn result_of(errors: Vec<String>) -> ValidationResult {
+    if errors.is_empty() {
+        ValidationResult::success()
+    } else {
+        ValidationResult::failure(errors)
+    }
+}
+
 /// XML Schema validator.
+///
+/// Validates against XML Schema 1.0 or 1.1 ([`SchemaType::Xsd`]) and RELAX NG
+/// ([`SchemaType::Custom`]). Nothing is fetched: neither what the schema
+/// refers to, which has to be given with [`Self::add_schema_document`], nor
+/// what a document names in `xsi:schemaLocation`.
+///
+/// ```
+/// # #[cfg(feature = "schema")] {
+/// use legalis_interop::LegalFormat;
+/// use legalis_interop::schema::{Schema, SchemaType, XmlSchemaValidator};
+///
+/// let mut validator = XmlSchemaValidator::new();
+/// validator.register_schema(
+///     LegalFormat::LKIF,
+///     Schema {
+///         schema_type: SchemaType::Xsd,
+///         content: r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+///             <xs:element name="year" type="xs:gYear"/></xs:schema>"#.into(),
+///         version: "1".into(),
+///     },
+/// );
+/// assert!(validator.validate(LegalFormat::LKIF, "<year>2026</year>")?.valid);
+/// let result = validator.validate(LegalFormat::LKIF, "<year>soon</year>")?;
+/// assert!(result.errors[0].starts_with("line 1, column 1: /year[1]"));
+/// # }
+/// # Ok::<(), legalis_interop::InteropError>(())
+/// ```
 pub struct XmlSchemaValidator {
     schemas: HashMap<LegalFormat, Schema>,
+    documents: HashMap<String, String>,
 }
 
 impl XmlSchemaValidator {
@@ -77,6 +174,7 @@ impl XmlSchemaValidator {
     pub fn new() -> Self {
         Self {
             schemas: HashMap::new(),
+            documents: HashMap::new(),
         }
     }
 
@@ -85,107 +183,34 @@ impl XmlSchemaValidator {
         self.schemas.insert(format, schema);
     }
 
-    /// Validates XML against a registered schema.
+    /// Gives a schema document that others include or import. `location` is
+    /// the `schemaLocation` (`href` in RELAX NG) as it is written there.
+    pub fn add_schema_document(&mut self, location: impl Into<String>, content: impl Into<String>) {
+        self.documents.insert(location.into(), content.into());
+    }
+
+    /// Validates XML against a registered schema. A document that is not
+    /// well-formed is not valid. The errors have the line and column.
+    ///
+    /// # Errors
+    ///
+    /// [`InteropError::ValidationError`] when no schema is registered for
+    /// the format, or it is not a valid schema or refers to a document that
+    /// was not given; [`InteropError::UnsupportedFeature`] when a custom
+    /// schema is not RELAX NG.
     pub fn validate(&self, format: LegalFormat, xml: &str) -> InteropResult<ValidationResult> {
-        // Get the schema for the format
-        let _schema = self.schemas.get(&format).ok_or_else(|| {
-            InteropError::ValidationError(format!("No schema registered for format {:?}", format))
-        })?;
-
-        // Basic XML well-formedness check
-        // Note: Full XSD validation would require an external library like `xsd-parser`
-        // For now, we do basic checks
-        let result = self.validate_xml_wellformed(xml)?;
-
-        // Additional format-specific validations
-        match format {
-            LegalFormat::AkomaNtoso => self.validate_akoma_ntoso(xml, &result),
-            LegalFormat::LegalRuleML => self.validate_legalruleml(xml, &result),
-            LegalFormat::LegalDocML => self.validate_legaldocml(xml, &result),
-            _ => Ok(result),
-        }
+        let schema = registered(&self.schemas, format)?;
+        xsd::validate(schema, &self.documents, xml).map(result_of)
     }
+}
 
-    fn validate_xml_wellformed(&self, xml: &str) -> InteropResult<ValidationResult> {
-        // Use quick-xml to parse and validate XML structure
-        use quick_xml::Reader;
-        use quick_xml::events::Event;
-
-        let mut reader = Reader::from_str(xml);
-        reader.config_mut().trim_text(true);
-
-        let mut errors = Vec::new();
-        let mut buf = Vec::new();
-
-        loop {
-            match reader.read_event_into(&mut buf) {
-                Ok(Event::Eof) => break,
-                Err(e) => {
-                    errors.push(format!("XML parsing error: {}", e));
-                    break;
-                }
-                _ => {}
-            }
-            buf.clear();
-        }
-
-        if errors.is_empty() {
-            Ok(ValidationResult::success())
-        } else {
-            Ok(ValidationResult::failure(errors))
-        }
-    }
-
-    fn validate_akoma_ntoso(
-        &self,
-        xml: &str,
-        base_result: &ValidationResult,
-    ) -> InteropResult<ValidationResult> {
-        let mut result = base_result.clone();
-
-        // Check for required Akoma Ntoso elements
-        if !xml.contains("<akomaNtoso") && !xml.contains("<act>") {
-            result.warnings.push(
-                "Document may not be valid Akoma Ntoso: missing required elements".to_string(),
-            );
-        }
-
-        Ok(result)
-    }
-
-    fn validate_legalruleml(
-        &self,
-        xml: &str,
-        base_result: &ValidationResult,
-    ) -> InteropResult<ValidationResult> {
-        let mut result = base_result.clone();
-
-        // Check for LegalRuleML namespace
-        if !xml.contains("lrml:") && !xml.contains("LegalRuleML") {
-            result.warnings.push(
-                "Document may not be valid LegalRuleML: missing namespace or elements".to_string(),
-            );
-        }
-
-        Ok(result)
-    }
-
-    fn validate_legaldocml(
-        &self,
-        xml: &str,
-        base_result: &ValidationResult,
-    ) -> InteropResult<ValidationResult> {
-        let mut result = base_result.clone();
-
-        // Check for LegalDocML elements
-        if !xml.contains("LegalDocument") {
-            result.warnings.push(
-                "Document may not be valid LegalDocML: missing required elements".to_string(),
-            );
-        }
-
-        Ok(result)
-    }
+fn registered(
+    schemas: &HashMap<LegalFormat, Schema>,
+    format: LegalFormat,
+) -> InteropResult<&Schema> {
+    schemas.get(&format).ok_or_else(|| {
+        InteropError::ValidationError(format!("No schema registered for format {:?}", format))
+    })
 }
 
 impl Default for XmlSchemaValidator {
@@ -195,8 +220,15 @@ impl Default for XmlSchemaValidator {
 }
 
 /// JSON Schema validator.
+///
+/// Knows the drafts 4, 6, 7, 2019-09 and 2020-12; a schema without
+/// `$schema` is read as 2020-12. Whether `format` is checked follows the
+/// draft: up to draft 7 it is, later it is an annotation. Nothing is
+/// fetched: what the schema refers to has to be given with
+/// [`Self::add_schema_document`].
 pub struct JsonSchemaValidator {
     schemas: HashMap<LegalFormat, Schema>,
+    documents: HashMap<String, String>,
 }
 
 impl JsonSchemaValidator {
@@ -204,6 +236,7 @@ impl JsonSchemaValidator {
     pub fn new() -> Self {
         Self {
             schemas: HashMap::new(),
+            documents: HashMap::new(),
         }
     }
 
@@ -212,21 +245,25 @@ impl JsonSchemaValidator {
         self.schemas.insert(format, schema);
     }
 
-    /// Validates JSON against a registered schema.
-    pub fn validate(&self, format: LegalFormat, json: &str) -> InteropResult<ValidationResult> {
-        // Get the schema for the format
-        let _schema = self.schemas.get(&format).ok_or_else(|| {
-            InteropError::ValidationError(format!("No schema registered for format {:?}", format))
-        })?;
+    /// Gives a schema document that others refer to with `$ref`. `uri` is
+    /// the absolute URI of the document, without a fragment; in a schema
+    /// without an `$id` it can be the relative reference.
+    pub fn add_schema_document(&mut self, uri: impl Into<String>, content: impl Into<String>) {
+        self.documents.insert(uri.into(), content.into());
+    }
 
-        // Basic JSON validity check
-        match serde_json::from_str::<serde_json::Value>(json) {
-            Ok(_) => Ok(ValidationResult::success()),
-            Err(e) => Ok(ValidationResult::failure(vec![format!(
-                "Invalid JSON: {}",
-                e
-            )])),
-        }
+    /// Validates JSON against a registered schema. Text that is not JSON is
+    /// not valid. The errors begin with the JSON Pointer to the value and
+    /// end with the one to the keyword.
+    ///
+    /// # Errors
+    ///
+    /// [`InteropError::ValidationError`] when no schema is registered for
+    /// the format, or it is not a valid JSON Schema or refers to a document
+    /// that was not given.
+    pub fn validate(&self, format: LegalFormat, json: &str) -> InteropResult<ValidationResult> {
+        let schema = registered(&self.schemas, format)?;
+        json::validate(schema, &self.documents, json).map(result_of)
     }
 }
 
@@ -259,160 +296,81 @@ pub struct SchemaMigration {
 /// A single migration step.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum MigrationStep {
-    /// Rename an element or field
+    /// Rename an element or field. It is not renamed where a field with the
+    /// new name exists already.
     Rename { from: String, to: String },
-    /// Add a new element or field with default value
+    /// Add a field with a default text to the document, if it has none of
+    /// that name: a member of the top-level object (of each object, when the
+    /// document is an array), or a child element at the end of the root
     AddField { name: String, default_value: String },
     /// Remove an element or field
     RemoveField { name: String },
-    /// Transform a value
+    /// Transform a value with a function known to the migrator (see
+    /// [`SchemaMigrator::register_transformation`])
     Transform { field: String, function: String },
 }
 
-/// Schema migration engine.
-pub struct SchemaMigrator {
-    migrations: Vec<SchemaMigration>,
-}
-
-impl SchemaMigrator {
-    /// Creates a new schema migrator.
-    pub fn new() -> Self {
-        Self {
-            migrations: Vec::new(),
-        }
-    }
-
-    /// Registers a migration.
-    pub fn register_migration(&mut self, migration: SchemaMigration) {
-        self.migrations.push(migration);
-    }
-
-    /// Migrates content from one schema version to another.
-    pub fn migrate(
-        &self,
-        content: &str,
-        from_version: &str,
-        to_version: &str,
-    ) -> InteropResult<String> {
-        // Find migration path
-        let migration = self
-            .migrations
-            .iter()
-            .find(|m| m.from_version == from_version && m.to_version == to_version)
-            .ok_or_else(|| {
-                InteropError::ValidationError(format!(
-                    "No migration found from {} to {}",
-                    from_version, to_version
-                ))
-            })?;
-
-        // Apply migration steps
-        let mut result = content.to_string();
-        for step in &migration.steps {
-            result = self.apply_migration_step(&result, step)?;
-        }
-
-        Ok(result)
-    }
-
-    fn apply_migration_step(&self, content: &str, step: &MigrationStep) -> InteropResult<String> {
-        match step {
-            MigrationStep::Rename { from, to } => {
-                // Simple string replacement (in production, use proper XML/JSON parsing)
-                Ok(content.replace(from, to))
-            }
-            MigrationStep::AddField {
-                name: _,
-                default_value: _,
-            } => {
-                // For now, return content as-is
-                // In production, parse and add field
-                Ok(content.to_string())
-            }
-            MigrationStep::RemoveField { name } => {
-                // Simple removal (in production, use proper parsing)
-                Ok(content.replace(name, ""))
-            }
-            MigrationStep::Transform {
-                field: _,
-                function: _,
-            } => {
-                // For now, return content as-is
-                // In production, apply transformation function
-                Ok(content.to_string())
-            }
-        }
-    }
-}
-
-impl Default for SchemaMigrator {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-/// Schema compatibility checker.
-pub struct SchemaCompatibilityChecker;
-
-impl SchemaCompatibilityChecker {
-    /// Creates a new schema compatibility checker.
-    pub fn new() -> Self {
-        Self
-    }
-
-    /// Checks if two schemas are compatible.
-    pub fn check_compatibility(
-        &self,
-        source_schema: &Schema,
-        target_schema: &Schema,
-    ) -> InteropResult<ValidationResult> {
-        let mut warnings = Vec::new();
-
-        // Check schema types
-        if source_schema.schema_type != target_schema.schema_type {
-            warnings.push(format!(
-                "Schema types differ: {:?} vs {:?}",
-                source_schema.schema_type, target_schema.schema_type
-            ));
-        }
-
-        // Check versions
-        if source_schema.version != target_schema.version {
-            warnings.push(format!(
-                "Schema versions differ: {} vs {}",
-                source_schema.version, target_schema.version
-            ));
-        }
-
-        let mut result = ValidationResult::success();
-        result.warnings = warnings;
-        Ok(result)
-    }
-}
-
-impl Default for SchemaCompatibilityChecker {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+#[cfg(all(test, feature = "schema"))]
+mod validation_tests;
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[cfg(feature = "schema")]
     #[test]
     fn test_xml_wellformed_validation() {
-        let validator = XmlSchemaValidator::new();
+        let mut validator = XmlSchemaValidator::new();
+        validator.register_schema(
+            LegalFormat::LKIF,
+            Schema {
+                schema_type: SchemaType::Custom,
+                content: "element root { element child { text } }".to_string(),
+                version: "1".to_string(),
+            },
+        );
 
         // Valid XML
         let valid_xml = r#"<?xml version="1.0"?><root><child>text</child></root>"#;
-        let result = validator.validate_xml_wellformed(valid_xml).unwrap();
-        assert!(result.valid);
+        assert!(
+            validator
+                .validate(LegalFormat::LKIF, valid_xml)
+                .unwrap()
+                .valid
+        );
 
         // Invalid XML
         let invalid_xml = r#"<root><child>text</root>"#;
-        let result = validator.validate_xml_wellformed(invalid_xml).unwrap();
-        assert!(!result.valid);
+        assert!(
+            !validator
+                .validate(LegalFormat::LKIF, invalid_xml)
+                .unwrap()
+                .valid
+        );
+    }
+
+    #[cfg(not(feature = "schema"))]
+    #[test]
+    fn without_the_feature_nothing_is_called_valid() {
+        let schema = |schema_type| Schema {
+            schema_type,
+            content: "{}".to_string(),
+            version: "1".to_string(),
+        };
+        let mut xml = XmlSchemaValidator::new();
+        xml.register_schema(LegalFormat::LKIF, schema(SchemaType::Xsd));
+        let mut json = JsonSchemaValidator::new();
+        json.register_schema(LegalFormat::FinReg, schema(SchemaType::JsonSchema));
+        let one = schema(SchemaType::JsonSchema);
+        for error in [
+            xml.validate(LegalFormat::LKIF, "<a/>").map(|_| ()),
+            json.validate(LegalFormat::FinReg, "{}").map(|_| ()),
+            SchemaCompatibilityChecker::new()
+                .check_compatibility(&one, &one)
+                .map(|_| ()),
+        ] {
+            assert!(error.is_err_and(|e| e.is_unsupported_by_build()));
+        }
     }
 
     #[test]
@@ -449,27 +407,6 @@ mod tests {
         let result = migrator.migrate(content, "1.0", "2.0").unwrap();
         assert!(result.contains("newField"));
         assert!(!result.contains("oldField"));
-    }
-
-    #[test]
-    fn test_schema_compatibility() {
-        let checker = SchemaCompatibilityChecker::new();
-
-        let schema1 = Schema {
-            schema_type: SchemaType::Xsd,
-            content: "schema1".to_string(),
-            version: "1.0".to_string(),
-        };
-
-        let schema2 = Schema {
-            schema_type: SchemaType::Xsd,
-            content: "schema2".to_string(),
-            version: "2.0".to_string(),
-        };
-
-        let result = checker.check_compatibility(&schema1, &schema2).unwrap();
-        assert!(result.valid);
-        assert!(!result.warnings.is_empty()); // Version mismatch warning
     }
 
     #[test]

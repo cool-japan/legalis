@@ -1,0 +1,52 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+/// @title Sample - Lattice-Based Cryptography Contract
+/// @notice Keeps data encrypted for the holder of a NTRU Prime sntrup1277 key
+/// @dev All encryption, encapsulation and decapsulation happens off-chain. The contract cannot
+/// tell whether a ciphertext or a capsule is well-formed beyond its length
+contract Sample {
+    /// @notice Bytes of a public key of NTRU Prime sntrup1277
+    uint256 public constant PUBLIC_KEY_LENGTH = 2067;
+
+    /// @notice Who can decrypt: the deployer, who supplied the key
+    address public immutable keyHolder;
+    /// @notice Lattice public key
+    bytes public latticePublicKey;
+
+    /// @notice Encrypted data storage
+    mapping(bytes32 => bytes) public encryptedData;
+    mapping(bytes32 => address) public submitterOf;
+
+    event KeyGenerated(bytes32 indexed keyId, uint256 keyLength);
+    event DataEncrypted(bytes32 indexed dataId, address indexed submitter);
+    event DataDecrypted(bytes32 indexed dataId, uint256 timestamp);
+
+    constructor(bytes memory _publicKey) {
+        require(_publicKey.length == PUBLIC_KEY_LENGTH, "Invalid public key");
+        keyHolder = msg.sender;
+        latticePublicKey = _publicKey;
+        emit KeyGenerated(keccak256(_publicKey), _publicKey.length);
+    }
+
+    /// @notice Store data that was encrypted off-chain for the public key; never overwritten
+    function storeEncryptedData(bytes32 dataId, bytes calldata ciphertext) external {
+        require(ciphertext.length > 0, "Empty ciphertext");
+        require(encryptedData[dataId].length == 0, "Entry exists");
+        encryptedData[dataId] = ciphertext;
+        submitterOf[dataId] = msg.sender;
+        emit DataEncrypted(dataId, msg.sender);
+    }
+
+    /// @notice Retrieve encrypted data
+    function getEncryptedData(bytes32 dataId) external view returns (bytes memory) {
+        return encryptedData[dataId];
+    }
+
+    /// @notice The key holder declares to have decrypted an entry
+    function recordDecryption(bytes32 dataId) external {
+        require(msg.sender == keyHolder, "Not authorized");
+        require(encryptedData[dataId].length > 0, "Data not found");
+        emit DataDecrypted(dataId, block.timestamp);
+    }
+}

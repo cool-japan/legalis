@@ -1,0 +1,61 @@
+module legalis::housing_support {
+    use std::signer;
+    use aptos_std::table::{Self, Table};
+    use aptos_framework::event;
+
+    /// Housing Support Act
+    struct StatuteContract has key {
+        owner: address,
+        record: Table<address, bool>,
+    }
+
+    #[event]
+    struct EffectApplied has drop, store {
+        beneficiary: address,
+    }
+
+    // Runs once, when the module is published
+    fun init_module(publisher: &signer) {
+        move_to(publisher, StatuteContract {
+            owner: signer::address_of(publisher),
+            record: table::new(),
+        });
+    }
+
+    // Inputs:
+    //   age: age in completed years
+    //   attr_status: value of the attribute "status"
+    //   has_status: whether the entity has the attribute "status"
+    //   in_country_JP: whether the entity is in the country "JP"
+    //   income: income in whole units of currency
+    //   pct_ownership: percentage of "ownership"
+    //   rel_employment: whether the entity has any relationship employment
+    //   residency_months: completed months of residence
+    public fun check_eligibility(age: u64, attr_status: vector<u8>, has_status: bool, in_country_JP: bool, income: u64, pct_ownership: u64, rel_employment: bool, residency_months: u64): bool {
+        let current_time: u64 = aptos_framework::timestamp::now_seconds();
+        assert!(current_time >= 1711929600, 3);
+        assert!(current_time < 2027462400, 3);
+        assert!(age >= 18, 1);
+        assert!((income < 30000) || ((income < 45000) && !rel_employment), 3);
+        assert!(residency_months >= 24, 3);
+        assert!(in_country_JP, 3);
+        assert!(has_status, 3);
+        assert!((attr_status == x"74656e616e74") || (attr_status == x"686f6d656c657373"), 3);
+        assert!(pct_ownership <= 50, 3);
+        true
+    }
+
+    /// Only the owner. Grant: Support
+    public entry fun apply_effect(account: &signer, beneficiary: address) acquires StatuteContract {
+        let contract = borrow_global_mut<StatuteContract>(@legalis);
+        assert!(signer::address_of(account) == contract.owner, 0);
+        table::upsert(&mut contract.record, beneficiary, true);
+        event::emit(EffectApplied { beneficiary });
+    }
+
+    #[view]
+    /// Whether the owner has applied the effect to a beneficiary
+    public fun is_eligible(beneficiary: address): bool acquires StatuteContract {
+        *table::borrow_with_default(&borrow_global<StatuteContract>(@legalis).record, beneficiary, &false)
+    }
+}

@@ -1,0 +1,43 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+
+/// @title Housing Support Act
+/// @notice Auto-generated for Polygon zkEVM (zkEVM L2)
+/// @dev Plain Solidity for Polygon zkEVM
+contract HousingSupport {
+    event EligibilityChecked(address indexed entity, bool result);
+    event EffectApplied(address indexed beneficiary, string effectType);
+
+    address public immutable owner;
+    mapping(address => bool) public eligible;
+
+    constructor() {
+        owner = msg.sender;
+    }
+
+    function checkEligibility(uint256 age, uint256 income, bool rel_employment, uint256 residency_months, bool in_country_JP, bool has_status, string memory attr_status, uint256 pct_ownership) public returns (bool) {
+        require(block.timestamp >= 1711929600, "Not in the required period");
+        require(block.timestamp < 2027462400, "Not in the required period");
+        require(age >= 18, "Age requirement not met");
+        require((income < 30000) || ((income < 45000) && !rel_employment), "OR condition not met");
+        require(residency_months >= 24, "Numeric requirement not met");
+        require(in_country_JP, "Required fact not established");
+        require(has_status, "Required fact not established");
+        require((keccak256(bytes(attr_status)) == 0xb911eb810fe23c8f0415aa895525dcd87b48c530ac7accec27e6010fadd7a7f9) || (keccak256(bytes(attr_status)) == 0xe545a81e0032fbbefcdd3de11b11b7eb4a90f323e41e878ea5032a7452dae5f4), "Attribute requirement not met");
+        require(pct_ownership <= 50, "Numeric requirement not met");
+        emit EligibilityChecked(msg.sender, true);
+        return true;
+    }
+
+    /// @dev Only owner can call; the state changes before any external call.
+    /// Effect: Grant: Support
+    function applyEffect(address beneficiary) public returns (bool) {
+        require(msg.sender == owner, "Only owner can apply effects");
+        require(beneficiary != address(0), "Invalid beneficiary");
+
+        // State change before external interactions (CEI pattern)
+        eligible[beneficiary] = true;
+        emit EffectApplied(beneficiary, "Grant");
+        return true;
+    }
+}

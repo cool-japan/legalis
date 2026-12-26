@@ -598,6 +598,15 @@ digest-length salt, so they are refused by the local check) and
 ML-DSA signatures produced through `EXTERNAL_MU` are verified with the
 `openssl` command line tool.
 
+## Language models (`llm`, feature `llm`)
+
+`llm::ChatRequest` makes the chat request for OpenAI, services and local
+servers with its interface, Anthropic and Cohere; the caller sends it through
+`HttpClient`. `llm::ChatAnswer` reads the response: text, why the model
+stopped (complete, cut off, declined, other, not said), token counts, and the
+mean probability of the tokens if every one was reported. What a provider did
+not report is `None`.
+
 ## Consul (`consul`, feature `consul`)
 
 `consul::ConsulClient` reads health-filtered service instances (passing
@@ -988,6 +997,8 @@ A redirect answer is then an error carrying the `3xx` status.
   default; enable it for dev-dependencies only.
 - `blob-s3`, `blob-azure`, `blob-gcs`: the object-storage backends of
   `blob::BlobClient` (implemented on `HttpClient`; no extra dependency). Off by
+  default.
+- `llm`: the chat requests and answers above (no extra dependency). Off by
   default.
 - `redis`, `nats`, `mqtt`: the messaging clients above, implemented in this
   crate on its TLS configuration (no extra dependency). Off by default.

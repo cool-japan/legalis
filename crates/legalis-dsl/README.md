@@ -48,7 +48,11 @@ AND_EXPR  ::= UNARY_EXPR ("AND" UNARY_EXPR)*
 UNARY_EXPR ::= "NOT" UNARY_EXPR | "(" OR_EXPR ")" | PRIMARY
 PRIMARY   ::= AGE_COND | INCOME_COND | HAS_COND | IDENT ("." IDENT)?
 
-EFFECT    ::= "GRANT" | "REVOKE" | "OBLIGATION" | "PROHIBITION" STRING
+EFFECT    ::= EFFECT_TYPE STRING ["WITH" PARAMETER ("," PARAMETER)*]
+EFFECT_TYPE ::= "GRANT" | "REVOKE" | "OBLIGATION" | "PROHIBITION"
+            | "MONETARY_TRANSFER" | "MONETARY" | "TRANSFER"
+            | "STATUS_CHANGE" | "STATUS" | "CUSTOM"
+PARAMETER ::= (IDENT | STRING) "=" (IDENT | STRING)
 OPERATOR  ::= ">=" | "<=" | ">" | "<" | "==" | "!="
 ```
 
@@ -124,6 +128,22 @@ let statute = parser.parse_statute(r#"
         THEN GRANT "Benefits"
     }
 "#)?;
+```
+
+### Payments and Other Effect Parameters
+
+`WITH` gives an effect its parameters. A payment that is to be exported as a contract needs `amount`
+(in quotes, so that no digit is lost) and `currency`:
+
+```rust
+let statute = parser.parse_statute(r#"
+    STATUTE housing: "Housing Support" {
+        WHEN INCOME <= 20000
+        THEN TRANSFER "Monthly housing support" WITH amount = "350.50", currency = "EUR"
+    }
+"#)?;
+
+assert_eq!(statute.effect.parameters["amount"], "350.50");
 ```
 
 ### Pretty-Printing

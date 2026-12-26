@@ -2,7 +2,8 @@
 
 #[cfg(test)]
 mod tests {
-    use crate::types::{escape_string, escape_uri};
+    use crate::iri::escape_string;
+    use crate::types::escape_uri;
     use crate::{LicenseInfo, LodExporter, Namespaces, ProvenanceInfo, RdfFormat, RdfValue};
     use legalis_core::{ComparisonOp, Condition, Effect, EffectType, Statute};
     fn sample_statute() -> Statute {
@@ -93,8 +94,8 @@ mod tests {
     }
     #[test]
     fn test_escape_uri() {
-        assert_eq!(escape_uri("hello world"), "hello_world");
-        assert_eq!(escape_uri("a/b"), "a-b");
+        assert_eq!(escape_uri("hello world"), "hello%20world");
+        assert_eq!(escape_uri("a/b"), "a%2Fb");
     }
     #[test]
     fn test_escape_string() {

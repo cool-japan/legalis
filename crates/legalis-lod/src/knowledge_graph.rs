@@ -6,10 +6,11 @@
 //! - Temporal knowledge graph support
 //! - Graph visualization export
 
-use crate::{RdfValue, Triple};
+use crate::iri::encode_segment;
+use crate::{LodError, LodResult, RdfValue, Triple};
 use chrono::NaiveDate;
 use legalis_core::{Condition, Statute};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// Knowledge graph builder for statutes.
 #[derive(Debug)]
@@ -17,7 +18,19 @@ pub struct KnowledgeGraphBuilder {
     base_uri: String,
     entities: HashMap<String, Entity>,
     relationships: Vec<Relationship>,
+    /// Links [`RelationType`] has no variant for.
+    exception_links: Vec<ExceptionLink>,
     temporal_snapshots: Vec<TemporalSnapshot>,
+}
+
+/// A link that belongs to an exception of a statute.
+#[derive(Debug)]
+struct ExceptionLink {
+    subject: String,
+    /// Local name in the `legalis:` namespace.
+    predicate: &'static str,
+    label: &'static str,
+    object: String,
 }
 
 impl KnowledgeGraphBuilder {
@@ -27,13 +40,20 @@ impl KnowledgeGraphBuilder {
             base_uri: base_uri.into(),
             entities: HashMap::new(),
             relationships: Vec::new(),
+            exception_links: Vec::new(),
             temporal_snapshots: Vec::new(),
         }
     }
 
-    /// Adds a statute to the knowledge graph.
+    /// Adds a statute to the knowledge graph: its conditions, and its
+    /// exceptions as nodes of type `legalis:Exception` linked by
+    /// `legalis:hasException`.
+    ///
+    /// A condition nested deeper than [`legalis_core::MAX_CONDITION_DEPTH`]
+    /// is entered as one node whose label says that its operands are left
+    /// out; [`Self::try_add_statute`] refuses such a statute instead.
     pub fn add_statute(&mut self, statute: &Statute) {
-        let statute_uri = format!("{}statute/{}", self.base_uri, statute.id);
+        let statute_uri = format!("{}statute/{}", self.base_uri, encode_segment(&statute.id));
 
         // Create statute entity
         let mut entity = Entity::new(&statute_uri, EntityType::Statute);
@@ -43,8 +63,38 @@ impl KnowledgeGraphBuilder {
         }
         self.entities.insert(statute_uri.clone(), entity);
 
-        // Extract entities from conditions
-        self.extract_entities_from_conditions(&statute_uri, &statute.preconditions);
+        for (i, condition) in statute.preconditions.iter().enumerate() {
+            let uri = format!("{statute_uri}/condition/{i}");
+            self.relationships.push(Relationship {
+                subject: statute_uri.clone(),
+                predicate: RelationType::HasCondition,
+                object: uri.clone(),
+            });
+            self.add_condition(uri, condition);
+        }
+
+        for (i, exception) in statute.exceptions.iter().enumerate() {
+            let uri = format!("{statute_uri}/exception/{i}");
+            let mut entity = Entity::new(&uri, EntityType::Concept);
+            entity.class = Some("https://legalis.dev/ontology#Exception");
+            entity.add_label(&exception.description);
+            entity.add_property("exceptionId", &exception.id);
+            self.entities.insert(uri.clone(), entity);
+            let condition_uri = format!("{uri}/condition");
+            self.exception_links.push(ExceptionLink {
+                subject: statute_uri.clone(),
+                predicate: "hasException",
+                label: "has exception",
+                object: uri.clone(),
+            });
+            self.exception_links.push(ExceptionLink {
+                subject: uri,
+                predicate: "hasCondition",
+                label: "applies if",
+                object: condition_uri.clone(),
+            });
+            self.add_condition(condition_uri, &exception.condition);
+        }
 
         // Create temporal snapshot if temporal validity exists
         if statute.temporal_validity.effective_date.is_some()
@@ -58,74 +108,80 @@ impl KnowledgeGraphBuilder {
         }
     }
 
-    /// Extracts entities from conditions.
-    fn extract_entities_from_conditions(&mut self, statute_uri: &str, conditions: &[Condition]) {
-        for (i, condition) in conditions.iter().enumerate() {
-            let condition_uri = format!("{}/condition/{}", statute_uri, i);
+    /// Adds a statute, refusing one that cannot be represented in full.
+    ///
+    /// # Errors
+    ///
+    /// [`LodError::SerializationError`] when a condition is nested deeper
+    /// than [`legalis_core::MAX_CONDITION_DEPTH`]; nothing is added then.
+    pub fn try_add_statute(&mut self, statute: &Statute) -> LodResult<()> {
+        let exceptions = statute.exceptions.iter().map(|e| &e.condition);
+        for condition in statute.preconditions.iter().chain(exceptions) {
+            condition
+                .check_nesting()
+                .map_err(|e| LodError::SerializationError(format!("{}: {e}", statute.id)))?;
+        }
+        self.add_statute(statute);
+        Ok(())
+    }
 
-            // Create condition entity
-            let mut entity = Entity::new(&condition_uri, EntityType::Condition);
-            entity.add_label(&format!("{:?}", condition));
-            self.entities.insert(condition_uri.clone(), entity);
-
-            // Create relationship
-            self.relationships.push(Relationship {
-                subject: statute_uri.to_string(),
-                predicate: RelationType::HasCondition,
-                object: condition_uri.clone(),
-            });
-
-            // Recursively extract from nested conditions
-            self.extract_nested_entities(condition, &condition_uri);
+    /// Enters a condition and its operands.
+    fn add_condition(&mut self, uri: String, condition: &Condition) {
+        if let Err(e) = condition.check_nesting() {
+            let mut entity = Entity::new(&uri, EntityType::Condition);
+            entity.add_label(&format!("operands left out: {e}"));
+            self.entities.insert(uri, entity);
+            return;
+        }
+        let mut pending = vec![(uri, condition)];
+        while let Some((uri, condition)) = pending.pop() {
+            let mut entity = Entity::new(&uri, EntityType::Condition);
+            entity.add_label(&format!("{condition:?}"));
+            self.entities.insert(uri.clone(), entity);
+            let operands: Vec<(RelationType, String, &Condition)> = match condition {
+                Condition::And(left, right) | Condition::Or(left, right) => vec![
+                    (RelationType::HasLeftOperand, format!("{uri}/left"), left),
+                    (RelationType::HasRightOperand, format!("{uri}/right"), right),
+                ],
+                Condition::Not(inner)
+                | Condition::Probabilistic {
+                    condition: inner, ..
+                } => vec![(RelationType::HasOperand, format!("{uri}/inner"), inner)],
+                Condition::Composite { conditions, .. } => conditions
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (_, inner))| {
+                        let uri = format!("{uri}/component/{i}");
+                        (RelationType::HasOperand, uri, inner.as_ref())
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            };
+            for (predicate, operand_uri, operand) in operands {
+                self.relationships.push(Relationship {
+                    subject: uri.clone(),
+                    predicate,
+                    object: operand_uri.clone(),
+                });
+                pending.push((operand_uri, operand));
+            }
         }
     }
 
-    /// Extracts entities from nested conditions.
-    fn extract_nested_entities(&mut self, condition: &Condition, parent_uri: &str) {
-        match condition {
-            Condition::And(left, right) | Condition::Or(left, right) => {
-                let left_uri = format!("{}/left", parent_uri);
-                let right_uri = format!("{}/right", parent_uri);
+    /// Every link as `(subject, object)`.
+    fn edges(&self) -> impl Iterator<Item = (&str, &str)> {
+        let relationships = self.relationships.iter().map(|r| (&r.subject, &r.object));
+        let exceptions = self.exception_links.iter().map(|l| (&l.subject, &l.object));
+        relationships
+            .chain(exceptions)
+            .map(|(subject, object)| (subject.as_str(), object.as_str()))
+    }
 
-                let mut left_entity = Entity::new(&left_uri, EntityType::Condition);
-                left_entity.add_label(&format!("{:?}", left));
-                self.entities.insert(left_uri.clone(), left_entity);
-
-                let mut right_entity = Entity::new(&right_uri, EntityType::Condition);
-                right_entity.add_label(&format!("{:?}", right));
-                self.entities.insert(right_uri.clone(), right_entity);
-
-                self.relationships.push(Relationship {
-                    subject: parent_uri.to_string(),
-                    predicate: RelationType::HasLeftOperand,
-                    object: left_uri.clone(),
-                });
-
-                self.relationships.push(Relationship {
-                    subject: parent_uri.to_string(),
-                    predicate: RelationType::HasRightOperand,
-                    object: right_uri.clone(),
-                });
-
-                self.extract_nested_entities(left, &left_uri);
-                self.extract_nested_entities(right, &right_uri);
-            }
-            Condition::Not(inner) => {
-                let inner_uri = format!("{}/inner", parent_uri);
-                let mut inner_entity = Entity::new(&inner_uri, EntityType::Condition);
-                inner_entity.add_label(&format!("{:?}", inner));
-                self.entities.insert(inner_uri.clone(), inner_entity);
-
-                self.relationships.push(Relationship {
-                    subject: parent_uri.to_string(),
-                    predicate: RelationType::HasOperand,
-                    object: inner_uri.clone(),
-                });
-
-                self.extract_nested_entities(inner, &inner_uri);
-            }
-            _ => {}
-        }
+    /// The entities ordered by IRI.
+    fn sorted_entities(&self) -> Vec<(&String, &Entity)> {
+        let mut entities: Vec<_> = self.entities.iter().collect();
+        entities.sort_by_key(|(uri, _)| *uri);
+        entities
     }
 
     /// Adds a temporal snapshot to the knowledge graph.
@@ -151,18 +207,31 @@ impl KnowledgeGraphBuilder {
         });
     }
 
-    /// Builds the knowledge graph as RDF triples.
+    /// The relationships entered so far, for [`ReasoningEngine::infer`].
+    #[must_use]
+    pub fn relationships(&self) -> &[Relationship] {
+        &self.relationships
+    }
+
+    /// Builds the knowledge graph as RDF triples, entities ordered by IRI.
     pub fn build(&self) -> Vec<Triple> {
         let mut triples = Vec::new();
 
         // Entity triples
-        for entity in self.entities.values() {
+        for (_, entity) in self.sorted_entities() {
             triples.extend(entity.to_triples());
         }
 
         // Relationship triples
         for rel in &self.relationships {
             triples.extend(rel.to_triples());
+        }
+        for link in &self.exception_links {
+            triples.push(Triple {
+                subject: link.subject.clone(),
+                predicate: format!("legalis:{}", link.predicate),
+                object: RdfValue::Uri(link.object.clone()),
+            });
         }
 
         // Temporal triples
@@ -183,18 +252,16 @@ impl KnowledgeGraphBuilder {
 
     /// Finds related entities.
     pub fn find_related_entities(&self, entity_uri: &str) -> Vec<&Entity> {
-        let mut related_uris: HashSet<String> = HashSet::new();
-
-        for rel in &self.relationships {
-            if rel.subject == entity_uri {
-                related_uris.insert(rel.object.clone());
-            } else if rel.object == entity_uri {
-                related_uris.insert(rel.subject.clone());
+        let mut related = BTreeSet::new();
+        for (subject, object) in self.edges() {
+            if subject == entity_uri {
+                related.insert(object);
+            } else if object == entity_uri {
+                related.insert(subject);
             }
         }
-
-        related_uris
-            .iter()
+        related
+            .into_iter()
             .filter_map(|uri| self.entities.get(uri))
             .collect()
     }
@@ -205,27 +272,30 @@ impl KnowledgeGraphBuilder {
         dot.push_str("  rankdir=LR;\n");
         dot.push_str("  node [shape=box];\n\n");
 
-        // Nodes
-        for (uri, entity) in &self.entities {
-            let node_id = uri.replace([':', '/', '.', '-'], "_");
-            let label = entity.label.as_deref().unwrap_or(uri);
-            dot.push_str(&format!(
-                "  {} [label=\"{}\"];\n",
-                node_id,
-                escape_dot_label(label)
-            ));
+        // The IRI, quoted, is the node name: it is unique and needs no
+        // rewriting.
+        let node = |uri: &str| format!("\"{}\"", escape_dot_label(uri));
+        for (uri, entity) in self.sorted_entities() {
+            let label = escape_dot_label(entity.label.as_deref().unwrap_or(uri));
+            dot.push_str(&format!("  {} [label=\"{label}\"];\n", node(uri)));
         }
 
         dot.push('\n');
 
         // Edges
-        for rel in &self.relationships {
-            let subject_id = rel.subject.replace([':', '/', '.', '-'], "_");
-            let object_id = rel.object.replace([':', '/', '.', '-'], "_");
-            let label = rel.predicate.label();
+        let relationships = self
+            .relationships
+            .iter()
+            .map(|r| (&r.subject, r.predicate.label(), &r.object));
+        let exceptions = self
+            .exception_links
+            .iter()
+            .map(|l| (&l.subject, l.label, &l.object));
+        for (subject, label, object) in relationships.chain(exceptions) {
             dot.push_str(&format!(
-                "  {} -> {} [label=\"{}\"];\n",
-                subject_id, object_id, label
+                "  {} -> {} [label=\"{label}\"];\n",
+                node(subject),
+                node(object)
             ));
         }
 
@@ -260,11 +330,10 @@ impl KnowledgeGraphBuilder {
             }
 
             // Find neighbors
-            for rel in &self.relationships {
-                if rel.subject == current && !visited.contains(&rel.object) {
-                    visited.insert(rel.object.clone());
-                    parent.insert(rel.object.clone(), current.clone());
-                    queue.push_back(rel.object.clone());
+            for (subject, object) in self.edges() {
+                if subject == current && visited.insert(object.to_string()) {
+                    parent.insert(object.to_string(), current.clone());
+                    queue.push_back(object.to_string());
                 }
             }
         }
@@ -310,13 +379,13 @@ impl KnowledgeGraphBuilder {
             return;
         }
 
-        for rel in &self.relationships {
-            if rel.subject == current && !visited.contains(&rel.object) {
-                visited.insert(rel.object.clone());
-                path.push(rel.object.clone());
+        for (subject, object) in self.edges() {
+            if subject == current && !visited.contains(object) {
+                visited.insert(object.to_string());
+                path.push(object.to_string());
 
                 self.find_paths_recursive(
-                    &rel.object,
+                    object,
                     end,
                     remaining_depth - 1,
                     path,
@@ -325,7 +394,7 @@ impl KnowledgeGraphBuilder {
                 );
 
                 path.pop();
-                visited.remove(&rel.object);
+                visited.remove(object);
             }
         }
     }
@@ -341,10 +410,10 @@ impl KnowledgeGraphBuilder {
         }
 
         // Count in-degree and out-degree
-        for rel in &self.relationships {
-            centrality.entry(rel.subject.clone()).or_insert((0, 0)).1 += 1; // out-degree
+        for (subject, object) in self.edges() {
+            centrality.entry(subject.to_string()).or_insert((0, 0)).1 += 1; // out-degree
 
-            centrality.entry(rel.object.clone()).or_insert((0, 0)).0 += 1; // in-degree
+            centrality.entry(object.to_string()).or_insert((0, 0)).0 += 1; // in-degree
         }
 
         centrality
@@ -352,42 +421,27 @@ impl KnowledgeGraphBuilder {
 
     /// Finds connected components in the graph (treating it as undirected).
     pub fn find_connected_components(&self) -> Vec<HashSet<String>> {
+        let mut neighbours: HashMap<&str, Vec<&str>> = HashMap::new();
+        for (subject, object) in self.edges() {
+            neighbours.entry(subject).or_default().push(object);
+            neighbours.entry(object).or_default().push(subject);
+        }
         let mut components = Vec::new();
         let mut visited = HashSet::new();
-
-        for entity_uri in self.entities.keys() {
-            if !visited.contains(entity_uri) {
-                let mut component = HashSet::new();
-                self.explore_component(entity_uri, &mut component, &mut visited);
+        for (start, _) in self.sorted_entities() {
+            let mut component = HashSet::new();
+            let mut pending = vec![start.as_str()];
+            while let Some(uri) = pending.pop() {
+                if visited.insert(uri) {
+                    component.insert(uri.to_string());
+                    pending.extend(neighbours.get(uri).into_iter().flatten());
+                }
+            }
+            if !component.is_empty() {
                 components.push(component);
             }
         }
-
         components
-    }
-
-    fn explore_component(
-        &self,
-        start: &str,
-        component: &mut HashSet<String>,
-        visited: &mut HashSet<String>,
-    ) {
-        if visited.contains(start) {
-            return;
-        }
-
-        visited.insert(start.to_string());
-        component.insert(start.to_string());
-
-        // Explore neighbors (both directions)
-        for rel in &self.relationships {
-            if rel.subject == start {
-                self.explore_component(&rel.object, component, visited);
-            }
-            if rel.object == start {
-                self.explore_component(&rel.subject, component, visited);
-            }
-        }
     }
 
     /// Finds entities with the highest degree centrality.
@@ -398,7 +452,7 @@ impl KnowledgeGraphBuilder {
             .map(|(uri, (in_deg, out_deg))| (uri, in_deg + out_deg))
             .collect();
 
-        ranked.sort_by_key(|b| std::cmp::Reverse(b.1));
+        ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         ranked.truncate(limit);
         ranked
     }
@@ -412,7 +466,7 @@ impl KnowledgeGraphBuilder {
             .filter(|(_, deg)| *deg > 0)
             .collect();
 
-        ranked.sort_by_key(|b| std::cmp::Reverse(b.1));
+        ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         ranked.truncate(limit);
         ranked
     }
@@ -423,6 +477,8 @@ impl KnowledgeGraphBuilder {
 pub struct Entity {
     uri: String,
     entity_type: EntityType,
+    /// A class more precise than `entity_type` has a variant for.
+    class: Option<&'static str>,
     label: Option<String>,
     properties: HashMap<String, String>,
 }
@@ -433,6 +489,7 @@ impl Entity {
         Self {
             uri: uri.to_string(),
             entity_type,
+            class: None,
             label: None,
             properties: HashMap::new(),
         }
@@ -456,7 +513,10 @@ impl Entity {
         triples.push(Triple {
             subject: self.uri.clone(),
             predicate: "rdf:type".to_string(),
-            object: RdfValue::Uri(self.entity_type.uri()),
+            object: RdfValue::Uri(
+                self.class
+                    .map_or_else(|| self.entity_type.uri(), str::to_string),
+            ),
         });
 
         // Label
@@ -469,10 +529,12 @@ impl Entity {
         }
 
         // Properties
-        for (key, value) in &self.properties {
+        let mut properties: Vec<_> = self.properties.iter().collect();
+        properties.sort();
+        for (key, value) in properties {
             triples.push(Triple {
                 subject: self.uri.clone(),
-                predicate: format!("legalis:{}", key),
+                predicate: format!("legalis:{}", encode_segment(key)),
                 object: RdfValue::string(value),
             });
         }
@@ -522,6 +584,37 @@ pub struct Relationship {
 }
 
 impl Relationship {
+    /// Creates a relationship.
+    pub fn new(
+        subject: impl Into<String>,
+        predicate: RelationType,
+        object: impl Into<String>,
+    ) -> Self {
+        Self {
+            subject: subject.into(),
+            predicate,
+            object: object.into(),
+        }
+    }
+
+    /// The entity that the relationship starts from.
+    #[must_use]
+    pub fn subject(&self) -> &str {
+        &self.subject
+    }
+
+    /// The type of the relationship.
+    #[must_use]
+    pub fn predicate(&self) -> RelationType {
+        self.predicate
+    }
+
+    /// The entity that the relationship leads to.
+    #[must_use]
+    pub fn object(&self) -> &str {
+        &self.object
+    }
+
     /// Converts the relationship to RDF triples.
     pub fn to_triples(&self) -> Vec<Triple> {
         vec![Triple {
@@ -638,9 +731,13 @@ impl TemporalSnapshot {
     }
 }
 
-/// Escapes a label for DOT format.
+/// Escapes text for a quoted string in DOT format. A backslash is doubled
+/// first: at the end of the text it would escape the closing quote.
 fn escape_dot_label(s: &str) -> String {
-    s.replace('"', "\\\"").replace('\n', "\\n")
+    s.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
 }
 
 /// Graph reasoning engine for inferring new relationships.
@@ -683,13 +780,6 @@ impl ReasoningEngine {
                     consequent: RelationType::Supersedes,
                 },
             },
-            // Symmetry for certain relations
-            InferenceRule {
-                name: "symmetric_references".to_string(),
-                description: "If A references B, infer B references A (for mutual references)"
-                    .to_string(),
-                pattern: InferencePattern::Symmetric(RelationType::References),
-            },
         ]
     }
 
@@ -698,138 +788,110 @@ impl ReasoningEngine {
         self.rules.push(rule);
     }
 
-    /// Applies all inference rules to infer new relationships.
+    /// Applies all inference rules until nothing new follows, also from what
+    /// was inferred before. Neither the given relationships nor a transitive
+    /// one from an entity to itself are among the results.
+    ///
+    /// Inference stops after [`MAX_INFERRED_RELATIONSHIPS`]; use
+    /// [`Self::try_infer`] to be told.
     pub fn infer(&self, relationships: &[Relationship]) -> Vec<Relationship> {
-        let mut inferred = Vec::new();
-        let mut seen = HashSet::new();
-
-        for rule in &self.rules {
-            let new_rels = match &rule.pattern {
-                InferencePattern::Transitive(rel_type) => {
-                    self.apply_transitive(relationships, *rel_type)
-                }
-                InferencePattern::Implication {
-                    antecedent,
-                    consequent,
-                } => self.apply_implication(relationships, *antecedent, *consequent),
-                InferencePattern::Symmetric(rel_type) => {
-                    self.apply_symmetric(relationships, *rel_type)
-                }
-            };
-
-            // Deduplicate inferred relationships
-            for rel in new_rels {
-                let key = (rel.subject.clone(), rel.predicate, rel.object.clone());
-                if seen.insert(key) {
-                    inferred.push(rel);
-                }
-            }
-        }
-
-        inferred
+        self.closure(relationships, MAX_INFERRED_RELATIONSHIPS).0
     }
 
-    /// Applies transitive closure for a relation type.
-    fn apply_transitive(
-        &self,
-        relationships: &[Relationship],
-        rel_type: RelationType,
-    ) -> Vec<Relationship> {
-        let mut inferred = Vec::new();
+    /// As [`Self::infer`], but refuses to return a part of the results.
+    ///
+    /// # Errors
+    ///
+    /// [`LodError::SerializationError`] when more than
+    /// [`MAX_INFERRED_RELATIONSHIPS`] follow.
+    pub fn try_infer(&self, relationships: &[Relationship]) -> LodResult<Vec<Relationship>> {
+        match self.closure(relationships, MAX_INFERRED_RELATIONSHIPS) {
+            (inferred, true) => Ok(inferred),
+            (_, false) => Err(LodError::SerializationError(format!(
+                "more than {MAX_INFERRED_RELATIONSHIPS} relationships follow"
+            ))),
+        }
+    }
 
-        // Find all relationships of this type
-        let typed_rels: Vec<_> = relationships
-            .iter()
-            .filter(|r| r.predicate == rel_type)
-            .collect();
+    /// At most `limit` relationships that follow, and whether these are all.
+    fn closure(&self, relationships: &[Relationship], limit: usize) -> (Vec<Relationship>, bool) {
+        type Fact = (usize, RelationType, usize);
+        // Entities by number, in the order of their first use.
+        let mut names: Vec<&str> = Vec::new();
+        let mut numbers: HashMap<&str, usize> = HashMap::new();
+        let mut number = |name| {
+            *numbers.entry(name).or_insert_with(|| {
+                names.push(name);
+                names.len() - 1
+            })
+        };
+        let mut known: HashSet<Fact> = HashSet::new();
+        let mut facts: Vec<Fact> = Vec::new();
+        for r in relationships {
+            let fact = (number(&r.subject), r.predicate, number(&r.object));
+            if known.insert(fact) {
+                facts.push(fact);
+            }
+        }
+        let given = facts.len();
 
-        // For each pair, check if transitive closure applies
-        for rel1 in &typed_rels {
-            for rel2 in &typed_rels {
-                if rel1.object == rel2.subject {
-                    // Create inferred relationship: rel1.subject -> rel2.object
-                    let new_rel = Relationship {
-                        subject: rel1.subject.clone(),
-                        predicate: rel_type,
-                        object: rel2.object.clone(),
-                    };
-
-                    // Only add if not already in original relationships
-                    if !relationships.iter().any(|r| {
-                        r.subject == new_rel.subject
-                            && r.predicate == new_rel.predicate
-                            && r.object == new_rel.object
-                    }) {
-                        inferred.push(new_rel);
+        let mut from: HashMap<(RelationType, usize), Vec<usize>> = HashMap::new();
+        let mut to: HashMap<(RelationType, usize), Vec<usize>> = HashMap::new();
+        let mut complete = true;
+        let mut next = 0;
+        // Every fact is joined with those before it, so each pair meets once.
+        'facts: while let Some(&(subject, predicate, object)) = facts.get(next) {
+            next += 1;
+            from.entry((predicate, subject)).or_default().push(object);
+            to.entry((predicate, object)).or_default().push(subject);
+            for rule in &self.rules {
+                let mut add = |fact: Fact| {
+                    if !known.contains(&fact) {
+                        if facts.len() - given >= limit {
+                            return false;
+                        }
+                        known.insert(fact);
+                        facts.push(fact);
                     }
-                }
-            }
-        }
-
-        inferred
-    }
-
-    /// Applies implication rule.
-    fn apply_implication(
-        &self,
-        relationships: &[Relationship],
-        antecedent: RelationType,
-        consequent: RelationType,
-    ) -> Vec<Relationship> {
-        let mut inferred = Vec::new();
-
-        for rel in relationships {
-            if rel.predicate == antecedent {
-                let new_rel = Relationship {
-                    subject: rel.subject.clone(),
-                    predicate: consequent,
-                    object: rel.object.clone(),
+                    true
                 };
-
-                // Only add if not already in original relationships
-                if !relationships.iter().any(|r| {
-                    r.subject == new_rel.subject
-                        && r.predicate == new_rel.predicate
-                        && r.object == new_rel.object
-                }) {
-                    inferred.push(new_rel);
-                }
-            }
-        }
-
-        inferred
-    }
-
-    /// Applies symmetric rule.
-    fn apply_symmetric(
-        &self,
-        relationships: &[Relationship],
-        rel_type: RelationType,
-    ) -> Vec<Relationship> {
-        let mut inferred = Vec::new();
-
-        for rel in relationships {
-            if rel.predicate == rel_type {
-                let new_rel = Relationship {
-                    subject: rel.object.clone(),
-                    predicate: rel_type,
-                    object: rel.subject.clone(),
+                let went_on = match rule.pattern {
+                    InferencePattern::Transitive(relation) if relation == predicate => {
+                        let ahead = from.get(&(relation, object)).into_iter().flatten();
+                        let behind = to.get(&(relation, subject)).into_iter().flatten();
+                        ahead
+                            .map(|&end| (subject, relation, end))
+                            .chain(behind.map(|&start| (start, relation, object)))
+                            .filter(|(start, _, end)| start != end)
+                            .all(&mut add)
+                    }
+                    InferencePattern::Implication {
+                        antecedent,
+                        consequent,
+                    } if antecedent == predicate => add((subject, consequent, object)),
+                    InferencePattern::Symmetric(relation) if relation == predicate => {
+                        add((object, relation, subject))
+                    }
+                    _ => true,
                 };
-
-                // Only add if not already in original relationships
-                if !relationships.iter().any(|r| {
-                    r.subject == new_rel.subject
-                        && r.predicate == new_rel.predicate
-                        && r.object == new_rel.object
-                }) {
-                    inferred.push(new_rel);
+                if !went_on {
+                    complete = false;
+                    break 'facts;
                 }
             }
         }
-
-        inferred
+        let inferred = facts[given..]
+            .iter()
+            .map(|&(subject, predicate, object)| {
+                Relationship::new(names[subject], predicate, names[object])
+            })
+            .collect();
+        (inferred, complete)
     }
 }
+
+/// The most relationships that [`ReasoningEngine::infer`] returns.
+pub const MAX_INFERRED_RELATIONSHIPS: usize = 1_000_000;
 
 impl Default for ReasoningEngine {
     fn default() -> Self {
@@ -1006,6 +1068,8 @@ mod tests {
     fn test_escape_dot_label() {
         assert_eq!(escape_dot_label("test \"quote\""), "test \\\"quote\\\"");
         assert_eq!(escape_dot_label("line\nbreak"), "line\\nbreak");
+        assert_eq!(escape_dot_label("a\\"), "a\\\\");
+        assert_eq!(escape_dot_label("\\\" x\r"), "\\\\\\\" x\\r");
     }
 
     #[test]
@@ -1062,19 +1126,70 @@ mod tests {
 
     #[test]
     fn test_reasoning_engine_symmetric() {
-        let relationships = vec![Relationship {
-            subject: "A".to_string(),
-            predicate: RelationType::References,
-            object: "B".to_string(),
-        }];
+        let relationships = [Relationship::new("A", RelationType::References, "B")];
+        let mut engine = ReasoningEngine::new();
+        // That A cites B does not mean that B cites A.
+        assert!(engine.infer(&relationships).is_empty());
 
-        let engine = ReasoningEngine::new();
+        engine.add_rule(InferenceRule {
+            name: "symmetric".to_string(),
+            description: "If A references B, then B references A".to_string(),
+            pattern: InferencePattern::Symmetric(RelationType::References),
+        });
         let inferred = engine.infer(&relationships);
+        assert_eq!(inferred.len(), 1);
+        assert_eq!((inferred[0].subject(), inferred[0].object()), ("B", "A"));
+    }
 
-        // Should infer B -> A
-        assert!(inferred.iter().any(|r| r.subject == "B"
-            && r.predicate == RelationType::References
-            && r.object == "A"));
+    #[test]
+    fn inference_goes_on_until_nothing_follows() {
+        use RelationType::{References, Replaces, Supersedes};
+        let inferred = |relationships: &[Relationship]| {
+            let mut inferred: Vec<_> = ReasoningEngine::new()
+                .try_infer(relationships)
+                .unwrap()
+                .iter()
+                .map(|r| {
+                    (
+                        r.subject().to_string(),
+                        r.predicate().label(),
+                        r.object().to_string(),
+                    )
+                })
+                .collect();
+            inferred.sort();
+            inferred
+        };
+        // A chain of 20 has a relationship for each of the 190 pairs.
+        let chain: Vec<_> = (0..19)
+            .map(|i| Relationship::new(i.to_string(), References, (i + 1).to_string()))
+            .collect();
+        assert_eq!(inferred(&chain).len(), 190 - 19);
+        // Replacing implies superseding, which is transitive.
+        let mixed = [
+            Relationship::new("A", Replaces, "B"),
+            Relationship::new("B", Supersedes, "C"),
+        ];
+        let of = |s: &str, o: &str| (s.to_string(), Supersedes.label(), o.to_string());
+        assert_eq!(inferred(&mixed), [of("A", "B"), of("A", "C")]);
+        // A cycle ends and says nothing of an entity itself.
+        let cycle =
+            [("A", "B"), ("B", "C"), ("C", "A")].map(|(s, o)| Relationship::new(s, References, o));
+        assert_eq!(inferred(&cycle).len(), 3);
+    }
+
+    #[test]
+    fn inference_is_bounded() {
+        let chain: Vec<_> = (0..19)
+            .map(|i| {
+                Relationship::new(i.to_string(), RelationType::References, (i + 1).to_string())
+            })
+            .collect();
+        let engine = ReasoningEngine::new();
+        let (some, complete) = engine.closure(&chain, 100);
+        assert!(some.len() == 100 && !complete);
+        let (all, complete) = engine.closure(&chain, 171);
+        assert!(all.len() == 171 && complete);
     }
 
     #[test]
@@ -1105,28 +1220,16 @@ mod tests {
 
     #[test]
     fn test_reasoning_engine_no_duplicates() {
-        let relationships = vec![
-            Relationship {
-                subject: "A".to_string(),
-                predicate: RelationType::References,
-                object: "B".to_string(),
-            },
-            Relationship {
-                subject: "A".to_string(),
-                predicate: RelationType::References,
-                object: "B".to_string(),
-            },
+        let link = |s: &str, o: &str| Relationship::new(s, RelationType::References, o);
+        let relationships = [
+            link("A", "B"),
+            link("A", "B"),
+            link("B", "C"),
+            link("B", "C"),
         ];
-
-        let engine = ReasoningEngine::new();
-        let inferred = engine.infer(&relationships);
-
-        // Should not create duplicate symmetric relationships
-        let count = inferred
-            .iter()
-            .filter(|r| r.subject == "B" && r.object == "A")
-            .count();
-        assert_eq!(count, 1);
+        let inferred = ReasoningEngine::new().infer(&relationships);
+        assert_eq!(inferred.len(), 1);
+        assert_eq!((inferred[0].subject(), inferred[0].object()), ("A", "C"));
     }
 
     // Graph Algorithm Tests
@@ -1287,5 +1390,94 @@ mod tests {
         // C should be most referenced (2 in-edges)
         assert_eq!(most_referenced[0].0, "C");
         assert_eq!(most_referenced[0].1, 2);
+    }
+
+    #[test]
+    fn exceptions_and_every_operand_are_in_the_graph() {
+        let leaf = |key: &str| Box::new(Condition::has_attribute(key));
+        let mut statute = sample_statute();
+        statute.id = "a/b c".to_string();
+        statute.exceptions = vec![legalis_core::StatuteException::new(
+            "minor",
+            "not for minors",
+            Condition::Not(Box::new(Condition::Composite {
+                conditions: vec![(0.5, leaf("x")), (0.5, leaf("y"))],
+                threshold: 0.5,
+            })),
+        )];
+        let mut builder = KnowledgeGraphBuilder::new("https://example.org/");
+        builder.try_add_statute(&statute).unwrap();
+        let triples = builder.build();
+        let has = |s: &str, p: &str, o: RdfValue| {
+            let triple = Triple {
+                subject: s.to_string(),
+                predicate: p.to_string(),
+                object: o,
+            };
+            assert!(triples.contains(&triple), "{triple:?}");
+        };
+        let law = "https://example.org/statute/a%2Fb%20c";
+        let exception = format!("{law}/exception/0");
+        let condition = format!("{exception}/condition");
+        has(
+            law,
+            "legalis:hasException",
+            RdfValue::Uri(exception.clone()),
+        );
+        let class = "https://legalis.dev/ontology#Exception";
+        has(&exception, "rdf:type", RdfValue::Uri(class.to_string()));
+        has(&exception, "legalis:exceptionId", RdfValue::string("minor"));
+        has(&exception, "rdfs:label", RdfValue::string("not for minors"));
+        has(
+            &exception,
+            "legalis:hasCondition",
+            RdfValue::Uri(condition.clone()),
+        );
+        let component = format!("{condition}/inner/component/1");
+        let path = builder.find_shortest_path(law, &component);
+        assert_eq!(path.map(|p| p.len()), Some(5));
+        assert_eq!(builder.find_connected_components().len(), 1);
+        assert!(builder.export_dot().contains("has exception"));
+        assert!(
+            crate::rdf_io::write(
+                crate::RdfFormat::Turtle,
+                &triples,
+                &crate::Namespaces::default()
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn a_condition_nested_too_deeply_is_reported() {
+        let deep = (0..50_000).fold(Condition::has_attribute("a"), |c, _| {
+            Condition::Not(Box::new(c))
+        });
+        let mut statute = sample_statute();
+        statute.preconditions = vec![deep];
+        let mut builder = KnowledgeGraphBuilder::new("https://example.org/");
+        assert!(builder.try_add_statute(&statute).is_err());
+        assert!(builder.build().is_empty());
+        builder.add_statute(&statute);
+        let said = builder.build().iter().any(
+            |t| matches!(&t.object, RdfValue::Literal(l, _) if l.starts_with("operands left out")),
+        );
+        assert!(said);
+        statute.preconditions.remove(0).drop_deep();
+    }
+
+    #[test]
+    fn dot_nodes_with_similar_iris_stay_apart() {
+        let mut builder = KnowledgeGraphBuilder::new("https://example.org/");
+        for id in ["a-b", "a.b", "a\"]; x"] {
+            let mut statute = sample_statute();
+            statute.id = id.to_string();
+            statute.preconditions.clear();
+            builder.add_statute(&statute);
+        }
+        let dot = builder.export_dot();
+        assert!(dot.contains("\"https://example.org/statute/a-b\" ["));
+        assert!(dot.contains("\"https://example.org/statute/a.b\" ["));
+        assert!(dot.contains("\"https://example.org/statute/a%22%5D;%20x\" ["));
     }
 }

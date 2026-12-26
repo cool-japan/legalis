@@ -4,6 +4,7 @@
 //! Note: This module provides the data types and logic. Actual HTTP server implementation
 //! would use frameworks like axum, actix-web, or warp.
 
+use crate::format_validation::FormatValidator;
 use crate::{ConversionReport, InteropError, LegalConverter, LegalFormat};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -37,7 +38,9 @@ pub struct AutoConvertRequest {
 /// Conversion options for REST API requests.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ConversionOptions {
-    /// Enable caching
+    /// Answer from, and fill, the conversion cache of the service (a cache
+    /// of [`DEFAULT_CACHE_SIZE`] entries is set up if it has none). Without
+    /// it the request is converted anew and nothing is kept.
     #[serde(default)]
     pub cache_enabled: bool,
     /// Fail on warnings
@@ -55,7 +58,9 @@ pub struct ConvertResponse {
     pub output: String,
     /// Conversion report
     pub report: ConversionReport,
-    /// Conversion ID (for tracking)
+    /// A random UUID (version 4) of this response, new for every request,
+    /// also for one that was answered from the cache. The results of a batch
+    /// have no field for one.
     pub conversion_id: Option<String>,
 }
 
@@ -192,9 +197,63 @@ impl From<InteropError> for ErrorResponse {
     }
 }
 
+/// The size of the cache that [`ConversionOptions::cache_enabled`] sets up.
+pub const DEFAULT_CACHE_SIZE: usize = 100;
+
 /// REST API service handler.
 pub struct RestApiService {
     converter: LegalConverter,
+    /// The ids of the conversions; random ones without it.
+    ids: Option<IdSource>,
+}
+
+type IdSource = Box<dyn FnMut() -> String + Send + Sync>;
+
+/// The response, unless the report does not meet what `options` asks.
+fn checked_response(
+    output: String,
+    report: ConversionReport,
+    options: &ConversionOptions,
+    ids: Option<&mut IdSource>,
+) -> Result<ConvertResponse, ErrorResponse> {
+    let refused = |error: String, code: &str| {
+        let notes = [
+            ("unsupported_features", &report.unsupported_features),
+            ("warnings", &report.warnings),
+        ];
+        ErrorResponse {
+            error,
+            code: code.to_string(),
+            details: notes
+                .into_iter()
+                .filter(|(_, notes)| !notes.is_empty())
+                .map(|(name, notes)| (name.to_string(), notes.join("\n")))
+                .collect(),
+        }
+    };
+    if let Some(min_conf) = options.min_confidence
+        && report.confidence < min_conf
+    {
+        return Err(refused(
+            format!(
+                "Conversion confidence {:.2} below minimum threshold {:.2}",
+                report.confidence, min_conf
+            ),
+            "low_confidence",
+        ));
+    }
+    let (warnings, losses) = (report.warnings.len(), report.unsupported_features.len());
+    if options.fail_on_warnings && warnings + losses > 0 {
+        return Err(refused(
+            format!("Conversion produced {warnings} warnings and {losses} losses"),
+            "conversion_warnings",
+        ));
+    }
+    Ok(ConvertResponse {
+        output,
+        report,
+        conversion_id: Some(ids.map_or_else(|| uuid::Uuid::new_v4().to_string(), |next| next())),
+    })
 }
 
 impl Default for RestApiService {
@@ -208,6 +267,7 @@ impl RestApiService {
     pub fn new() -> Self {
         Self {
             converter: LegalConverter::new(),
+            ids: None,
         }
     }
 
@@ -215,7 +275,19 @@ impl RestApiService {
     pub fn with_cache(cache_size: usize) -> Self {
         Self {
             converter: LegalConverter::with_cache(cache_size),
+            ids: None,
         }
+    }
+
+    /// Takes [`ConvertResponse::conversion_id`] from `ids` instead of making
+    /// random ones.
+    #[must_use]
+    pub fn with_conversion_ids(
+        mut self,
+        ids: impl FnMut() -> String + Send + Sync + 'static,
+    ) -> Self {
+        self.ids = Some(Box::new(ids));
+        self
     }
 
     /// Handles a convert request.
@@ -223,43 +295,26 @@ impl RestApiService {
         &mut self,
         request: ConvertRequest,
     ) -> Result<ConvertResponse, ErrorResponse> {
-        let (output, report) = self
-            .converter
-            .convert(
-                &request.source,
-                request.source_format,
-                request.target_format,
-            )
-            .map_err(ErrorResponse::from)?;
-
-        // Check minimum confidence if specified
-        if let Some(min_conf) = request.options.min_confidence
-            && report.confidence < min_conf
-        {
-            return Err(ErrorResponse {
-                error: format!(
-                    "Conversion confidence {:.2} below minimum threshold {:.2}",
-                    report.confidence, min_conf
-                ),
-                code: "low_confidence".to_string(),
-                details: HashMap::new(),
-            });
+        let (source, from, to) = (
+            &request.source,
+            request.source_format,
+            request.target_format,
+        );
+        let (output, report) = if self.use_cache(&request.options) {
+            self.converter.convert(source, from, to)
+        } else {
+            self.converter.convert_uncached(source, from, to)
         }
+        .map_err(ErrorResponse::from)?;
 
-        // Check fail on warnings
-        if request.options.fail_on_warnings && !report.warnings.is_empty() {
-            return Err(ErrorResponse {
-                error: format!("Conversion produced {} warnings", report.warnings.len()),
-                code: "conversion_warnings".to_string(),
-                details: HashMap::new(),
-            });
+        checked_response(output, report, &request.options, self.ids.as_mut())
+    }
+
+    fn use_cache(&mut self, options: &ConversionOptions) -> bool {
+        if options.cache_enabled && !self.converter.has_cache() {
+            self.converter.enable_cache(DEFAULT_CACHE_SIZE);
         }
-
-        Ok(ConvertResponse {
-            output,
-            report,
-            conversion_id: None,
-        })
+        options.cache_enabled
     }
 
     /// Handles an auto-convert request.
@@ -268,10 +323,12 @@ impl RestApiService {
         request: AutoConvertRequest,
     ) -> Result<ConvertResponse, ErrorResponse> {
         // Auto-detect format
-        let (statutes, import_report) = self
-            .converter
-            .auto_import(&request.source)
-            .map_err(ErrorResponse::from)?;
+        let (statutes, import_report) = if self.use_cache(&request.options) {
+            self.converter.auto_import(&request.source)
+        } else {
+            self.converter.auto_import_uncached(&request.source)
+        }
+        .map_err(ErrorResponse::from)?;
 
         let _source_format = import_report.source_format.ok_or_else(|| ErrorResponse {
             error: "Could not auto-detect format".to_string(),
@@ -294,42 +351,49 @@ impl RestApiService {
         report.warnings.extend(export_report.warnings);
         report.confidence = (report.confidence * export_report.confidence).max(0.0);
 
-        // Check minimum confidence
-        if let Some(min_conf) = request.options.min_confidence
-            && report.confidence < min_conf
-        {
-            return Err(ErrorResponse {
-                error: format!(
-                    "Conversion confidence {:.2} below minimum threshold {:.2}",
-                    report.confidence, min_conf
-                ),
-                code: "low_confidence".to_string(),
-                details: HashMap::new(),
-            });
-        }
-
-        Ok(ConvertResponse {
-            output,
-            report,
-            conversion_id: None,
-        })
+        checked_response(output, report, &request.options, self.ids.as_mut())
     }
 
     /// Handles a validate request.
+    ///
+    /// The source is valid when it has the marks of the format, its importer
+    /// reads at least one statute and [`FormatValidator`] finds no error; else
+    /// `warnings` says what is wrong.
+    ///
+    /// # Errors
+    ///
+    /// `unsupported_format` when there is no importer for the format.
     pub fn handle_validate(
         &mut self,
         request: ValidateRequest,
     ) -> Result<ValidateResponse, ErrorResponse> {
-        let (statutes, report) = self
+        let ValidateRequest { source, format } = &request;
+        let recognized = self
             .converter
-            .import(&request.source, request.format)
-            .map_err(ErrorResponse::from)?;
-
+            .recognizes(source, *format)
+            .ok_or_else(|| InteropError::UnsupportedFormat(format!("{format:?}")))?;
+        let checked = FormatValidator::new().validate(source, *format);
+        let (statutes_count, confidence, mut warnings) =
+            match self.converter.import(source, *format) {
+                Ok((statutes, report)) => (statutes.len(), report.confidence, report.warnings),
+                Err(error) => (0, 0.0, vec![error.to_string()]),
+            };
+        for issue in &checked.issues {
+            if !warnings.iter().any(|known| known.contains(&issue.message)) {
+                warnings.push(issue.message.clone());
+            }
+        }
+        if !recognized && *format == LegalFormat::Spdx && statutes_count > 0 {
+            warnings.push("the license identifier is none that this library knows".to_string());
+        }
         Ok(ValidateResponse {
-            valid: true,
-            statutes_count: statutes.len(),
-            confidence: report.confidence,
-            warnings: report.warnings,
+            // The grammar of license expressions has no other marks.
+            valid: checked.is_valid()
+                && statutes_count > 0
+                && (recognized || *format == LegalFormat::Spdx),
+            statutes_count,
+            confidence,
+            warnings,
         })
     }
 

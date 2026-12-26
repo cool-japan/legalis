@@ -1,0 +1,41 @@
+// SPDX-License-Identifier: Apache-2.0
+pragma solidity ^0.8.22;
+
+import {OwnableUpgradeable} from "@openzeppelin/contracts-upgradeable/access/OwnableUpgradeable.sol";
+import {UUPSUpgradeable} from "@openzeppelin/contracts/proxy/utils/UUPSUpgradeable.sol";
+
+contract Register is OwnableUpgradeable, UUPSUpgradeable {
+    string public title;
+    mapping(address => uint256) public entries;
+    uint256[] public list;
+
+    constructor() {
+        _disableInitializers();
+    }
+
+    function initialize(address first, string memory name) external initializer {
+        __Ownable_init(first);
+        title = name;
+    }
+
+    function enter(uint256 amount) external {
+        entries[msg.sender] += amount;
+        list.push(amount);
+    }
+
+    /// #if_succeeds {:msg "only the owner can call it"} old(owner()) == msg.sender;
+    function rename(string calldata name) external onlyOwner {
+        title = name;
+    }
+
+    /// #if_succeeds {:msg "only the owner can call it"} old(owner()) == msg.sender;
+    function set(address who, uint256 amount) external onlyOwner {
+        entries[who] = amount;
+    }
+
+    function count() external view returns (uint256) {
+        return list.length;
+    }
+
+    function _authorizeUpgrade(address) internal override onlyOwner {}
+}

@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<definitions xmlns="http://www.omg.org/spec/BPMN/20100524/MODEL"
+             xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+             id="Definitions_1">
+  <process id="adult-rights" name="Adult Rights" isExecutable="true">
+    <startEvent id="start_adult-rights" name="Start"/>
+    <userTask id="task_adult-rights" name="Right to sign"/>
+    <endEvent id="end_adult-rights" name="End"/>
+    <sequenceFlow id="flow1_adult-rights" sourceRef="start_adult-rights" targetRef="task_adult-rights"/>
+    <sequenceFlow id="flow2_adult-rights" sourceRef="task_adult-rights" targetRef="end_adult-rights"/>
+  </process>
+  <process id="tax-duty" name="Tax Duty" isExecutable="true">
+    <startEvent id="start_tax-duty" name="Start"/>
+    <userTask id="task_tax-duty" name="Pay the tax"/>
+    <endEvent id="end_tax-duty" name="End"/>
+    <sequenceFlow id="flow1_tax-duty" sourceRef="start_tax-duty" targetRef="task_tax-duty"/>
+    <sequenceFlow id="flow2_tax-duty" sourceRef="task_tax-duty" targetRef="end_tax-duty"/>
+  </process>
+  <process id="ban" name="Ban" isExecutable="true">
+    <startEvent id="start_ban" name="Start"/>
+    <userTask id="task_ban" name="Sell alcohol"/>
+    <endEvent id="end_ban" name="End"/>
+    <sequenceFlow id="flow1_ban" sourceRef="start_ban" targetRef="task_ban"/>
+    <sequenceFlow id="flow2_ban" sourceRef="task_ban" targetRef="end_ban"/>
+  </process>
+</definitions>

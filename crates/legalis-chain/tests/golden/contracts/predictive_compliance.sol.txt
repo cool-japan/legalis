@@ -1,0 +1,76 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+/// @title Sample - Predictive Compliance Monitoring
+/// @notice Keeps the findings and predictions that the oracle reports
+/// @dev The oracle is expected to report with predictions
+contract Sample {
+    /// @notice Compliance check result
+    struct ComplianceCheck {
+        uint256 timestamp;
+        address entity;
+        bool compliant;
+        uint256 violationRisk;
+        string details;
+    }
+
+    /// @notice Risk of a violation, in percent, from which on an alert is given
+    uint256 public constant ALERT_THRESHOLD = 80;
+    /// @notice Days that a prediction covers
+    uint256 public constant PREDICTION_HORIZON_DAYS = 30;
+
+    ComplianceCheck[] public checks;
+    mapping(address => bool) public compliantEntities;
+
+    /// @notice Entities whose latest check failed
+    mapping(address => bool) public restricted;
+
+    event RestrictionChanged(address indexed entity, bool restricted);
+
+    event ComplianceChecked(uint256 indexed checkId, bool compliant, uint256 violationRisk);
+    event ComplianceViolationPredicted(uint256 indexed checkId, uint256 daysAhead);
+
+    address public immutable complianceOracle;
+
+    constructor(address _complianceOracle) {
+        require(_complianceOracle != address(0), "Oracle required");
+        complianceOracle = _complianceOracle;
+    }
+
+    /// @notice Report a finding
+    /// @param compliant Whether the entity is compliant now
+    /// @param violationRisk Predicted risk of a violation within the horizon, in percent
+    function checkCompliance(
+        address entity,
+        bool compliant,
+        uint256 violationRisk,
+        string calldata details
+    ) external returns (uint256) {
+        require(msg.sender == complianceOracle, "Not authorized");
+        require(violationRisk <= 100, "Invalid risk");
+
+        uint256 checkId = checks.length;
+        checks.push(ComplianceCheck({
+            timestamp: block.timestamp,
+            entity: entity,
+            compliant: compliant,
+            violationRisk: violationRisk,
+            details: details
+        }));
+        compliantEntities[entity] = compliant;
+        emit ComplianceChecked(checkId, compliant, violationRisk);
+        if (violationRisk >= ALERT_THRESHOLD) {
+            emit ComplianceViolationPredicted(checkId, PREDICTION_HORIZON_DAYS);
+        }
+        if (restricted[entity] == compliant) {
+            restricted[entity] = !compliant;
+            emit RestrictionChanged(entity, !compliant);
+        }
+        return checkId;
+    }
+
+    /// @notice Whether the latest check of the entity found it compliant
+    function isCompliant(address entity) external view returns (bool) {
+        return compliantEntities[entity];
+    }
+}

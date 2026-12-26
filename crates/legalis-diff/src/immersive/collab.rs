@@ -11,7 +11,6 @@
 use super::Vec3;
 use crate::{DiffError, DiffResult};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 /// A participant's role in a session.
@@ -245,7 +244,8 @@ impl VizSession {
     /// Allocates the next global sequence number.
     fn bump(&mut self) -> u64 {
         let seq = self.next_seq;
-        self.next_seq += 1;
+        // The session may have been read from a file with any number in it.
+        self.next_seq = seq.saturating_add(1);
         seq
     }
 
@@ -520,9 +520,7 @@ impl VizSession {
     pub fn state_digest(&self) -> DiffResult<String> {
         let json = serde_json::to_vec(&self.snapshot())
             .map_err(|e| DiffError::SerializationError(e.to_string()))?;
-        let mut hasher = Sha256::new();
-        hasher.update(&json);
-        Ok(hex::encode(hasher.finalize()))
+        Ok(crate::hashing::sha256_hex(&json))
     }
 }
 
@@ -537,6 +535,15 @@ mod tests {
         s.join(VizParticipant::new("bob", "Bob"))
             .expect("bob joins");
         s
+    }
+
+    #[test]
+    fn a_stored_session_at_the_last_number_does_not_overflow() {
+        let mut session = session_with_two();
+        session.next_seq = u64::MAX;
+        assert!(session.leave("bob"));
+        assert!(session.leave("alice"));
+        assert_eq!(session.next_seq, u64::MAX);
     }
 
     #[test]

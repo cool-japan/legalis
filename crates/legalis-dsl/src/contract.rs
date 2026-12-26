@@ -689,6 +689,19 @@ impl ExpectedEffect {
         }
     }
 
+    /// The core [`EffectType`] of this kind.
+    pub fn effect_type(&self) -> EffectType {
+        match self {
+            Self::Grant => EffectType::Grant,
+            Self::Revoke => EffectType::Revoke,
+            Self::Obligation => EffectType::Obligation,
+            Self::Prohibition => EffectType::Prohibition,
+            Self::MonetaryTransfer => EffectType::MonetaryTransfer,
+            Self::StatusChange => EffectType::StatusChange,
+            Self::Custom => EffectType::Custom,
+        }
+    }
+
     /// Returns `true` when this expectation matches a core [`EffectType`].
     pub fn matches(&self, effect_type: &EffectType) -> bool {
         matches!(

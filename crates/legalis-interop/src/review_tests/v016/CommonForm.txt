@@ -1,0 +1,32 @@
+{
+  "content": [
+    {
+      "form": {
+        "content": [
+          "Adult Rights",
+          "The party must be at least 18 years of age.",
+          "The party may Right to sign."
+        ]
+      }
+    },
+    {
+      "form": {
+        "content": [
+          "Tax Duty",
+          "Additional conditions apply.",
+          "Additional conditions apply.",
+          "The party shall Pay the tax."
+        ]
+      }
+    },
+    {
+      "form": {
+        "content": [
+          "Ban",
+          "The party must be less than 20 years of age.",
+          "The party shall not Sell alcohol."
+        ]
+      }
+    }
+  ]
+}

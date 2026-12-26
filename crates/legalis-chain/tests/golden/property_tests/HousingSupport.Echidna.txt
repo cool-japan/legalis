@@ -1,0 +1,82 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+import {HousingSupport} from "../src/HousingSupport.sol";
+
+// Properties for HousingSupport, derived from its source.
+// Run with: echidna . --contract HousingSupportEchidna --config echidna.yaml
+// and this echidna.yaml:
+//
+//   testMode: property
+//   testLimit: 100000
+// Not tested: checkEligibility. The source has only hashes of the texts for attr_status, which
+// random facts never meet. Pass the statute to generate_property_tests.
+
+contract Stranger {
+    function tryCall(address to, bytes memory data) external returns (bool, bytes memory) {
+        return to.call(data);
+    }
+}
+
+contract HousingSupportEchidna {
+    HousingSupport internal target;
+    Stranger internal stranger = new Stranger();
+    bool internal applyEffectOpen;
+    mapping(address => uint256) internal applied;
+    bool internal effectFailed;
+
+    constructor() {
+        target = new HousingSupport();
+        require(target.owner() == address(this), "this contract has to own the target");
+    }
+
+    function stranger_applyEffect(address a0) public {
+        (bool accepted, bytes memory answer) = stranger.tryCall(
+            address(target),
+            abi.encodeWithSignature("applyEffect(address)", _beneficiary(uint160(a0)))
+        );
+        if (accepted || !_isRefusal(answer, "Only owner can apply effects")) applyEffectOpen = true;
+    }
+
+    function owner_applyEffect(uint256 seed) public {
+        address who = _beneficiary(seed);
+        try target.applyEffect(who) {
+            applied[who]++;
+            if (!(target.eligible(who) == (applied[who] > 0))) effectFailed = true;
+        } catch {
+            effectFailed = true;
+        }
+    }
+
+    /// No call changes the owner
+    function echidna_owner_stays() public view returns (bool) {
+        return target.owner() == address(this);
+    }
+
+    /// Nobody but the owner can call applyEffect(address)
+    function echidna_only_owner_applyEffect() public view returns (bool) {
+        return !applyEffectOpen;
+    }
+
+    /// The owner applies the effect, and the contract records it
+    function echidna_effect_is_recorded() public view returns (bool) {
+        return !effectFailed;
+    }
+
+    /// The record holds what the owner applied, and nothing else
+    function echidna_record_is_of_the_owner() public view returns (bool) {
+        for (uint256 i = 0; i < 4; i++) {
+            address who = _beneficiary(i);
+            if (!(target.eligible(who) == (applied[who] > 0))) return false;
+        }
+        return true;
+    }
+
+    function _beneficiary(uint256 seed) private pure returns (address) {
+        return address(uint160(0xBE0000 + seed % 4));
+    }
+
+    function _isRefusal(bytes memory answer, string memory text) private pure returns (bool) {
+        return keccak256(answer) == keccak256(abi.encodeWithSignature("Error(string)", text));
+    }
+}

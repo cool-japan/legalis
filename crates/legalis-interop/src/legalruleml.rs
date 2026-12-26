@@ -11,10 +11,11 @@
 
 use crate::{
     ConversionReport, FormatExporter, FormatImporter, InteropError, InteropResult, LegalFormat,
+    condition_expr, prose, xml_tree,
 };
-use legalis_core::{ComparisonOp, Condition, Effect, EffectType, Statute};
+use legalis_core::{Effect, EffectType, Statute};
+use quick_xml::Writer;
 use quick_xml::events::{BytesEnd, BytesStart, BytesText, Event};
-use quick_xml::{Reader, Writer};
 use std::io::Cursor;
 
 /// Rule type in LegalRuleML.
@@ -69,193 +70,87 @@ impl LegalRuleMLImporter {
         self
     }
 
-    /// Parses a LegalRuleML document and extracts statutes.
-    fn parse_document(&self, source: &str, report: &mut ConversionReport) -> Vec<Statute> {
+    /// Parses a LegalRuleML document, or a part of it after `before` rules,
+    /// and extracts statutes.
+    fn parse_document(
+        &self,
+        source: &str,
+        before: usize,
+        report: &mut ConversionReport,
+    ) -> InteropResult<Vec<Statute>> {
+        let document = xml_tree::read(source)?;
         let mut statutes = Vec::new();
-        let mut reader = Reader::from_str(source);
-        reader.config_mut().trim_text(true);
+        for rule in document.find_all(&["Rule", "LegalRule"]) {
+            let id = match rule.attribute("key").or_else(|| rule.attribute("id")) {
+                Some(id) => id.to_lowercase().replace(['_', ' ', ':'], "-"),
+                None => format!("lrml-{}", before + statutes.len() + 1),
+            };
+            let title = rule
+                .text_of("Name")
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| format!("Rule {}", before + statutes.len() + 1));
+            let conclusion = rule
+                .text_of("Conclusion")
+                .or_else(|| rule.text_of("then"))
+                .filter(|text| !text.is_empty());
 
-        let mut current_id = String::new();
-        let mut current_name = String::new();
-        let mut current_premises: Vec<String> = Vec::new();
-        let mut current_conclusion = String::new();
-        let mut in_rule = false;
-        let mut in_name = false;
-        let mut in_premise = false;
-        let mut in_conclusion = false;
-        let mut premise_text = String::new();
-        let mut conclusion_text = String::new();
-
-        loop {
-            match reader.read_event() {
-                Ok(Event::Start(ref e)) => {
-                    let name = String::from_utf8_lossy(e.name().as_ref()).to_string();
-                    match name.as_str() {
-                        "Rule" | "LegalRule" => {
-                            in_rule = true;
-                            // Extract rule ID
-                            for attr in e.attributes().flatten() {
-                                if attr.key.as_ref() == b"key" || attr.key.as_ref() == b"id" {
-                                    current_id = String::from_utf8_lossy(&attr.value).to_string();
-                                }
-                            }
-                        }
-                        "Name" => {
-                            in_name = true;
-                        }
-                        "Premise" | "if" => {
-                            in_premise = true;
-                            premise_text.clear();
-                        }
-                        "Conclusion" | "then" => {
-                            in_conclusion = true;
-                            conclusion_text.clear();
-                        }
-                        _ => {}
-                    }
+            // All premises have to hold. An `if` without them is one.
+            let mut premises = rule.find_all(&["Premise"]);
+            for body in rule.find_all(&["if"]) {
+                if body.find_all(&["Premise"]).is_empty() {
+                    premises.push(body);
+                } else if !body.text_without(&["Premise"]).is_empty() {
+                    report.add_unsupported(format!(
+                        "text beside the premises of rule '{id}': {}",
+                        body.text_without(&["Premise"])
+                    ));
                 }
-                Ok(Event::End(ref e)) => {
-                    let name = String::from_utf8_lossy(e.name().as_ref()).to_string();
-                    match name.as_str() {
-                        "Rule" | "LegalRule" if in_rule => {
-                            // Create statute from collected data
-                            let id = if current_id.is_empty() {
-                                format!("lrml-{}", statutes.len() + 1)
-                            } else {
-                                current_id.to_lowercase().replace(['_', ' ', ':'], "-")
-                            };
-
-                            let title = if current_name.is_empty() {
-                                format!("Rule {}", statutes.len() + 1)
-                            } else {
-                                current_name.clone()
-                            };
-
-                            let effect_desc = if current_conclusion.is_empty() {
-                                title.clone()
-                            } else {
-                                current_conclusion.clone()
-                            };
-
-                            let mut statute = Statute::new(
-                                &id,
-                                &title,
-                                Effect::new(EffectType::Grant, &effect_desc),
-                            );
-
-                            // Add premises as conditions
-                            for premise in &current_premises {
-                                if let Some(cond) = Self::parse_premise(premise, report) {
-                                    statute.preconditions.push(cond);
-                                }
-                            }
-
-                            statutes.push(statute);
-
-                            // Reset state
-                            current_id.clear();
-                            current_name.clear();
-                            current_premises.clear();
-                            current_conclusion.clear();
-                            in_rule = false;
-                        }
-                        "Name" => {
-                            in_name = false;
-                        }
-                        "Premise" => {
-                            if !premise_text.trim().is_empty() {
-                                current_premises.push(premise_text.clone());
-                            }
-                            in_premise = false;
-                        }
-                        "if" => {
-                            // Container element, no action needed
-                        }
-                        "Conclusion" | "then" => {
-                            current_conclusion = conclusion_text.clone();
-                            in_conclusion = false;
-                        }
-                        _ => {}
-                    }
-                }
-                Ok(Event::Text(e)) => {
-                    let text = std::str::from_utf8(e.as_ref())
-                        .unwrap_or_default()
-                        .trim()
-                        .to_string();
-                    if !text.is_empty() {
-                        if in_name {
-                            current_name = text;
-                        } else if in_premise {
-                            if !premise_text.is_empty() {
-                                premise_text.push(' ');
-                            }
-                            premise_text.push_str(&text);
-                        } else if in_conclusion {
-                            if !conclusion_text.is_empty() {
-                                conclusion_text.push(' ');
-                            }
-                            conclusion_text.push_str(&text);
-                        }
-                    }
-                }
-                Ok(Event::Eof) => break,
-                Err(e) => {
-                    report.add_warning(format!("XML parse error: {}", e));
-                    break;
-                }
-                _ => {}
             }
+            let effect_type = match &conclusion {
+                Some(text) => prose::effect(text, &format!("the conclusion of '{id}'"), report),
+                None => {
+                    report.add_unsupported(format!("rule '{id}' has no conclusion"));
+                    EffectType::Grant
+                }
+            };
+            let effect = Effect::new(effect_type, conclusion.as_deref().unwrap_or(&title));
+            let mut statute = Statute::new(&id, &title, effect);
+            for premise in premises {
+                let text = premise.text();
+                if !text.is_empty() {
+                    statute
+                        .preconditions
+                        .extend(prose::expression(&text, report));
+                }
+            }
+            statutes.push(statute);
         }
-
-        statutes
+        Ok(statutes)
     }
 
-    /// Parses a premise text into a condition.
-    fn parse_premise(premise: &str, report: &mut ConversionReport) -> Option<Condition> {
-        let premise = premise.trim();
+    /// Reads a part of a document, after a number of statutes.
+    pub(crate) fn import_from(
+        &self,
+        source: &str,
+        before: usize,
+    ) -> InteropResult<(Vec<Statute>, ConversionReport)> {
+        let mut report = ConversionReport::new(LegalFormat::LegalRuleML, LegalFormat::Legalis);
 
-        // Try to parse common patterns
-        // Pattern: "age >= 18"
-        if let Some(pos) = premise.find(">=") {
-            let field = premise[..pos].trim();
-            let value = premise[pos + 2..].trim();
-            if field.to_lowercase().contains("age")
-                && let Ok(v) = value.parse::<u32>()
-            {
-                return Some(Condition::Age {
-                    operator: ComparisonOp::GreaterOrEqual,
-                    value: v,
-                });
-            }
+        let statutes = self.parse_document(source, before, &mut report)?;
+
+        // Note unsupported features
+        if source.contains("<override") || source.contains("<overrides") {
+            report.add_unsupported("LegalRuleML override relationships");
+        }
+        if source.contains("<authority") {
+            report.add_unsupported("LegalRuleML authority metadata");
+        }
+        if source.contains("<temporal") {
+            report.add_unsupported("LegalRuleML temporal validity");
         }
 
-        // Pattern: "income < 50000"
-        if let Some(pos) = premise.find('<') {
-            let field = premise[..pos].trim();
-            let value = premise[pos + 1..].trim();
-            if field.to_lowercase().contains("income")
-                && let Ok(v) = value.parse::<u64>()
-            {
-                return Some(Condition::Income {
-                    operator: ComparisonOp::LessThan,
-                    value: v,
-                });
-            }
-        }
-
-        // Generic attribute equals
-        if let Some(pos) = premise.find('=') {
-            let key = premise[..pos].trim();
-            let value = premise[pos + 1..].trim();
-            return Some(Condition::AttributeEquals {
-                key: key.to_string(),
-                value: value.to_string(),
-            });
-        }
-
-        report.add_warning(format!("Could not parse premise: {}", premise));
-        None
+        report.statutes_converted = statutes.len();
+        Ok((statutes, report))
     }
 }
 
@@ -271,28 +166,12 @@ impl FormatImporter for LegalRuleMLImporter {
     }
 
     fn import(&self, source: &str) -> InteropResult<(Vec<Statute>, ConversionReport)> {
-        let mut report = ConversionReport::new(LegalFormat::LegalRuleML, LegalFormat::Legalis);
-
-        let statutes = self.parse_document(source, &mut report);
-
+        let (statutes, report) = self.import_from(source, 0)?;
         if statutes.is_empty() {
             return Err(InteropError::ParseError(
                 "No valid LegalRuleML rules found".to_string(),
             ));
         }
-
-        // Note unsupported features
-        if source.contains("<override") || source.contains("<overrides") {
-            report.add_unsupported("LegalRuleML override relationships");
-        }
-        if source.contains("<authority") {
-            report.add_unsupported("LegalRuleML authority metadata");
-        }
-        if source.contains("<temporal") {
-            report.add_unsupported("LegalRuleML temporal validity");
-        }
-
-        report.statutes_converted = statutes.len();
         Ok((statutes, report))
     }
 
@@ -331,60 +210,6 @@ impl LegalRuleMLExporter {
         self.include_metadata = include;
         self
     }
-
-    /// Converts a condition to LegalRuleML premise text.
-    fn condition_to_premise(condition: &Condition, report: &mut ConversionReport) -> String {
-        match condition {
-            Condition::Age { operator, value } => {
-                format!("age {} {}", Self::operator_symbol(operator), value)
-            }
-            Condition::Income { operator, value } => {
-                format!("income {} {}", Self::operator_symbol(operator), value)
-            }
-            Condition::And(left, right) => {
-                let l = Self::condition_to_premise(left, report);
-                let r = Self::condition_to_premise(right, report);
-                format!("({}) AND ({})", l, r)
-            }
-            Condition::Or(left, right) => {
-                let l = Self::condition_to_premise(left, report);
-                let r = Self::condition_to_premise(right, report);
-                format!("({}) OR ({})", l, r)
-            }
-            Condition::Not(inner) => {
-                let i = Self::condition_to_premise(inner, report);
-                format!("NOT ({})", i)
-            }
-            Condition::AttributeEquals { key, value } => {
-                format!("{} = {}", key, value)
-            }
-            Condition::HasAttribute { key } => {
-                format!("{} exists", key)
-            }
-            Condition::ResidencyDuration { operator, months } => {
-                format!(
-                    "residency_months {} {}",
-                    Self::operator_symbol(operator),
-                    months
-                )
-            }
-            _ => {
-                report.add_unsupported(format!("Condition type: {:?}", condition));
-                "true".to_string()
-            }
-        }
-    }
-
-    fn operator_symbol(op: &ComparisonOp) -> &'static str {
-        match op {
-            ComparisonOp::Equal => "=",
-            ComparisonOp::NotEqual => "!=",
-            ComparisonOp::GreaterThan => ">",
-            ComparisonOp::GreaterOrEqual => ">=",
-            ComparisonOp::LessThan => "<",
-            ComparisonOp::LessOrEqual => "<=",
-        }
-    }
 }
 
 impl Default for LegalRuleMLExporter {
@@ -393,12 +218,9 @@ impl Default for LegalRuleMLExporter {
     }
 }
 
-impl FormatExporter for LegalRuleMLExporter {
-    fn format(&self) -> LegalFormat {
-        LegalFormat::LegalRuleML
-    }
-
-    fn export(&self, statutes: &[Statute]) -> InteropResult<(String, ConversionReport)> {
+impl LegalRuleMLExporter {
+    /// Writes the document. Its report does not name every loss.
+    fn render(&self, statutes: &[Statute]) -> InteropResult<(String, ConversionReport)> {
         let mut report = ConversionReport::new(LegalFormat::Legalis, LegalFormat::LegalRuleML);
         let mut writer = Writer::new(Cursor::new(Vec::new()));
 
@@ -455,7 +277,11 @@ impl FormatExporter for LegalRuleMLExporter {
                         .write_event(Event::Start(BytesStart::new("Premise")))
                         .map_err(|e| InteropError::SerializationError(e.to_string()))?;
 
-                    let premise_text = Self::condition_to_premise(condition, &mut report);
+                    let written = condition_expr::write(condition)?;
+                    for text in written.as_text {
+                        report.add_unsupported(format!("Condition type: {text}"));
+                    }
+                    let premise_text = written.text;
                     writer
                         .write_event(Event::Text(BytesText::new(&premise_text)))
                         .map_err(|e| InteropError::SerializationError(e.to_string()))?;
@@ -538,30 +364,26 @@ impl FormatExporter for LegalRuleMLExporter {
 
         Ok((output, report))
     }
+}
+
+impl FormatExporter for LegalRuleMLExporter {
+    fn format(&self) -> LegalFormat {
+        LegalFormat::LegalRuleML
+    }
+
+    fn export(&self, statutes: &[Statute]) -> InteropResult<(String, ConversionReport)> {
+        crate::loss::with_report(statutes, self.format(), |s| self.render(s))
+    }
 
     fn can_represent(&self, statute: &Statute) -> Vec<String> {
-        let mut issues = Vec::new();
-
-        if statute.discretion_logic.is_some() {
-            issues.push("Discretionary logic will be added as remark element".to_string());
-        }
-
-        // Check for complex conditions
-        for condition in &statute.preconditions {
-            if matches!(condition, Condition::Custom { .. }) {
-                issues
-                    .push("Custom conditions may lose semantic meaning in LegalRuleML".to_string());
-                break;
-            }
-        }
-
-        issues
+        crate::loss::unrepresented(statute, self.format(), |s| self.render(s))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use legalis_core::{ComparisonOp, Condition};
 
     #[test]
     fn test_rule_type_conversion() {

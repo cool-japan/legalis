@@ -1,8 +1,8 @@
 //! Core CLI command handlers (parse, verify, viz, export, diff, simulate, etc.).
 
 use crate::{
-    DiffFormat, ExportFormat, FormatStyle, ImportOutputFormat, LegalDslFormat, OutputFormat,
-    PortFormat, RdfOutputFormat, VizFormat, WatchCommand,
+    DiffFormat, DiffSeverity, ExportFormat, FormatStyle, ImportOutputFormat, LegalDslFormat,
+    OutputFormat, PortFormat, RdfOutputFormat, VizFormat, WatchCommand,
 };
 use anyhow::{Context, Result};
 use colored::Colorize;
@@ -481,21 +481,33 @@ output:
 }
 
 /// Parses multiple statute files.
-/// Handles the diff command.
-pub fn handle_diff(old_path: &str, new_path: &str, format: &DiffFormat) -> Result<()> {
-    let parser = LegalDslParser::new();
+/// Reads a statute: JSON from a `.json` file (such as the `.statute.json`
+/// files of a statute repository), the DSL from any other.
+fn read_statute(path: &str) -> Result<legalis_core::Statute> {
+    let content =
+        fs::read_to_string(path).with_context(|| format!("Failed to read file: {}", path))?;
+    let is_json = Path::new(path)
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("json"));
+    if is_json {
+        serde_json::from_str(&content).with_context(|| format!("No statute in JSON: {}", path))
+    } else {
+        LegalDslParser::new()
+            .parse_statute(&content)
+            .map_err(|e| anyhow::anyhow!("Parse error in {}: {}", path, e))
+    }
+}
 
-    let old_content = fs::read_to_string(old_path)
-        .with_context(|| format!("Failed to read old file: {}", old_path))?;
-    let new_content = fs::read_to_string(new_path)
-        .with_context(|| format!("Failed to read new file: {}", new_path))?;
-
-    let old_statute = parser
-        .parse_statute(&old_content)
-        .map_err(|e| anyhow::anyhow!("Parse error in {}: {}", old_path, e))?;
-    let new_statute = parser
-        .parse_statute(&new_content)
-        .map_err(|e| anyhow::anyhow!("Parse error in {}: {}", new_path, e))?;
+/// Handles the diff command. With `fail_on`, changes of that severity or a
+/// higher one are an error, after the diff was printed.
+pub fn handle_diff(
+    old_path: &str,
+    new_path: &str,
+    format: &DiffFormat,
+    fail_on: Option<DiffSeverity>,
+) -> Result<()> {
+    let old_statute = read_statute(old_path)?;
+    let new_statute = read_statute(new_path)?;
 
     let diff = legalis_diff::diff(&old_statute, &new_statute)
         .map_err(|e| anyhow::anyhow!("Diff error: {}", e))?;
@@ -627,6 +639,9 @@ pub fn handle_diff(old_path: &str, new_path: &str, format: &DiffFormat) -> Resul
         }
     }
 
+    if fail_on.is_some_and(|limit| diff.impact.severity >= limit.into()) {
+        anyhow::bail!("the changes are of severity {:?}", diff.impact.severity);
+    }
     Ok(())
 }
 
@@ -966,10 +981,18 @@ pub fn handle_import(
         println!("{}", output_str);
     }
 
-    // Print conversion report
+    print_conversion_report(&report);
+    Ok(())
+}
+
+/// Prints what a conversion reports, with everything that was lost.
+fn print_conversion_report(report: &legalis_interop::ConversionReport) {
     println!("\n--- Conversion Report ---");
     if let Some(src) = report.source_format {
         println!("Source format: {:?}", src);
+    }
+    if let Some(tgt) = report.target_format {
+        println!("Target format: {:?}", tgt);
     }
     println!("Statutes converted: {}", report.statutes_converted);
     println!("Confidence: {:.0}%", report.confidence * 100.0);
@@ -987,8 +1010,6 @@ pub fn handle_import(
             println!("  - {}", feature);
         }
     }
-
-    Ok(())
 }
 
 /// Handles the convert command.
@@ -1010,14 +1031,9 @@ pub fn handle_convert(
             .convert(&content, src_format, target_format)
             .map_err(|e| anyhow::anyhow!("Conversion error: {}", e))?
     } else {
-        // Auto-detect source format and convert
-        let (statutes, _import_report) = converter
-            .auto_import(&content)
-            .map_err(|e| anyhow::anyhow!("Auto-detect error: {}", e))?;
-
         converter
-            .export(&statutes, target_format)
-            .map_err(|e| anyhow::anyhow!("Export error: {}", e))?
+            .auto_convert(&content, target_format)
+            .map_err(|e| anyhow::anyhow!("Conversion error (auto-detect): {}", e))?
     };
 
     if let Some(out_path) = output {
@@ -1028,24 +1044,7 @@ pub fn handle_convert(
         println!("{}", output_str);
     }
 
-    // Print conversion report
-    println!("\n--- Conversion Report ---");
-    if let Some(src) = report.source_format {
-        println!("Source format: {:?}", src);
-    }
-    if let Some(tgt) = report.target_format {
-        println!("Target format: {:?}", tgt);
-    }
-    println!("Statutes converted: {}", report.statutes_converted);
-    println!("Confidence: {:.0}%", report.confidence * 100.0);
-
-    if !report.warnings.is_empty() {
-        println!("\nWarnings:");
-        for warning in &report.warnings {
-            println!("  - {}", warning);
-        }
-    }
-
+    print_conversion_report(&report);
     Ok(())
 }
 

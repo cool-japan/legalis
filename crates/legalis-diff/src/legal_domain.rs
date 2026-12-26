@@ -20,8 +20,16 @@
 //! ```
 
 use crate::StatuteDiff;
+use legalis_core::Statute;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
+
+mod citations;
+mod cross_references;
+mod terms;
+mod texts;
+
+pub use cross_references::{CrossReference, CrossReferenceTarget, find_cross_references};
 
 /// Legal document structure information.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -294,7 +302,44 @@ pub struct DefinedTermImpactAnalysis {
     pub impact_summary: String,
 }
 
-/// Analyzes citation impacts in a diff.
+/// The citations in a text, in the order in which they stand: U.S. Code, Code
+/// of Federal Regulations, public laws, cases, `Article N`, `Section N`,
+/// `§ N` and Japanese `第N条`.
+///
+/// ```
+/// use legalis_diff::legal_domain::{CitationType, citations_in};
+///
+/// let found = citations_in("Under 26 U.S.C. § 501(c)(3) and Article 9.");
+/// assert_eq!(found.len(), 2);
+/// assert_eq!(found[0].citation_type, CitationType::USCode);
+/// assert_eq!(found[1].full_text, "Article 9");
+/// ```
+#[must_use]
+pub fn citations_in(text: &str) -> Vec<Citation> {
+    citations::find(text)
+}
+
+/// The citations of the old and of the new values of the changes of a diff.
+fn changed_citations(diff: &StatuteDiff) -> (Vec<Citation>, Vec<Citation>) {
+    let (mut before, mut after) = (Vec::new(), Vec::new());
+    for change in &diff.changes {
+        for (value, found) in [
+            (&change.old_value, &mut before),
+            (&change.new_value, &mut after),
+        ] {
+            let Some(value) = value else { continue };
+            for text in texts::value_texts(change, value) {
+                found.extend(citations::find(&text));
+            }
+        }
+    }
+    (before, after)
+}
+
+/// Analyzes citation impacts in a diff: which citations the changed values
+/// gained or lost, and which stand in a changed text both before and after
+/// (`affected_citations`). A diff carries only what changed, so citations in
+/// unchanged parts of the statute are not seen.
 ///
 /// # Examples
 ///
@@ -307,38 +352,32 @@ pub struct DefinedTermImpactAnalysis {
 ///
 /// let diff_result = diff(&old, &new).unwrap();
 /// let citation_impact = analyze_citation_impact(&diff_result);
+/// assert_eq!(citation_impact.added_citations.len(), 1);
 /// ```
+#[must_use]
 pub fn analyze_citation_impact(diff: &StatuteDiff) -> CitationImpactAnalysis {
-    let mut added_citations = Vec::new();
-    let mut removed_citations = Vec::new();
-
-    for change in &diff.changes {
-        // Extract citations from old values
-        if let Some(old_value) = &change.old_value {
-            let citations = extract_citations(old_value);
-            removed_citations.extend(citations);
-        }
-
-        // Extract citations from new values
-        if let Some(new_value) = &change.new_value {
-            let citations = extract_citations(new_value);
-            added_citations.extend(citations);
-        }
-    }
-
-    // Remove duplicates
-    let removed_set: HashSet<_> = removed_citations
+    let (before, after) = changed_citations(diff);
+    let unique = |list: &[Citation]| -> BTreeMap<String, Citation> {
+        list.iter()
+            .map(|c| (c.full_text.clone(), c.clone()))
+            .collect()
+    };
+    let (before, after) = (unique(&before), unique(&after));
+    let added_citations: Vec<Citation> = after
         .iter()
-        .map(|c| c.full_text.clone())
+        .filter(|(text, _)| !before.contains_key(*text))
+        .map(|(_, c)| c.clone())
         .collect();
-    let added_set: HashSet<_> = added_citations
+    let removed_citations: Vec<Citation> = before
         .iter()
-        .map(|c| c.full_text.clone())
+        .filter(|(text, _)| !after.contains_key(*text))
+        .map(|(_, c)| c.clone())
         .collect();
-
-    // Keep only truly added/removed citations
-    added_citations.retain(|c| !removed_set.contains(&c.full_text));
-    removed_citations.retain(|c| !added_set.contains(&c.full_text));
+    let affected_citations: Vec<Citation> = after
+        .iter()
+        .filter(|(text, _)| before.contains_key(*text))
+        .map(|(_, c)| c.clone())
+        .collect();
 
     let impact_summary = format!(
         "{} citation(s) added, {} citation(s) removed",
@@ -349,50 +388,61 @@ pub fn analyze_citation_impact(diff: &StatuteDiff) -> CitationImpactAnalysis {
     CitationImpactAnalysis {
         added_citations,
         removed_citations,
-        affected_citations: Vec::new(),
+        affected_citations,
         impact_summary,
     }
 }
 
-/// Analyzes defined term impacts in a diff.
-pub fn analyze_defined_terms(diff: &StatuteDiff) -> DefinedTermImpactAnalysis {
+/// The definitions of the old and of the new values of the changes.
+fn changed_definitions(diff: &StatuteDiff) -> [BTreeMap<String, String>; 2] {
+    let mut sides: [Vec<String>; 2] = [Vec::new(), Vec::new()];
+    for change in &diff.changes {
+        for (side, value) in sides.iter_mut().zip([&change.old_value, &change.new_value]) {
+            if let Some(value) = value {
+                side.extend(texts::value_texts(change, value));
+            }
+        }
+    }
+    sides.map(|texts| terms::definitions(texts.iter().map(String::as_str)))
+}
+
+/// Compares two sets of definitions and looks for uses of the terms that
+/// differ in the located texts.
+fn term_impact(
+    old: &BTreeMap<String, String>,
+    new: &BTreeMap<String, String>,
+    used_in: &[texts::Located],
+) -> DefinedTermImpactAnalysis {
     let mut added_terms = Vec::new();
     let mut removed_terms = Vec::new();
     let mut modified_terms = Vec::new();
-
-    let mut old_terms: HashMap<String, DefinedTerm> = HashMap::new();
-    let mut new_terms: HashMap<String, DefinedTerm> = HashMap::new();
-
-    for change in &diff.changes {
-        // Extract defined terms from old values
-        if let Some(old_value) = &change.old_value {
-            for term in extract_defined_terms(old_value) {
-                old_terms.insert(term.term.clone(), term);
+    let mut affected_terms = Vec::new();
+    let names: BTreeSet<&String> = old.keys().chain(new.keys()).collect();
+    for name in names {
+        let (before, after) = (old.get(name), new.get(name));
+        if before == after {
+            continue;
+        }
+        let mut references = Vec::new();
+        for located in used_in {
+            if !references.contains(&located.location) && terms::uses(&located.text, name) {
+                references.push(located.location.clone());
             }
         }
-
-        // Extract defined terms from new values
-        if let Some(new_value) = &change.new_value {
-            for term in extract_defined_terms(new_value) {
-                new_terms.insert(term.term.clone(), term);
-            }
+        let term = |definition: &String| DefinedTerm {
+            references: references.clone(),
+            ..DefinedTerm::new(name, definition)
+        };
+        match (before, after) {
+            (Some(a), Some(b)) => modified_terms.push((term(a), term(b))),
+            (None, Some(b)) => added_terms.push(term(b)),
+            (Some(a), None) => removed_terms.push(term(a)),
+            (None, None) => {}
         }
-    }
-
-    // Find added, removed, and modified terms
-    for (term_name, new_term) in &new_terms {
-        if let Some(old_term) = old_terms.get(term_name) {
-            if old_term.definition != new_term.definition {
-                modified_terms.push((old_term.clone(), new_term.clone()));
-            }
-        } else {
-            added_terms.push(new_term.clone());
-        }
-    }
-
-    for (term_name, old_term) in &old_terms {
-        if !new_terms.contains_key(term_name) {
-            removed_terms.push(old_term.clone());
+        if let Some(definition) = after.or(before)
+            && !references.is_empty()
+        {
+            affected_terms.push(term(definition));
         }
     }
 
@@ -407,118 +457,132 @@ pub fn analyze_defined_terms(diff: &StatuteDiff) -> DefinedTermImpactAnalysis {
         added_terms,
         removed_terms,
         modified_terms,
-        affected_terms: Vec::new(),
+        affected_terms,
         impact_summary,
     }
 }
 
-/// Extracts citations from text.
-#[allow(dead_code)]
-fn extract_citations(text: &str) -> Vec<Citation> {
-    let mut citations = Vec::new();
-
-    // Pattern for U.S. Code citations
-    if text.contains("U.S.C.") {
-        // Simple extraction - in a real implementation, use regex
-        let parts: Vec<&str> = text.split("U.S.C.").collect();
-        for i in 0..parts.len() - 1 {
-            let before = parts[i].split_whitespace().last().unwrap_or("");
-            let after = parts[i + 1].split_whitespace().next().unwrap_or("");
-            let citation_text = format!("{} U.S.C. {}", before, after);
-            citations.push(Citation::new(&citation_text));
-        }
-    }
-
-    // Pattern for CFR citations
-    if text.contains("C.F.R.") {
-        let parts: Vec<&str> = text.split("C.F.R.").collect();
-        for i in 0..parts.len() - 1 {
-            let before = parts[i].split_whitespace().last().unwrap_or("");
-            let after = parts[i + 1].split_whitespace().next().unwrap_or("");
-            let citation_text = format!("{} C.F.R. {}", before, after);
-            citations.push(Citation::new(&citation_text));
-        }
-    }
-
-    // Pattern for section symbols
-    if text.contains('§') {
-        let parts: Vec<&str> = text.split('§').collect();
-        for part in parts.iter().skip(1) {
-            let section = part.split_whitespace().next().unwrap_or("");
-            if !section.is_empty() {
-                citations.push(Citation::new(&format!("§ {}", section)));
+/// Analyzes defined term impacts in a diff.
+///
+/// Definitions are read from `"Term" means ...` (also `shall mean`,
+/// `is defined as`, `refers to`) and `「用語」とは...`. A term that was added,
+/// removed or redefined is listed in `affected_terms`, with the places in
+/// `references`, when a changed text uses it. A diff carries only what
+/// changed; [`analyze_defined_terms_in`] searches the whole statutes.
+#[must_use]
+pub fn analyze_defined_terms(diff: &StatuteDiff) -> DefinedTermImpactAnalysis {
+    let [old, new] = changed_definitions(diff);
+    let mut used_in = Vec::new();
+    for change in &diff.changes {
+        for value in [&change.old_value, &change.new_value].into_iter().flatten() {
+            for text in texts::value_texts(change, value) {
+                used_in.push(texts::Located {
+                    location: change.target.to_string(),
+                    text,
+                });
             }
         }
     }
-
-    citations
+    term_impact(&old, &new, &used_in)
 }
 
-/// Extracts defined terms from text.
-#[allow(dead_code)]
-fn extract_defined_terms(text: &str) -> Vec<DefinedTerm> {
-    let mut terms = Vec::new();
-
-    // Look for patterns like "X means Y" or "X is defined as Y"
-    let text_lower = text.to_lowercase();
-
-    if let Some(means_idx) = text_lower.find(" means ") {
-        let before = text[..means_idx].trim();
-        let after = text[means_idx + 7..].trim();
-        if let Some(term_start) = before.rfind('"') {
-            let term = before[term_start + 1..].trim();
-            terms.push(DefinedTerm::new(term, after));
-        }
-    }
-
-    if let Some(defined_idx) = text_lower.find(" is defined as ") {
-        let before = text[..defined_idx].trim();
-        let after = text[defined_idx + 15..].trim();
-        if let Some(term_start) = before.rfind('"') {
-            let term = before[term_start + 1..].trim();
-            terms.push(DefinedTerm::new(term, after));
-        }
-    }
-
-    terms
+/// [`analyze_defined_terms`] over two whole versions of a statute: the
+/// definitions of each and the uses in the new version.
+#[must_use]
+pub fn analyze_defined_terms_in(old: &Statute, new: &Statute) -> DefinedTermImpactAnalysis {
+    let define =
+        |texts: &[texts::Located]| terms::definitions(texts.iter().map(|t| t.text.as_str()));
+    let (before, after) = (texts::statute_texts(old), texts::statute_texts(new));
+    term_impact(&define(&before), &define(&after), &after)
 }
 
-/// Helper function to extract a number after a keyword.
-#[allow(dead_code)]
+/// What follows each occurrence of a keyword, or of its plural, as a word of
+/// its own: "subsection" is not a section, and a party is not a part.
+fn after_keyword<'a>(text: &'a str, keyword: &'a str) -> impl Iterator<Item = &'a str> {
+    let in_word = |c: char| c.is_alphanumeric() || c == '-' || c == '_';
+    text.match_indices(keyword).filter_map(move |(at, _)| {
+        let after = &text[at + keyword.len()..];
+        let after = after.strip_prefix('s').unwrap_or(after);
+        let whole = !text[..at].ends_with(in_word) && !after.starts_with(char::is_alphabetic);
+        whole.then_some(after)
+    })
+}
+
+/// The number after a keyword, before the next keyword.
 fn extract_number_after(text: &str, keyword: &str) -> Option<u32> {
-    if let Some(idx) = text.find(keyword) {
-        let after = &text[idx + keyword.len()..];
-        for word in after.split_whitespace() {
-            if let Ok(num) = word.trim_matches(|c: char| !c.is_numeric()).parse::<u32>() {
-                return Some(num);
-            }
-        }
-    }
-    None
+    const LEVELS: [&str; 6] = [
+        "article",
+        "section",
+        "subsection",
+        "paragraph",
+        "chapter",
+        "part",
+    ];
+    after_keyword(text, keyword).find_map(|after| {
+        after
+            .split_whitespace()
+            .take_while(|word| !LEVELS.contains(&word.trim_end_matches('s')))
+            .find_map(|word| word.trim_matches(|c: char| !c.is_numeric()).parse().ok())
+    })
 }
 
-/// Helper function to extract an identifier after a keyword.
-#[allow(dead_code)]
+/// The identifier after a keyword: a word with a digit, a single letter, a
+/// Roman numeral or a number in words. "As part of" names no part.
 fn extract_identifier_after(text: &str, keyword: &str) -> Option<String> {
-    if let Some(idx) = text.find(keyword) {
-        let after = &text[idx + keyword.len()..];
-        for word in after.split_whitespace() {
-            let cleaned = word.trim_matches(|c: char| c == ',' || c == '.' || c == ';');
-            if !cleaned.is_empty() {
-                return Some(cleaned.to_string());
-            }
-        }
-    }
-    None
+    const IN_WORDS: [&str; 12] = [
+        "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven",
+        "twelve",
+    ];
+    let is_identifier = |word: &&str| {
+        let mut chars = word.chars();
+        word.contains(char::is_numeric)
+            || (chars.next().is_some_and(char::is_alphabetic) && chars.next().is_none())
+            || word.chars().all(|c| "ivxlcdm".contains(c))
+            || IN_WORDS.contains(word)
+    };
+    after_keyword(text, keyword)
+        .filter_map(|after| {
+            after
+                .split_whitespace()
+                .map(|word| word.trim_matches([',', '.', ';']))
+                .find(|word| !word.is_empty())
+        })
+        .find(is_identifier)
+        .map(str::to_string)
 }
 
-/// Analyzes cross-reference impacts when a statute section is modified.
+/// Which of the other diffs belong to a statute that refers to the statute of
+/// `diff`: their texts name its id as a whole word, or their derivation
+/// sources do. Nothing is reported for a diff without changes. The answer is
+/// sorted and has no duplicates.
+///
+/// A diff holds changed texts only; to search whole statutes, and for
+/// citations of sections, use [`find_cross_references`].
+#[must_use]
 pub fn analyze_cross_reference_impact(
-    _diff: &StatuteDiff,
-    _all_statutes: &[crate::StatuteDiff],
+    diff: &StatuteDiff,
+    all_statutes: &[crate::StatuteDiff],
 ) -> Vec<String> {
-    // This would analyze other statutes that reference the modified statute
-    Vec::new()
+    if diff.changes.is_empty() {
+        return Vec::new();
+    }
+    let id = diff.statute_id.as_str();
+    let cites = |other: &StatuteDiff| {
+        other.changes.iter().any(|change| {
+            [&change.old_value, &change.new_value]
+                .into_iter()
+                .flatten()
+                .flat_map(|value| texts::value_texts(change, value))
+                .any(|text| cross_references::names(&text, id))
+        })
+    };
+    all_statutes
+        .iter()
+        .filter(|other| other.statute_id != id && cites(other))
+        .map(|other| other.statute_id.clone())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
 }
 
 #[cfg(test)]
@@ -582,14 +646,14 @@ mod tests {
     #[test]
     fn test_extract_citations_usc() {
         let text = "This refers to 26 U.S.C. § 501";
-        let citations = extract_citations(text);
+        let citations = citations_in(text);
         assert!(!citations.is_empty());
     }
 
     #[test]
     fn test_extract_citations_section() {
         let text = "See § 123 for details";
-        let citations = extract_citations(text);
+        let citations = citations_in(text);
         assert!(!citations.is_empty());
     }
 }

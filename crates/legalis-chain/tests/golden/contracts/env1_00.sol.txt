@@ -1,0 +1,56 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+/// @title Nature
+/// @notice Environmental figures that the reporters of the admin enter
+/// @dev Trusts: the reporters with the figures. The limits are fixed at the deployment.
+contract Nature {
+    enum Metric { WaterUsage }
+
+    struct MetricData {
+        uint256 timestamp;
+        uint256 value;
+        address reporter;
+    }
+
+    /// @notice Longest time between two reports of a metric, in seconds
+    uint256 public constant REPORTING_INTERVAL = 3600;
+    address public immutable admin;
+    mapping(address => bool) public isReporter;
+    mapping(Metric => MetricData[]) private data;
+
+    event ReporterSet(address indexed reporter, bool allowed);
+    event MetricRecorded(Metric indexed metric, address indexed reporter, uint256 value);
+
+    constructor() {
+        admin = msg.sender;
+    }
+
+    /// @notice Let an account report, or stop it
+    function setReporter(address reporter, bool allowed) external {
+        require(msg.sender == admin, "Not authorized");
+        isReporter[reporter] = allowed;
+        emit ReporterSet(reporter, allowed);
+    }
+
+    /// @notice Record a figure
+    function recordMetric(Metric metric, uint256 value) external {
+        require(isReporter[msg.sender], "Not a reporter");
+        data[metric].push(MetricData(block.timestamp, value, msg.sender));
+        emit MetricRecorded(metric, msg.sender, value);
+    }
+
+    function getReportCount(Metric metric) external view returns (uint256) {
+        return data[metric].length;
+    }
+
+    function getReport(Metric metric, uint256 index) external view returns (MetricData memory) {
+        return data[metric][index];
+    }
+
+    /// @notice Whether the last report of a metric is missing or older than the interval
+    function isOverdue(Metric metric) public view returns (bool) {
+        uint256 count = data[metric].length;
+        return count == 0 || block.timestamp - data[metric][count - 1].timestamp > REPORTING_INTERVAL;
+    }
+}

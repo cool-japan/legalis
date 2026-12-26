@@ -1,0 +1,206 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+/// @dev Accepts EIP-712 statements of registered signers
+abstract contract AttestedStatements {
+    address public immutable signerAdmin;
+    mapping(address => bool) public isSigner;
+    /// @notice The nonce of the next statement about a subject
+    mapping(bytes32 => uint256) public nonces;
+    bytes32 private immutable _nameHash;
+
+    event SignerSet(address indexed signer, bool accepted);
+
+    constructor(string memory name, address firstSigner) {
+        require(firstSigner != address(0), "Signer required");
+        signerAdmin = msg.sender;
+        _nameHash = keccak256(bytes(name));
+        isSigner[firstSigner] = true;
+        emit SignerSet(firstSigner, true);
+    }
+
+    /// @notice Register or remove a signer
+    function setSigner(address signer, bool accepted) external {
+        require(msg.sender == signerAdmin, "Not authorized");
+        require(signer != address(0), "Signer required");
+        isSigner[signer] = accepted;
+        emit SignerSet(signer, accepted);
+    }
+
+    /// @notice The EIP-712 domain separator
+    function domainSeparator() public view returns (bytes32) {
+        return keccak256(abi.encode(
+            keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"),
+            _nameHash,
+            keccak256("1"),
+            block.chainid,
+            address(this)
+        ));
+    }
+
+    /// @dev Whether a registered signer signed the statement
+    function _isAttested(bytes32 structHash, uint256 deadline, bytes calldata signature)
+        internal view returns (bool)
+    {
+        if (block.timestamp > deadline || signature.length != 65) return false;
+        bytes32 r = bytes32(signature[0:32]);
+        bytes32 s = bytes32(signature[32:64]);
+        uint8 v = uint8(signature[64]);
+        // Of the two signatures (r, s) and (r, -s) only the lower one is accepted.
+        if (uint256(s) > 0x7fffffffffffffffffffffffffffffff5d576e7357a4501ddfe92f46681b20a0) return false;
+        bytes32 digest = keccak256(abi.encodePacked("\x19\x01", domainSeparator(), structHash));
+        address signer = ecrecover(digest, v, r, s);
+        return signer != address(0) && isSigner[signer];
+    }
+
+    /// @dev Requires the statement and uses up the nonce it was signed with
+    function _requireAttested(
+        bytes32 subject,
+        bytes32 structHash,
+        uint256 deadline,
+        bytes calldata signature
+    ) internal {
+        require(_isAttested(structHash, deadline, signature), "Statement not attested");
+        nonces[subject] += 1;
+    }
+}
+
+/// @title ComplianceMonitorPayments
+/// @notice Compliance monitoring for payments
+/// @dev Risk scores are computed off-chain and signed by a registered signer
+contract ComplianceMonitorPayments is AttestedStatements {
+    address public owner;
+    string public scope;
+    uint8 public alertThreshold;
+    /// @notice Blocks between two checks
+    uint256 public monitoringFrequency;
+    /// @notice Block of the last check
+    uint256 public lastCheck;
+    bool public autoEnforcement;
+    /// @notice Set by automatic enforcement; contracts under supervision have to read it
+    bool public suspended;
+
+    enum ComplianceStatus { Compliant, Warning, Violation, Critical }
+    enum RuleSeverity { Info, Low, Medium, High, Critical }
+
+    struct ComplianceRule {
+        string ruleId;
+        string description;
+        RuleSeverity severity;
+        bool active;
+    }
+
+    struct ViolationRecord {
+        uint256 timestamp;
+        string ruleId;
+        RuleSeverity severity;
+        bytes details;
+        bool resolved;
+    }
+
+    mapping(string => ComplianceRule) public rules;
+    ViolationRecord[] public violations;
+    ComplianceStatus public currentStatus;
+
+    /// @notice Type of the statement a signer signs
+    bytes32 public constant RISK_SCORE_TYPEHASH = keccak256(
+        "RiskScore(uint8 riskScore,bytes32 scopeHash,uint256 nonce,uint256 deadline)"
+    );
+
+    event ComplianceChecked(uint256 timestamp, ComplianceStatus status);
+    event ViolationDetected(string indexed ruleId, RuleSeverity severity, uint256 timestamp);
+    event ViolationResolved(uint256 indexed violationIndex, uint256 timestamp);
+    event AlertTriggered(string reason, uint8 riskScore);
+    event EnforcementAction(string action, uint256 timestamp);
+
+    constructor(address firstSigner) AttestedStatements("ComplianceMonitorPayments", firstSigner) {
+        owner = msg.sender;
+        scope = "payments";
+        alertThreshold = 30;
+        monitoringFrequency = 100;
+        autoEnforcement = true;
+        currentStatus = ComplianceStatus.Compliant;
+        lastCheck = block.number;
+        _addRule("payments", "payments", RuleSeverity.High);
+    }
+
+    function _addRule(string memory ruleId, string memory description, RuleSeverity severity) private {
+        rules[ruleId] = ComplianceRule(ruleId, description, severity, true);
+    }
+
+    /// @notice Record a signed risk score (0 to 100) and update the status
+    function checkCompliance(uint8 riskScore, uint256 deadline, bytes calldata signature)
+        external returns (uint8)
+    {
+        require(isMonitoringDue(), "Too soon");
+        require(riskScore <= 100, "Invalid score");
+        bytes32 subject = keccak256(abi.encode(RISK_SCORE_TYPEHASH));
+        bytes32 statement = keccak256(abi.encode(
+            RISK_SCORE_TYPEHASH, riskScore, keccak256(bytes(scope)), nonces[subject], deadline
+        ));
+        _requireAttested(subject, statement, deadline, signature);
+
+        lastCheck = block.number;
+
+        if (riskScore >= 75) {
+            currentStatus = ComplianceStatus.Critical;
+            if (autoEnforcement && !suspended) {
+                suspended = true;
+                emit EnforcementAction("Suspended", block.timestamp);
+            }
+        } else if (riskScore >= 50) {
+            currentStatus = ComplianceStatus.Violation;
+        } else if (riskScore >= alertThreshold) {
+            currentStatus = ComplianceStatus.Warning;
+        } else {
+            currentStatus = ComplianceStatus.Compliant;
+        }
+        if (riskScore >= alertThreshold) {
+            emit AlertTriggered("Risk threshold exceeded", riskScore);
+        }
+
+        emit ComplianceChecked(block.timestamp, currentStatus);
+        return riskScore;
+    }
+
+    /// @notice Lift a suspension
+    function resume() external {
+        require(msg.sender == owner, "Not authorized");
+        require(suspended, "Not suspended");
+        suspended = false;
+        emit EnforcementAction("Resumed", block.timestamp);
+    }
+
+    /// @notice Record a violation of a known rule
+    function recordViolation(string calldata ruleId, bytes calldata details) external {
+        require(msg.sender == owner, "Not authorized");
+        require(rules[ruleId].active, "Unknown rule");
+        RuleSeverity severity = rules[ruleId].severity;
+        violations.push(ViolationRecord({
+            timestamp: block.timestamp,
+            ruleId: ruleId,
+            severity: severity,
+            details: details,
+            resolved: false
+        }));
+        emit ViolationDetected(ruleId, severity, block.timestamp);
+    }
+
+    /// @notice Mark a violation as resolved
+    function resolveViolation(uint256 violationIndex) external {
+        require(msg.sender == owner, "Not authorized");
+        require(!violations[violationIndex].resolved, "Already resolved");
+        violations[violationIndex].resolved = true;
+        emit ViolationResolved(violationIndex, block.timestamp);
+    }
+
+    /// @notice Get violation count
+    function getViolationCount() external view returns (uint256) {
+        return violations.length;
+    }
+
+    /// @notice Whether enough blocks have passed for the next check
+    function isMonitoringDue() public view returns (bool) {
+        return block.number >= lastCheck + monitoringFrequency;
+    }
+}

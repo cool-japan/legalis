@@ -18,9 +18,32 @@ serde_json.workspace = true
 thiserror.workspace = true
 chrono.workspace = true
 rayon.workspace = true
+# Keccak-256 (selectors, storage slots, commitments), content identifiers and
+# decentralised identifiers.
+legalis-crypto.workspace = true
+# Field arithmetic of the BN254 curve: checks a Groth16 or PLONK key before
+# a verifier is generated from it.
+num-bigint.workspace = true
+
+# Networks (features below), all off by default.
+legalis-net = { workspace = true, optional = true }
+
+[features]
+default = []
+# `publication`: put the source of a generated contract on IPFS and read it
+# back verified against its CID.
+ipfs = ["dep:legalis-net", "legalis-net/ipfs"]
+# `publication`: OpenTimestamps proofs of a generated contract.
+opentimestamps = ["dep:legalis-net", "legalis-net/opentimestamps"]
+# `publication`: anchor the digest of a generated contract on Ethereum.
+ethereum = ["dep:legalis-net"]
 
 [dev-dependencies]
 criterion.workspace = true
+legalis-net = { workspace = true, features = ["test-util"] }
+proptest.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
 
 [[bench]]
 name = "contract_generation"

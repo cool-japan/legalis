@@ -257,7 +257,7 @@ pub struct ComplianceImpact {
     pub impact_level: ComplianceImpactLevel,
     /// Description of compliance requirements.
     pub requirements: Vec<String>,
-    /// Deadline for compliance (if applicable).
+    /// Deadline for compliance. Only what the caller stated: a diff has none.
     pub deadline_days: Option<u32>,
 }
 /// Regulatory compliance impact level.
@@ -279,7 +279,9 @@ pub enum ComplianceImpactLevel {
 pub struct MigrationEffort {
     /// Complexity level.
     pub complexity: MigrationComplexity,
-    /// Estimated effort in person-hours.
+    /// Estimated effort in person-hours. NaN when nobody stated how long the
+    /// work takes, see
+    /// [`estimate_migration_effort_with`](super::estimate_migration_effort_with).
     pub estimated_hours: f64,
     /// Migration steps required.
     pub migration_steps: Vec<String>,

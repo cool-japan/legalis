@@ -2,9 +2,174 @@
 
 ## Status Summary
 
-Version: 0.4.9 | Status: Stable | Tests: 247 Passing | Warnings: 0
+Released with the workspace (see the root `Cargo.toml`); the "v0.x" numbers below are
+stages of this list, not releases. A checked item means that a generator
+exists, not that its output was compiled or audited. What has been checked:
 
-All v0.1.x, v0.2.x, v0.3.0-v0.3.9, and v0.4.0-v0.4.3 series features complete. Supports Solidity, Vyper, Move, Cairo, CosmWasm, Ink!, Sway, Clarity, and ZK targets. Account abstraction (ERC-4337), advanced security (including AI-assisted vulnerability detection and quantum-resistant patterns), L2 optimizations, cross-chain interoperability, DeFi primitives, performance optimizations (incremental compilation, streaming output, lazy evaluation), modern testing tools (including time-travel debugging), comprehensive documentation (threat modeling, incident response playbooks, audit preparation guides), quantum-resistant contracts (post-quantum signatures, lattice-based crypto, QKD integration, quantum-safe hashing), sovereign individual contracts (SSI, portable legal status, decentralized arbitration, personal legal agents), bio-digital contracts (biometric verification, DNA identity, health data oracles, genetic privacy, life event triggers), environmental smart contracts (carbon credit tokenization, IoT sensor integration, real-time monitoring, biodiversity offsets, circular economy tracking), metaverse legal infrastructure (virtual property rights, cross-metaverse asset portability, avatar identity and rights, virtual governance, immersive contract visualization), AI-powered legal automation (natural language contract generation, ML-based risk assessment, automated legal clause optimization, predictive compliance monitoring, intelligent contract auditing), regulatory compliance framework (SEC compliance templates, GDPR/privacy law enforcement, KYC/AML integration, MiCA regulation support, jurisdiction-specific adaptations), advanced DeFi protocols (flash loan attack prevention, MEV protection strategies, liquidation cascade prevention, fair launch mechanisms, impermanent loss mitigation), and enterprise integration (enterprise identity management, role-based access control, supply chain verification, audit trail generation, SLA enforcement contracts) all complete. Real-world asset enhancement (real estate, commodity, intellectual-property NFT, revenue-sharing, and fractionalized-ownership tokenization) complete (v0.4.6). Dynamic contract evolution / governance & upgradability (on-chain timelocked upgrade governance, feature flags, A/B testing, gradual rollout, and emergency pause patterns) complete (v0.4.4). Autonomous contract management (self-healing finite state machine with autonomous checkpoint-restore and auto-resume, on-chain feedback-controller auto-optimization, token-bucket resource management with per-epoch budgets, self-instrumenting performance monitoring with EMA + health scores, and cost-optimizing batched execution with refund harvesting and base-fee deferral) complete (v0.4.8).
+- All 24 statute targets share one translation of conditions, which is tested
+  against the evaluator of legalis-core, and have reviewed reference outputs.
+- The conditions in the generated Solidity, Vyper, Scroll, RustWasm, NEAR, Leo, TEAL
+  and Clarity sources are also evaluated in tests.
+- The effects are written by one lowering (`src/generate/effects.rs`), with reviewed
+  outputs in `tests/golden/effects`. Those outputs were compiled, and payments, records
+  and refusals were run: Solidity, zkSync, Avalanche and Vyper in an EVM, Move, Cairo,
+  Sway, CosmWasm, NEAR and Stylus in the test environments of their toolchains, FunC and
+  Clarity in simulated chains, Leo on a local node. Two things could not be run: a token
+  payment that succeeds on Stylus, and a Sway payment to an account that is not a contract.
+- The Solidity, Vyper and Circom reference outputs were compiled; the Solidity
+  proof, oracle and monitor contracts were run in an EVM.
+- The eight contracts of `src/generate/defi`, and the rollup helper with proofs of a
+  small test circuit, were compiled and run in an EVM. A part of
+  the results is in `tests/fixtures/defi_evm.json`; the tests compare it with their own
+  calculations and refuse a source that has changed since. None of them was audited.
+- The reports on Solidity sources (storage layout, packing, gaps, calldata, constants, dead
+  code, loops, dependencies, calls between contracts) read a syntax tree. Layouts and
+  selectors were compared with solc; the changes they propose for a sample contract were
+  compiled, and gave the same results in an EVM.
+- The generated tests in `tests/golden/property_tests` pass with Foundry, Halmos and Echidna
+  on the contracts they were made for. Planted defects in owner checks, rules, records,
+  payments and initializers made them fail; Echidna was tried on a part of the defects. The
+  SMTChecker proved the assertions generated for the five statute contracts, except one on
+  the token payment.
+- The bridge adapters have the interfaces of the published sources (the selectors are in
+  `tests/fixtures/bridge_selectors.json`). They and the messenger were compiled and run in
+  Foundry with substitutes for the bridges, also hostile ones, not with the bridges
+  themselves. None of them was audited.
+- The tests that compare two versions pass on equal versions, and failed for each of 31
+  planted defects. The scripts for several chains were run in Node.js against local nodes,
+  with a substitute for Hardhat.
+- The Noir reference outputs were compiled and executed. The outputs for RustWasm, Ink,
+  Polkadot Asset Hub and TEAL were not compiled with their toolchains. Two Solana outputs
+  passed `cargo check` with anchor-lang 1.2.
+- The test suites in `tests/golden/property_tests` (`*.suite.*`) pass with Foundry, Hardhat 2
+  and ape on the contracts they were made for. A test of a time that has passed is skipped by
+  Hardhat and ape.
+- The contracts of `src/generate/control`, the proxies, the diamond with its facets, a child of
+  OpenZeppelin 5.6 and the additions for a rollup were compiled and run in Foundry, the bundler
+  against the code of the EntryPoints 0.6, 0.7 and 0.8. None of them was audited.
+- In `tests/golden/tooling`, the Hardhat configurations, the Hardhat deployment script, both
+  coverage configurations and the setup script for Circom were run. The pipelines are valid by
+  the schemas of their services, and were not run there. The deployment scripts of the other
+  platforms were only checked by the shell.
+
+- The contracts of `src/generate/intents`, `agents` and `space`, and those for regulations, were
+  compiled with solc 0.8.30 and vyper 0.3.10. Their ABIs are derived from the sources and equal
+  those of the compilers (`tests/fixtures/compiled_abi.json`). The first three groups were also run
+  in Foundry, with hostile solvers and an exchange that pays too little. None of them was audited.
+- The contracts of `src/tokenization`, `evolution`, `autonomous`, the built-in templates, the
+  shared library and the assets and messengers of `src/generate/cross_chain` were compiled, and
+  most of them run in Foundry (`tests/fixtures/lifecycle.t.sol`; what passed is in
+  `lifecycle_evm.json`). None of them was audited.
+- The PLONK verifiers were run in Foundry with proofs that snarkjs 0.8.1 made, for the circuit of a
+  statute among others: every changed word of a proof and every changed input was refused
+  (`tests/fixtures/plonk.t.sol`). Nobody else reviewed them.
+
+- The contracts of `src/generate/guarded`, `registers` and `accounts` (wallet, circuit breaker,
+  swaps within bounds, channel, Plasma, health to avatar, ERC-4337 account and paymasters) were
+  compiled in every configuration, and run in Foundry in a part of them; account and paymasters
+  against the EntryPoints 0.7, 0.8 and 0.9. None of them was audited.
+- `SecurityAnalyzer` finds nothing in all of these configurations, nothing in the generated
+  statutes, and nothing critical or high in the other reference outputs. Planted defects of each
+  kind are found. It was not measured on contracts of others.
+- The tests for Kontrol passed under Halmos, whose form they share; Kontrol itself was not run.
+  The random calls (`Chaos`) found planted defects in Foundry. The tests for Wake ran with Wake 5.
+  The scripts for a rollback and a canary ran on a local node.
+
+- The contracts of `src/generate/assets` and `compliance` were compiled in all their combinations
+  of parts, and run in Foundry, with forged and repeated signatures, tokens that take a fee, and
+  random transfers between snapshots. The suites of `property_tests/hardhat.rs` pass with
+  Hardhat 2, and six planted defects made them fail. The upgrade scripts ran with the plugin of
+  OpenZeppelin on a local chain, also for an upgrade that reverted. None of the contracts was
+  audited.
+
+## OPEN (found while hardening 0.1.7)
+
+Generated code that still has placeholders or constants:
+
+- [ ] Compile the RustWasm, Ink, Polkadot Asset Hub and TEAL outputs; deploy a Solana one
+- [ ] Token payments on TON, Leo and NEAR (`UnsupportedEffect` today)
+- [ ] The Solidity factory owns the contracts it creates
+
+Known limits of `src/generate/intents`, `agents` and `space`:
+
+- [ ] AI treasury, reputation and the contracts between planets: no Vyper
+- [ ] Agents: a check walks through 20 accounts; 16 rules with several comparisons and different
+  actions exceed the size limit of Ethereum
+- [ ] No adapter to an exchange is supplied for the AI treasury
+
+Known limits of `src/generate/guarded`, `registers` and `accounts`:
+
+- [ ] Channel and Plasma: disputes need somebody who watches the chain
+- [ ] What a register holds is what its signers and operators say; no contract sees the forest,
+  the patient or the sensor
+- [ ] Vyper has only the circuit breaker and the swap
+- [ ] ERC-4337: no account behind a proxy or a factory, no passkeys, no EntryPoint 0.6
+- [ ] Kontrol was not run; `kontrol build && kontrol prove --match-test <Name>KontrolTest.prove_`
+- [ ] Aderyn was not run with the generated configuration
+
+Known limits of `SecurityAnalyzer`:
+
+- [ ] Loops are followed once, assembly is read as words, `unchecked` is not looked at
+- [ ] Languages other than Solidity: who may call, panics, verifiers and signals; no order of
+  calls and writes
+
+Known limits of `src/generate/defi`:
+
+- [ ] Perpetuals: one position per trader; prices of the feed only, no order book
+- [ ] Price feeds: no check of a rollup's sequencer uptime feed
+- [ ] Liquid staking: one reporter, not a quorum; no proof of the validators' balances
+- [ ] Options: an option cannot be transferred
+- [ ] Structural analysis: branches, types and inherited code of other files
+
+Known limits of `src/generate/{courts,governed,post_quantum}`:
+
+- [ ] Courts: the lot depends on a block hash, votes are public while others vote, and the
+  courts do not pass disputes on to Kleros or Aragon Court
+- [ ] No verifier contract for ML-DSA, SLH-DSA or Falcon signatures: its address is an argument
+- [ ] The Vyper DAO needs a token that counts blocks and has no votes by signature
+- [ ] Predictions, inferences and decisions of models are signed or sent, not proved
+
+Known limits of the reports on sources and of the generated property tests:
+
+- [ ] Solidity only; a Vyper source is an `Unsupported` error
+- [ ] The storage packing search is a heuristic; the report says when a shorter order may exist
+- [ ] Without the statute, the tests for Foundry and Echidna leave out a rule that asks for a
+  text, because the contract has only its hash; the tests for Halmos keep it
+- [ ] Property tests cover owners, `checkEligibility` and `applyEffect`; other rules of a
+  contract need tests of their own
+- [ ] The Certora specifications were type-checked, not proved: the prover needs an account.
+  Certora, Scribble and invariants are for Solidity contracts whose properties can be read
+
+Known limits of `src/generate/cross_chain`:
+
+- [ ] No token adapter for Axelar: its token service does not tell the fee of a transfer.
+  `generate_axelar_integration` sends and receives calls
+- [ ] The adapters send; tokens go to the recipient directly, without data for a contract
+- [ ] The messengers for LayerZero 2 and Axelar were run with substitutes, not with the bridges;
+  how the Axelar gateway writes the address of an EVM sender was not verified
+- [ ] The validators of the token, collectible and pools on several chains are not supplied
+- [ ] The configurations in `generate_mutation_tests` and `generate_coverage_guided_fuzzing`
+  were written from the documentation of Gambit and Medusa, and not run
+
+Known limits of `src/generate/assets` and `compliance`:
+
+- [ ] No validator software for the bridge, and no way back for tokens that it cannot release
+- [ ] Vyper has only the ERC-20 token, without snapshots
+- [ ] The bridge needs the same decimals on both chains
+
+Known limits of the test suites, scripts and additions for a rollup:
+
+- [ ] A Hardhat suite has no fuzz tests, no constructor arguments and no token payment that
+  succeeds; an ape suite has no fuzz tests, and checks an effect only where it is a flag
+- [ ] The scripts for TON, Teal, Clarity, Noir, Stylus, NEAR, Sway, Leo and Solana were not run
+- [ ] The setup script for Circom has one contributor: real use needs a ceremony
+- [ ] Compressed calls of `generate_layer2_optimized` were not measured on a rollup
+
+Not available:
+
+- [ ] A model for the vulnerability report: `CommandModel` asks a program of the user's
+- [ ] A model that reads rules in words: `CommandLanguageModel` asks a program of the user's
+- [ ] STARK verifier generation (an error today)
 
 ## COMPLETED (2026-06-14 — modular builder + security detectors)
 
@@ -51,7 +216,8 @@ New module `src/security_analysis/` (`mod.rs` + 5 detector files + `tests.rs`):
   `Severity` + explanation + remediation + optional source line),
   `FindingCategory`, `SecurityScan` (severity-sorted findings + `0..=100`
   risk score), and the `analyze_security` orchestrator (EVM-targets only;
-  non-EVM returns a clean perfect-score scan). Reuses the crate's existing
+  non-EVM returned a clean perfect-score scan; since 0.1.7 such a scan has
+  `analyzed: false` and is not clean). Reuses the crate's existing
   `Severity` enum.
 - **Runtime exploit detection** (`runtime_exploit.rs`): `tx.origin` auth,
   unguarded `delegatecall` forwarding caller data, `selfdestruct`, predictable
@@ -317,7 +483,7 @@ New module `src/tokenization/` (`mod.rs` + 5 generator files + `tests.rs`, every
 - [x] Add MEV vulnerability analysis
 
 ### Upgradeable Patterns (v0.1.3)
-- [x] Add storage collision detection
+- [x] Add storage collision detection (`storage_layout`, `generate_storage_upgrade_check`)
 - [x] Add initializer pattern generation
 - [x] Add storage gap management
 - [x] Add upgrade simulation testing
@@ -390,7 +556,7 @@ New module `src/tokenization/` (`mod.rs` + 5 generator files + `tests.rs`, every
 - [x] Add intent-based architecture support
 
 ### Advanced Security (v0.2.2)
-- [x] Add AI-assisted vulnerability detection
+- [x] Add vulnerability detection: rules, structural analysis, and a model the user supplies
 - [x] Add quantum-resistant patterns
 - [x] Add privacy-preserving patterns (ZK)
 - [x] Add MEV protection patterns (sandwich, front-running, commit-reveal)
@@ -407,7 +573,7 @@ New module `src/tokenization/` (`mod.rs` + 5 generator files + `tests.rs`, every
 - [x] Add memory-efficient streaming output
 - [x] Add lazy evaluation for large contracts
 - [x] Optimize ABI generation
-- [x] Add contract size optimization
+- [x] Add contract size report (measured by a compiler of the user's)
 - [x] Add bytecode optimization hints
 - [x] Add storage layout optimization
 
@@ -415,7 +581,7 @@ New module `src/tokenization/` (`mod.rs` + 5 generator files + `tests.rs`, every
 - [x] Add Medusa fuzzing support
 - [x] Add Kontrol (K framework) integration
 - [x] Add Wake testing framework support
-- [x] Add Pyrometer static analysis
+- [x] Add Pyrometer static analysis (it has no configuration file: an `unsupported` error)
 - [x] Add Aderyn linter integration
 - [x] Add differential testing generation
 - [x] Add chaos testing scenarios
@@ -438,7 +604,7 @@ New module `src/tokenization/` (`mod.rs` + 5 generator files + `tests.rs`, every
 - [x] Add Polygon zkEVM optimizations
 - [x] Add state channel contracts
 - [x] Add plasma chain contracts
-- [x] Add rollup helper contracts
+- [x] Add rollup helper contracts (Groth16 proof per batch)
 - [x] Add data availability patterns
 
 ### Interoperability (v0.2.7)
@@ -454,7 +620,7 @@ New module `src/tokenization/` (`mod.rs` + 5 generator files + `tests.rs`, every
 ### Advanced DeFi (v0.2.8)
 - [x] Add concentrated liquidity AMM patterns
 - [x] Add perpetual futures contracts
-- [x] Add options contracts (Black-Scholes)
+- [x] Add options contracts (European, Black-Scholes premium, settled by delivery)
 - [x] Add lending protocol patterns
 - [x] Add yield aggregator patterns
 - [x] Add liquid staking derivatives
@@ -467,9 +633,9 @@ New module `src/tokenization/` (`mod.rs` + 5 generator files + `tests.rs`, every
 - [x] Add gas optimization guides
 - [x] Generate deployment checklists
 - [x] Add architecture decision records (ADR)
-- [x] Add threat modeling documentation
-- [x] Add incident response playbooks
-- [x] Add audit preparation guides
+- [x] Add threat modeling documentation, from the functions and variables of the source
+- [x] Add incident response playbooks, with the functions that the contract has
+- [x] Add audit preparation guides (no test is run and no coverage measured)
 
 ## Roadmap for 0.3.0 Series (Next-Gen Features)
 
@@ -540,17 +706,17 @@ New module `src/tokenization/` (`mod.rs` + 5 generator files + `tests.rs`, every
 - [x] Add virtual property rights contracts
 - [x] Implement cross-metaverse asset portability
 - [x] Add avatar identity and rights management
-- [x] Create virtual governance structures
-- [x] Add immersive contract visualization
+- [x] Create virtual governance structures: token-weighted votes on calls (other methods: `Unsupported`)
+- [x] Add immersive contract visualization: a glTF 2.0 model of the call graph, for an external viewer
 
 ## Roadmap for 0.4.0 Series (Enterprise & Advanced Features)
 
 ### AI-Powered Legal Automation (v0.4.0)
-- [x] Add natural language contract generation
+- [x] Add natural language contract generation, with a model the user supplies
 - [x] Implement ML-based risk assessment
-- [x] Add automated legal clause optimization
+- [x] Add a register of legal clauses: digest instead of text, revisions, texts the admin recommends
 - [x] Create predictive compliance monitoring
-- [x] Add intelligent contract auditing
+- [x] Add intelligent contract auditing: rules, practices, safe edits, and a model the user supplies
 
 ### Regulatory Compliance Framework (v0.4.1)
 - [x] Add SEC compliance templates
@@ -581,11 +747,14 @@ New module `src/tokenization/` (`mod.rs` + 5 generator files + `tests.rs`, every
 - [x] Add emergency pause patterns
 
 ### Enhanced Privacy Features (v0.4.5)
-- [ ] Add homomorphic encryption support — DEFERRED: requires a specialized FHE library (e.g. lattice-based TFHE/CKKS) that is not in the workspace; legalis-chain may depend only on legalis-core and cannot add heavy external crypto crates.
-- [ ] Implement secure multi-party computation — DEFERRED: requires a specialized MPC/secret-sharing framework not available in the workspace; out of reach for a pure-Rust codegen crate with no new external dependencies.
-- [ ] Add private voting mechanisms — DEFERRED: a genuine implementation needs an on-chain commitment primitive; legalis-chain does not currently depend on sha2/keccak in Rust and the workspace policy forbids adding it here. (Tracked for a future iteration once a hashing dependency is admitted to this crate.)
-- [ ] Create confidential transactions — DEFERRED: needs Pedersen commitments + range proofs (bulletproofs); no such crate is in the workspace and none may be added to legalis-chain.
-- [ ] Add privacy-preserving analytics — DEFERRED: depends on the confidential-transaction / MPC primitives above, which are themselves deferred for lack of workspace crypto.
+- [ ] Homomorphic encryption: a generated contract cannot compute on ciphertexts by itself; it
+  would need the coprocessor or chain of a supplier, and none was chosen
+- [ ] Secure multi-party computation: the parties and their protocol run off the chain, and this
+  crate has no contract that uses their result
+- [ ] Private voting: the governors here have public votes. It needs a circuit for membership and
+  one vote for each member; the proof systems of `verifiers` can check one
+- [ ] Confidential transactions: a token with hidden amounts, whose range proofs need a circuit too
+- [ ] Privacy-preserving analytics: rests on the items above
 
 ### Real-World Asset Enhancement (v0.4.6)
 - [x] Add real estate tokenization

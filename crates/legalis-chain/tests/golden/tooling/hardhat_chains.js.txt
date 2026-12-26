@@ -1,0 +1,35 @@
+// Hardhat cross-chain configuration
+// Needs: npm install --save-dev hardhat@2 @nomicfoundation/hardhat-toolbox@hh2
+require('@nomicfoundation/hardhat-toolbox');
+
+module.exports = {
+  solidity: {
+    version: '0.8.28',
+    settings: {
+      optimizer: { enabled: true, runs: 200 }
+    }
+  },
+  networks: {
+    ethereum: {
+      url: process.env.ETHEREUM_RPC_URL || '',
+      chainId: 1,
+      accounts: process.env.PRIVATE_KEY ? [process.env.PRIVATE_KEY] : [],
+    },
+    polygon: {
+      url: process.env.POLYGON_RPC_URL || '',
+      chainId: 137,
+      accounts: process.env.PRIVATE_KEY ? [process.env.PRIVATE_KEY] : [],
+    },
+    arbitrum: {
+      url: process.env.ARBITRUM_RPC_URL || '',
+      chainId: 42161,
+      accounts: process.env.PRIVATE_KEY ? [process.env.PRIVATE_KEY] : [],
+    },
+    optimism: {
+      url: process.env.OPTIMISM_RPC_URL || '',
+      chainId: 10,
+      accounts: process.env.PRIVATE_KEY ? [process.env.PRIVATE_KEY] : [],
+    },
+  },
+  // Contract: Case
+};

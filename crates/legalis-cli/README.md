@@ -155,8 +155,9 @@ legalis export laws/adult-rights.legalis --format solidity
 # Run simulation with 1000 entities
 legalis simulate laws/*.legalis --population 1000
 
-# Compare two versions
-legalis diff laws/v1.legalis laws/v2.legalis
+# Compare two versions (.json files are read as JSON); fail from a severity on
+legalis diff --old laws/v1.legalis --new laws/v2.legalis
+legalis diff --old laws/v1.statute.json --new laws/v2.statute.json --fail-on major
 
 # Import from Catala
 legalis import --from catala input.catala_en

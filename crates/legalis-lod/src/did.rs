@@ -4,6 +4,9 @@
 //! enabling decentralized identity and verifiable credentials.
 
 use crate::{LodError, LodResult, RdfValue, Triple};
+use legalis_crypto::encoding::base64url_encode;
+use legalis_crypto::multiformats::{self, DidKeyType};
+use legalis_crypto::sign::{PublicKey, SignatureAlgorithm};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fmt;
@@ -28,17 +31,37 @@ impl Did {
         }
     }
 
-    /// Parses a DID string.
+    /// Parses a DID (W3C DID Core, section 3.1). A DID URL with a path, query
+    /// or fragment is none.
+    ///
+    /// # Errors
+    ///
+    /// [`LodError::InvalidUri`] when it does not follow the syntax.
     pub fn parse(did: &str) -> LodResult<Self> {
-        let parts: Vec<&str> = did.split(':').collect();
-        if parts.len() < 3 || parts[0] != "did" {
-            return Err(LodError::InvalidUri(format!("Invalid DID format: {}", did)));
+        let invalid = || LodError::InvalidUri(format!("Invalid DID format: {did}"));
+        let (method, identifier) = did
+            .strip_prefix("did:")
+            .and_then(|rest| rest.split_once(':'))
+            .ok_or_else(invalid)?;
+        let method_holds = !method.is_empty()
+            && method
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+        if !method_holds || identifier.is_empty() || identifier.ends_with(':') {
+            return Err(invalid());
         }
-
-        Ok(Self {
-            method: parts[1].to_string(),
-            identifier: parts[2..].join(":"),
-        })
+        let mut bytes = identifier.bytes();
+        while let Some(byte) = bytes.next() {
+            let holds = match byte {
+                b'%' => (0..2).all(|_| bytes.next().is_some_and(|b| b.is_ascii_hexdigit())),
+                b'.' | b'-' | b'_' | b':' => true,
+                _ => byte.is_ascii_alphanumeric(),
+            };
+            if !holds {
+                return Err(invalid());
+            }
+        }
+        Ok(Self::new(method, identifier))
     }
 
     /// Returns the URI form.
@@ -149,7 +172,8 @@ impl DidDocument {
 
         // Services
         for service in &self.service {
-            let service_uri = format!("{}#{}", base_uri, service.id);
+            let id = crate::iri::encode_segment(service.id.trim_start_matches('#'));
+            let service_uri = format!("{base_uri}#{id}");
             triples.push(Triple {
                 subject: subject.clone(),
                 predicate: "https://w3id.org/did#service".to_string(),
@@ -244,9 +268,20 @@ impl DidResolver {
         }
     }
 
-    /// Resolves a DID to its document.
+    /// The registered document of a DID. That of a `did:key` follows from the
+    /// DID itself and needs no registration. Nothing is fetched: `None` means
+    /// that no document was registered, not that there is none. To fetch the
+    /// document of a `did:web`, use `did_web::DidWebResolver` (feature
+    /// `did-web`).
+    ///
+    /// # Errors
+    ///
+    /// [`LodError::InvalidUri`] or an unsupported key type for a `did:key`.
     pub fn resolve(&self, did: &Did) -> LodResult<Option<DidDocument>> {
-        Ok(self.cache.get(&did.to_string()).cloned())
+        match self.cache.get(&did.to_string()) {
+            None if did.method == "key" => DidKey::document(did).map(Some),
+            registered => Ok(registered.cloned()),
+        }
     }
 
     /// Registers a DID document.
@@ -265,22 +300,131 @@ impl DidResolver {
     }
 }
 
-/// DID method for IPLD-based identifiers.
+/// DID method for identifiers that contain their public key (`did:key`).
+pub struct DidKey;
+
+impl DidKey {
+    fn parse(did: &Did) -> LodResult<multiformats::DidKey> {
+        multiformats::DidKey::parse(&did.to_uri())
+            .map_err(|e| LodError::InvalidUri(format!("{did}: {e}")))
+    }
+
+    /// The DID of an Ed25519 key.
+    ///
+    /// # Errors
+    ///
+    /// An error of [`LodError::is_unsupported`] for other keys: did:key does
+    /// not define any for post-quantum keys.
+    pub fn from_public_key(key: &PublicKey) -> LodResult<Did> {
+        if key.algorithm() != SignatureAlgorithm::Ed25519 {
+            return Err(LodError::unsupported(format!(
+                "a did:key of a key for {:?}",
+                key.algorithm()
+            )));
+        }
+        let key = multiformats::DidKey::new(DidKeyType::Ed25519, key.material())
+            .map_err(|e| LodError::InvalidUri(e.to_string()))?;
+        Did::parse(&key.to_string())
+    }
+
+    /// The DID of an Ed25519 public key (RFC 8032 encoding).
+    ///
+    /// # Errors
+    ///
+    /// [`LodError::InvalidUri`] when the bytes are no usable key.
+    pub fn from_ed25519(key: &[u8; 32]) -> LodResult<Did> {
+        let key = PublicKey::from_ed25519(*key).map_err(|e| LodError::InvalidUri(e.to_string()))?;
+        Self::from_public_key(&key)
+    }
+
+    /// The key of a DID.
+    ///
+    /// # Errors
+    ///
+    /// [`LodError::InvalidUri`] when it is no `did:key`, and an error of
+    /// [`LodError::is_unsupported`] when its key is not an Ed25519 key.
+    pub fn public_key(did: &Did) -> LodResult<PublicKey> {
+        let key = Self::parse(did)?;
+        if key.key_type() != DidKeyType::Ed25519 {
+            return Err(LodError::unsupported(format!(
+                "signatures of a did:key with a key of type {:?}",
+                key.key_type()
+            )));
+        }
+        let bytes = <[u8; 32]>::try_from(key.public_key())
+            .map_err(|e| LodError::InvalidUri(format!("{did}: {e}")))?;
+        PublicKey::from_ed25519(bytes).map_err(|e| LodError::InvalidUri(format!("{did}: {e}")))
+    }
+
+    /// The name of the only verification method of a DID.
+    ///
+    /// # Errors
+    ///
+    /// [`LodError::InvalidUri`] when it is no `did:key`.
+    pub fn verification_method(did: &Did) -> LodResult<String> {
+        Ok(format!("{did}#{}", Self::parse(did)?.multikey()))
+    }
+
+    /// The document that follows from a DID.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::public_key`].
+    pub fn document(did: &Did) -> LodResult<DidDocument> {
+        let key = Self::public_key(did)?;
+        let method = Self::verification_method(did)?;
+        let jwk = serde_json::json!({
+            "kty": "OKP",
+            "crv": "Ed25519",
+            "x": base64url_encode(key.material()),
+        });
+        Ok(DidDocument {
+            id: did.clone(),
+            verification_method: vec![VerificationMethod::new(
+                method.clone(),
+                "JsonWebKey2020",
+                did.to_uri(),
+                jwk.to_string(),
+            )],
+            authentication: vec![method],
+            service: Vec::new(),
+            created: None,
+            updated: None,
+        })
+    }
+}
+
+/// DID method for IPLD-based identifiers. (`ipld` is a name of this crate, no
+/// registered DID method.)
 pub struct DidIpld;
 
 impl DidIpld {
-    /// Creates a DID from an IPLD CID.
+    /// Creates a DID from an IPLD CID, whose text it contains (CIDv1 in
+    /// base32). A hash that is no content identifier is taken as it is; the
+    /// result then does not give a CID back.
     pub fn from_cid(cid: &crate::ipld::Cid) -> Did {
-        Did::new("ipld", cid.hash.clone())
+        match cid.to_multiformats() {
+            Ok(cid) => Did::new("ipld", cid.to_string()),
+            Err(_) => Did::new("ipld", cid.hash.clone()),
+        }
     }
 
-    /// Extracts the CID from a DID.
+    /// Extracts the CID from a DID. The hexadecimal SHA-256 digests that
+    /// releases up to 0.1.6 wrote are read as `dag-json`.
+    ///
+    /// # Errors
+    ///
+    /// [`LodError::InvalidUri`] when the DID is of another method or has no
+    /// CID.
     pub fn to_cid(did: &Did) -> LodResult<crate::ipld::Cid> {
         if did.method != "ipld" {
             return Err(LodError::InvalidUri(format!("Not an IPLD DID: {}", did)));
         }
-
-        Ok(crate::ipld::Cid::new(&did.identifier, "dag-json"))
+        let old = crate::ipld::Cid::new(&did.identifier, "dag-json");
+        if did.identifier.len() == 64 && old.to_multiformats().is_ok() {
+            return Ok(old);
+        }
+        crate::ipld::Cid::parse(&did.identifier)
     }
 }
 
@@ -288,24 +432,52 @@ impl DidIpld {
 pub struct DidWeb;
 
 impl DidWeb {
-    /// Creates a DID from a web domain.
+    /// Creates a DID from a web domain, with a port if there is one
+    /// (`example.org:8443`).
     pub fn from_domain(domain: &str) -> Did {
-        Did::new("web", domain)
+        Did::new("web", domain.replace(':', "%3A"))
     }
 
-    /// Extracts the domain from a DID.
+    /// Extracts the domain from a DID, with the port if there is one.
     pub fn to_domain(did: &Did) -> LodResult<String> {
         if did.method != "web" {
             return Err(LodError::InvalidUri(format!("Not a web DID: {}", did)));
         }
-
-        Ok(did.identifier.clone())
+        let host = did.identifier.split(':').next().unwrap_or_default();
+        let domain = crate::iri::decode_segment(host)?;
+        let (name, port) = match domain.split_once(':') {
+            Some((name, port)) => (name, Some(port)),
+            None => (domain.as_str(), None),
+        };
+        let holds = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-');
+        let port_holds = port.is_none_or(|port| {
+            port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok()
+        });
+        if name.is_empty() || !name.bytes().all(holds) || !port_holds {
+            return Err(LodError::InvalidUri(format!("{did} has no domain")));
+        }
+        Ok(domain)
     }
 
-    /// Constructs the well-known DID document URL.
+    /// Constructs the URL of the DID document: `/.well-known/did.json` of the
+    /// domain, or `did.json` below the path that the DID has.
     pub fn well_known_url(did: &Did) -> LodResult<String> {
         let domain = Self::to_domain(did)?;
-        Ok(format!("https://{}/.well-known/did.json", domain))
+        let checked = Did::parse(&did.to_uri())?;
+        let path: Vec<&str> = checked.identifier.split(':').skip(1).collect();
+        if path.is_empty() {
+            return Ok(format!("https://{domain}/.well-known/did.json"));
+        }
+        // A URL parser reads "%2e%2e" as "..", and a server may read "%2F"
+        // as "/": the document of somebody else would be the answer.
+        for segment in &path {
+            let plain = crate::iri::decode_segment(segment)?;
+            let hidden = |c: char| matches!(c, '/' | '\\' | '%') || c.is_control();
+            if matches!(plain.as_str(), "" | "." | "..") || plain.contains(hidden) {
+                return Err(LodError::InvalidUri(format!("{did} has no clear path")));
+            }
+        }
+        Ok(format!("https://{domain}/{}/did.json", path.join("/")))
     }
 }
 
@@ -380,14 +552,105 @@ mod tests {
 
     #[test]
     fn test_did_ipld() {
-        let cid = crate::ipld::Cid::new("QmTest123", "dag-json");
+        let cid = crate::ipld::Cid::from_bytes(b"content", "dag-json");
         let did = DidIpld::from_cid(&cid);
 
         assert_eq!(did.method, "ipld");
-        assert_eq!(did.identifier, "QmTest123");
+        assert!(did.identifier.starts_with("bagu"), "{did}");
+        assert_eq!(DidIpld::to_cid(&did).unwrap(), cid);
 
-        let extracted_cid = DidIpld::to_cid(&did).unwrap();
-        assert_eq!(extracted_cid.hash, cid.hash);
+        let old = Did::new("ipld", legalis_crypto::hash::sha256(b"content").to_hex());
+        let read = DidIpld::to_cid(&old).unwrap();
+        assert_eq!(
+            read.to_multiformats().unwrap(),
+            cid.to_multiformats().unwrap()
+        );
+        assert!(DidIpld::to_cid(&Did::new("ipld", "QmTest123")).is_err());
+    }
+
+    #[test]
+    fn a_did_key_contains_its_key() {
+        // From the did:key specification.
+        let did = Did::parse("did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK").unwrap();
+        let key = DidKey::public_key(&did).unwrap();
+        assert_eq!(DidKey::from_public_key(&key).unwrap(), did);
+        let document = DidResolver::new().resolve(&did).unwrap().unwrap();
+        assert_eq!(
+            document.authentication[0],
+            "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK#\
+             z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK"
+        );
+        assert!(DidResolver::new().resolve(&Did::new("key", "zzz")).is_err());
+        let p256 = Did::parse("did:key:zDnaerDaTF5BXEavCrfRZEk316dpbLsfPDZ3WJ5hRTPFU2169").unwrap();
+        assert!(DidKey::public_key(&p256).unwrap_err().is_unsupported());
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn no_text_makes_a_did_panic(at in 0usize..80, new in proptest::char::any(), text in ".{0,60}") {
+            for good in [
+                "did:web:example.org%3A8443:user:alice",
+                "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+                "did:ipld:bafkreifzjut3te2nhyekklss27nh3k72ysco7y32koao5eei66wof36n5e",
+            ] {
+                let changed: String = good.chars().enumerate().map(|(i, c)| if i == at { new } else { c }).collect();
+                for text in [changed, format!("did:web:{text}")] {
+                    if let Ok(did) = Did::parse(&text) {
+                        proptest::prop_assert_eq!(did.to_uri(), text.as_str());
+                        if let Ok(url) = DidWeb::well_known_url(&did) {
+                            proptest::prop_assert!(crate::iri::checked_iri(&url).is_ok(), "{}", url);
+                        }
+                    }
+                    let raw = Did::new("web", text.clone());
+                    let _ = (DidWeb::well_known_url(&raw), DidIpld::to_cid(&Did::new("ipld", text.clone())));
+                    let _ = DidResolver::new().resolve(&Did::new("key", text));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn did_syntax_is_checked() {
+        for good in ["did:web:example.org%3A8443:user", "did:a1:x_-."] {
+            assert_eq!(Did::parse(good).unwrap().to_uri(), good);
+        }
+        for bad in [
+            "did:web:",
+            "did::x",
+            "did:Web:x",
+            "did:web:a/b",
+            "did:web:a#k",
+            "did:web:a?q",
+            "did:web:%3",
+            "did:web:a b",
+            "did:web:a:",
+            "web:x:y",
+            "did:web",
+        ] {
+            assert!(Did::parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_url_of_a_web_did_has_its_port_and_path() {
+        let url = |did: &str| DidWeb::well_known_url(&Did::parse(did).unwrap());
+        assert_eq!(
+            url("did:web:example.org%3A8443:user:alice").unwrap(),
+            "https://example.org:8443/user/alice/did.json"
+        );
+        assert_eq!(
+            DidWeb::to_domain(&DidWeb::from_domain("example.org:8443")).unwrap(),
+            "example.org:8443"
+        );
+        assert!(url("did:web:evil%2Fx").is_err());
+        for path in [
+            "..:x", "%2e%2E:x", "%2e:x", "a%2Fb", "a%5Cb", "a%00", "%252e",
+        ] {
+            assert!(
+                url(&format!("did:web:example.org:{path}")).is_err(),
+                "{path}"
+            );
+        }
     }
 
     #[test]

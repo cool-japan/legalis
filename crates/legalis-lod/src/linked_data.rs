@@ -6,6 +6,7 @@
 //! - owl:sameAs linking for entity resolution
 //! - rdfs:seeAlso for related resources
 
+use crate::iri::{checked_iri, encode_path, encode_segment};
 use crate::{LodError, LodResult, RdfFormat, RdfValue, Triple};
 use chrono::Datelike;
 use legalis_core::Statute;
@@ -77,19 +78,34 @@ impl CoolUriScheme {
         let jurisdiction = statute
             .jurisdiction
             .as_ref()
-            .map(|j| j.to_lowercase().replace(' ', "-"))
+            .map(|j| encode_segment(&j.to_lowercase().replace(' ', "-")))
             .unwrap_or_else(|| "default".to_string());
 
         // Generate path based on pattern
         let path = match self.pattern {
             UriPattern::Hierarchical => {
-                format!("{}/{}/statute/{}", jurisdiction, year, statute.id)
+                format!(
+                    "{}/{}/statute/{}",
+                    jurisdiction,
+                    year,
+                    encode_segment(&statute.id)
+                )
             }
             UriPattern::EliStyle => {
-                format!("id/{}/statute/{}/{}", jurisdiction, year, statute.id)
+                format!(
+                    "id/{}/statute/{}/{}",
+                    jurisdiction,
+                    year,
+                    encode_segment(&statute.id)
+                )
             }
             UriPattern::Flat => {
-                format!("doc/{}-statute-{}-{}", jurisdiction, year, statute.id)
+                format!(
+                    "doc/{}-statute-{}-{}",
+                    jurisdiction,
+                    year,
+                    encode_segment(&statute.id)
+                )
             }
         };
 
@@ -204,10 +220,10 @@ impl EntityResolver {
             .push(related_uri.into());
     }
 
-    /// Adds a link to EUR-Lex.
+    /// Links a statute to the act with a CELEX number, see
+    /// [`crate::external::eurlex::celex_uri`].
     pub fn link_to_eurlex(&mut self, statute_id: &str, celex_number: &str) {
-        let eurlex_uri = format!("http://data.europa.eu/eli/{}", celex_number);
-        self.add_same_as(statute_id, eurlex_uri);
+        self.add_same_as(statute_id, crate::external::eurlex::celex_uri(celex_number));
     }
 
     /// Adds a link to legislation.gov.uk.
@@ -218,20 +234,26 @@ impl EntityResolver {
 
     /// Adds a link to Wikidata.
     pub fn link_to_wikidata(&mut self, statute_id: &str, wikidata_id: &str) {
-        let wikidata_uri = format!("http://www.wikidata.org/entity/{}", wikidata_id);
+        let wikidata_uri = format!(
+            "http://www.wikidata.org/entity/{}",
+            encode_segment(wikidata_id)
+        );
         self.add_same_as(statute_id, wikidata_uri);
     }
 
     /// Adds a link to DBpedia.
     pub fn link_to_dbpedia(&mut self, statute_id: &str, dbpedia_resource: &str) {
-        let dbpedia_uri = format!("http://dbpedia.org/resource/{}", dbpedia_resource);
+        let dbpedia_uri = format!(
+            "http://dbpedia.org/resource/{}",
+            encode_path(dbpedia_resource)
+        );
         self.add_see_also(statute_id, dbpedia_uri);
     }
 
     /// Generates owl:sameAs triples for a statute.
     pub fn generate_same_as_triples(&self, statute_id: &str) -> Vec<Triple> {
         let mut triples = Vec::new();
-        let subject_uri = format!("{}statute/{}", self.base_uri, statute_id);
+        let subject_uri = format!("{}statute/{}", self.base_uri, encode_segment(statute_id));
 
         if let Some(external_uris) = self.same_as.get(statute_id) {
             for external_uri in external_uris {
@@ -249,7 +271,7 @@ impl EntityResolver {
     /// Generates rdfs:seeAlso triples for a statute.
     pub fn generate_see_also_triples(&self, statute_id: &str) -> Vec<Triple> {
         let mut triples = Vec::new();
-        let subject_uri = format!("{}statute/{}", self.base_uri, statute_id);
+        let subject_uri = format!("{}statute/{}", self.base_uri, encode_segment(statute_id));
 
         if let Some(related_uris) = self.see_also.get(statute_id) {
             for related_uri in related_uris {
@@ -274,6 +296,9 @@ impl EntityResolver {
 }
 
 /// Link validator for checking dead references.
+///
+/// `validate_with` (feature `link-check`) asks the servers;
+/// [`Self::validate_all`] looks at the text of the links alone.
 #[derive(Debug)]
 pub struct LinkValidator {
     /// URIs to validate
@@ -285,13 +310,15 @@ pub struct LinkValidator {
 /// Result of link validation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ValidationResult {
-    /// Link is valid
+    /// The server has the document
     Valid,
-    /// Link is broken (404, etc.)
+    /// Link is broken: the server does not have the document (404 or 410),
+    /// or the text is no usable link
     Broken,
     /// Link validation timed out
     Timeout,
-    /// Link validation skipped
+    /// It is not known whether the link works: no server was asked, or it did
+    /// not say
     Skipped,
 }
 
@@ -320,13 +347,45 @@ impl LinkValidator {
         }
     }
 
-    /// Validates all URIs using local heuristics (no HTTP requests).
-    /// For production use with actual HTTP validation, use an HTTP client library.
+    /// Finds the URIs that cannot be links because of their text. No server is
+    /// asked, so all others are [`ValidationResult::Skipped`], unless a server
+    /// was asked about them before.
     pub fn validate_all(&mut self) {
         for uri in &self.uris {
-            let result = validate_uri_locally(uri);
-            self.results.insert(uri.clone(), result);
+            if malformed_link(uri).is_some() {
+                self.results.insert(uri.clone(), ValidationResult::Broken);
+            } else {
+                self.results
+                    .entry(uri.clone())
+                    .or_insert(ValidationResult::Skipped);
+            }
         }
+    }
+
+    /// Asks the servers about all URIs, one after the other and once for each
+    /// document, however many URIs with different fragments are in it.
+    /// Returns what was found out in more detail than the results say.
+    #[cfg(feature = "link-check")]
+    pub async fn validate_with(
+        &mut self,
+        checker: &crate::link_check::LinkChecker,
+    ) -> std::collections::BTreeMap<String, crate::link_check::LinkStatus> {
+        let mut documents = HashMap::new();
+        let mut found = std::collections::BTreeMap::new();
+        for uri in &self.uris {
+            let document = crate::remote_hosts::without_fragment(uri);
+            let status = match documents.get(document) {
+                Some(status) => crate::link_check::LinkStatus::clone(status),
+                None => {
+                    let status = checker.check(document).await;
+                    documents.insert(document, status.clone());
+                    status
+                }
+            };
+            self.results.insert(uri.clone(), status.result());
+            found.insert(uri.clone(), status);
+        }
+        found
     }
 
     /// Gets validation results.
@@ -350,79 +409,16 @@ impl Default for LinkValidator {
     }
 }
 
-/// Validates a URI using local heuristics without making HTTP requests.
-fn validate_uri_locally(uri: &str) -> ValidationResult {
-    // Check for well-known valid domains
-    let trusted_domains = [
-        "w3.org",
-        "europa.eu",
-        "legislation.gov.uk",
-        "wikidata.org",
-        "dbpedia.org",
-        "creativecommons.org",
-        "purl.org",
-        "xmlns.com",
-        "schema.org",
-        "legalis.dev",
-    ];
-
-    // Check for obviously broken patterns
-    if uri.contains("localhost") || uri.contains("127.0.0.1") || uri.contains("example.com") {
-        return ValidationResult::Broken;
+/// Why a link cannot lead anywhere, which its text alone shows.
+pub(crate) fn malformed_link(link: &str) -> Option<String> {
+    if let Err(error) = checked_iri(link) {
+        return Some(error.to_string());
     }
-
-    // Check for valid URL structure
-    if !uri.starts_with("http://") && !uri.starts_with("https://") {
-        return ValidationResult::Broken;
-    }
-
-    // Check for invalid characters
-    if uri.contains(' ') || uri.contains('\n') || uri.contains('\t') {
-        return ValidationResult::Broken;
-    }
-
-    // Extract domain
-    let domain = if let Some(domain_start) = uri.find("://") {
-        let after_protocol = &uri[domain_start + 3..];
-        if let Some(slash_pos) = after_protocol.find('/') {
-            &after_protocol[..slash_pos]
-        } else {
-            after_protocol
-        }
-    } else {
-        return ValidationResult::Broken;
-    };
-
-    // Remove port if present
-    let domain = if let Some(colon_pos) = domain.find(':') {
-        &domain[..colon_pos]
-    } else {
-        domain
-    };
-
-    // Check for trusted domains
-    for trusted in &trusted_domains {
-        if domain.ends_with(trusted) {
-            return ValidationResult::Valid;
-        }
-    }
-
-    // Check for basic domain validity
-    if domain.is_empty() || !domain.contains('.') {
-        return ValidationResult::Broken;
-    }
-
-    // Check for valid TLD (basic check)
-    if let Some(last_dot) = domain.rfind('.') {
-        let tld = &domain[last_dot + 1..];
-        if tld.len() >= 2 && tld.chars().all(|c| c.is_ascii_alphabetic()) {
-            // Looks like a valid domain structure
-            return ValidationResult::Valid;
-        }
-    }
-
-    // Default to broken if we can't determine validity
-    ValidationResult::Broken
+    let (scheme, rest) = link.split_once(':')?;
+    let http = scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https");
+    let host = rest.strip_prefix("//").unwrap_or_default();
+    (http && (host.is_empty() || host.starts_with(['/', '?', '#', ':'])))
+        .then(|| format!("{link:?} has no host"))
 }
 
 /// Helper for RdfValue to string conversion in tests.
@@ -583,7 +579,10 @@ mod tests {
 
         let triples = resolver.generate_same_as_triples("test-act");
         assert_eq!(triples.len(), 1);
-        assert!(triples[0].object.to_string().contains("data.europa.eu/eli"));
+        assert_eq!(
+            triples[0].object,
+            RdfValue::Uri("http://publications.europa.eu/resource/celex/32023R1234".to_string())
+        );
     }
 
     #[test]

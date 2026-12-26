@@ -6,11 +6,13 @@
 
 use crate::{
     ConversionReport, FormatExporter, FormatImporter, InteropError, InteropResult, LegalFormat,
+    prose,
 };
-use legalis_core::{Effect, EffectType, Statute};
+use legalis_core::{Effect, Statute};
 use serde::{Deserialize, Serialize};
 
-/// MetaLex document structure (simplified).
+/// The parts of a MetaLex document that are read and written: articles with
+/// a title and text.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct MetaLexDocument {
     #[serde(rename = "metalex")]
@@ -65,13 +67,24 @@ impl MetaLexImporter {
         Self
     }
 
-    fn parse_article(&self, article: &MetaLexArticle) -> InteropResult<Statute> {
+    fn parse_article(
+        &self,
+        article: &MetaLexArticle,
+        report: &mut ConversionReport,
+    ) -> InteropResult<Statute> {
         let id = article.id.to_lowercase().replace([' ', '-'], "_");
         let title = article.title.as_deref().unwrap_or("Untitled Article");
 
         // Create basic statute from article
-        let effect = Effect::new(EffectType::Grant, "article_provision");
-        let statute = Statute::new(&id, title, effect);
+        let content = article.content.as_deref().unwrap_or_default();
+        let effect_type = prose::effect(content, &format!("article '{}'", article.id), report);
+        let description = if content.is_empty() {
+            "article_provision"
+        } else {
+            content
+        };
+        let mut statute = Statute::new(&id, title, Effect::new(effect_type, description));
+        statute.preconditions = prose::conditions(content, report);
 
         Ok(statute)
     }
@@ -98,7 +111,7 @@ impl FormatImporter for MetaLexImporter {
         let mut statutes = Vec::new();
 
         for article in &doc.metalex.body.articles {
-            match self.parse_article(article) {
+            match self.parse_article(article, &mut report) {
                 Ok(statute) => statutes.push(statute),
                 Err(e) => {
                     report.add_warning(format!("Failed to parse article '{}': {}", article.id, e));
@@ -128,7 +141,10 @@ impl MetaLexExporter {
         MetaLexArticle {
             id: statute.id.clone(),
             title: Some(statute.title.clone()),
-            content: Some(format!("Effect: {:?}", statute.effect.effect_type)),
+            content: Some(format!(
+                "Effect: {} - {}",
+                statute.effect.effect_type, statute.effect.description
+            )),
         }
     }
 }
@@ -139,12 +155,9 @@ impl Default for MetaLexExporter {
     }
 }
 
-impl FormatExporter for MetaLexExporter {
-    fn format(&self) -> LegalFormat {
-        LegalFormat::MetaLex
-    }
-
-    fn export(&self, statutes: &[Statute]) -> InteropResult<(String, ConversionReport)> {
+impl MetaLexExporter {
+    /// Writes the document. Its report does not name every loss.
+    fn render(&self, statutes: &[Statute]) -> InteropResult<(String, ConversionReport)> {
         let mut report = ConversionReport::new(LegalFormat::Legalis, LegalFormat::MetaLex);
 
         let articles: Vec<MetaLexArticle> = statutes
@@ -154,11 +167,8 @@ impl FormatExporter for MetaLexExporter {
 
         let doc = MetaLexDocument {
             metalex: MetaLexContent {
-                bibliographic: Some(BibliographicExpression {
-                    title: Some("Legal Document".to_string()),
-                    date: None,
-                    jurisdiction: None,
-                }),
+                // The statutes are not told what document they make up.
+                bibliographic: None,
                 body: MetaLexBody { articles },
             },
         };
@@ -174,18 +184,26 @@ impl FormatExporter for MetaLexExporter {
 
         Ok((output, report))
     }
+}
 
-    fn can_represent(&self, _statute: &Statute) -> Vec<String> {
-        vec![
-            "Complex preconditions not fully supported".to_string(),
-            "Temporal aspects simplified".to_string(),
-        ]
+impl FormatExporter for MetaLexExporter {
+    fn format(&self) -> LegalFormat {
+        LegalFormat::MetaLex
+    }
+
+    fn export(&self, statutes: &[Statute]) -> InteropResult<(String, ConversionReport)> {
+        crate::loss::with_report(statutes, self.format(), |s| self.render(s))
+    }
+
+    fn can_represent(&self, statute: &Statute) -> Vec<String> {
+        crate::loss::unrepresented(statute, self.format(), |s| self.render(s))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use legalis_core::EffectType;
 
     #[test]
     fn test_metalex_export() {

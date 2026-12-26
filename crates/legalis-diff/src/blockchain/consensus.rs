@@ -9,16 +9,52 @@
 //! - **Weighted proof-of-stake** deterministic leader election, where the
 //!   probability of selection is proportional to stake and the outcome is
 //!   reproducible from a seed ([`ConsensusEngine::weighted_proposer`]).
-//! - A **Byzantine-fault-tolerant voting tally** that commits a proposal once
-//!   approving stake reaches a configurable quorum (2/3 by default), rejects it
-//!   once a quorum becomes unreachable, and detects equivocation (a validator
-//!   casting conflicting votes on the same proposal).
+//! - A **voting tally** that commits a proposal once approving stake reaches a
+//!   configurable quorum (2/3 by default), rejects it once a quorum becomes
+//!   unreachable, and keeps the proof when a validator signs both choices on
+//!   one proposal ([`Equivocation`]).
+//!
+//! Only a [`SignedVote`] counts. An engine knows the key of each validator:
+//! either the id of the validator is the address of its key
+//! ([`address_of`]), or the key was
+//! registered under its id ([`ConsensusEngine::register_key`]). A signature
+//! covers the name of the engine, the validator, the proposal and the choice.
+//!
+//! This is the counting of votes, not a consensus protocol: it sends no
+//! messages and has no view changes. Whoever runs an engine carries the votes
+//! to it.
+//!
+//! ```
+//! use legalis_crypto::sign::SigningKey;
+//! use legalis_diff::blockchain::authorization::address_of;
+//! use legalis_diff::blockchain::{
+//!     ConsensusEngine, ConsensusStatus, SignedVote, Validator, VoteChoice,
+//! };
+//!
+//! let key = SigningKey::generate(Default::default())?;
+//! let validator = Validator::voter(address_of(key.public_key()).to_string(), 1);
+//! let mut engine = ConsensusEngine::with_id("ledger.example", vec![validator.clone()])?;
+//!
+//! let vote = SignedVote::sign("ledger.example", &validator.id, "hash", VoteChoice::Approve, &key)?;
+//! engine.submit_vote(vote)?;
+//! assert_eq!(engine.outcome("hash").status, ConsensusStatus::Committed);
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
 
+use super::authorization::address_of;
 use super::ledger::DiffRecord;
-use super::sha256_parts;
+use super::{Address, sha256_parts};
 use crate::{DiffError, DiffResult};
+use legalis_crypto::sign::PublicKey;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+mod signed;
+
+pub use signed::{Equivocation, SignedVote};
+
+/// The name of an engine that was made without one.
+const DEFAULT_ID: &str = "legalis-diff";
 
 /// A consensus participant with voting weight.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -69,7 +105,8 @@ pub enum VoteChoice {
     Reject,
 }
 
-/// A single cast vote.
+/// What a validator votes for, without a signature. Only a [`SignedVote`]
+/// counts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Vote {
     /// The voting validator's id.
@@ -154,24 +191,105 @@ pub struct ConsensusOutcome {
 /// Coordinates validators voting on diff proposals.
 #[derive(Debug, Clone)]
 pub struct ConsensusEngine {
+    id: String,
     validators: Vec<Validator>,
     quorum_numerator: u64,
     quorum_denominator: u64,
     round: u64,
-    /// proposal hash -> (validator id -> choice)
-    votes: HashMap<String, HashMap<String, VoteChoice>>,
+    /// Validator id to the address of its key, where that is not the id.
+    keys: BTreeMap<String, Address>,
+    /// Proposal hash to validator id to the first vote.
+    votes: HashMap<String, BTreeMap<String, SignedVote>>,
+    equivocations: Vec<Equivocation>,
 }
 
 impl ConsensusEngine {
     /// Creates an engine over the given validators with a default 2/3 quorum.
+    ///
+    /// Every engine made this way has the same name, so a vote for one is good
+    /// for another with the same validators. Where there are several, use
+    /// [`Self::with_id`].
     pub fn new(validators: Vec<Validator>) -> Self {
         Self {
+            id: DEFAULT_ID.to_string(),
             validators,
             quorum_numerator: 2,
             quorum_denominator: 3,
             round: 0,
+            keys: BTreeMap::new(),
             votes: HashMap::new(),
+            equivocations: Vec::new(),
         }
+    }
+
+    /// Creates an engine with a name of its own, which every vote for it is
+    /// signed for.
+    ///
+    /// # Errors
+    ///
+    /// [`DiffError::ConsensusFailure`] when two validators have the same id.
+    pub fn with_id(id: impl Into<String>, validators: Vec<Validator>) -> DiffResult<Self> {
+        let mut seen = HashSet::new();
+        if let Some(twice) = validators.iter().find(|v| !seen.insert(v.id.as_str())) {
+            return Err(DiffError::ConsensusFailure(format!(
+                "there are two validators '{}'",
+                twice.id
+            )));
+        }
+        Ok(Self {
+            id: id.into(),
+            ..Self::new(validators)
+        })
+    }
+
+    /// The name that votes are signed for.
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// Says which key a validator signs with, if its id is not the address of
+    /// that key.
+    ///
+    /// # Errors
+    ///
+    /// [`DiffError::ConsensusFailure`] when there is no such validator, it
+    /// already has another key, or the key is the one of another validator.
+    pub fn register_key(&mut self, validator_id: &str, key: &PublicKey) -> DiffResult<()> {
+        self.validator(validator_id)?;
+        let address = address_of(key);
+        if self.keys.get(validator_id) == Some(&address) {
+            return Ok(());
+        }
+        if self.keys.contains_key(validator_id) {
+            return Err(DiffError::ConsensusFailure(format!(
+                "validator '{validator_id}' has another key"
+            )));
+        }
+        let taken = self
+            .validators
+            .iter()
+            .any(|other| other.id != validator_id && self.key_address(&other.id) == address);
+        if taken {
+            return Err(DiffError::ConsensusFailure(format!(
+                "the key of validator '{validator_id}' is the one of another validator"
+            )));
+        }
+        self.keys.insert(validator_id.to_string(), address);
+        Ok(())
+    }
+
+    fn key_address(&self, validator_id: &str) -> Address {
+        self.keys
+            .get(validator_id)
+            .cloned()
+            .unwrap_or_else(|| Address::from_label(validator_id))
+    }
+
+    fn validator(&self, id: &str) -> DiffResult<&Validator> {
+        self.validators
+            .iter()
+            .find(|v| v.id == id)
+            .ok_or_else(|| DiffError::ConsensusFailure(format!("unknown validator '{id}'")))
     }
 
     /// Overrides the quorum fraction (numerator/denominator).
@@ -190,9 +308,11 @@ impl ConsensusEngine {
         self.validators.len()
     }
 
-    /// Total stake across all validators.
+    /// Total stake across all validators, at most [`u64::MAX`].
     pub fn total_stake(&self) -> u64 {
-        self.validators.iter().map(|v| v.stake).sum()
+        self.validators
+            .iter()
+            .fold(0, |sum, v| sum.saturating_add(v.stake))
     }
 
     /// Maximum number of Byzantine validators tolerated, `f = (n - 1) / 3`.
@@ -202,11 +322,13 @@ impl ConsensusEngine {
     }
 
     /// Stake threshold required to commit a proposal (ceil of the quorum
-    /// fraction of total stake).
+    /// fraction of total stake). It is at least 1: no votes commit nothing.
     pub fn quorum_weight(&self) -> u64 {
-        let total = self.total_stake();
-        let num = total.saturating_mul(self.quorum_numerator);
-        num.div_ceil(self.quorum_denominator)
+        let share = u128::from(self.total_stake()) * u128::from(self.quorum_numerator);
+        // The numerator is at most the denominator, so this fits.
+        u64::try_from(share.div_ceil(u128::from(self.quorum_denominator)))
+            .unwrap_or(u64::MAX)
+            .max(1)
     }
 
     /// Selects the next proof-of-authority proposer by round-robin over the
@@ -302,41 +424,78 @@ impl ConsensusEngine {
         })
     }
 
-    /// Records a vote, detecting equivocation.
-    ///
-    /// Re-casting the same choice is idempotent; casting a conflicting choice on
-    /// the same proposal is an equivocation and is rejected.
+    /// Refuses the vote: nothing shows that the validator cast it.
     ///
     /// # Errors
     ///
-    /// Returns [`DiffError::ConsensusFailure`] if the validator is unknown, has
-    /// zero stake, or equivocates.
+    /// Always; [`DiffError::ConsensusFailure`] if the validator is unknown,
+    /// otherwise [`DiffError::AccessDenied`].
+    #[deprecated(
+        since = "0.1.7",
+        note = "an unsigned vote proves nothing and is refused; use `SignedVote::sign` and `submit_vote`"
+    )]
     pub fn cast_vote(&mut self, vote: Vote) -> DiffResult<()> {
-        let validator = self
-            .validators
-            .iter()
-            .find(|v| v.id == vote.validator_id)
-            .ok_or_else(|| {
-                DiffError::ConsensusFailure(format!("unknown validator '{}'", vote.validator_id))
-            })?;
-        if validator.stake == 0 {
+        self.validator(&vote.validator_id)?;
+        Err(DiffError::AccessDenied(format!(
+            "the vote of validator '{}' is not signed",
+            vote.validator_id
+        )))
+    }
+
+    /// Counts a vote that its validator signed for this engine.
+    ///
+    /// The same vote again changes nothing. When a validator signs both
+    /// choices, the first one stays counted, and both votes are kept as an
+    /// [`Equivocation`].
+    ///
+    /// # Errors
+    ///
+    /// [`DiffError::ConsensusFailure`] if the validator is unknown, has no
+    /// stake or equivocates, or the vote is for another engine; otherwise as
+    /// [`SignedVote::verify`].
+    pub fn submit_vote(&mut self, vote: SignedVote) -> DiffResult<()> {
+        let Vote {
+            validator_id,
+            proposal_hash,
+            choice,
+        } = vote.vote();
+        if self.validator(validator_id)?.stake == 0 {
             return Err(DiffError::ConsensusFailure(format!(
-                "validator '{}' has zero stake and cannot vote",
-                vote.validator_id
+                "validator '{validator_id}' has zero stake and cannot vote"
             )));
         }
-        let proposal_votes = self.votes.entry(vote.proposal_hash.clone()).or_default();
-        if let Some(existing) = proposal_votes.get(&vote.validator_id) {
-            if *existing != vote.choice {
-                return Err(DiffError::ConsensusFailure(format!(
-                    "validator '{}' equivocated on proposal {}",
-                    vote.validator_id, vote.proposal_hash
-                )));
-            }
+        if vote.engine() != self.id {
+            return Err(DiffError::ConsensusFailure(format!(
+                "the vote is for '{}', not for '{}'",
+                vote.engine(),
+                self.id
+            )));
+        }
+        vote.verify(&self.key_address(validator_id))?;
+        let votes = self.votes.entry(proposal_hash.clone()).or_default();
+        let Some(first) = votes.get(validator_id) else {
+            votes.insert(validator_id.clone(), vote);
+            return Ok(());
+        };
+        if first.vote().choice == *choice {
             return Ok(());
         }
-        proposal_votes.insert(vote.validator_id, vote.choice);
-        Ok(())
+        let message = format!("validator '{validator_id}' equivocated on proposal {proposal_hash}");
+        let known = self.equivocations.iter().any(|known| {
+            let known = known.first().vote();
+            known.validator_id == *validator_id && known.proposal_hash == *proposal_hash
+        });
+        if !known {
+            let first = first.clone();
+            self.equivocations.push(Equivocation::new(first, vote));
+        }
+        Err(DiffError::ConsensusFailure(message))
+    }
+
+    /// The validators that signed both choices on one proposal, with the
+    /// proof.
+    pub fn equivocations(&self) -> &[Equivocation] {
+        &self.equivocations
     }
 
     /// Computes the current tally for a proposal.
@@ -346,17 +505,18 @@ impl ConsensusEngine {
         let mut approve = 0u64;
         let mut reject = 0u64;
         if let Some(votes) = self.votes.get(proposal_hash) {
-            for (validator_id, choice) in votes {
+            for (validator_id, vote) in votes {
                 let stake = self
                     .validators
                     .iter()
                     .find(|v| &v.id == validator_id)
                     .map(|v| v.stake)
                     .unwrap_or(0);
-                match choice {
-                    VoteChoice::Approve => approve += stake,
-                    VoteChoice::Reject => reject += stake,
-                }
+                let side = match vote.vote().choice {
+                    VoteChoice::Approve => &mut approve,
+                    VoteChoice::Reject => &mut reject,
+                };
+                *side = side.saturating_add(stake);
             }
         }
         let status = decide(approve, reject, total, quorum);
@@ -413,7 +573,7 @@ fn decide(approve: u64, reject: u64, total: u64, quorum: u64) -> ConsensusStatus
 
 /// Interprets the first 16 bytes of a hex digest as a big-endian `u128`.
 fn hash_to_u128(hex_digest: &str) -> u128 {
-    let bytes = hex::decode(hex_digest).unwrap_or_default();
+    let bytes = legalis_crypto::encoding::hex_decode(hex_digest).unwrap_or_default();
     let mut value: u128 = 0;
     for byte in bytes.into_iter().take(16) {
         value = (value << 8) | byte as u128;
@@ -533,75 +693,13 @@ mod tests {
     }
 
     #[test]
-    fn test_consensus_commit() {
-        let mut engine = ConsensusEngine::new(validators());
-        let proposal = engine.open_proposal(&record(), "alice").expect("open");
-        let h = proposal.hash.clone();
-        // alice(30) + bob(30) + carol(30) = 90 >= 67 quorum
-        engine
-            .cast_vote(Vote::new("alice", &h, VoteChoice::Approve))
-            .expect("v1");
-        engine
-            .cast_vote(Vote::new("bob", &h, VoteChoice::Approve))
-            .expect("v2");
-        assert_eq!(engine.tally(&h).status, ConsensusStatus::Pending);
-        engine
-            .cast_vote(Vote::new("carol", &h, VoteChoice::Approve))
-            .expect("v3");
-        let outcome = engine.outcome(&h);
-        assert_eq!(outcome.status, ConsensusStatus::Committed);
-        assert_eq!(outcome.approve_weight, 90);
-        assert_eq!(outcome.voters, 3);
-    }
-
-    #[test]
-    fn test_consensus_reject() {
-        let mut engine = ConsensusEngine::new(validators());
-        let proposal = engine.open_proposal(&record(), "bob").expect("open");
-        let h = proposal.hash;
-        // reject 30 + 30 = 60; max approve = 100 - 60 = 40 < 67 -> Rejected
-        engine
-            .cast_vote(Vote::new("alice", &h, VoteChoice::Reject))
-            .expect("v1");
-        engine
-            .cast_vote(Vote::new("bob", &h, VoteChoice::Reject))
-            .expect("v2");
-        assert_eq!(engine.tally(&h).status, ConsensusStatus::Rejected);
-    }
-
-    #[test]
-    fn test_equivocation_detected() {
-        let mut engine = ConsensusEngine::new(validators());
-        let h = "proposal-1";
-        engine
-            .cast_vote(Vote::new("alice", h, VoteChoice::Approve))
-            .expect("v1");
-        // Same choice again is idempotent.
-        engine
-            .cast_vote(Vote::new("alice", h, VoteChoice::Approve))
-            .expect("idempotent");
-        // Conflicting choice equivocates.
-        assert!(
-            engine
-                .cast_vote(Vote::new("alice", h, VoteChoice::Reject))
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn test_unknown_validator_cannot_vote() {
-        let mut engine = ConsensusEngine::new(validators());
-        assert!(
-            engine
-                .cast_vote(Vote::new("mallory", "p", VoteChoice::Approve))
-                .is_err()
-        );
-    }
-
-    #[test]
     fn test_non_validator_cannot_propose() {
         let engine = ConsensusEngine::new(validators());
         assert!(engine.open_proposal(&record(), "mallory").is_err());
+        assert_eq!(
+            engine.open_proposal(&record(), "alice").expect("open").hash,
+            record().leaf_hash()
+        );
     }
 
     #[test]
@@ -609,34 +707,5 @@ mod tests {
         let engine = ConsensusEngine::new(validators()).with_quorum(1, 2);
         // ceil(100 / 2) = 50
         assert_eq!(engine.quorum_weight(), 50);
-    }
-
-    #[test]
-    fn test_zero_stake_validator_rejected() {
-        let mut engine =
-            ConsensusEngine::new(vec![Validator::voter("z", 0), Validator::voter("a", 5)]);
-        assert!(
-            engine
-                .cast_vote(Vote::new("z", "p", VoteChoice::Approve))
-                .is_err()
-        );
-        assert!(
-            engine
-                .cast_vote(Vote::new("a", "p", VoteChoice::Approve))
-                .is_ok()
-        );
-    }
-
-    #[test]
-    fn test_outcome_serde_roundtrip() {
-        let mut engine = ConsensusEngine::new(validators());
-        let h = "p";
-        engine
-            .cast_vote(Vote::new("alice", h, VoteChoice::Approve))
-            .expect("v");
-        let outcome = engine.outcome(h);
-        let json = serde_json::to_string(&outcome).expect("ser");
-        let back: ConsensusOutcome = serde_json::from_str(&json).expect("de");
-        assert_eq!(outcome, back);
     }
 }

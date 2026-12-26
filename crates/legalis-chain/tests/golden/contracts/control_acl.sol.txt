@@ -1,0 +1,148 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+/// @title Access
+/// @notice Decides who may do what
+/// @dev The deployer is the first admin. Nobody else grants, revokes or changes a policy
+contract Access {
+    /// @notice The role of those who administer this contract
+    bytes32 public constant DEFAULT_ADMIN_ROLE = 0x00;
+    bytes32 public constant ADMIN_ROLE = keccak256("ADMIN");
+    bytes32 public constant OPERATOR_ROLE = keccak256("OPERATOR");
+    bytes32 public constant USER_ROLE = keccak256("USER");
+
+    mapping(address => bool) private admins;
+    uint256 public adminCount;
+
+    event RoleGranted(bytes32 indexed role, address indexed account);
+    event RoleRevoked(bytes32 indexed role, address indexed account);
+
+    mapping(bytes32 => mapping(address => bool)) private members;
+    mapping(bytes32 => bool) public roleExists;
+    bytes32[] public roleList;
+
+    /// @notice Longest chain of roles that include each other
+    uint256 public constant MAX_DEPTH = 16;
+    /// @notice Who has the parent of a role has the role too
+    mapping(bytes32 => bytes32) public parentOf;
+
+    event RoleParentSet(bytes32 indexed role, bytes32 indexed parent);
+
+    modifier onlyAdmin() {
+        require(admins[msg.sender], "Only an admin");
+        _;
+    }
+
+    constructor() {
+        admins[msg.sender] = true;
+        adminCount = 1;
+        emit RoleGranted(DEFAULT_ADMIN_ROLE, msg.sender);
+        _addRole(ADMIN_ROLE);
+        _addRole(OPERATOR_ROLE);
+        _addRole(USER_ROLE);
+        _setParent(OPERATOR_ROLE, ADMIN_ROLE);
+        _setParent(USER_ROLE, OPERATOR_ROLE);
+    }
+
+    /// @notice Grant a role; DEFAULT_ADMIN_ROLE makes another admin
+    function grantRole(bytes32 role, address account) external onlyAdmin {
+        require(account != address(0), "Invalid account");
+        if (role == DEFAULT_ADMIN_ROLE) {
+            _addAdmin(account);
+            return;
+        }
+        require(roleExists[role], "Unknown role");
+        members[role][account] = true;
+        emit RoleGranted(role, account);
+    }
+
+    /// @notice Take a role away from an account
+    function revokeRole(bytes32 role, address account) external onlyAdmin {
+        _revoke(role, account);
+    }
+
+    /// @notice Give up a role of your own
+    function renounceRole(bytes32 role) external {
+        if (role == DEFAULT_ADMIN_ROLE) {
+            require(admins[msg.sender], "Only an admin");
+        }
+        _revoke(role, msg.sender);
+    }
+
+    /// @notice Add a role that can be granted
+    function addRole(bytes32 role) external onlyAdmin {
+        _addRole(role);
+    }
+
+    /// @notice Whether an account has a role now
+    /// @dev By its own grant, or by that of a role above it
+    function hasRole(bytes32 role, address account) public view returns (bool) {
+        if (role == DEFAULT_ADMIN_ROLE) {
+            return admins[account];
+        }
+        for (uint256 i = 0; i <= MAX_DEPTH && role != 0; i++) {
+            if (_granted(role, account)) {
+                return true;
+            }
+            role = parentOf[role];
+        }
+        return false;
+    }
+
+    /// @notice Put a role below another, or below none with 0
+    function setRoleParent(bytes32 role, bytes32 parent) external onlyAdmin {
+        _setParent(role, parent);
+    }
+
+    function _setParent(bytes32 role, bytes32 parent) private {
+        require(roleExists[role], "Unknown role");
+        require(parent == 0 || roleExists[parent], "Unknown parent");
+        parentOf[role] = parent;
+        // Neither this role nor one below it may end above itself, or too deep.
+        for (uint256 i = 0; i < roleList.length; i++) {
+            bytes32 above = roleList[i];
+            uint256 depth = 0;
+            while (above != 0) {
+                require(depth <= MAX_DEPTH, "Circular or too deep");
+                above = parentOf[above];
+                depth++;
+            }
+        }
+        emit RoleParentSet(role, parent);
+    }
+
+    function _granted(bytes32 role, address account) private view returns (bool) {
+        return members[role][account];
+    }
+
+    function _addRole(bytes32 role) private {
+        require(role != DEFAULT_ADMIN_ROLE && !roleExists[role], "Role already there");
+        require(roleList.length < 256, "Too many roles");
+        roleExists[role] = true;
+        roleList.push(role);
+    }
+
+    function _revoke(bytes32 role, address account) private {
+        if (role == DEFAULT_ADMIN_ROLE) {
+            _removeAdmin(account);
+            return;
+        }
+        delete members[role][account];
+        emit RoleRevoked(role, account);
+    }
+
+    function _addAdmin(address account) private {
+        require(!admins[account], "Already an admin");
+        admins[account] = true;
+        adminCount++;
+        emit RoleGranted(DEFAULT_ADMIN_ROLE, account);
+    }
+
+    function _removeAdmin(address account) private {
+        require(admins[account], "Not an admin");
+        require(adminCount > 1, "The last admin stays");
+        admins[account] = false;
+        adminCount--;
+        emit RoleRevoked(DEFAULT_ADMIN_ROLE, account);
+    }
+}

@@ -11,9 +11,12 @@
 //!
 //! Reference: <https://docs.openlaw.io/>
 
-use crate::{ConversionReport, FormatExporter, FormatImporter, InteropResult, LegalFormat};
-use legalis_core::{Condition, Effect, EffectType, Statute};
-use regex_lite::Regex;
+use crate::{
+    ConversionReport, FormatExporter, FormatImporter, InteropResult, LegalFormat, condition_expr,
+    loss, prose,
+};
+use legalis_core::text::comment_text;
+use legalis_core::{Effect, EffectType, Statute};
 
 /// OpenLaw format importer.
 pub struct OpenLawImporter;
@@ -24,87 +27,55 @@ impl OpenLawImporter {
         Self
     }
 
-    fn parse_variables(&self, text: &str) -> Vec<String> {
-        let re = Regex::new(r"\[\[([^\]]+)\]\]").expect("regex pattern is valid");
-        re.captures_iter(text)
-            .filter_map(|cap| cap.get(1).map(|m| m.as_str().to_string()))
-            .collect()
-    }
+    fn extract_statute_from_template(
+        &self,
+        template: &str,
+        index: usize,
+        report: &mut ConversionReport,
+    ) -> Statute {
+        let variables = prose::between(template, "[[", "]]");
+        let title =
+            prose::heading(template).unwrap_or_else(|| format!("OpenLaw Template {}", index + 1));
+        let id = prose::id_of(&title);
 
-    fn parse_conditionals(&self, text: &str) -> Vec<Condition> {
+        // The logic of the template is formal; what is left is prose.
         let mut conditions = Vec::new();
-        let re = Regex::new(r"<%\s*if\s+([^%>]+)\s*%>").expect("regex pattern is valid");
-
-        for cap in re.captures_iter(text) {
-            if let Some(condition_text) = cap.get(1) {
-                let condition_str = condition_text.as_str().trim();
-
-                // Parse simple conditions
-                if condition_str.contains(">=") {
-                    let parts: Vec<&str> = condition_str.split(">=").collect();
-                    if parts.len() == 2 {
-                        let var_name = parts[0].trim();
-                        let value = parts[1].trim();
-
-                        if var_name.to_lowercase().contains("age")
-                            && let Ok(age_val) = value.parse::<u32>()
-                        {
-                            conditions.push(Condition::Age {
-                                operator: legalis_core::ComparisonOp::GreaterOrEqual,
-                                value: age_val,
-                            });
-                        }
-                    }
+        let mut text = String::with_capacity(template.len());
+        let mut end = 0;
+        for tag in prose::tags(template, "<%", "%>") {
+            text.push_str(template.get(end..tag.range.start).unwrap_or_default());
+            end = tag.range.end;
+            let tag = tag.inside.trim();
+            let tag = tag.trim_matches(['=', '-']).trim();
+            match tag.split_once(char::is_whitespace) {
+                Some(("if", condition)) => {
+                    conditions.extend(prose::expression(condition, report));
                 }
+                Some(("else" | "elsif" | "elseif", _)) => {
+                    report.add_unsupported(format!("OpenLaw alternative: <% {tag} %>"));
+                }
+                None if tag == "else" => {
+                    report.add_unsupported("OpenLaw alternative: <% else %>");
+                }
+                _ => {}
+            }
+        }
+        text.push_str(template.get(end..).unwrap_or_default());
+        for condition in prose::conditions(&text, report) {
+            if !conditions.contains(&condition) {
+                conditions.push(condition);
             }
         }
 
-        conditions
-    }
-
-    fn extract_statute_from_template(&self, template: &str, index: usize) -> Statute {
-        let variables = self.parse_variables(template);
-        let conditions = self.parse_conditionals(template);
-
-        // Extract title from first heading if present
-        let title = if template.contains('#') {
-            let re = Regex::new(r"^#\s*(.+)$").expect("regex pattern is valid");
-            template
-                .lines()
-                .find_map(|line| {
-                    re.captures(line)
-                        .and_then(|cap| cap.get(1).map(|m| m.as_str().to_string()))
-                })
-                .unwrap_or_else(|| format!("OpenLaw Template {}", index + 1))
-        } else {
-            format!("OpenLaw Template {}", index + 1)
-        };
-
-        // Generate statute ID from title
-        let id = title
-            .to_lowercase()
-            .replace(|c: char| !c.is_alphanumeric(), "-")
-            .trim_matches('-')
-            .to_string();
-
-        // Determine effect type based on content
-        let effect_type = if template.to_lowercase().contains("grant")
-            || template.to_lowercase().contains("permit")
-        {
-            EffectType::Grant
-        } else if template.to_lowercase().contains("require")
-            || template.to_lowercase().contains("must")
-        {
-            EffectType::Obligation
-        } else {
-            EffectType::Grant
-        };
-
-        let mut effect = Effect::new(effect_type, "contract");
+        let effect_type = prose::modality(&text, &format!("'{title}'"), report);
+        let mut effect =
+            Effect::new(effect_type, "contract").with_parameter("text", template.trim());
 
         // Store variables as parameters
         for (i, var) in variables.iter().enumerate() {
-            effect.parameters.insert(format!("var_{}", i), var.clone());
+            effect
+                .parameters
+                .insert(format!("var_{}", i), var.to_string());
         }
 
         let mut statute = Statute::new(&id, &title, effect);
@@ -116,6 +87,30 @@ impl OpenLawImporter {
 
         statute
     }
+}
+
+/// How the exporter opens the last part of a template.
+const EFFECT: &str = "## Effect\n\nThis agreement ";
+
+/// What the exporter writes between two templates.
+const SEPARATOR: &str = "\n\n---\n\n";
+
+/// `source` cut at each [`SEPARATOR`] that a title follows.
+fn split_templates(source: &str) -> Vec<&str> {
+    let mut templates = Vec::new();
+    let mut start = 0;
+    for (at, _) in source.match_indices(SEPARATOR) {
+        let next = at + SEPARATOR.len();
+        if source
+            .get(next..)
+            .is_some_and(|rest| rest.starts_with("# "))
+        {
+            templates.push(source.get(start..at).unwrap_or_default());
+            start = next;
+        }
+    }
+    templates.push(source.get(start..).unwrap_or_default());
+    templates
 }
 
 impl Default for OpenLawImporter {
@@ -130,12 +125,16 @@ impl FormatImporter for OpenLawImporter {
     }
 
     fn import(&self, source: &str) -> InteropResult<(Vec<Statute>, ConversionReport)> {
+        crate::check_marks(self, source)?;
         let mut report = ConversionReport::new(LegalFormat::OpenLaw, LegalFormat::Legalis);
 
-        // Split by template sections (typically separated by double newlines or sections)
-        let templates: Vec<&str> = if source.contains("<%=") || source.contains("[[") {
+        let written = split_templates(source);
+        let templates: Vec<&str> = if written.len() > 1 {
+            written
+        } else if source.contains("<%=") || source.contains("[[") {
             vec![source]
         } else {
+            // Templates without logic are separated by empty lines.
             source
                 .split("\n\n\n")
                 .filter(|s| !s.trim().is_empty())
@@ -145,7 +144,7 @@ impl FormatImporter for OpenLawImporter {
         let mut statutes = Vec::new();
 
         for (i, template) in templates.iter().enumerate() {
-            let statute = self.extract_statute_from_template(template, i);
+            let statute = self.extract_statute_from_template(template, i, &mut report);
             statutes.push(statute);
         }
 
@@ -162,6 +161,8 @@ impl FormatImporter for OpenLawImporter {
         // OpenLaw templates typically contain [[ ]] for variables or <% %> for logic
         source.contains("[[") && source.contains("]]")
             || (source.contains("<%") && source.contains("%>"))
+            // What the exporter writes for a statute without either.
+            || source.contains(EFFECT)
     }
 }
 
@@ -174,11 +175,11 @@ impl OpenLawExporter {
         Self
     }
 
-    fn statute_to_template(&self, statute: &Statute) -> String {
+    fn statute_to_template(&self, statute: &Statute) -> InteropResult<String> {
         let mut template = String::new();
 
         // Add title as heading
-        template.push_str(&format!("# {}\n\n", statute.title));
+        template.push_str(&format!("# {}\n\n", comment_text(&statute.title)));
 
         // Note: Statute description not available in current structure
 
@@ -194,7 +195,7 @@ impl OpenLawExporter {
         if !var_names.is_empty() {
             template.push_str("## Variables\n\n");
             for var in &var_names {
-                template.push_str(&format!("[[{}]]\n", var));
+                template.push_str(&format!("[[{}]]\n", comment_text(var)));
             }
             template.push('\n');
         }
@@ -204,36 +205,15 @@ impl OpenLawExporter {
             template.push_str("## Conditions\n\n");
 
             for condition in &statute.preconditions {
-                match condition {
-                    Condition::Age { operator, value } => {
-                        let op_str = match operator {
-                            legalis_core::ComparisonOp::GreaterOrEqual => ">=",
-                            legalis_core::ComparisonOp::LessThan => "<",
-                            legalis_core::ComparisonOp::Equal => "==",
-                            legalis_core::ComparisonOp::GreaterThan => ">",
-                            legalis_core::ComparisonOp::LessOrEqual => "<=",
-                            legalis_core::ComparisonOp::NotEqual => "!=",
-                        };
-                        template.push_str(&format!("<% if age {} {} %>\n", op_str, value));
-                        template.push_str("Condition met: Age requirement satisfied\n");
-                        template.push_str("<% endif %>\n\n");
-                    }
-                    Condition::AttributeEquals { key, value } if key == "citizenship" => {
-                        template.push_str(&format!("<% if citizenship == \"{}\" %>\n", value));
-                        template.push_str("Condition met: Citizenship requirement satisfied\n");
-                        template.push_str("<% endif %>\n\n");
-                    }
-                    _ => {
-                        template.push_str("<% if custom_condition %>\n");
-                        template.push_str("Custom condition check\n");
-                        template.push_str("<% endif %>\n\n");
-                    }
-                }
+                let written = condition_expr::write(condition)?.text;
+                template.push_str(&format!(
+                    "<% if {written} %>\nCondition met\n<% endif %>\n\n"
+                ));
             }
         }
 
         // Add effect description
-        template.push_str("## Effect\n\n");
+        template.push_str(EFFECT);
         let effect_verb = match statute.effect.effect_type {
             EffectType::Grant => "GRANTS",
             EffectType::Obligation => "REQUIRES",
@@ -244,11 +224,12 @@ impl OpenLawExporter {
             EffectType::Custom => "AFFECTS",
         };
         template.push_str(&format!(
-            "This agreement {} {}\n",
-            effect_verb, statute.effect.description
+            "{} {}\n",
+            effect_verb,
+            comment_text(&statute.effect.description)
         ));
 
-        template
+        Ok(template)
     }
 }
 
@@ -258,29 +239,37 @@ impl Default for OpenLawExporter {
     }
 }
 
+impl OpenLawExporter {
+    /// Writes the document. Its report does not name every loss.
+    fn render(&self, statutes: &[Statute]) -> InteropResult<(String, ConversionReport)> {
+        let mut report = ConversionReport::new(LegalFormat::Legalis, LegalFormat::OpenLaw);
+        let mut output = String::new();
+
+        for (i, statute) in statutes.iter().enumerate() {
+            if i > 0 {
+                output.push_str(SEPARATOR);
+            }
+            prose::report_effect(statute, &mut report);
+            loss::text_conditions(statute, &mut report)?;
+            output.push_str(&self.statute_to_template(statute)?);
+        }
+
+        report.statutes_converted = statutes.len();
+        Ok((output, report))
+    }
+}
+
 impl FormatExporter for OpenLawExporter {
     fn format(&self) -> LegalFormat {
         LegalFormat::OpenLaw
     }
 
     fn export(&self, statutes: &[Statute]) -> InteropResult<(String, ConversionReport)> {
-        let mut report = ConversionReport::new(LegalFormat::Legalis, LegalFormat::OpenLaw);
-        let mut output = String::new();
-
-        for (i, statute) in statutes.iter().enumerate() {
-            if i > 0 {
-                output.push_str("\n\n---\n\n");
-            }
-            output.push_str(&self.statute_to_template(statute));
-        }
-
-        report.statutes_converted = statutes.len();
-        Ok((output, report))
+        crate::loss::with_report(statutes, self.format(), |s| self.render(s))
     }
 
-    fn can_represent(&self, _statute: &Statute) -> Vec<String> {
-        // OpenLaw can represent most statute features through its template system
-        Vec::new()
+    fn can_represent(&self, statute: &Statute) -> Vec<String> {
+        crate::loss::unrepresented(statute, self.format(), |s| self.render(s))
     }
 }
 
@@ -288,6 +277,7 @@ impl FormatExporter for OpenLawExporter {
 mod tests {
     use super::*;
     use legalis_core::ComparisonOp;
+    use legalis_core::Condition;
 
     #[test]
     fn test_openlaw_import_simple() {

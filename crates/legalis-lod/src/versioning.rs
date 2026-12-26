@@ -342,13 +342,18 @@ impl VersionHistory {
         &self.versions
     }
 
-    /// Compares two versions and generates a change summary.
+    /// The changes that lead from one version to a later one: those of every
+    /// version after `version1` up to and including `version2`, in the order
+    /// of the history. Empty when both are the same version.
+    ///
+    /// `None` when a version is not known, and when `version2` comes first:
+    /// a change does not say how to undo it.
     pub fn diff(&self, version1: &str, version2: &str) -> Option<Vec<Change>> {
-        let _v1 = self.get_version(version1)?;
-        let v2 = self.get_version(version2)?;
-
-        // Return changes from version2 (assuming it's newer)
-        Some(v2.changes.clone())
+        let position = |wanted: &str| self.versions.iter().position(|v| v.version == wanted);
+        let from = position(version1)?;
+        let to = position(version2)?;
+        let between = self.versions.get(from..=to)?.iter().skip(1);
+        Some(between.flat_map(|v| v.changes.iter().cloned()).collect())
     }
 
     /// Converts the version history to RDF triples.

@@ -1,0 +1,29 @@
+# @version ^0.3.0
+# @title AiModelPayments
+# @notice Register of an AI model (RiskAssessment) that runs off-chain
+
+owner: public(address)
+model_id: public(String[64])
+active: public(bool)
+model_hash: public(bytes32)
+
+event ModelUpdated:
+    model_id: String[64]
+    timestamp: uint256
+
+@external
+def __init__():
+    self.owner = msg.sender
+    self.model_id = "payments"
+    self.active = True
+
+@external
+def update_model(new_model_hash: bytes32):
+    assert msg.sender == self.owner, "Not authorized"
+    self.model_hash = new_model_hash
+    log ModelUpdated(self.model_id, block.timestamp)
+
+@external
+def deactivate():
+    assert msg.sender == self.owner, "Not authorized"
+    self.active = False

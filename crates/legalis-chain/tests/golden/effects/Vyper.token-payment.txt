@@ -1,0 +1,70 @@
+# @version ^0.3.4
+# @title Housing Allowance Act
+# @notice Auto-generated from Legalis-RS
+
+interface PaymentToken:
+    def decimals() -> uint8: view
+    def balanceOf(account: address) -> uint256: view
+    def transferFrom(sender: address, receiver: address, amount: uint256) -> bool: nonpayable
+
+owner: public(address)
+eligible: public(HashMap[address, bool])
+# The ERC-20 token the owner chose for the currency of the statute
+payment_token: public(address)
+# Total paid to each beneficiary, in base units of the token
+paid: public(HashMap[address, uint256])
+
+event EligibilityChecked:
+    entity: indexed(address)
+    result: bool
+
+event EffectApplied:
+    beneficiary: indexed(address)
+    effect_type: String[100]
+
+@external
+def __init__():
+    self.owner = msg.sender
+
+# Inputs:
+@external
+def check_eligibility() -> bool:
+    """Check if an entity meets the preconditions; reverts if it does not"""
+    log EligibilityChecked(msg.sender, True)
+    return True
+
+@external
+def apply_effect(beneficiary: address):
+    """Apply the legal effect"""
+    # MonetaryTransfer: Housing allowance (amount = 1050.50, currency = JPY)
+    assert msg.sender == self.owner, "Only owner can apply effects"
+    assert beneficiary != empty(address), "Invalid beneficiary"
+    amount: uint256 = self._payment_amount()
+    balance: uint256 = PaymentToken(self.payment_token).balanceOf(beneficiary)
+    self.paid[beneficiary] += amount
+    # Some tokens return nothing, others False instead of reverting.
+    assert PaymentToken(self.payment_token).transferFrom(self.owner, beneficiary, amount, default_return_value=True), "Payment failed"
+    assert PaymentToken(self.payment_token).balanceOf(beneficiary) == balance + amount, "Payment not received in full"
+    log EffectApplied(beneficiary, "MonetaryTransfer")
+
+@external
+def set_payment_token(token: address):
+    """Set the token of the payments, once. The owner answers for its value"""
+    assert msg.sender == self.owner, "Only owner can set the token"
+    assert self.payment_token == empty(address), "Token already set"
+    assert token.is_contract, "Not a token"
+    self.payment_token = token
+
+@internal
+@view
+def _payment_amount() -> uint256:
+    assert self.payment_token != empty(address), "Payment token not set"
+    units: uint256 = 10505 * 10 ** convert(PaymentToken(self.payment_token).decimals(), uint256)
+    assert units % 10 == 0, "Token has too few decimals"
+    return units / 10
+
+@external
+@view
+def payment_amount() -> uint256:
+    """What one application pays, in base units of the token; the owner has to approve it"""
+    return self._payment_amount()

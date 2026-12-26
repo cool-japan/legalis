@@ -1,0 +1,106 @@
+# Threat Model
+
+**Contract:** Bank
+**Platform:** Solidity
+**Kind of model:** DataFlow
+**Date:** 2026-04-01
+
+## Entry Points
+
+| Function | Line | Who can call it | Writes | Calls outside | Takes ether |
+|----------|------|-----------------|--------|---------------|-------------|
+| receive | 20 | **anyone** | none | none | yes |
+| pay | 21 | **anyone** | accounts, total, Owned.spent | IERC20.transferFrom | no |
+| sweep | 33 | the caller is checked | accounts | address.call | no |
+
+## Assets
+
+- Ether comes in through: receive
+- Ether or tokens move in: pay, sweep
+- Roles, the variables that decide who may call: Owned.owner
+- Other state that calls can change: accounts, total, Owned.spent
+- Code of others that the contract relies on: IERC20.transferFrom, address.call
+
+What they are worth, and to whom, is not in the source.
+
+## Data Flow
+
+Thin arrows are calls, dashed ones reads and thick ones writes.
+
+```mermaid
+graph LR
+    n1(["receive"]):::entry
+    n2(["pay"]):::entry
+    n3["Bank.hook"]:::internal
+    n6(["sweep"]):::entry
+    n7["_never"]:::internal
+    n10[("accounts")]:::variable
+    n11[("token")]:::variable
+    n12[("total")]:::variable
+    n13[("Owned.owner")]:::variable
+    n14[("Owned.spent")]:::variable
+    n15["Sums.plus"]:::internal
+    n16[["IERC20.transferFrom"]]:::external
+    n17["Owned.hook"]:::internal
+    n18[["address.call"]]:::external
+    n2 --> n3
+    n2 -.-> n10
+    n2 ==> n10
+    n2 -.-> n11
+    n2 --> n15
+    n2 --> n16
+    n3 -.-> n12
+    n3 ==> n12
+    n3 --> n17
+    n6 ==> n10
+    n6 --> n18
+    n17 -.-> n14
+    n17 ==> n14
+    classDef entry fill:#f4a261,stroke:#333,color:#000
+    classDef view fill:#8ecae6,stroke:#333,color:#000
+    classDef internal fill:#dddddd,stroke:#333,color:#000
+    classDef modifier fill:#cdb4db,stroke:#333,color:#000
+    classDef constructor fill:#b7e4c7,stroke:#333,color:#000
+    classDef variable fill:#ffe066,stroke:#333,color:#000
+    classDef external fill:#e5989b,stroke:#333,color:#000
+```
+
+## Trust Boundaries
+
+- From callers into the contract; anyone can cross it at: receive, pay
+- From the contract to the code of others: IERC20.transferFrom, address.call
+- From the results of these calls back into the contract
+
+## Scenarios
+
+### pay writes total after an external call (line 30)
+
+- Kind: Runtime Exploit (High)
+- Why: the transferFrom in line 25 can call back while total still has its old value
+- Remedy: write the state before the call, or use a reentrancy guard
+
+### sweep writes accounts after an external call (line 36)
+
+- Kind: Runtime Exploit (High)
+- Why: the call in line 34 can call back while accounts still has its old value
+- Remedy: write the state before the call, or use a reentrancy guard
+
+## Mitigations
+
+In the source, for the functions that change something:
+
+- Check of the caller, with: sweep; without: pay
+- Guard against re-entry by its name, with: none; without: pay, sweep
+- Event, with: pay; without: sweep
+
+To decide:
+
+- [ ] More than one key for each role
+- [ ] A delay before a change by a role takes effect
+- [ ] A way to stop the contract, and who may use it
+- [ ] Watching the events, and somebody who acts on them
+
+## Limits
+
+Written from the source alone, by rules. Go through it with the people who know what the
+contract is for, and write it anew when the source changes.

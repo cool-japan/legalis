@@ -7,9 +7,14 @@
 //! - Routing and signing workflow
 //! - Envelope status and events
 //!
-//! This module provides bidirectional conversion between DocuSign envelope
-//! format and legalis_core::Statute format.
+//! This module converts between the JSON of an envelope and
+//! [`legalis_core::Statute`]; it does not talk to DocuSign. An export needs
+//! the effect parameters `signer_email` (an RFC 5322 address) and
+//! `signer_name` of every statute. `envelope_id`, `envelope_status`,
+//! `email_subject`, `documents` and `carbon_copies` (both JSON) are written
+//! when they are there; no document, subject or id is made up.
 
+use crate::report_fields;
 use crate::{
     ConversionReport, FormatExporter, FormatImporter, InteropError, InteropResult, LegalFormat,
 };
@@ -165,7 +170,7 @@ impl DocuSignImporter {
         })
     }
 
-    fn convert_signer_to_statute(&self, signer: &DocuSignSigner) -> Statute {
+    fn convert_signer_to_statute(&self, signer: &DocuSignSigner) -> InteropResult<Statute> {
         let mut effect = Effect::new(EffectType::Obligation, "Sign document");
         effect
             .parameters
@@ -185,6 +190,7 @@ impl DocuSignImporter {
 
         // Add tab information
         if let Some(tabs) = &signer.tabs {
+            effect.parameters.insert("tabs".to_string(), json_of(tabs)?);
             if let Some(sign_tabs) = &tabs.sign_here_tabs {
                 effect
                     .parameters
@@ -197,8 +203,27 @@ impl DocuSignImporter {
             }
         }
 
-        Statute::new(&signer.recipient_id, &signer.name, effect)
+        Ok(Statute::new(&signer.recipient_id, &signer.name, effect))
     }
+}
+
+/// The kinds of recipients in the envelope that [`DocuSignRecipients`] has no
+/// field for, such as `witnesses` or `inPersonSigners`, with their number.
+fn other_recipients(source: &str) -> Vec<(String, usize)> {
+    #[derive(Deserialize)]
+    struct Envelope {
+        recipients: std::collections::BTreeMap<String, serde_json::Value>,
+    }
+    let Ok(envelope) = serde_json::from_str::<Envelope>(source) else {
+        return Vec::new();
+    };
+    let known = ["signers", "carbonCopies"];
+    let kinds = envelope.recipients.into_iter();
+    kinds
+        .filter(|(kind, _)| !known.contains(&kind.as_str()))
+        .filter_map(|(kind, value)| Some((kind, value.as_array()?.len())))
+        .filter(|&(_, count)| count > 0)
+        .collect()
 }
 
 impl Default for DocuSignImporter {
@@ -220,8 +245,40 @@ impl FormatImporter for DocuSignImporter {
         // Convert signers to statutes (signing obligations)
         if let Some(signers) = envelope.recipients.signers {
             for signer in &signers {
-                statutes.push(self.convert_signer_to_statute(signer));
+                statutes.push(self.convert_signer_to_statute(signer)?);
             }
+        }
+
+        // The values of the envelope as a whole.
+        let mut values = vec![
+            ("envelope_id", envelope.envelope_id.clone()),
+            ("envelope_status", envelope.status.clone()),
+            ("email_subject", envelope.email_subject.clone()),
+        ];
+        if !envelope.documents.is_empty() {
+            values.push(("documents", json_of(&envelope.documents)?));
+        }
+        if let Some(copies) = &envelope.recipients.carbon_copies {
+            values.push(("carbon_copies", json_of(copies)?));
+        }
+        for statute in &mut statutes {
+            for (name, value) in &values {
+                if !value.is_empty() {
+                    statute
+                        .effect
+                        .parameters
+                        .insert((*name).to_string(), value.clone());
+                }
+            }
+        }
+        if envelope.custom_fields.is_some() {
+            report.add_unsupported("the custom fields of the envelope are not read");
+        }
+
+        for (kind, count) in other_recipients(source) {
+            report.add_unsupported(format!(
+                "{count} recipient(s) of the kind '{kind}' are not imported"
+            ));
         }
 
         report.statutes_converted = statutes.len();
@@ -255,30 +312,46 @@ impl DocuSignExporter {
         Self
     }
 
-    fn convert_statute_to_signer(&self, statute: &Statute, routing_order: usize) -> DocuSignSigner {
-        let email = statute
-            .effect
-            .parameters
-            .get("signer_email")
-            .cloned()
-            .unwrap_or_else(|| format!("signer{}@example.com", routing_order));
-
-        let name = statute
-            .effect
-            .parameters
-            .get("signer_name")
-            .cloned()
-            .unwrap_or_else(|| statute.title.clone());
-
-        DocuSignSigner {
-            recipient_id: statute.id.clone(),
-            email,
-            name,
-            routing_order: routing_order.to_string(),
-            status: statute.effect.parameters.get("status").cloned(),
-            tabs: None,
+    fn convert_statute_to_signer(
+        &self,
+        statute: &Statute,
+        routing_order: usize,
+    ) -> InteropResult<DocuSignSigner> {
+        let email = report_fields::need(statute, "signer_email")?;
+        if !report_fields::is_email(email) {
+            return Err(report_fields::invalid(
+                statute,
+                format!("signer_email '{email}' is no e-mail address (RFC 5322)"),
+            ));
         }
+        let tabs = report_fields::optional(statute, "tabs")
+            .map(|text| value_of::<DocuSignTabs>(statute, "tabs", text))
+            .transpose()?;
+
+        Ok(DocuSignSigner {
+            recipient_id: statute.id.clone(),
+            email: email.to_string(),
+            name: report_fields::need(statute, "signer_name")?.to_string(),
+            routing_order: report_fields::optional(statute, "routing_order")
+                .map_or_else(|| routing_order.to_string(), str::to_string),
+            status: statute.effect.parameters.get("status").cloned(),
+            tabs,
+        })
     }
+}
+
+fn json_of<T: Serialize>(value: &T) -> InteropResult<String> {
+    serde_json::to_string(value)
+        .map_err(|e| InteropError::SerializationError(format!("JSON serialization failed: {}", e)))
+}
+
+fn value_of<T: for<'de> Deserialize<'de>>(
+    statute: &Statute,
+    name: &str,
+    text: &str,
+) -> InteropResult<T> {
+    serde_json::from_str(text)
+        .map_err(|e| report_fields::invalid(statute, format!("'{name}' cannot be read: {e}")))
 }
 
 impl Default for DocuSignExporter {
@@ -287,34 +360,49 @@ impl Default for DocuSignExporter {
     }
 }
 
-impl FormatExporter for DocuSignExporter {
-    fn format(&self) -> LegalFormat {
-        LegalFormat::DocuSign
-    }
-
-    fn export(&self, statutes: &[Statute]) -> InteropResult<(String, ConversionReport)> {
+impl DocuSignExporter {
+    /// Writes the envelope definition. Its report does not name every loss.
+    fn render(&self, statutes: &[Statute]) -> InteropResult<(String, ConversionReport)> {
         let mut report = ConversionReport::new(LegalFormat::Legalis, LegalFormat::DocuSign);
 
-        let signers: Vec<DocuSignSigner> = statutes
+        let signers = statutes
             .iter()
             .enumerate()
             .map(|(i, s)| self.convert_statute_to_signer(s, i + 1))
-            .collect();
+            .collect::<InteropResult<Vec<_>>>()?;
+
+        let agreed = |name| report_fields::agreed(statutes, name);
+        let first = statutes.first();
+        let documents: Vec<DocuSignDocument> = match (agreed("documents")?, first) {
+            (Some(text), Some(first)) => value_of(first, "documents", &text)?,
+            _ => Vec::new(),
+        };
+        let carbon_copies = match (agreed("carbon_copies")?, first) {
+            (Some(text), Some(first)) => Some(value_of(first, "carbon_copies", &text)?),
+            _ => None,
+        };
+        if documents.is_empty() {
+            report.add_warning(
+                "the envelope has no document to sign; add one before sending it".to_string(),
+            );
+        }
+        let email_subject = agreed("email_subject")?.unwrap_or_default();
+        if email_subject.is_empty() {
+            report.add_warning(
+                "the envelope has no e-mail subject; DocuSign needs one to send it".to_string(),
+            );
+        }
 
         let envelope = DocuSignEnvelope {
-            envelope_id: "ENV-001".to_string(),
-            status: "created".to_string(),
-            email_subject: "Please sign this document".to_string(),
-            documents: vec![DocuSignDocument {
-                document_id: "1".to_string(),
-                name: "Legal Document".to_string(),
-                file_extension: "pdf".to_string(),
-                order: "1".to_string(),
-                pages: None,
-            }],
+            // DocuSign gives the id when it creates the envelope.
+            envelope_id: agreed("envelope_id")?.unwrap_or_default(),
+            // A definition that has not been sent is a draft.
+            status: agreed("envelope_status")?.unwrap_or_else(|| "created".to_string()),
+            email_subject,
+            documents,
             recipients: DocuSignRecipients {
                 signers: Some(signers),
-                carbon_copies: None,
+                carbon_copies,
             },
             custom_fields: None,
         };
@@ -327,9 +415,19 @@ impl FormatExporter for DocuSignExporter {
 
         Ok((json, report))
     }
+}
 
-    fn can_represent(&self, _statute: &Statute) -> Vec<String> {
-        Vec::new()
+impl FormatExporter for DocuSignExporter {
+    fn format(&self) -> LegalFormat {
+        LegalFormat::DocuSign
+    }
+
+    fn export(&self, statutes: &[Statute]) -> InteropResult<(String, ConversionReport)> {
+        crate::loss::with_report(statutes, self.format(), |s| self.render(s))
+    }
+
+    fn can_represent(&self, statute: &Statute) -> Vec<String> {
+        crate::loss::unrepresented(statute, self.format(), |s| self.render(s))
     }
 }
 
@@ -397,15 +495,29 @@ mod tests {
     fn test_docusign_export() {
         let exporter = DocuSignExporter::new();
 
-        let statute = Statute::new(
+        let mut statute = Statute::new(
             "signer-1",
-            "John Doe",
+            "Signature",
             Effect::new(EffectType::Obligation, "Sign document"),
         );
+        statute
+            .effect
+            .parameters
+            .insert("signer_name".to_string(), "John Doe".to_string());
+        assert!(exporter.export(std::slice::from_ref(&statute)).is_err());
+        statute
+            .effect
+            .parameters
+            .insert("signer_email".to_string(), "not an address".to_string());
+        assert!(exporter.export(std::slice::from_ref(&statute)).is_err());
+        statute
+            .effect
+            .parameters
+            .insert("signer_email".to_string(), "john@example.org".to_string());
 
         let (output, report) = exporter.export(&[statute]).unwrap();
         assert_eq!(report.statutes_converted, 1);
-        assert!(output.contains("ENV-001"));
+        assert!(!output.contains("ENV-001") && !output.contains("Legal Document"));
         assert!(output.contains("John Doe"));
     }
 
@@ -436,7 +548,11 @@ mod tests {
 
         // Verify the exported JSON is valid
         let envelope: DocuSignEnvelope = serde_json::from_str(&output).unwrap();
-        assert!(envelope.recipients.signers.is_some());
-        assert_eq!(envelope.recipients.signers.unwrap().len(), 1);
+        let signers = envelope.recipients.signers.unwrap();
+        assert_eq!(signers.len(), 1);
+        assert_eq!(signers[0].email, "alice@example.com");
+        assert_eq!(envelope.envelope_id, "abc123");
+        assert_eq!(envelope.status, "sent");
+        assert_eq!(envelope.email_subject, "Sign contract");
     }
 }

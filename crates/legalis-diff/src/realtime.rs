@@ -1,36 +1,62 @@
-//! Real-time diff streaming and collaborative editing.
+//! Editing a statute together, and telling others about it.
 //!
-//! This module provides real-time diff capabilities including:
-//! - WebSocket-based real-time diff updates
-//! - Live collaborative editing with diff tracking
-//! - Incremental diff streaming for large documents
-//! - Server-sent events for diff notifications
-//! - Real-time conflict resolution
+//! - [`RealtimeDiffServer`] keeps the statute of each session, carries out the
+//!   changes that are submitted, and finds and resolves conflicts between
+//!   changes that were made at the same time.
+//! - [`ServerSentEvents`] hands every update of a statute to its subscribers in
+//!   this process.
+//! - `EventServer` (feature `event-server`) sends them on over HTTPS, as
+//!   server-sent events and over WebSocket.
+//!
+//! The sessions live in memory. Who submits a change is what the caller says:
+//! authenticate users before you call.
 //!
 //! # Examples
 //!
 //! ```
-//! use legalis_diff::realtime::{RealtimeDiffServer, DiffUpdate, UpdateType};
-//! use legalis_core::{Statute, Effect, EffectType};
+//! use legalis_core::{Effect, EffectType, Statute};
+//! use legalis_diff::diff;
+//! use legalis_diff::realtime::{RealtimeDiffServer, ServerSentEvents, UpdateType};
 //!
-//! let server = RealtimeDiffServer::new();
-//! let session_id = server.create_session("statute-123");
+//! let events = ServerSentEvents::new();
+//! let subscriber = events.subscribe("law");
+//! let server = RealtimeDiffServer::new().with_events(events.clone());
 //!
-//! // Simulate a diff update
-//! let statute = Statute::new("statute-123", "Test", Effect::new(EffectType::Grant, "Benefit"));
+//! let law = Statute::new("law", "Old", Effect::new(EffectType::Grant, "Benefit"));
+//! let session = server.create_session_with(law.clone());
+//!
+//! let mut edited = law.clone();
+//! edited.title = "New".to_string();
+//! let change = diff(&law, &edited)?.changes.remove(0);
+//!
+//! let update = server.submit_change(&session, "user-1", change)?;
+//! assert_eq!(update.update_type, UpdateType::Incremental);
+//! assert_eq!(server.current_statute(&session)?.title, "New");
+//! assert_eq!(events.take(&subscriber)?.updates.len(), 1);
+//! # Ok::<(), legalis_diff::DiffError>(())
 //! ```
 
-use crate::{Change, ChangeType, DiffResult, StatuteDiff};
+use crate::{Change, DiffResult, StatuteDiff};
 use legalis_core::Statute;
+use legalis_core::clock::{Clock, SystemClock};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
 use uuid::Uuid;
+
+mod events;
+#[cfg(feature = "event-server")]
+mod server;
+mod session;
+
+pub use events::{Delivery, Event, Resumed, ServerSentEvents};
+#[cfg(feature = "event-server")]
+pub use server::{BearerToken, EventAccess, EventServer, EventServerOptions};
+pub use session::RealtimeDiffServer;
 
 /// Types of diff updates in real-time streaming.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum UpdateType {
-    /// Initial diff computed
+    /// Initial diff computed. This crate does not send it; it is for callers
+    /// that send updates of their own.
     Initial,
     /// Incremental change applied
     Incremental,
@@ -53,13 +79,14 @@ pub struct DiffUpdate {
     pub update_type: UpdateType,
     /// Timestamp of the update (milliseconds since epoch)
     pub timestamp: u64,
-    /// The actual diff or change
+    /// What the update changed in the statute. For a conflict: what the
+    /// submitted change would have changed, had it been accepted.
     pub diff: Option<StatuteDiff>,
     /// Individual change (for incremental updates)
     pub change: Option<Change>,
     /// Conflict information (if any)
     pub conflict: Option<ConflictInfo>,
-    /// User who made the change
+    /// User who made the change, as named by the caller
     pub user_id: Option<String>,
 }
 
@@ -70,7 +97,7 @@ pub struct ConflictInfo {
     pub conflict_type: ConflictType,
     /// Description of the conflict
     pub description: String,
-    /// Conflicting changes
+    /// The accepted change, if one can be named, and then the submitted one
     pub conflicting_changes: Vec<Change>,
     /// Suggested resolution
     pub suggested_resolution: Option<ConflictResolution>,
@@ -92,568 +119,18 @@ pub enum ConflictType {
 /// Resolution strategy for conflicts.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ConflictResolution {
-    /// Use the first change
+    /// Keep the accepted change
     UseFirst,
-    /// Use the second change
+    /// Replace it by the submitted change
     UseSecond,
-    /// Merge both changes
+    /// Combine both changes; an error where they exclude each other
     Merge,
-    /// Custom resolution with merged change
+    /// Another change of the same field, made from the current statute or from
+    /// the one the submitted change was made from
     Custom { merged_change: Change },
 }
 
-/// A collaborative editing session.
-#[derive(Debug, Clone)]
-struct Session {
-    /// Session ID
-    #[allow(dead_code)]
-    id: String,
-    /// Statute being edited
-    #[allow(dead_code)]
-    statute_id: String,
-    /// Current statute state
-    #[allow(dead_code)]
-    current_state: Statute,
-    /// Active users in this session
-    active_users: Vec<String>,
-    /// Pending changes that haven't been applied
-    pending_changes: Vec<Change>,
-    /// Update history
-    history: Vec<DiffUpdate>,
-}
-
-/// Real-time diff server for managing collaborative editing sessions.
-///
-/// # Examples
-///
-/// ```
-/// use legalis_diff::realtime::RealtimeDiffServer;
-///
-/// let server = RealtimeDiffServer::new();
-/// let session = server.create_session("statute-123");
-/// println!("Created session: {}", session);
-/// ```
-#[derive(Clone)]
-pub struct RealtimeDiffServer {
-    sessions: Arc<Mutex<HashMap<String, Session>>>,
-}
-
-impl Default for RealtimeDiffServer {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl RealtimeDiffServer {
-    /// Creates a new real-time diff server.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use legalis_diff::realtime::RealtimeDiffServer;
-    ///
-    /// let server = RealtimeDiffServer::new();
-    /// ```
-    pub fn new() -> Self {
-        Self {
-            sessions: Arc::new(Mutex::new(HashMap::new())),
-        }
-    }
-
-    /// Creates a new collaborative editing session.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use legalis_diff::realtime::RealtimeDiffServer;
-    ///
-    /// let server = RealtimeDiffServer::new();
-    /// let session_id = server.create_session("statute-123");
-    /// assert!(!session_id.is_empty());
-    /// ```
-    pub fn create_session(&self, statute_id: &str) -> String {
-        let session_id = Uuid::new_v4().to_string();
-        let statute = Statute::new(
-            statute_id,
-            "Placeholder",
-            legalis_core::Effect::new(legalis_core::EffectType::Grant, "Placeholder effect"),
-        );
-
-        let session = Session {
-            id: session_id.clone(),
-            statute_id: statute_id.to_string(),
-            current_state: statute,
-            active_users: Vec::new(),
-            pending_changes: Vec::new(),
-            history: Vec::new(),
-        };
-
-        self.sessions
-            .lock()
-            .expect("sessions mutex poisoned")
-            .insert(session_id.clone(), session);
-        session_id
-    }
-
-    /// Joins a user to a session.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use legalis_diff::realtime::RealtimeDiffServer;
-    ///
-    /// let server = RealtimeDiffServer::new();
-    /// let session_id = server.create_session("statute-123");
-    /// let result = server.join_session(&session_id, "user-1");
-    /// assert!(result.is_ok());
-    /// ```
-    pub fn join_session(&self, session_id: &str, user_id: &str) -> DiffResult<()> {
-        let mut sessions = self.sessions.lock().expect("mutex poisoned");
-        if let Some(session) = sessions.get_mut(session_id) {
-            if !session.active_users.contains(&user_id.to_string()) {
-                session.active_users.push(user_id.to_string());
-            }
-            Ok(())
-        } else {
-            Err(crate::DiffError::InvalidComparison(format!(
-                "Session not found: {}",
-                session_id
-            )))
-        }
-    }
-
-    /// Leaves a session.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use legalis_diff::realtime::RealtimeDiffServer;
-    ///
-    /// let server = RealtimeDiffServer::new();
-    /// let session_id = server.create_session("statute-123");
-    /// server.join_session(&session_id, "user-1").unwrap();
-    /// let result = server.leave_session(&session_id, "user-1");
-    /// assert!(result.is_ok());
-    /// ```
-    pub fn leave_session(&self, session_id: &str, user_id: &str) -> DiffResult<()> {
-        let mut sessions = self.sessions.lock().expect("mutex poisoned");
-        if let Some(session) = sessions.get_mut(session_id) {
-            session.active_users.retain(|u| u != user_id);
-            Ok(())
-        } else {
-            Err(crate::DiffError::InvalidComparison(format!(
-                "Session not found: {}",
-                session_id
-            )))
-        }
-    }
-
-    /// Submits a change to a session.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use legalis_diff::realtime::{RealtimeDiffServer};
-    /// use legalis_diff::{Change, ChangeType, ChangeTarget};
-    ///
-    /// let server = RealtimeDiffServer::new();
-    /// let session_id = server.create_session("statute-123");
-    /// server.join_session(&session_id, "user-1").unwrap();
-    ///
-    /// let change = Change {
-    ///     change_type: ChangeType::Modified,
-    ///     target: ChangeTarget::Title,
-    ///     description: "Updated title".to_string(),
-    ///     old_value: Some("Old".to_string()),
-    ///     new_value: Some("New".to_string()),
-    /// };
-    ///
-    /// let update = server.submit_change(&session_id, "user-1", change).unwrap();
-    /// ```
-    pub fn submit_change(
-        &self,
-        session_id: &str,
-        user_id: &str,
-        change: Change,
-    ) -> DiffResult<DiffUpdate> {
-        let mut sessions = self.sessions.lock().expect("mutex poisoned");
-        if let Some(session) = sessions.get_mut(session_id) {
-            // Check for conflicts
-            let conflict = self.detect_conflict(&session.pending_changes, &change);
-
-            let update = DiffUpdate {
-                update_id: Uuid::new_v4().to_string(),
-                session_id: session_id.to_string(),
-                update_type: if conflict.is_some() {
-                    UpdateType::Conflict
-                } else {
-                    UpdateType::Incremental
-                },
-                timestamp: current_timestamp(),
-                diff: None,
-                change: Some(change.clone()),
-                conflict,
-                user_id: Some(user_id.to_string()),
-            };
-
-            session.pending_changes.push(change);
-            session.history.push(update.clone());
-
-            Ok(update)
-        } else {
-            Err(crate::DiffError::InvalidComparison(format!(
-                "Session not found: {}",
-                session_id
-            )))
-        }
-    }
-
-    /// Detects conflicts between pending changes and a new change.
-    fn detect_conflict(&self, pending: &[Change], new_change: &Change) -> Option<ConflictInfo> {
-        for pending_change in pending {
-            // Check if they target the same thing
-            if pending_change.target == new_change.target {
-                // If both are modifications, it's a concurrent modification conflict
-                if pending_change.change_type == ChangeType::Modified
-                    && new_change.change_type == ChangeType::Modified
-                {
-                    return Some(ConflictInfo {
-                        conflict_type: ConflictType::ConcurrentModification,
-                        description: format!(
-                            "Concurrent modifications detected on {}",
-                            new_change.target
-                        ),
-                        conflicting_changes: vec![pending_change.clone(), new_change.clone()],
-                        suggested_resolution: Some(ConflictResolution::UseSecond),
-                    });
-                }
-
-                // Check for incompatible changes (e.g., one adds, one removes the same thing)
-                if (pending_change.change_type == ChangeType::Added
-                    && new_change.change_type == ChangeType::Removed)
-                    || (pending_change.change_type == ChangeType::Removed
-                        && new_change.change_type == ChangeType::Added)
-                {
-                    return Some(ConflictInfo {
-                        conflict_type: ConflictType::IncompatibleChanges,
-                        description: format!(
-                            "Incompatible changes detected on {}",
-                            new_change.target
-                        ),
-                        conflicting_changes: vec![pending_change.clone(), new_change.clone()],
-                        suggested_resolution: Some(ConflictResolution::UseSecond),
-                    });
-                }
-            }
-        }
-        None
-    }
-
-    /// Resolves a conflict with the given resolution strategy.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use legalis_diff::realtime::{RealtimeDiffServer, ConflictResolution};
-    /// use legalis_diff::{Change, ChangeType, ChangeTarget};
-    ///
-    /// let server = RealtimeDiffServer::new();
-    /// let session_id = server.create_session("statute-123");
-    /// server.join_session(&session_id, "user-1").unwrap();
-    ///
-    /// let change1 = Change {
-    ///     change_type: ChangeType::Modified,
-    ///     target: ChangeTarget::Title,
-    ///     description: "Update 1".to_string(),
-    ///     old_value: Some("Old".to_string()),
-    ///     new_value: Some("New1".to_string()),
-    /// };
-    ///
-    /// let change2 = Change {
-    ///     change_type: ChangeType::Modified,
-    ///     target: ChangeTarget::Title,
-    ///     description: "Update 2".to_string(),
-    ///     old_value: Some("Old".to_string()),
-    ///     new_value: Some("New2".to_string()),
-    /// };
-    ///
-    /// server.submit_change(&session_id, "user-1", change1).unwrap();
-    /// let update = server.submit_change(&session_id, "user-2", change2).unwrap();
-    ///
-    /// if update.conflict.is_some() {
-    ///     server.resolve_conflict(&session_id, &update.update_id, ConflictResolution::UseSecond).unwrap();
-    /// }
-    /// ```
-    pub fn resolve_conflict(
-        &self,
-        session_id: &str,
-        update_id: &str,
-        resolution: ConflictResolution,
-    ) -> DiffResult<DiffUpdate> {
-        let mut sessions = self.sessions.lock().expect("mutex poisoned");
-        if let Some(session) = sessions.get_mut(session_id) {
-            // Find the conflicting update
-            if let Some(conflicting_update) = session
-                .history
-                .iter()
-                .find(|u| u.update_id == update_id)
-                .cloned()
-            {
-                let resolved_update = DiffUpdate {
-                    update_id: Uuid::new_v4().to_string(),
-                    session_id: session_id.to_string(),
-                    update_type: UpdateType::ConflictResolved,
-                    timestamp: current_timestamp(),
-                    diff: None,
-                    change: match resolution {
-                        ConflictResolution::UseFirst => conflicting_update
-                            .conflict
-                            .as_ref()
-                            .and_then(|c| c.conflicting_changes.first().cloned()),
-                        ConflictResolution::UseSecond => conflicting_update
-                            .conflict
-                            .as_ref()
-                            .and_then(|c| c.conflicting_changes.get(1).cloned()),
-                        ConflictResolution::Merge => {
-                            // Simple merge: use second change
-                            conflicting_update
-                                .conflict
-                                .as_ref()
-                                .and_then(|c| c.conflicting_changes.get(1).cloned())
-                        }
-                        ConflictResolution::Custom { merged_change } => Some(merged_change),
-                    },
-                    conflict: None,
-                    user_id: None,
-                };
-
-                session.history.push(resolved_update.clone());
-                Ok(resolved_update)
-            } else {
-                Err(crate::DiffError::InvalidComparison(format!(
-                    "Update not found: {}",
-                    update_id
-                )))
-            }
-        } else {
-            Err(crate::DiffError::InvalidComparison(format!(
-                "Session not found: {}",
-                session_id
-            )))
-        }
-    }
-
-    /// Gets the update history for a session.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use legalis_diff::realtime::RealtimeDiffServer;
-    ///
-    /// let server = RealtimeDiffServer::new();
-    /// let session_id = server.create_session("statute-123");
-    /// let history = server.get_history(&session_id).unwrap();
-    /// ```
-    pub fn get_history(&self, session_id: &str) -> DiffResult<Vec<DiffUpdate>> {
-        let sessions = self.sessions.lock().expect("mutex poisoned");
-        if let Some(session) = sessions.get(session_id) {
-            Ok(session.history.clone())
-        } else {
-            Err(crate::DiffError::InvalidComparison(format!(
-                "Session not found: {}",
-                session_id
-            )))
-        }
-    }
-
-    /// Gets active users in a session.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use legalis_diff::realtime::RealtimeDiffServer;
-    ///
-    /// let server = RealtimeDiffServer::new();
-    /// let session_id = server.create_session("statute-123");
-    /// server.join_session(&session_id, "user-1").unwrap();
-    /// let users = server.get_active_users(&session_id).unwrap();
-    /// assert_eq!(users.len(), 1);
-    /// ```
-    pub fn get_active_users(&self, session_id: &str) -> DiffResult<Vec<String>> {
-        let sessions = self.sessions.lock().expect("mutex poisoned");
-        if let Some(session) = sessions.get(session_id) {
-            Ok(session.active_users.clone())
-        } else {
-            Err(crate::DiffError::InvalidComparison(format!(
-                "Session not found: {}",
-                session_id
-            )))
-        }
-    }
-
-    /// Ends a session.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use legalis_diff::realtime::RealtimeDiffServer;
-    ///
-    /// let server = RealtimeDiffServer::new();
-    /// let session_id = server.create_session("statute-123");
-    /// let result = server.end_session(&session_id);
-    /// assert!(result.is_ok());
-    /// ```
-    pub fn end_session(&self, session_id: &str) -> DiffResult<DiffUpdate> {
-        let mut sessions = self.sessions.lock().expect("mutex poisoned");
-        if sessions.remove(session_id).is_some() {
-            Ok(DiffUpdate {
-                update_id: Uuid::new_v4().to_string(),
-                session_id: session_id.to_string(),
-                update_type: UpdateType::SessionEnded,
-                timestamp: current_timestamp(),
-                diff: None,
-                change: None,
-                conflict: None,
-                user_id: None,
-            })
-        } else {
-            Err(crate::DiffError::InvalidComparison(format!(
-                "Session not found: {}",
-                session_id
-            )))
-        }
-    }
-}
-
-/// Server-sent events handler for diff notifications.
-///
-/// # Examples
-///
-/// ```
-/// use legalis_diff::realtime::ServerSentEvents;
-///
-/// let sse = ServerSentEvents::new();
-/// let subscriber = sse.subscribe("statute-123");
-/// println!("Subscribed: {}", subscriber);
-/// ```
-#[derive(Clone)]
-pub struct ServerSentEvents {
-    subscribers: Arc<Mutex<HashMap<String, Vec<String>>>>,
-}
-
-impl Default for ServerSentEvents {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl ServerSentEvents {
-    /// Creates a new SSE handler.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use legalis_diff::realtime::ServerSentEvents;
-    ///
-    /// let sse = ServerSentEvents::new();
-    /// ```
-    pub fn new() -> Self {
-        Self {
-            subscribers: Arc::new(Mutex::new(HashMap::new())),
-        }
-    }
-
-    /// Subscribes to updates for a statute.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use legalis_diff::realtime::ServerSentEvents;
-    ///
-    /// let sse = ServerSentEvents::new();
-    /// let subscriber_id = sse.subscribe("statute-123");
-    /// assert!(!subscriber_id.is_empty());
-    /// ```
-    pub fn subscribe(&self, statute_id: &str) -> String {
-        let subscriber_id = Uuid::new_v4().to_string();
-        let mut subscribers = self.subscribers.lock().expect("mutex poisoned");
-        subscribers
-            .entry(statute_id.to_string())
-            .or_default()
-            .push(subscriber_id.clone());
-        subscriber_id
-    }
-
-    /// Unsubscribes from updates.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use legalis_diff::realtime::ServerSentEvents;
-    ///
-    /// let sse = ServerSentEvents::new();
-    /// let subscriber_id = sse.subscribe("statute-123");
-    /// sse.unsubscribe("statute-123", &subscriber_id);
-    /// ```
-    pub fn unsubscribe(&self, statute_id: &str, subscriber_id: &str) {
-        let mut subscribers = self.subscribers.lock().expect("mutex poisoned");
-        if let Some(subs) = subscribers.get_mut(statute_id) {
-            subs.retain(|s| s != subscriber_id);
-        }
-    }
-
-    /// Notifies all subscribers of an update.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use legalis_diff::realtime::{ServerSentEvents, DiffUpdate, UpdateType};
-    ///
-    /// let sse = ServerSentEvents::new();
-    /// sse.subscribe("statute-123");
-    ///
-    /// let update = DiffUpdate {
-    ///     update_id: "update-1".to_string(),
-    ///     session_id: "session-1".to_string(),
-    ///     update_type: UpdateType::Initial,
-    ///     timestamp: 1000000,
-    ///     diff: None,
-    ///     change: None,
-    ///     conflict: None,
-    ///     user_id: None,
-    /// };
-    ///
-    /// let count = sse.notify("statute-123", &update);
-    /// ```
-    pub fn notify(&self, statute_id: &str, _update: &DiffUpdate) -> usize {
-        let subscribers = self.subscribers.lock().expect("mutex poisoned");
-        if let Some(subs) = subscribers.get(statute_id) {
-            // In a real implementation, this would send the update to each subscriber
-            // For now, we just return the count
-            subs.len()
-        } else {
-            0
-        }
-    }
-
-    /// Gets subscriber count for a statute.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use legalis_diff::realtime::ServerSentEvents;
-    ///
-    /// let sse = ServerSentEvents::new();
-    /// sse.subscribe("statute-123");
-    /// assert_eq!(sse.subscriber_count("statute-123"), 1);
-    /// ```
-    pub fn subscriber_count(&self, statute_id: &str) -> usize {
-        let subscribers = self.subscribers.lock().expect("mutex poisoned");
-        subscribers.get(statute_id).map(|s| s.len()).unwrap_or(0)
-    }
-}
-
-/// Incremental diff streamer for large documents.
+/// Splits a diff into updates of one change each.
 ///
 /// # Examples
 ///
@@ -667,7 +144,7 @@ impl ServerSentEvents {
 pub struct IncrementalStreamer {
     /// Current statute state
     current: Statute,
-    /// Chunk size for streaming
+    /// The most updates in one chunk
     chunk_size: usize,
 }
 
@@ -686,11 +163,12 @@ impl IncrementalStreamer {
     pub fn new(statute: Statute) -> Self {
         Self {
             current: statute,
-            chunk_size: 100, // Default chunk size
+            chunk_size: 100,
         }
     }
 
-    /// Sets the chunk size for streaming.
+    /// Sets the most updates in one chunk of [`Self::stream_chunks`], at
+    /// least 1.
     ///
     /// # Examples
     ///
@@ -702,11 +180,11 @@ impl IncrementalStreamer {
     /// let streamer = IncrementalStreamer::new(statute).with_chunk_size(50);
     /// ```
     pub fn with_chunk_size(mut self, size: usize) -> Self {
-        self.chunk_size = size;
+        self.chunk_size = size.max(1);
         self
     }
 
-    /// Streams the diff incrementally.
+    /// The diff as a list of updates, one for each change.
     ///
     /// # Examples
     ///
@@ -725,192 +203,61 @@ impl IncrementalStreamer {
     /// let chunks = streamer.stream_diff(&new).unwrap();
     /// ```
     pub fn stream_diff(&self, new_statute: &Statute) -> DiffResult<Vec<DiffUpdate>> {
-        let full_diff = crate::diff(&self.current, new_statute)?;
-        let mut updates = Vec::new();
+        let diff = crate::diff(&self.current, new_statute)?;
+        let updates = diff.changes.into_iter().map(|change| DiffUpdate {
+            change: Some(change),
+            ..update("stream", UpdateType::Incremental, &SystemClock)
+        });
+        Ok(updates.collect())
+    }
 
-        // Split changes into chunks
-        for chunk in full_diff.changes.chunks(self.chunk_size) {
-            for change in chunk {
-                updates.push(DiffUpdate {
-                    update_id: Uuid::new_v4().to_string(),
-                    session_id: "stream".to_string(),
-                    update_type: UpdateType::Incremental,
-                    timestamp: current_timestamp(),
-                    diff: None,
-                    change: Some(change.clone()),
-                    conflict: None,
-                    user_id: None,
-                });
-            }
-        }
-
-        Ok(updates)
+    /// The updates of [`Self::stream_diff`] in chunks, to be sent one by one.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::stream_diff`].
+    pub fn stream_chunks(&self, new_statute: &Statute) -> DiffResult<Vec<Vec<DiffUpdate>>> {
+        let updates = self.stream_diff(new_statute)?;
+        Ok(updates
+            .chunks(self.chunk_size)
+            .map(<[DiffUpdate]>::to_vec)
+            .collect())
     }
 }
 
-/// Gets the current timestamp in milliseconds since epoch.
-fn current_timestamp() -> u64 {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("SystemTime should be after UNIX_EPOCH")
-        .as_millis() as u64
+/// An update without content.
+fn update(session_id: &str, update_type: UpdateType, clock: &dyn Clock) -> DiffUpdate {
+    DiffUpdate {
+        update_id: Uuid::new_v4().to_string(),
+        session_id: session_id.to_string(),
+        update_type,
+        // A clock before 1970 is shown as 1970.
+        timestamp: u64::try_from(clock.now().timestamp_millis()).unwrap_or(0),
+        diff: None,
+        change: None,
+        conflict: None,
+        user_id: None,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ChangeTarget, ChangeType};
     use legalis_core::{ComparisonOp, Condition, Effect, EffectType};
-
-    #[test]
-    fn test_create_session() {
-        let server = RealtimeDiffServer::new();
-        let session_id = server.create_session("statute-123");
-        assert!(!session_id.is_empty());
-    }
-
-    #[test]
-    fn test_join_and_leave_session() {
-        let server = RealtimeDiffServer::new();
-        let session_id = server.create_session("statute-123");
-
-        server.join_session(&session_id, "user-1").unwrap();
-        let users = server.get_active_users(&session_id).unwrap();
-        assert_eq!(users.len(), 1);
-
-        server.leave_session(&session_id, "user-1").unwrap();
-        let users = server.get_active_users(&session_id).unwrap();
-        assert_eq!(users.len(), 0);
-    }
-
-    #[test]
-    fn test_submit_change() {
-        let server = RealtimeDiffServer::new();
-        let session_id = server.create_session("statute-123");
-        server.join_session(&session_id, "user-1").unwrap();
-
-        let change = Change {
-            change_type: ChangeType::Modified,
-            target: ChangeTarget::Title,
-            description: "Updated title".to_string(),
-            old_value: Some("Old".to_string()),
-            new_value: Some("New".to_string()),
-        };
-
-        let update = server.submit_change(&session_id, "user-1", change).unwrap();
-        assert_eq!(update.update_type, UpdateType::Incremental);
-    }
-
-    #[test]
-    fn test_conflict_detection() {
-        let server = RealtimeDiffServer::new();
-        let session_id = server.create_session("statute-123");
-        server.join_session(&session_id, "user-1").unwrap();
-
-        let change1 = Change {
-            change_type: ChangeType::Modified,
-            target: ChangeTarget::Title,
-            description: "Update 1".to_string(),
-            old_value: Some("Old".to_string()),
-            new_value: Some("New1".to_string()),
-        };
-
-        let change2 = Change {
-            change_type: ChangeType::Modified,
-            target: ChangeTarget::Title,
-            description: "Update 2".to_string(),
-            old_value: Some("Old".to_string()),
-            new_value: Some("New2".to_string()),
-        };
-
-        server
-            .submit_change(&session_id, "user-1", change1)
-            .unwrap();
-        let update = server
-            .submit_change(&session_id, "user-2", change2)
-            .unwrap();
-
-        assert_eq!(update.update_type, UpdateType::Conflict);
-        assert!(update.conflict.is_some());
-    }
-
-    #[test]
-    fn test_conflict_resolution() {
-        let server = RealtimeDiffServer::new();
-        let session_id = server.create_session("statute-123");
-        server.join_session(&session_id, "user-1").unwrap();
-
-        let change1 = Change {
-            change_type: ChangeType::Modified,
-            target: ChangeTarget::Title,
-            description: "Update 1".to_string(),
-            old_value: Some("Old".to_string()),
-            new_value: Some("New1".to_string()),
-        };
-
-        let change2 = Change {
-            change_type: ChangeType::Modified,
-            target: ChangeTarget::Title,
-            description: "Update 2".to_string(),
-            old_value: Some("Old".to_string()),
-            new_value: Some("New2".to_string()),
-        };
-
-        server
-            .submit_change(&session_id, "user-1", change1)
-            .unwrap();
-        let update = server
-            .submit_change(&session_id, "user-2", change2)
-            .unwrap();
-
-        if update.conflict.is_some() {
-            let resolved = server
-                .resolve_conflict(
-                    &session_id,
-                    &update.update_id,
-                    ConflictResolution::UseSecond,
-                )
-                .unwrap();
-            assert_eq!(resolved.update_type, UpdateType::ConflictResolved);
-        }
-    }
-
-    #[test]
-    fn test_end_session() {
-        let server = RealtimeDiffServer::new();
-        let session_id = server.create_session("statute-123");
-        let update = server.end_session(&session_id).unwrap();
-        assert_eq!(update.update_type, UpdateType::SessionEnded);
-    }
-
-    #[test]
-    fn test_sse_subscribe() {
-        let sse = ServerSentEvents::new();
-        let subscriber_id = sse.subscribe("statute-123");
-        assert!(!subscriber_id.is_empty());
-        assert_eq!(sse.subscriber_count("statute-123"), 1);
-    }
-
-    #[test]
-    fn test_sse_unsubscribe() {
-        let sse = ServerSentEvents::new();
-        let subscriber_id = sse.subscribe("statute-123");
-        sse.unsubscribe("statute-123", &subscriber_id);
-        assert_eq!(sse.subscriber_count("statute-123"), 0);
-    }
 
     #[test]
     fn test_incremental_streamer() {
         let old = Statute::new("law", "Old", Effect::new(EffectType::Grant, "Benefit"));
-        let new = Statute::new("law", "New", Effect::new(EffectType::Grant, "Benefit"))
-            .with_precondition(Condition::Age {
-                operator: ComparisonOp::GreaterOrEqual,
-                value: 18,
-            });
+        let mut new = old.clone().with_precondition(Condition::Age {
+            operator: ComparisonOp::GreaterOrEqual,
+            value: 18,
+        });
+        new.title = "New".to_string();
+        new.discretion_logic = Some("logic".to_string());
 
-        let streamer = IncrementalStreamer::new(old).with_chunk_size(10);
-        let chunks = streamer.stream_diff(&new).unwrap();
-        assert!(!chunks.is_empty());
+        let streamer = IncrementalStreamer::new(old).with_chunk_size(2);
+        assert_eq!(streamer.stream_diff(&new).expect("diff").len(), 3);
+        let chunks = streamer.stream_chunks(&new).expect("diff");
+        assert_eq!(chunks.iter().map(Vec::len).collect::<Vec<_>>(), [2, 1]);
     }
 }

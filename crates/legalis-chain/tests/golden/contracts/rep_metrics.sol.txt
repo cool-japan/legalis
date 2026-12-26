@@ -1,0 +1,117 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+import {AccessControl} from "@openzeppelin/contracts/access/AccessControl.sol";
+
+/// @title ReputationAccessControlTenants
+/// @notice Access by reputation, which fades unless it is renewed
+/// @dev A score loses `DECAY_RATE` percent in every `UPDATE_FREQUENCY` blocks. Nobody has to
+/// trigger that: every function calculates the score of its own block
+contract ReputationAccessControlTenants is AccessControl {
+    bytes32 public constant REPUTATION_MANAGER_ROLE = keccak256("REPUTATION_MANAGER_ROLE");
+
+    string public systemName = "tenants";
+    /// @notice Percent that a score loses per period
+    uint256 public constant DECAY_RATE = 0;
+    /// @notice Blocks of a period
+    uint256 public constant UPDATE_FREQUENCY = 100;
+    uint256 public constant TIER_COUNT = 5;
+    /// @dev A point in the unit of the stored scores
+    uint256 private constant POINT = 1e18;
+
+    struct Entry {
+        /// @dev In parts of a point, as of `updatedIn`
+        uint256 score;
+        /// @dev Block in which the current period began
+        uint256 updatedIn;
+    }
+
+    mapping(address => Entry) private entries;
+
+    event ReputationUpdated(address indexed user, uint64 newScore, uint8 tier);
+    event TierChanged(address indexed user, uint8 oldTier, uint8 newTier);
+    uint256 public constant METRIC_COUNT = 2;
+
+    event ReputationAwarded(address indexed user, uint256 indexed metric, uint64 points);
+
+    constructor() {
+        _grantRole(DEFAULT_ADMIN_ROLE, msg.sender);
+        _grantRole(REPUTATION_MANAGER_ROLE, msg.sender);
+    }
+
+    /// @notice Add points of a metric; they count with its weight
+    function awardReputation(address user, uint256 metric, uint64 points)
+        external
+        onlyRole(REPUTATION_MANAGER_ROLE)
+    {
+        (, uint256 weight, ) = getMetric(metric);
+        (uint256 score, uint256 updatedIn) = _current(user);
+        emit ReputationAwarded(user, metric, points);
+        score += uint256(points) * POINT * weight / 100;
+        _set(user, score, updatedIn);
+    }
+
+    /// @notice A metric, its weight in percent, and how its points are found off-chain
+    function getMetric(uint256 metric)
+        public
+        pure
+        returns (string memory name, uint256 weight, string memory method)
+    {
+        if (metric == 0) return ("payments", 70, "transaction volume");
+        if (metric == 1) return ("years", 30, "tenure");
+        revert("Invalid metric");
+    }
+
+    /// @notice The score and the tier of an account now
+    function getReputation(address user) external view returns (uint64 score, uint8 tier) {
+        (uint256 current, ) = _current(user);
+        return (uint64(current / POINT), _tierOf(current));
+    }
+
+    /// @notice Whether an account has at least a tier now
+    function hasAccess(address user, uint8 requiredTier) external view returns (bool) {
+        (uint256 current, ) = _current(user);
+        return _tierOf(current) >= requiredTier;
+    }
+
+    /// @notice The name and the least score of a tier; the lowest one is 1
+    function getTier(uint8 tier) external pure returns (string memory name, uint64 minReputation) {
+        if (tier == 1) return ("tier 1", 100);
+        if (tier == 2) return ("tier 2", 250);
+        if (tier == 3) return ("tier 3", 500);
+        if (tier == 4) return ("tier 4", 750);
+        if (tier == 5) return ("tier 5", 1000);
+        revert("Invalid tier");
+    }
+
+    function _tierOf(uint256 score) private pure returns (uint8) {
+        if (score >= 1000 * POINT) return 5;
+        if (score >= 750 * POINT) return 4;
+        if (score >= 500 * POINT) return 3;
+        if (score >= 250 * POINT) return 2;
+        if (score >= 100 * POINT) return 1;
+        return 0;
+    }
+
+    /// @dev The score now, in parts of a point, and the block in which the current period began
+    function _current(address user) private view returns (uint256 score, uint256 updatedIn) {
+        Entry storage entry = entries[user];
+        if (entry.updatedIn == 0) return (0, block.number);
+        return (entry.score, block.number);
+    }
+
+    function _set(address user, uint256 score, uint256 updatedIn) private {
+        uint256 most = uint256(type(uint64).max) * POINT;
+        if (score > most) {
+            score = most;
+        }
+        (uint256 before, ) = _current(user);
+        uint8 oldTier = _tierOf(before);
+        uint8 newTier = _tierOf(score);
+        entries[user] = Entry(score, updatedIn);
+        emit ReputationUpdated(user, uint64(score / POINT), newTier);
+        if (newTier != oldTier) {
+            emit TierChanged(user, oldTier, newTier);
+        }
+    }
+}

@@ -1,0 +1,116 @@
+# Security Audit Preparation Guide
+
+**Contract:** Bank
+**Platform:** Solidity
+**Audit Firm:** Auditors
+**Date:** 2026-04-01
+
+## Scope
+
+- Lines of the source: 39
+- Functions that change something: 3
+- Functions that only read: 2
+- Internal functions and modifiers: 5
+- State variables: 5
+- Calls of other contracts: IERC20.transferFrom, address.call
+
+| Function | Line | Who can call it | Writes | Calls outside | Takes ether |
+|----------|------|-----------------|--------|---------------|-------------|
+| receive | 20 | **anyone** | none | none | yes |
+| pay | 21 | **anyone** | accounts, total, Owned.spent | IERC20.transferFrom | no |
+| sweep | 33 | the caller is checked | accounts | address.call | no |
+
+
+## Documentation
+
+Documented functions that can be called from outside: 0 of 6.
+
+- [ ] line 2: `^0.8.20` allows several compilers; deploy with one tested version
+- [ ] line 3: transferFrom has no documentation (NatSpec)
+- [ ] line 20: receive has no documentation (NatSpec)
+- [ ] line 21: pay has no documentation (NatSpec)
+- [ ] line 31: shadow has no documentation (NatSpec)
+- [ ] line 32: scoped has no documentation (NatSpec)
+- [ ] line 33: sweep has no documentation (NatSpec)
+- [ ] line 35: a `require` in sweep gives no reason
+- [ ] line 33: sweep changes the state without an event
+- [ ] Write down what the contract is for, what must always hold, and what is known not to work
+- [ ] Write down who deploys it, with which arguments and which keys
+
+## Tests
+
+This crate runs no tests and measures no coverage; `forge coverage` does. What the source asks
+tests for:
+
+- [ ] receive: succeeds
+- [ ] pay: succeeds; changes accounts, total, Owned.spent; IERC20.transferFrom fails, or enters again
+- [ ] sweep: succeeds; refuses a caller without the right; changes accounts; address.call fails, or enters again
+
+## Security
+
+To answer before the audit:
+
+- [ ] Anyone can call these and change the state; is that intended: pay
+- [ ] These call others without a guard against re-entry by name; is the state written first: pay, sweep
+- [ ] Who holds these roles, and how are they handed on: Owned.owner
+- [ ] Repair or explain what `generate_intelligent_audit` lists for Bank
+
+## Diagram
+
+Thin arrows are calls, dashed ones reads and thick ones writes.
+
+```mermaid
+graph LR
+    n0["Bank.constructor"]:::constructor
+    n1(["receive"]):::entry
+    n2(["pay"]):::entry
+    n3["Bank.hook"]:::internal
+    n4(["shadow"]):::view
+    n5(["scoped"]):::view
+    n6(["sweep"]):::entry
+    n7["_never"]:::internal
+    n8{{"Owned.onlyOwner"}}:::modifier
+    n9["Owned.constructor"]:::constructor
+    n10[("accounts")]:::variable
+    n11[("token")]:::variable
+    n12[("total")]:::variable
+    n13[("Owned.owner")]:::variable
+    n14[("Owned.spent")]:::variable
+    n15["Sums.plus"]:::internal
+    n16[["IERC20.transferFrom"]]:::external
+    n17["Owned.hook"]:::internal
+    n18[["address.call"]]:::external
+    n0 --> n9
+    n0 ==> n11
+    n2 --> n3
+    n2 -.-> n10
+    n2 ==> n10
+    n2 -.-> n11
+    n2 --> n15
+    n2 --> n16
+    n3 -.-> n12
+    n3 ==> n12
+    n3 --> n17
+    n5 -.-> n12
+    n6 --> n8
+    n6 ==> n10
+    n6 --> n18
+    n8 -.-> n13
+    n9 ==> n13
+    n17 -.-> n14
+    n17 ==> n14
+    classDef entry fill:#f4a261,stroke:#333,color:#000
+    classDef view fill:#8ecae6,stroke:#333,color:#000
+    classDef internal fill:#dddddd,stroke:#333,color:#000
+    classDef modifier fill:#cdb4db,stroke:#333,color:#000
+    classDef constructor fill:#b7e4c7,stroke:#333,color:#000
+    classDef variable fill:#ffe066,stroke:#333,color:#000
+    classDef external fill:#e5989b,stroke:#333,color:#000
+```
+
+## To Hand Over
+
+- [ ] The source at a fixed revision, with its dependencies and compiler settings
+- [ ] The tests, and how to run them
+- [ ] Reports of earlier audits, and what became of their findings
+- [ ] Somebody who answers the questions of the auditors

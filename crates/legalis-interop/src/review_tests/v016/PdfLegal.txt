@@ -1,0 +1,47 @@
+{
+  "metadata": {
+    "title": "Legal Document",
+    "author": "System",
+    "subject": "Legal Annotations",
+    "keywords": [
+      "legal",
+      "contract"
+    ],
+    "created": "2026-12-25T07:12:06.921829+00:00",
+    "modified": "2026-12-25T07:12:06.921829+00:00"
+  },
+  "annotations": [
+    {
+      "id": "adult-rights",
+      "annotation_type": "Text",
+      "page": 1,
+      "author": "System",
+      "content": "Adult Rights",
+      "created": "2026-12-25T07:12:06.921826+00:00",
+      "legal_category": "Clause"
+    },
+    {
+      "id": "tax-duty",
+      "annotation_type": "Text",
+      "page": 1,
+      "author": "System",
+      "content": "Tax Duty",
+      "created": "2026-12-25T07:12:06.921827+00:00",
+      "legal_category": "Obligation"
+    },
+    {
+      "id": "ban",
+      "annotation_type": "Text",
+      "page": 1,
+      "author": "System",
+      "content": "Ban",
+      "created": "2026-12-25T07:12:06.921828+00:00",
+      "legal_category": "Prohibition"
+    }
+  ],
+  "properties": {
+    "certified": false,
+    "requires_signature": true,
+    "legal_status": "Draft"
+  }
+}

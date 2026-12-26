@@ -1,0 +1,120 @@
+# @version ^0.3.10
+"""
+@title Router
+@notice Swaps tokens on an exchange with bounds that other transactions cannot move
+@dev Trusts the router. The bound is taken from the quote of the exchange itself, which a
+     transaction right before this one can move: only `min_amount_out` protects the trader then
+"""
+
+interface Router:
+    def getAmountsOut(amount_in: uint256, path: DynArray[address, 2]) -> DynArray[uint256, 2]: view
+    def swapExactTokensForTokens(amount_in: uint256, amount_out_min: uint256, path: DynArray[address, 2], to: address, deadline: uint256) -> DynArray[uint256, 2]: nonpayable
+
+interface Token:
+    def decimals() -> uint8: view
+    def balanceOf(account: address) -> uint256: view
+    def approve(spender: address, amount: uint256) -> bool: nonpayable
+    def transferFrom(sender: address, recipient: address, amount: uint256) -> bool: nonpayable
+
+struct Order:
+    token_in: address
+    token_out: address
+    amount_in: uint256
+    min_amount_out: uint256
+    deadline: uint256
+
+event TradeExecuted:
+    user: indexed(address)
+    token_in: indexed(address)
+    token_out: indexed(address)
+    amount_in: uint256
+    amount_out: uint256
+    fair_amount_out: uint256
+
+event OwnershipTransferred:
+    previous_owner: indexed(address)
+    new_owner: indexed(address)
+
+# How far below the fair amount `min_amount_out` may be, in 1/10000
+MAX_SLIPPAGE_BPS: public(constant(uint256)) = 100
+
+router: public(immutable(address))
+owner: public(address)
+pending_owner: public(address)
+
+@external
+def __init__(exchange: address):
+    assert exchange.is_contract, "Router has no code"
+    router = exchange
+    self.owner = msg.sender
+
+@external
+def transfer_ownership(new_owner: address):
+    """
+    @notice Offer the ownership to an account, which has to accept it
+    """
+    assert msg.sender == self.owner, "Not owner"
+    self.pending_owner = new_owner
+
+@external
+def accept_ownership():
+    assert msg.sender == self.pending_owner, "Not the new owner"
+    log OwnershipTransferred(self.owner, msg.sender)
+    self.owner = msg.sender
+    self.pending_owner = empty(address)
+
+@internal
+@pure
+def _least(amount: uint256) -> uint256:
+    # The least of an amount that the slippage leaves, rounded up
+    return (amount * (10000 - MAX_SLIPPAGE_BPS) + 9999) / 10000
+
+@internal
+@view
+def _quote(token_in: address, token_out: address, amount_in: uint256) -> uint256:
+    amounts: DynArray[uint256, 2] = Router(router).getAmountsOut(amount_in, [token_in, token_out])
+    return amounts[1]
+
+@internal
+@view
+def _fair_amount_out(token_in: address, token_out: address, amount_in: uint256) -> uint256:
+    return self._quote(token_in, token_out, amount_in)
+
+@external
+@view
+def fair_amount_out(token_in: address, token_out: address, amount_in: uint256) -> uint256:
+    """
+    @notice What the order is worth in the other token
+            by the quote of the exchange
+    """
+    return self._fair_amount_out(token_in, token_out, amount_in)
+
+@internal
+def _execute_swap(trader: address, order: Order) -> uint256:
+    assert block.timestamp <= order.deadline, "Deadline expired"
+    assert order.amount_in > 0 and order.min_amount_out > 0, "Invalid amount"
+    assert order.token_in != order.token_out, "Same token"
+    fair: uint256 = self._fair_amount_out(order.token_in, order.token_out, order.amount_in)
+    assert order.min_amount_out >= self._least(fair), "Slippage too high"
+
+    held: uint256 = Token(order.token_in).balanceOf(self)
+    assert Token(order.token_in).transferFrom(trader, self, order.amount_in, default_return_value=True), "Transfer failed"
+    assert Token(order.token_in).balanceOf(self) == held + order.amount_in, "The token kept a part"
+    before: uint256 = Token(order.token_out).balanceOf(trader)
+    assert Token(order.token_in).approve(router, order.amount_in, default_return_value=True), "Approval failed"
+    Router(router).swapExactTokensForTokens(order.amount_in, order.min_amount_out, [order.token_in, order.token_out], trader, order.deadline)
+    assert Token(order.token_in).approve(router, 0, default_return_value=True), "Approval failed"
+    assert Token(order.token_in).balanceOf(self) == held, "The router did not take the amount"
+    # What arrived counts, not what the router says
+    amount_out: uint256 = Token(order.token_out).balanceOf(trader) - before
+    assert amount_out >= order.min_amount_out, "Insufficient output"
+    log TradeExecuted(trader, order.token_in, order.token_out, order.amount_in, amount_out, fair)
+    return amount_out
+
+@external
+@nonreentrant("lock")
+def swap(order: Order) -> uint256:
+    """
+    @notice Swap `amount_in` of a token, which the caller has approved, for another
+    """
+    return self._execute_swap(msg.sender, order)

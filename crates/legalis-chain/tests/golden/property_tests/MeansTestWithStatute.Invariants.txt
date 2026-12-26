@@ -1,0 +1,129 @@
+# Invariants of MeansTest
+
+Derived from the source of the contract, and its rule from the statute. This list proves nothing: the tools that check
+the properties do.
+
+## INV1
+
+Only the owner can call `applyEffect(address)`
+
+```solidity
+msg.sender == owner
+```
+
+Checked by `MeansTest.spec`, `MeansTest_scribble.sol`, the tests of `generate_property_tests`.
+
+## INV2
+
+No call changes the owner
+
+```solidity
+owner() == old(owner())
+```
+
+Checked by `MeansTest.spec`, the tests of `generate_property_tests`.
+
+## INV3
+
+`checkEligibility` accepts only facts with
+
+```solidity
+((age >= 65) ? uint256(5) : uint256(0)) + ((has_disability_card_1ae62388) ? uint256(3) : uint256(0)) + ((income <= 10000) ? uint256(2) : uint256(0)) >= 5
+```
+
+Checked by `MeansTest.spec`, `MeansTest_scribble.sol`, the tests of `generate_property_tests`.
+
+## INV4
+
+`checkEligibility` accepts only facts with
+
+```solidity
+2 * num_assets < num_debts + 3000
+```
+
+Checked by `MeansTest.spec`, `MeansTest_scribble.sol`, the tests of `generate_property_tests`.
+
+## INV5
+
+`checkEligibility` accepts only facts with
+
+```solidity
+income != 2000
+```
+
+Checked by `MeansTest.spec`, `MeansTest_scribble.sol`, the tests of `generate_property_tests`.
+
+## INV6
+
+`checkEligibility` accepts only facts with
+
+```solidity
+duration_years == 3
+```
+
+Checked by `MeansTest.spec`, `MeansTest_scribble.sol`, the tests of `generate_property_tests`.
+
+## INV7
+
+`checkEligibility` accepts only facts with
+
+```solidity
+num_assets <= 1525
+```
+
+Checked by `MeansTest.spec`, `MeansTest_scribble.sol`, the tests of `generate_property_tests`.
+
+## INV8
+
+`checkEligibility` accepts only facts with
+
+```solidity
+block.timestamp <= 1962255844
+```
+
+Checked by `MeansTest.spec`, `MeansTest_scribble.sol`, the tests of `generate_property_tests`.
+
+## INV9
+
+`checkEligibility` accepts only facts with
+
+```solidity
+block.timestamp >= 1704067200
+```
+
+Checked by `MeansTest.spec`, `MeansTest_scribble.sol`, the tests of `generate_property_tests`.
+
+## INV10
+
+`checkEligibility` accepts only facts with
+
+```solidity
+!has_class || (keccak256(bytes(attr_class)) != 0xf73fdb35152ce6e1f5faa0cb05256df9b576f1f2bdb022521bf224a1bcb3a991)
+```
+
+Checked by `MeansTest_scribble.sol`, the tests of `generate_property_tests`.
+
+## INV11
+
+`applyEffect` records the effect
+
+```solidity
+eligible(beneficiary)
+```
+
+Checked by `MeansTest.spec`, `MeansTest_scribble.sol`, the tests of `generate_property_tests`.
+
+## INV12
+
+Nobody but the owner changes `eligible`
+
+```solidity
+eligible(who) == old(eligible(who)) || msg.sender == owner
+```
+
+Checked by `MeansTest.spec`, the tests of `generate_property_tests`.
+
+## Not an Invariant
+
+`applyEffect` does not ask `checkEligibility`. The owner answers for whom the effect is
+applied to; nothing in the contract makes sure that this account was eligible.

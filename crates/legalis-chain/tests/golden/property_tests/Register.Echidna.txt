@@ -1,0 +1,69 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
+import {Register} from "../src/Register.sol";
+
+// Properties for Register, derived from its source.
+// Run with: echidna . --contract RegisterEchidna --config echidna.yaml
+// and this echidna.yaml:
+//
+//   testMode: property
+//   testLimit: 100000
+
+contract Stranger {
+    function tryCall(address to, bytes memory data) external returns (bool, bytes memory) {
+        return to.call(data);
+    }
+}
+
+contract RegisterEchidna {
+    Register internal target;
+    Stranger internal stranger = new Stranger();
+    bool internal renameOpen;
+    bool internal setOpen;
+    address internal OWNER = address(this);
+
+    constructor() {
+        target = Register(payable(address(new ERC1967Proxy(address(new Register()), abi.encodeWithSignature("initialize(address,string)", OWNER, string("first"))))));
+        require(target.owner() == address(this), "this contract has to own the target");
+    }
+
+    function stranger_enter(uint256 a0) public {
+        (bool accepted, ) = stranger.tryCall(
+            address(target),
+            abi.encodeWithSignature("enter(uint256)", a0)
+        );
+        accepted;
+    }
+
+    function stranger_rename(string memory a0) public {
+        (bool accepted, ) = stranger.tryCall(
+            address(target),
+            abi.encodeWithSignature("rename(string)", a0)
+        );
+        if (accepted) renameOpen = true;
+    }
+
+    function stranger_set(address a0, uint256 a1) public {
+        (bool accepted, ) = stranger.tryCall(
+            address(target),
+            abi.encodeWithSignature("set(address,uint256)", _beneficiary(uint160(a0)), a1)
+        );
+        if (accepted) setOpen = true;
+    }
+
+    /// Nobody but the owner can call rename(string)
+    function echidna_only_owner_rename() public view returns (bool) {
+        return !renameOpen;
+    }
+
+    /// Nobody but the owner can call set(address,uint256)
+    function echidna_only_owner_set() public view returns (bool) {
+        return !setOpen;
+    }
+
+    function _beneficiary(uint256 seed) private pure returns (address) {
+        return address(uint160(0xBE0000 + seed % 4));
+    }
+}

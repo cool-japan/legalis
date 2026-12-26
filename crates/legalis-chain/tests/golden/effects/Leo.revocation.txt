@@ -1,0 +1,32 @@
+// Revocation of Licences
+// Contract: revocation
+//
+// Inputs (a text is the first 31 bytes of the Keccak-256 digest of its UTF-8 bytes, big-endian;
+// current_time is Unix seconds, UTC, and has to be checked by the verifier):
+//   age: age in completed years
+//   income: income in whole units of currency
+
+program statute.aleo {
+    mapping effect_applied: address => bool;
+
+    // The program cannot be changed after its deployment
+    @noupgrade
+    constructor() {}
+
+    // Check eligibility transition
+    fn check_eligibility(
+        public age: u64,
+        public income: u64
+    ) -> bool {
+        return true;
+    }
+
+    // Apply effect transition (only owner). Revoke: Licence to let
+    fn apply_effect(public applicant: address) -> Final {
+        let caller: address = std::ctx::caller();
+        return final {
+            assert_eq(caller, std::ctx::program_owner());
+            effect_applied.set(applicant, true);
+        };
+    }
+}

@@ -43,14 +43,16 @@
 //! println!("{}", summary);
 //! ```
 
-use legalis_core::{Condition, Statute};
+use legalis_core::Statute;
 use serde::{Deserialize, Serialize};
+use std::ops::ControlFlow;
 use thiserror::Error;
 
 pub mod adaptive;
 pub mod advanced_cache;
 pub mod advanced_visual;
 pub mod algorithms;
+mod alignment;
 pub mod analysis;
 pub mod analytics;
 pub mod api;
@@ -60,21 +62,31 @@ pub mod cloud;
 pub mod collaborative;
 pub mod collaborative_review;
 pub mod compliance;
+pub mod compute;
 pub mod cross_jurisdiction;
+pub mod crypto_contexts;
+mod debug_text;
+pub mod digests;
 pub mod distributed;
 pub mod dsl;
+mod endpoint;
 pub mod enterprise;
+#[cfg(test)]
 mod exceptions;
 pub mod export;
 pub mod export_plugins;
+mod fields;
+mod files;
 pub mod formats;
 pub mod fuzzy;
 pub mod git;
 pub mod governance;
 pub mod gpu;
+mod hashing;
 pub mod immersive;
 pub mod integration;
 pub mod integration_examples;
+pub mod learning;
 pub mod legal_domain;
 pub mod legal_xml;
 pub mod legislative_history;
@@ -88,16 +100,21 @@ pub mod multilingual;
 pub mod nlp;
 pub mod optimization;
 pub mod parallel;
+mod patch;
 pub mod patterns;
 pub mod plugins;
 pub mod quantum;
 pub mod realtime;
 pub mod recommendation;
 pub mod rollback;
+pub mod runtime;
 pub mod scripting;
 pub mod security;
 pub mod semantic;
+mod sentences;
+pub mod service_error;
 pub mod simd;
+mod special;
 pub mod statistics;
 pub mod streaming;
 pub mod templates;
@@ -228,10 +245,16 @@ pub enum ChangeType {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ChangeTarget {
     Title,
-    Precondition { index: usize },
+    /// A precondition. The index is its position in the new version, except
+    /// for [`ChangeType::Removed`], where it is the position in the old one.
+    Precondition {
+        index: usize,
+    },
     Effect,
     DiscretionLogic,
-    Metadata { key: String },
+    Metadata {
+        key: String,
+    },
 }
 
 impl std::fmt::Display for ChangeTarget {
@@ -281,6 +304,22 @@ pub enum Severity {
 
 /// Computes the diff between two statutes.
 ///
+/// Every field is compared. Title, preconditions, effect and discretion logic
+/// have a [`ChangeTarget`] of their own; every other field is reported as
+/// [`ChangeTarget::Metadata`] with the name of the field as its key:
+/// `temporal_validity.effective_date`, `temporal_validity.expiry_date`,
+/// `temporal_validity.enacted_at`, `temporal_validity.amended_at`, `version`,
+/// `jurisdiction`, `derives_from`, `applies_to` and `exceptions[<position>]`.
+/// The dates of validity, the jurisdiction, the entity types and the
+/// exceptions decide whether the statute applies, so a change of one of them
+/// affects eligibility.
+///
+/// Preconditions are aligned by a longest common subsequence: one that is
+/// inserted, removed or moved does not mark the ones behind it as changed. Two
+/// different preconditions count as a modification when they stand between the
+/// same unchanged neighbours and are of the same kind (two age conditions);
+/// otherwise the old one was removed and the new one added.
+///
 /// # Examples
 ///
 /// ```
@@ -312,154 +351,54 @@ pub fn diff(old: &Statute, new: &Statute) -> DiffResult<StatuteDiff> {
         return Err(DiffError::IdMismatch(old.id.clone(), new.id.clone()));
     }
 
-    let mut changes = Vec::new();
-    let mut impact = ImpactAssessment::default();
-
-    // Check title
-    if old.title != new.title {
-        changes.push(Change {
-            change_type: ChangeType::Modified,
-            target: ChangeTarget::Title,
-            description: "Title was modified".to_string(),
-            old_value: Some(old.title.clone()),
-            new_value: Some(new.title.clone()),
-        });
-        impact.severity = impact.severity.max(Severity::Minor);
-    }
-
-    // Check preconditions
-    diff_preconditions(
-        &old.preconditions,
-        &new.preconditions,
-        &mut changes,
-        &mut impact,
-    );
-
-    // Check exceptions
-    exceptions::diff_exceptions(&old.exceptions, &new.exceptions, &mut changes, &mut impact);
-
-    // Check effect
-    if old.effect != new.effect {
-        changes.push(Change {
-            change_type: ChangeType::Modified,
-            target: ChangeTarget::Effect,
-            description: "Effect was modified".to_string(),
-            old_value: Some(format!("{:?}", old.effect)),
-            new_value: Some(format!("{:?}", new.effect)),
-        });
-        impact.affects_outcome = true;
-        impact.severity = impact.severity.max(Severity::Major);
-        impact
-            .notes
-            .push("Outcome of statute application changed".to_string());
-    }
-
-    // Check discretion logic
-    match (&old.discretion_logic, &new.discretion_logic) {
-        (None, Some(logic)) => {
-            changes.push(Change {
-                change_type: ChangeType::Added,
-                target: ChangeTarget::DiscretionLogic,
-                description: "Discretion logic was added".to_string(),
-                old_value: None,
-                new_value: Some(logic.clone()),
-            });
-            impact.discretion_changed = true;
-            impact.severity = impact.severity.max(Severity::Major);
-            impact.notes.push("Human judgment now required".to_string());
-        }
-        (Some(old_logic), None) => {
-            changes.push(Change {
-                change_type: ChangeType::Removed,
-                target: ChangeTarget::DiscretionLogic,
-                description: "Discretion logic was removed".to_string(),
-                old_value: Some(old_logic.clone()),
-                new_value: None,
-            });
-            impact.discretion_changed = true;
-            impact.severity = impact.severity.max(Severity::Major);
-            impact
-                .notes
-                .push("Human judgment no longer required - now deterministic".to_string());
-        }
-        (Some(old_logic), Some(new_logic)) if old_logic != new_logic => {
-            changes.push(Change {
-                change_type: ChangeType::Modified,
-                target: ChangeTarget::DiscretionLogic,
-                description: "Discretion logic was modified".to_string(),
-                old_value: Some(old_logic.clone()),
-                new_value: Some(new_logic.clone()),
-            });
-            impact.discretion_changed = true;
-            impact.severity = impact.severity.max(Severity::Moderate);
-        }
-        _ => {}
-    }
-
-    Ok(StatuteDiff {
-        statute_id: old.id.clone(),
-        version_info: None,
-        changes,
-        impact,
-    })
+    Ok(diff_with(old, new, None))
 }
 
-fn diff_preconditions(
-    old: &[Condition],
-    new: &[Condition],
-    changes: &mut Vec<Change>,
-    impact: &mut ImpactAssessment,
-) {
-    let old_len = old.len();
-    let new_len = new.len();
-
-    // Check for added/removed conditions
-    if new_len > old_len {
-        for (i, cond) in new.iter().enumerate().skip(old_len) {
-            changes.push(Change {
-                change_type: ChangeType::Added,
-                target: ChangeTarget::Precondition { index: i },
-                description: format!("New precondition added at position {}", i + 1),
-                old_value: None,
-                new_value: Some(format!("{:?}", cond)),
-            });
-        }
-        impact.affects_eligibility = true;
-        impact.severity = impact.severity.max(Severity::Major);
-        impact
-            .notes
-            .push("New eligibility conditions added".to_string());
-    } else if old_len > new_len {
-        for (i, cond) in old.iter().enumerate().skip(new_len) {
-            changes.push(Change {
-                change_type: ChangeType::Removed,
-                target: ChangeTarget::Precondition { index: i },
-                description: format!("Precondition removed from position {}", i + 1),
-                old_value: Some(format!("{:?}", cond)),
-                new_value: None,
-            });
-        }
-        impact.affects_eligibility = true;
-        impact.severity = impact.severity.max(Severity::Major);
-        impact
-            .notes
-            .push("Eligibility conditions removed".to_string());
+/// The diff of two statutes whose ids were checked.
+pub(crate) fn diff_with(
+    old: &Statute,
+    new: &Statute,
+    classes: fields::PreconditionClasses<'_>,
+) -> StatuteDiff {
+    let mut changes = Vec::new();
+    let mut impact = ImpactAssessment::default();
+    let _ = fields::visit_changes(old, new, classes, &mut |change| {
+        fields::rate_change(&change, &mut impact);
+        changes.push(change);
+        ControlFlow::Continue(())
+    });
+    StatuteDiff {
+        statute_id: old.id.clone(),
+        version_info: version_info(old, new),
+        changes,
+        impact,
     }
+}
 
-    // Check for modified conditions
-    for i in 0..old_len.min(new_len) {
-        if old[i] != new[i] {
-            changes.push(Change {
-                change_type: ChangeType::Modified,
-                target: ChangeTarget::Precondition { index: i },
-                description: format!("Precondition {} was modified", i + 1),
-                old_value: Some(format!("{:?}", old[i])),
-                new_value: Some(format!("{:?}", new[i])),
-            });
-            impact.affects_eligibility = true;
-            impact.severity = impact.severity.max(Severity::Moderate);
-        }
+/// [`diff_with`] with the preconditions aligned on the positions that a diff
+/// algorithm keeps.
+pub(crate) fn diff_aligned(old: &Statute, new: &Statute, kept: &[(usize, usize)]) -> StatuteDiff {
+    let mut changes = Vec::new();
+    let mut impact = ImpactAssessment::default();
+    let _ = fields::visit_changes_aligned(old, new, kept, &mut |change| {
+        fields::rate_change(&change, &mut impact);
+        changes.push(change);
+        ControlFlow::Continue(())
+    });
+    StatuteDiff {
+        statute_id: old.id.clone(),
+        version_info: version_info(old, new),
+        changes,
+        impact,
     }
+}
+
+/// The version numbers of a pair of statutes, when they differ.
+pub(crate) fn version_info(old: &Statute, new: &Statute) -> Option<VersionInfo> {
+    (old.version != new.version).then_some(VersionInfo {
+        old_version: Some(old.version),
+        new_version: Some(new.version),
+    })
 }
 
 /// Summary of changes for display.
@@ -662,8 +601,12 @@ pub struct DetailedSummary {
 
 /// Creates a detailed summary with confidence scores.
 ///
-/// This provides more information than the basic `summarize` function,
-/// including confidence metrics and analytical insights.
+/// This provides more information than the basic `summarize` function.
+/// `change_detection_confidence` is 1: the comparison is exact and complete.
+/// `impact_assessment_confidence` is the share of changes whose old and new
+/// values can be read back as typed data (1 for a diff of [`diff`]; lower for a
+/// hand-made or altered one). `overall_confidence` is their mean. None of them
+/// is a probability.
 ///
 /// # Examples
 ///
@@ -685,25 +628,19 @@ pub fn detailed_summary(diff: &StatuteDiff) -> DetailedSummary {
     let mut insights = Vec::new();
     let change_count = diff.changes.len();
 
-    // Calculate change detection confidence
-    let change_detection_confidence = if change_count == 0 {
-        1.0 // High confidence in no changes
+    // The changes come from comparing every field, so none is missed or
+    // guessed. The impact of a change rests on its typed values where they can
+    // be read back.
+    let change_detection_confidence = 1.0;
+    let impact_assessment_confidence = if change_count == 0 {
+        1.0
     } else {
-        0.95 // High confidence in detected changes
-    };
-
-    // Calculate impact assessment confidence based on severity and flags
-    let impact_assessment_confidence = if diff.impact.affects_outcome
-        || diff.impact.affects_eligibility
-        || diff.impact.discretion_changed
-    {
-        0.9 // High confidence in significant impact
-    } else if diff.impact.severity >= Severity::Moderate {
-        0.85
-    } else if diff.impact.severity == Severity::Minor {
-        0.8
-    } else {
-        0.95 // Very high confidence in no impact
+        let readable = diff
+            .changes
+            .iter()
+            .filter(|change| machine_readable::is_readable(change))
+            .count();
+        readable as f64 / change_count as f64
     };
 
     // Generate insights
@@ -800,17 +737,7 @@ pub fn diff_preconditions_only(old: &Statute, new: &Statute) -> DiffResult<Vec<C
         return Err(DiffError::IdMismatch(old.id.clone(), new.id.clone()));
     }
 
-    let mut changes = Vec::new();
-    let mut impact = ImpactAssessment::default();
-
-    diff_preconditions(
-        &old.preconditions,
-        &new.preconditions,
-        &mut changes,
-        &mut impact,
-    );
-
-    Ok(changes)
+    Ok(fields::precondition_changes(&old.preconditions, &new.preconditions, None).collect())
 }
 
 /// Compares only the effect of two statutes.
@@ -841,8 +768,8 @@ pub fn diff_effect_only(old: &Statute, new: &Statute) -> DiffResult<Option<Chang
             change_type: ChangeType::Modified,
             target: ChangeTarget::Effect,
             description: "Effect was modified".to_string(),
-            old_value: Some(format!("{:?}", old.effect)),
-            new_value: Some(format!("{:?}", new.effect)),
+            old_value: Some(fields::effect_text(&old.effect)),
+            new_value: Some(fields::effect_text(&new.effect)),
         }))
     } else {
         Ok(None)
@@ -852,7 +779,7 @@ pub fn diff_effect_only(old: &Statute, new: &Statute) -> DiffResult<Option<Chang
 #[cfg(test)]
 mod tests {
     use super::*;
-    use legalis_core::{ComparisonOp, Effect, EffectType};
+    use legalis_core::{ComparisonOp, Condition, Effect, EffectType};
 
     fn test_statute() -> Statute {
         Statute::new(
@@ -1143,3 +1070,8 @@ mod tests {
         assert!(change.is_none());
     }
 }
+
+/// Runs the example of the README.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;

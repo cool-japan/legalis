@@ -1,0 +1,45 @@
+# Adult Rights
+
+## Conditions
+
+<% if age >= 18 %>
+Condition met: Age requirement satisfied
+<% endif %>
+
+## Effect
+
+This agreement GRANTS Right to sign
+
+
+---
+
+# Tax Duty
+
+## Conditions
+
+<% if custom_condition %>
+Custom condition check
+<% endif %>
+
+<% if custom_condition %>
+Custom condition check
+<% endif %>
+
+## Effect
+
+This agreement REQUIRES Pay the tax
+
+
+---
+
+# Ban
+
+## Conditions
+
+<% if age < 20 %>
+Condition met: Age requirement satisfied
+<% endif %>
+
+## Effect
+
+This agreement PROHIBITS Sell alcohol

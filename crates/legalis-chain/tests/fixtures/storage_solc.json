@@ -1,0 +1,358 @@
+[
+ {
+  "file": "storage.sol",
+  "contract": "Base",
+  "layout": [
+   {
+    "label": "admin",
+    "slot": "0",
+    "offset": 0,
+    "type": "address"
+   },
+   {
+    "label": "version",
+    "slot": "0",
+    "offset": 20,
+    "type": "uint8"
+   },
+   {
+    "label": "__gap",
+    "slot": "1",
+    "offset": 0,
+    "type": "uint256[7]"
+   }
+  ],
+  "selectors": {}
+ },
+ {
+  "file": "storage.sol",
+  "contract": "IToken",
+  "layout": [],
+  "selectors": {
+   "quote((address,uint96),(address,uint96)[])": "73775e1f",
+   "transfer(address,uint256)": "a9059cbb"
+  }
+ },
+ {
+  "file": "storage.sol",
+  "contract": "Left",
+  "layout": [
+   {
+    "label": "admin",
+    "slot": "0",
+    "offset": 0,
+    "type": "address"
+   },
+   {
+    "label": "version",
+    "slot": "0",
+    "offset": 20,
+    "type": "uint8"
+   },
+   {
+    "label": "__gap",
+    "slot": "1",
+    "offset": 0,
+    "type": "uint256[7]"
+   },
+   {
+    "label": "left",
+    "slot": "8",
+    "offset": 0,
+    "type": "bool"
+   }
+  ],
+  "selectors": {}
+ },
+ {
+  "file": "storage.sol",
+  "contract": "Packed",
+  "layout": [
+   {
+    "label": "admin",
+    "slot": "0",
+    "offset": 0,
+    "type": "address"
+   },
+   {
+    "label": "version",
+    "slot": "0",
+    "offset": 20,
+    "type": "uint8"
+   },
+   {
+    "label": "__gap",
+    "slot": "1",
+    "offset": 0,
+    "type": "uint256[7]"
+   },
+   {
+    "label": "left",
+    "slot": "8",
+    "offset": 0,
+    "type": "bool"
+   },
+   {
+    "label": "right",
+    "slot": "8",
+    "offset": 1,
+    "type": "uint16"
+   },
+   {
+    "label": "pairs",
+    "slot": "9",
+    "offset": 0,
+    "type": "mapping(address => mapping(uint256 => struct Pair))"
+   },
+   {
+    "label": "a",
+    "slot": "10",
+    "offset": 0,
+    "type": "uint128"
+   },
+   {
+    "label": "b",
+    "slot": "11",
+    "offset": 0,
+    "type": "uint256"
+   },
+   {
+    "label": "c",
+    "slot": "12",
+    "offset": 0,
+    "type": "uint128"
+   },
+   {
+    "label": "d",
+    "slot": "12",
+    "offset": 16,
+    "type": "uint64"
+   },
+   {
+    "label": "e",
+    "slot": "13",
+    "offset": 0,
+    "type": "int72"
+   },
+   {
+    "label": "price",
+    "slot": "13",
+    "offset": 9,
+    "type": "Price"
+   },
+   {
+    "label": "key",
+    "slot": "13",
+    "offset": 21,
+    "type": "Key"
+   },
+   {
+    "label": "level",
+    "slot": "13",
+    "offset": 25,
+    "type": "enum Level"
+   },
+   {
+    "label": "token",
+    "slot": "14",
+    "offset": 0,
+    "type": "contract IToken"
+   },
+   {
+    "label": "data",
+    "slot": "15",
+    "offset": 0,
+    "type": "bytes"
+   },
+   {
+    "label": "text",
+    "slot": "16",
+    "offset": 0,
+    "type": "string"
+   },
+   {
+    "label": "tags",
+    "slot": "17",
+    "offset": 0,
+    "type": "bytes3[5]"
+   },
+   {
+    "label": "thirds",
+    "slot": "18",
+    "offset": 0,
+    "type": "uint128[3]"
+   },
+   {
+    "label": "wide",
+    "slot": "20",
+    "offset": 0,
+    "type": "uint136[2]"
+   },
+   {
+    "label": "pair",
+    "slot": "22",
+    "offset": 0,
+    "type": "struct Pair"
+   },
+   {
+    "label": "two",
+    "slot": "23",
+    "offset": 0,
+    "type": "struct Pair[2]"
+   },
+   {
+    "label": "many",
+    "slot": "25",
+    "offset": 0,
+    "type": "struct Pair[]"
+   },
+   {
+    "label": "sum",
+    "slot": "26",
+    "offset": 0,
+    "type": "struct Sums.Sum"
+   },
+   {
+    "label": "last",
+    "slot": "27",
+    "offset": 0,
+    "type": "struct IToken.Quote"
+   },
+   {
+    "label": "flag",
+    "slot": "28",
+    "offset": 0,
+    "type": "bool"
+   },
+   {
+    "label": "inside",
+    "slot": "28",
+    "offset": 1,
+    "type": "function ()"
+   },
+   {
+    "label": "outside",
+    "slot": "29",
+    "offset": 0,
+    "type": "function (uint256) external returns (bool)"
+   },
+   {
+    "label": "tail",
+    "slot": "29",
+    "offset": 24,
+    "type": "uint8"
+   },
+   {
+    "label": "grid",
+    "slot": "30",
+    "offset": 0,
+    "type": "uint8[2][3]"
+   },
+   {
+    "label": "payee",
+    "slot": "33",
+    "offset": 0,
+    "type": "address payable"
+   },
+   {
+    "label": "root",
+    "slot": "34",
+    "offset": 0,
+    "type": "struct Packed.Node"
+   }
+  ],
+  "selectors": {
+   "a()": "0dbe671f",
+   "b()": "4df7e3d0",
+   "c()": "c3da42b8",
+   "call(function,address)": "a9fdd0ab",
+   "d()": "8a054ac2",
+   "data()": "73d4a13a",
+   "e()": "ffae15ba",
+   "flag()": "890eba68",
+   "grid(uint256,uint256)": "146008e3",
+   "key()": "3943380c",
+   "level()": "6fd5ae15",
+   "many(uint256)": "42739be0",
+   "outside()": "9bcada07",
+   "pair()": "a8aa1b31",
+   "pairs(address,uint256)": "03d40513",
+   "payee()": "ae90b213",
+   "price()": "a035b1fe",
+   "set(uint256)": "60fe47b1",
+   "set(uint96,bytes4,uint8,address,(uint128,uint64),uint8[5][])": "7955bf61",
+   "start()": "be9a6555",
+   "tags(uint256)": "20822abc",
+   "tail()": "13d8c840",
+   "text()": "1f1bd692",
+   "thirds(uint256)": "9e910611",
+   "token()": "fc0c546a",
+   "two(uint256)": "cf2a8612",
+   "wide(uint256)": "598b5337"
+  }
+ },
+ {
+  "file": "storage.sol",
+  "contract": "Right",
+  "layout": [
+   {
+    "label": "admin",
+    "slot": "0",
+    "offset": 0,
+    "type": "address"
+   },
+   {
+    "label": "version",
+    "slot": "0",
+    "offset": 20,
+    "type": "uint8"
+   },
+   {
+    "label": "__gap",
+    "slot": "1",
+    "offset": 0,
+    "type": "uint256[7]"
+   },
+   {
+    "label": "right",
+    "slot": "8",
+    "offset": 0,
+    "type": "uint16"
+   },
+   {
+    "label": "pairs",
+    "slot": "9",
+    "offset": 0,
+    "type": "mapping(address => mapping(uint256 => struct Pair))"
+   }
+  ],
+  "selectors": {
+   "pairs(address,uint256)": "03d40513"
+  }
+ },
+ {
+  "file": "storage.sol",
+  "contract": "Shifted",
+  "layout": [
+   {
+    "label": "first",
+    "slot": "261",
+    "offset": 0,
+    "type": "uint8"
+   },
+   {
+    "label": "second",
+    "slot": "262",
+    "offset": 0,
+    "type": "uint256"
+   }
+  ],
+  "selectors": {}
+ },
+ {
+  "file": "storage.sol",
+  "contract": "Sums",
+  "layout": [],
+  "selectors": {}
+ }
+]

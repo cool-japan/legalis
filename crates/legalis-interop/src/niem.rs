@@ -12,11 +12,16 @@
 //!
 //! Reference: <https://www.niem.gov/>
 
-use crate::{ConversionReport, FormatExporter, FormatImporter, InteropResult, LegalFormat};
-use legalis_core::{Effect, EffectType, Statute};
+use crate::{
+    ConversionReport, FormatExporter, FormatImporter, InteropError, InteropResult, LegalFormat,
+    prose, xml_tree,
+};
+use legalis_core::{Effect, Statute};
+use quick_xml::escape::escape;
 use serde::{Deserialize, Serialize};
 
-/// NIEM document structure (simplified for justice domain).
+/// The parts of a NIEM justice exchange that are read and written: `Case` and
+/// `Statute` with the fields below. Other components are not read.
 #[allow(dead_code)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct NiemDocument {
@@ -64,85 +69,35 @@ impl NiemImporter {
         Self
     }
 
-    fn parse_niem_xml(&self, source: &str) -> InteropResult<Vec<NiemStatute>> {
-        // Simple manual XML parsing for NIEM statutes
+    fn parse_niem_xml(&self, source: &str, before: usize) -> InteropResult<Vec<NiemStatute>> {
+        let document = xml_tree::read(source)?;
         let mut statutes = Vec::new();
-
-        // Split by Statute tags
-        let parts: Vec<&str> = source.split("<Statute>").collect();
-
-        for part in parts.iter().skip(1) {
-            if let Some(end_pos) = part.find("</Statute>") {
-                let statute_content = &part[..end_pos];
-
-                // Extract code
-                let code = if let (Some(start), Some(end)) = (
-                    statute_content.find("<StatuteCodeIdentification>"),
-                    statute_content.find("</StatuteCodeIdentification>"),
-                ) {
-                    statute_content[start + 27..end].trim().to_string()
-                } else {
-                    continue;
-                };
-
-                // Extract description
-                let description = if let (Some(start), Some(end)) = (
-                    statute_content.find("<StatuteDescriptionText>"),
-                    statute_content.find("</StatuteDescriptionText>"),
-                ) {
-                    statute_content[start + 24..end].trim().to_string()
-                } else {
-                    continue;
-                };
-
-                // Extract jurisdiction (optional)
-                let jurisdiction = if let (Some(start), Some(end)) = (
-                    statute_content.find("<StatuteJurisdictionText>"),
-                    statute_content.find("</StatuteJurisdictionText>"),
-                ) {
-                    Some(statute_content[start + 25..end].trim().to_string())
-                } else {
-                    None
-                };
-
-                statutes.push(NiemStatute {
-                    code_id: code,
-                    description,
-                    jurisdiction,
-                });
-            }
+        for (n, element) in document.find_all(&["Statute"]).into_iter().enumerate() {
+            let required = |name: &str| {
+                element.text_of(name).ok_or_else(|| {
+                    InteropError::ParseError(format!(
+                        "NIEM statute {}: {name} is missing",
+                        before + n + 1
+                    ))
+                })
+            };
+            statutes.push(NiemStatute {
+                code_id: required("StatuteCodeIdentification")?,
+                description: required("StatuteDescriptionText")?,
+                jurisdiction: element.text_of("StatuteJurisdictionText"),
+            });
         }
-
         Ok(statutes)
     }
 
-    fn niem_statute_to_statute(&self, niem: &NiemStatute) -> Statute {
-        let id = niem
-            .code_id
-            .to_lowercase()
-            .replace(|c: char| !c.is_alphanumeric(), "-")
-            .trim_matches('-')
-            .to_string();
-
+    fn niem_statute_to_statute(
+        &self,
+        niem: &NiemStatute,
+        report: &mut ConversionReport,
+    ) -> Statute {
+        let id = prose::id_of(&niem.code_id);
         let title = format!("Statute {}", niem.code_id);
-
-        // Determine effect type from description
-        let effect_type = if niem.description.to_lowercase().contains("shall")
-            || niem.description.to_lowercase().contains("must")
-            || niem.description.to_lowercase().contains("required")
-        {
-            EffectType::Obligation
-        } else if niem.description.to_lowercase().contains("may")
-            || niem.description.to_lowercase().contains("permitted")
-        {
-            EffectType::Grant
-        } else if niem.description.to_lowercase().contains("prohibited")
-            || niem.description.to_lowercase().contains("shall not")
-        {
-            EffectType::Prohibition
-        } else {
-            EffectType::Grant
-        };
+        let effect_type = prose::modality(&niem.description, &format!("'{title}'"), report);
 
         let mut effect = Effect::new(effect_type, &niem.description);
         effect
@@ -150,12 +105,39 @@ impl NiemImporter {
             .insert("niem_code".to_string(), niem.code_id.clone());
 
         let mut statute = Statute::new(&id, &title, effect);
+        statute.preconditions = prose::conditions(&niem.description, report);
 
         if let Some(jurisdiction) = &niem.jurisdiction {
             statute.jurisdiction = Some(jurisdiction.clone());
         }
 
         statute
+    }
+
+    /// Reads a part of a document, after a number of records.
+    pub(crate) fn import_from(
+        &self,
+        source: &str,
+        before: usize,
+    ) -> InteropResult<(Vec<Statute>, ConversionReport)> {
+        let mut report = ConversionReport::new(LegalFormat::Niem, LegalFormat::Legalis);
+
+        let niem_statutes = self.parse_niem_xml(source, before)?;
+
+        let mut statutes = Vec::new();
+
+        for niem_statute in niem_statutes {
+            let statute = self.niem_statute_to_statute(&niem_statute, &mut report);
+            statutes.push(statute);
+        }
+
+        report.statutes_converted = statutes.len();
+
+        if statutes.is_empty() {
+            report.add_warning("No valid NIEM statutes found");
+        }
+
+        Ok((statutes, report))
     }
 }
 
@@ -171,23 +153,10 @@ impl FormatImporter for NiemImporter {
     }
 
     fn import(&self, source: &str) -> InteropResult<(Vec<Statute>, ConversionReport)> {
-        let mut report = ConversionReport::new(LegalFormat::Niem, LegalFormat::Legalis);
-
-        let niem_statutes = self.parse_niem_xml(source)?;
-
-        let mut statutes = Vec::new();
-
-        for niem_statute in niem_statutes {
-            let statute = self.niem_statute_to_statute(&niem_statute);
-            statutes.push(statute);
-        }
-
-        report.statutes_converted = statutes.len();
-
+        let (statutes, report) = self.import_from(source, 0)?;
         if statutes.is_empty() {
-            report.add_warning("No valid NIEM statutes found");
+            crate::check_marks(self, source)?;
         }
-
         Ok((statutes, report))
     }
 
@@ -223,17 +192,17 @@ impl NiemExporter {
 
         xml.push_str(&format!(
             "    <StatuteCodeIdentification>{}</StatuteCodeIdentification>\n",
-            code_id
+            escape(code_id.as_str())
         ));
         xml.push_str(&format!(
             "    <StatuteDescriptionText>{}</StatuteDescriptionText>\n",
-            statute.effect.description
+            escape(statute.effect.description.as_str())
         ));
 
         if let Some(jurisdiction) = &statute.jurisdiction {
             xml.push_str(&format!(
                 "    <StatuteJurisdictionText>{}</StatuteJurisdictionText>\n",
-                jurisdiction
+                escape(jurisdiction.as_str())
             ));
         }
 
@@ -249,12 +218,9 @@ impl Default for NiemExporter {
     }
 }
 
-impl FormatExporter for NiemExporter {
-    fn format(&self) -> LegalFormat {
-        LegalFormat::Niem
-    }
-
-    fn export(&self, statutes: &[Statute]) -> InteropResult<(String, ConversionReport)> {
+impl NiemExporter {
+    /// Writes the document. Its report does not name every loss.
+    fn render(&self, statutes: &[Statute]) -> InteropResult<(String, ConversionReport)> {
         let mut report = ConversionReport::new(LegalFormat::Legalis, LegalFormat::Niem);
         let mut output = String::new();
 
@@ -271,16 +237,26 @@ impl FormatExporter for NiemExporter {
         report.statutes_converted = statutes.len();
         Ok((output, report))
     }
+}
 
-    fn can_represent(&self, _statute: &Statute) -> Vec<String> {
-        // NIEM can represent most statute information
-        Vec::new()
+impl FormatExporter for NiemExporter {
+    fn format(&self) -> LegalFormat {
+        LegalFormat::Niem
+    }
+
+    fn export(&self, statutes: &[Statute]) -> InteropResult<(String, ConversionReport)> {
+        crate::loss::with_report(statutes, self.format(), |s| self.render(s))
+    }
+
+    fn can_represent(&self, statute: &Statute) -> Vec<String> {
+        crate::loss::unrepresented(statute, self.format(), |s| self.render(s))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use legalis_core::EffectType;
 
     #[test]
     fn test_niem_import_simple() {

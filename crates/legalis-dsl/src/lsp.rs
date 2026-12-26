@@ -236,6 +236,10 @@ impl LanguageServer for LegalisLspBackend {
                     "REVOKE" => "Revokes a right or permission.",
                     "OBLIGATION" => "Imposes a duty or requirement.",
                     "PROHIBITION" => "Forbids an action.",
+                    "TRANSFER" | "MONETARY" | "MONETARY_TRANSFER" => {
+                        "Pays an amount: TRANSFER \"...\" WITH amount = \"350.50\", currency = \"EUR\"."
+                    }
+                    "STATUS" | "STATUS_CHANGE" => "Changes a status.",
                     "JURISDICTION" => "Specifies the geographic or legal jurisdiction.",
                     "VERSION" => "Specifies the version number of the statute.",
                     "EFFECTIVE_DATE" => "Date when the statute takes effect.",
@@ -281,6 +285,9 @@ impl LanguageServer for LegalisLspBackend {
             "REVOKE",
             "OBLIGATION",
             "PROHIBITION",
+            "TRANSFER",
+            "STATUS_CHANGE",
+            "WITH",
             "JURISDICTION",
             "VERSION",
             "EFFECTIVE_DATE",
@@ -1137,6 +1144,9 @@ fn get_keyword_detail(keyword: &str) -> String {
         "REVOKE" => "Revoke permission or right".to_string(),
         "OBLIGATION" => "Impose duty or requirement".to_string(),
         "PROHIBITION" => "Forbid action".to_string(),
+        "TRANSFER" => "Pay an amount".to_string(),
+        "STATUS_CHANGE" => "Change a status".to_string(),
+        "WITH" => "Parameters of an effect".to_string(),
         _ => format!("{} keyword", keyword),
     }
 }

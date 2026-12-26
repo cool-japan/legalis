@@ -444,9 +444,9 @@ fn bench_export_pdf_content(c: &mut Criterion) {
 
     c.bench_function("export_pdf_content", |b| {
         b.iter(|| {
-            use legalis_diff::export::{PdfConfig, generate_pdf_content};
+            use legalis_diff::export::{PdfConfig, generate_html};
             let config = PdfConfig::default();
-            let _ = generate_pdf_content(black_box(&diff_result), black_box(&config));
+            let _ = generate_html(black_box(&diff_result), black_box(&config));
         });
     });
 }
@@ -478,7 +478,7 @@ fn bench_cicd_trigger_evaluation(c: &mut Criterion) {
         b.iter(|| {
             use legalis_diff::integration::{CiCdTrigger, TriggerCondition};
             let trigger = CiCdTrigger::new("test", TriggerCondition::BreakingChange);
-            let _ = trigger.should_trigger(black_box(&diff_result));
+            let _ = trigger.try_should_trigger(black_box(&diff_result));
         });
     });
 }
@@ -500,32 +500,81 @@ fn bench_pr_comment_generation(c: &mut Criterion) {
 
 // Benchmarks for new v0.4.0 features
 
+/// The bucket is a mock server on the loopback interface: this measures the
+/// encoding, the signature and the HTTP client, not a network.
+#[cfg(feature = "cloud-storage")]
 fn bench_cloud_storage_ops(c: &mut Criterion) {
-    use legalis_diff::cloud::{CloudStorage, CloudStorageConfig};
+    use legalis_diff::cloud::{CloudBackend, CloudStorage, CloudStorageConfig};
+    use legalis_net::test_util::blob::MockS3;
 
     let old = create_statute_with_preconditions("test", "Old", 20);
     let new = create_statute_with_preconditions("test", "New", 20);
     let diff_result = diff(&old, &new).unwrap();
 
-    let mut storage = CloudStorage::new(CloudStorageConfig::default());
+    let server = MockS3::start("eu-west-1", "diffs", "AKID", "secret").unwrap();
+    let mut storage = CloudStorage::new(CloudStorageConfig {
+        backend: CloudBackend::S3 {
+            bucket: "diffs".to_string(),
+            region: "eu-west-1".to_string(),
+            access_key: "AKID".to_string(),
+            secret_key: "secret".to_string(),
+            endpoint: Some(server.endpoint()),
+        },
+        compression: true,
+        encryption: false,
+        cache_ttl: 0,
+    })
+    .with_http_options(server.client_options());
 
     c.bench_function("cloud_storage_store_retrieve", |b| {
         b.iter(|| {
             storage.store("bench-key", black_box(&diff_result)).unwrap();
-            let _ = storage.retrieve("bench-key");
+            storage.retrieve("bench-key").unwrap()
         });
     });
 }
 
-fn bench_distributed_batch(c: &mut Criterion) {
-    use legalis_diff::distributed::{NodeConfig, distributed_diff_batch};
+#[cfg(not(feature = "cloud-storage"))]
+fn bench_cloud_storage_ops(_c: &mut Criterion) {}
 
-    let nodes = vec![NodeConfig {
-        node_id: "bench-node".to_string(),
-        address: "localhost:8000".to_string(),
-        max_concurrent_tasks: 8,
-        capacity: 1000,
-    }];
+/// Against the standard library, whose `==` is a vectorized `memcmp`.
+fn bench_simd(c: &mut Criterion) {
+    use legalis_diff::simd::{simd_bytes_equal, simd_find_pattern, simd_hamming_distance};
+
+    let text: Vec<u8> = (0..4096_u32).map(|i| (i % 251) as u8).collect();
+    let same = text.clone();
+    let pattern = [0, 0, 250];
+    let mut group = c.benchmark_group("simd_4096_bytes");
+    group.bench_function("equal", |b| {
+        b.iter(|| simd_bytes_equal(black_box(&text), black_box(&same)));
+    });
+    group.bench_function("equal_std", |b| {
+        b.iter(|| black_box(&text) == black_box(&same));
+    });
+    group.bench_function("hamming", |b| {
+        b.iter(|| simd_hamming_distance(black_box(&text), black_box(&same)));
+    });
+    group.bench_function("hamming_scalar", |b| {
+        b.iter(|| {
+            let pairs = black_box(&text).iter().zip(black_box(&same));
+            pairs.filter(|(a, b)| a != b).count()
+        });
+    });
+    group.bench_function("find", |b| {
+        b.iter(|| simd_find_pattern(black_box(&text), black_box(&pattern)));
+    });
+    group.bench_function("find_windows", |b| {
+        b.iter(|| {
+            let mut windows = black_box(&text).windows(pattern.len());
+            windows.position(|window| window == pattern)
+        });
+    });
+    group.finish();
+}
+
+/// Without nodes this measures the threads of this process.
+fn bench_distributed_batch(c: &mut Criterion) {
+    use legalis_diff::distributed::distributed_diff_batch;
 
     let pairs: Vec<_> = (0..50)
         .map(|i| {
@@ -539,12 +588,13 @@ fn bench_distributed_batch(c: &mut Criterion) {
 
     c.bench_function("distributed_diff_batch_50", |b| {
         b.iter(|| {
-            let _ = distributed_diff_batch(black_box(&pairs), black_box(&nodes));
+            let _ = distributed_diff_batch(black_box(&pairs), &[]);
         });
     });
 }
 
-fn bench_gpu_batch_compute(c: &mut Criterion) {
+/// The engine has no device here, so this measures its processor path.
+fn bench_gpu_engine_without_device(c: &mut Criterion) {
     use legalis_diff::gpu::{GpuConfig, GpuDiffEngine};
 
     let mut engine = GpuDiffEngine::new(GpuConfig::default());
@@ -559,28 +609,26 @@ fn bench_gpu_batch_compute(c: &mut Criterion) {
         })
         .collect();
 
-    c.bench_function("gpu_batch_compute_50", |b| {
+    c.bench_function("gpu_engine_without_device_50", |b| {
         b.iter(|| {
             let _ = engine.batch_compute(black_box(&pairs));
         });
     });
 }
 
-fn bench_llm_analysis(c: &mut Criterion) {
-    use legalis_diff::llm::{LlmAnalyzer, LlmConfig};
+fn bench_rule_analysis(c: &mut Criterion) {
+    use legalis_diff::llm::rules;
 
     let old = create_statute_with_preconditions("test", "Old", 20);
     let new = create_statute_with_preconditions("test", "New", 20);
     let diff_result = diff(&old, &new).unwrap();
 
-    let mut analyzer = LlmAnalyzer::new(LlmConfig::default());
-
-    c.bench_function("llm_full_analysis", |b| {
+    c.bench_function("rule_full_analysis", |b| {
         b.iter(|| {
-            let _ = analyzer.explain_diff(black_box(&diff_result));
-            let _ = analyzer.detect_intent(black_box(&diff_result));
-            let _ = analyzer.categorize_changes(black_box(&diff_result));
-            let _ = analyzer.predict_impact(black_box(&diff_result));
+            let _ = rules::explanation(black_box(&diff_result));
+            let _ = rules::direction(black_box(&diff_result));
+            let _ = rules::categories(black_box(&diff_result));
+            let _ = rules::impact(black_box(&diff_result));
         });
     });
 }
@@ -681,8 +729,9 @@ criterion_group!(
     bench_pr_comment_generation,
     bench_cloud_storage_ops,
     bench_distributed_batch,
-    bench_gpu_batch_compute,
-    bench_llm_analysis,
+    bench_simd,
+    bench_gpu_engine_without_device,
+    bench_rule_analysis,
     bench_quantum_fingerprinting,
     bench_quantum_similarity,
     bench_quantum_batch_similarity,

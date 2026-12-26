@@ -1,0 +1,72 @@
+// Solana program (Rust)
+use anchor_lang::prelude::*;
+
+// Run `anchor keys sync` to write the id of your program key pair here.
+declare_id!("REPLACE_WITH_PROGRAM_ID");
+
+/// Means Test
+#[program]
+pub mod means_test {
+    use super::*;
+
+    pub fn initialize(ctx: Context<Initialize>) -> Result<()> {
+        let account = &mut ctx.accounts.statute_account;
+        account.owner = *ctx.accounts.owner.key;
+        account.initialized = true;
+        Ok(())
+    }
+
+    /// Whether the statute applies to the stated facts:
+    ///
+    /// * age: age in completed years
+    /// * income: income in whole units of currency
+    /// * has_disability_card_1ae62388: whether the entity has the attribute "disability card"
+    /// * num_assets: attribute "assets" as a whole number
+    /// * num_debts: attribute "debts" as a whole number
+    /// * duration_years: duration in completed years
+    /// * attr_class: value of the attribute "class"
+    /// * has_class: whether the entity has the attribute "class"
+    pub fn check_eligibility(
+        _ctx: Context<CheckEligibility>,
+        age: u64,
+        income: u64,
+        has_disability_card_1ae62388: bool,
+        num_assets: u64,
+        num_debts: u64,
+        duration_years: u64,
+        attr_class: String,
+        has_class: bool,
+    ) -> Result<bool> {
+        let current_time = u64::try_from(Clock::get()?.unix_timestamp)
+            .map_err(|_| ProgramError::InvalidArgument)?;
+        if !((if age >= 65 { 5_u64 } else { 0_u64 }) + (if has_disability_card_1ae62388 { 3_u64 } else { 0_u64 }) + (if income <= 10000 { 2_u64 } else { 0_u64 }) >= 5) { return Ok(false); }
+        if !(2_u128 * u128::from(num_assets) < u128::from(num_debts) + 3000_u128) { return Ok(false); }
+        if !(income != 2000) { return Ok(false); }
+        if !(duration_years == 3) { return Ok(false); }
+        if !(num_assets <= 1525) { return Ok(false); }
+        if !(current_time <= 1962255844) { return Ok(false); }
+        if !(current_time >= 1704067200) { return Ok(false); }
+        if !(!has_class || (attr_class != "excluded")) { return Ok(false); }
+        Ok(true)
+    }
+}
+
+#[derive(Accounts)]
+pub struct Initialize<'info> {
+    #[account(init, payer = owner, space = 8 + 32 + 1)]
+    pub statute_account: Account<'info, StatuteAccount>,
+    #[account(mut)]
+    pub owner: Signer<'info>,
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+pub struct CheckEligibility<'info> {
+    pub statute_account: Account<'info, StatuteAccount>,
+}
+
+#[account]
+pub struct StatuteAccount {
+    pub owner: Pubkey,
+    pub initialized: bool,
+}

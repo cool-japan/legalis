@@ -1,0 +1,122 @@
+#pragma version 8
+// Means Test
+
+// Handle application calls
+txn ApplicationID
+int 0
+==
+bnz create_app
+
+// Check eligibility
+txn OnCompletion
+int NoOp
+==
+bnz check_eligibility
+err
+
+// Application arguments:
+//   0: age (8-byte integer): age in completed years
+//   1: income (8-byte integer): income in whole units of currency
+//   2: has_disability_card_1ae62388 (8-byte integer): whether the entity has the attribute "disability card"
+//   3: num_assets (8-byte integer): attribute "assets" as a whole number
+//   4: num_debts (8-byte integer): attribute "debts" as a whole number
+//   5: duration_years (8-byte integer): duration in completed years
+//   6: unused (the program reads LatestTimestamp)
+//   7: attr_class (bytes): value of the attribute "class"
+//   8: has_class (8-byte integer): whether the entity has the attribute "class"
+check_eligibility:
+    // Score requirement not met
+    int 0
+    txna ApplicationArgs 0
+    btoi
+    int 65
+    >=
+    int 5
+    *
+    +
+    txna ApplicationArgs 2
+    btoi
+    int 0
+    !=
+    int 3
+    *
+    +
+    txna ApplicationArgs 1
+    btoi
+    int 10000
+    <=
+    int 2
+    *
+    +
+    int 5
+    >=
+    assert
+    // Numeric requirement not met
+    int 0
+    itob
+    txna ApplicationArgs 3
+    btoi
+    itob
+    int 2
+    itob
+    b*
+    b+
+    int 3000
+    itob
+    txna ApplicationArgs 4
+    btoi
+    itob
+    int 1
+    itob
+    b*
+    b+
+    b<
+    assert
+    // Income requirement not met
+    txna ApplicationArgs 1
+    btoi
+    int 2000
+    !=
+    assert
+    // Numeric requirement not met
+    txna ApplicationArgs 5
+    btoi
+    int 3
+    ==
+    assert
+    // Numeric requirement not met
+    txna ApplicationArgs 3
+    btoi
+    int 1525
+    <=
+    assert
+    // Not in the required period
+    global LatestTimestamp
+    int 1962255844
+    <=
+    assert
+    // Not in the required period
+    global LatestTimestamp
+    int 1704067200
+    >=
+    assert
+    // OR condition not met
+    txna ApplicationArgs 8
+    btoi
+    int 0
+    ==
+    txna ApplicationArgs 7
+    byte 0x6578636c75646564
+    !=
+    ||
+    assert
+    int 1  // Return true
+    return
+
+create_app:
+    // Initialize contract
+    byte "owner"
+    txn Sender
+    app_global_put
+    int 1
+    return

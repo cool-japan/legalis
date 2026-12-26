@@ -1,0 +1,124 @@
+// Test suite for MeansTest, derived from its source.
+// Needs: npm install --save-dev hardhat@2 @nomicfoundation/hardhat-toolbox@hh2
+// Run with: npx hardhat test
+const { expect } = require("chai");
+const { ethers } = require("hardhat");
+const { loadFixture, time } = require("@nomicfoundation/hardhat-network-helpers");
+
+describe("MeansTest", function () {
+  async function deploy() {
+    const [owner, stranger, beneficiary] = await ethers.getSigners();
+    const contract = await ethers.deployContract("MeansTest");
+    return { contract, owner, stranger, beneficiary };
+  }
+
+  // A call that reverts is a refusal; other errors are not.
+  function refusal(error) {
+    if (!error.message.includes("reverted")) throw error;
+    return false;
+  }
+
+  it("belongs to who deployed it", async function () {
+    const { contract, owner } = await loadFixture(deploy);
+    expect(await contract.owner()).to.equal(owner.address);
+  });
+
+  it("accepts facts that meet every condition", async function () {
+    const { contract } = await loadFixture(deploy);
+    if ((await time.latest()) >= 1962255844) this.skip();
+    await time.increaseTo(1962255844n);
+    const answer = contract["checkEligibility(uint256,string,uint256,bool,bool,uint256,uint256,uint256)"].staticCall(65n, '', 3n, false, false, 0n, 0n, 0n);
+    expect(await answer).to.equal(true);
+  });
+
+  // These facts miss a condition:
+  // ((age >= 65) ? uint256(5) : uint256(0)) + ((has_disability_card_1ae62388) ? uint256(3) : uint256(0)) + ((income <= 10000) ? uint256(2) : uint256(0)) >= 5
+  it("refuses facts that miss: ((age >= 65) ? uint256(5) : uint256(0)) + ((has_disability_card_1ae62388) ? uint256(3) : uint256(0)) + ((income <= 10000) ? uint256(2) : uint256(0)) >= 5", async function () {
+    const { contract } = await loadFixture(deploy);
+    if ((await time.latest()) >= 1962255844) this.skip();
+    await time.increaseTo(1962255844n);
+    const answer = contract["checkEligibility(uint256,string,uint256,bool,bool,uint256,uint256,uint256)"].staticCall(64n, '', 3n, false, false, 0n, 0n, 0n);
+    expect(await answer.catch(refusal)).to.equal(false);
+  });
+
+  // These facts miss a condition:
+  // 2 * num_assets < num_debts + 3000
+  it("refuses facts that miss: 2 * num_assets < num_debts + 3000", async function () {
+    const { contract } = await loadFixture(deploy);
+    if ((await time.latest()) >= 1962255844) this.skip();
+    await time.increaseTo(1962255844n);
+    const answer = contract["checkEligibility(uint256,string,uint256,bool,bool,uint256,uint256,uint256)"].staticCall(65n, '', 3n, false, false, 0n, 1500n, 0n);
+    expect(await answer.catch(refusal)).to.equal(false);
+  });
+
+  // These facts miss a condition:
+  // income != 2000
+  it("refuses facts that miss: income != 2000", async function () {
+    const { contract } = await loadFixture(deploy);
+    if ((await time.latest()) >= 1962255844) this.skip();
+    await time.increaseTo(1962255844n);
+    const answer = contract["checkEligibility(uint256,string,uint256,bool,bool,uint256,uint256,uint256)"].staticCall(65n, '', 3n, false, false, 2000n, 0n, 0n);
+    expect(await answer.catch(refusal)).to.equal(false);
+  });
+
+  // These facts miss a condition:
+  // duration_years == 3
+  it("refuses facts that miss: duration_years == 3", async function () {
+    const { contract } = await loadFixture(deploy);
+    if ((await time.latest()) >= 1962255844) this.skip();
+    await time.increaseTo(1962255844n);
+    const answer = contract["checkEligibility(uint256,string,uint256,bool,bool,uint256,uint256,uint256)"].staticCall(65n, '', 4n, false, false, 0n, 0n, 0n);
+    expect(await answer.catch(refusal)).to.equal(false);
+  });
+
+  // These facts miss a condition:
+  // num_assets <= 1525
+  it("refuses facts that miss: num_assets <= 1525", async function () {
+    const { contract } = await loadFixture(deploy);
+    if ((await time.latest()) >= 1962255844) this.skip();
+    await time.increaseTo(1962255844n);
+    const answer = contract["checkEligibility(uint256,string,uint256,bool,bool,uint256,uint256,uint256)"].staticCall(65n, '', 3n, false, false, 0n, 1526n, 0n);
+    expect(await answer.catch(refusal)).to.equal(false);
+  });
+
+  // These facts miss a condition:
+  // block.timestamp <= 1962255844
+  it("refuses facts that miss: block.timestamp <= 1962255844", async function () {
+    const { contract } = await loadFixture(deploy);
+    if ((await time.latest()) >= 1962255845) this.skip();
+    await time.increaseTo(1962255845n);
+    const answer = contract["checkEligibility(uint256,string,uint256,bool,bool,uint256,uint256,uint256)"].staticCall(65n, '', 3n, false, false, 0n, 0n, 0n);
+    expect(await answer.catch(refusal)).to.equal(false);
+  });
+
+  // These facts miss a condition:
+  // block.timestamp >= 1704067200
+  it("refuses facts that miss: block.timestamp >= 1704067200", async function () {
+    const { contract } = await loadFixture(deploy);
+    if ((await time.latest()) >= 1704067199) this.skip();
+    await time.increaseTo(1704067199n);
+    const answer = contract["checkEligibility(uint256,string,uint256,bool,bool,uint256,uint256,uint256)"].staticCall(65n, '', 3n, false, false, 0n, 0n, 0n);
+    expect(await answer.catch(refusal)).to.equal(false);
+  });
+
+  // These facts miss a condition:
+  // !has_class || (keccak256(bytes(attr_class)) != 0xf73fdb35152ce6e1f5faa0cb05256df9b576f1f2bdb022521bf224a1bcb3a991)
+  it("refuses facts that miss: !has_class || (keccak256(bytes(attr_class)) != 0xf73fdb35152ce6e1f5faa0cb05256df9b576f1f2bdb022521bf224a1bcb3a991)", async function () {
+    const { contract } = await loadFixture(deploy);
+    if ((await time.latest()) >= 1962255844) this.skip();
+    await time.increaseTo(1962255844n);
+    const answer = contract["checkEligibility(uint256,string,uint256,bool,bool,uint256,uint256,uint256)"].staticCall(65n, 'excluded', 3n, true, false, 0n, 0n, 0n);
+    expect(await answer.catch(refusal)).to.equal(false);
+  });
+
+  it("lets only the owner apply the effect", async function () {
+    const { contract, stranger, beneficiary } = await loadFixture(deploy);
+    await expect(contract.connect(stranger).applyEffect(beneficiary)).to.be.reverted;
+  });
+
+  it("records the effect", async function () {
+    const { contract, beneficiary } = await loadFixture(deploy);
+    await contract.applyEffect(beneficiary);
+    expect(await contract.eligible(beneficiary)).to.equal(true);
+  });
+});

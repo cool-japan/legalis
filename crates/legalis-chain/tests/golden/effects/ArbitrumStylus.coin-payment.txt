@@ -1,0 +1,61 @@
+// Arbitrum Stylus contract (Rust)
+#![no_main]
+#![no_std]
+
+extern crate alloc;
+use alloc::vec::Vec;
+use stylus_sdk::{alloy_primitives::{Address, U256}, call::transfer::transfer_eth, prelude::*};
+
+// Housing Allowance Act
+sol_storage! {
+    #[entrypoint]
+    pub struct CoinPayment {
+        address owner;
+        mapping(address => uint256) record;
+    }
+}
+
+#[public]
+impl CoinPayment {
+    #[constructor]
+    pub fn constructor(&mut self) {
+        // The deployer may be a factory contract; the signer is the owner.
+        self.owner.set(self.vm().tx_origin());
+    }
+
+    /// Whether the statute applies to the stated facts:
+    ///
+    /// * age: age in completed years
+    /// * income: income in whole units of currency
+    pub fn check_eligibility(&self, age: U256, income: U256) -> bool {
+        true
+    }
+
+    /// Only the owner. MonetaryTransfer: Housing allowance (amount = 1.50, currency = ETH)
+    #[payable]
+    pub fn apply(&mut self, beneficiary: Address) -> Result<bool, Vec<u8>> {
+        if self.vm().msg_sender() != self.owner.get() {
+            return Err(b"Only owner".to_vec());
+        }
+        if beneficiary == Address::ZERO {
+            return Err(b"Invalid beneficiary".to_vec());
+        }
+        let payment = U256::from(1500000000000000000_u128); // in wei
+        if self.vm().msg_value() != payment {
+            return Err(b"Wrong payment".to_vec());
+        }
+        let total = self
+            .record
+            .get(beneficiary)
+            .checked_add(payment)
+            .ok_or_else(|| b"Overflow".to_vec())?;
+        self.record.setter(beneficiary).set(total);
+        transfer_eth(self.vm(), beneficiary, payment)?;
+        Ok(true)
+    }
+
+    /// Total paid to a beneficiary, in the smallest units
+    pub fn paid(&self, beneficiary: Address) -> U256 {
+        self.record.get(beneficiary)
+    }
+}

@@ -6,9 +6,28 @@
 //! - Graph store protocol (SPARQL 1.1 Update)
 //! - Named graph management
 //! - SPARQL endpoint framework
+//!
+//! # What is escaped
+//!
+//! Values that are given as values (identifiers, jurisdictions, IRIs of
+//! statutes, graphs, prefixes and endpoints) are written so that they stay one
+//! term: text as an escaped string literal, and an IRI with every character
+//! that an IRI cannot hold percent-encoded. Check an IRI with
+//! [`crate::iri::checked_iri`] first where a wrong one should be an error.
+//!
+//! *Patterns*, filters, variables and paths are SPARQL text and are taken over
+//! as they are: never build them from input that is not trusted without
+//! [`crate::iri::string_literal`] and [`crate::iri::checked_iri_ref`]. The
+//! `try_build` functions check that the result is one well-formed request.
 
+use crate::iri::{iri_ref, legalis_term, prefix_declaration, string_literal};
+use crate::query::{QueryError, check_query_syntax, check_update_syntax};
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::fmt;
+
+/// The steps from a condition to the conditions it is made of.
+const CONDITION_PARTS: &str = "(legalis:leftOperand|legalis:rightOperand|legalis:operand|legalis:hasComponent/legalis:hasCondition)*";
 
 /// A SPARQL query builder for legal statute data.
 #[derive(Debug, Clone)]
@@ -120,11 +139,28 @@ impl SparqlQueryBuilder {
 
     /// Builds the SPARQL query string.
     pub fn build(&self) -> String {
+        self.build_with("")
+    }
+
+    /// Builds the query and checks that it is well-formed SPARQL.
+    ///
+    /// # Errors
+    ///
+    /// [`QueryError::Syntax`], for instance when a pattern closes the group
+    /// it is in or uses a prefix that was not added.
+    pub fn try_build(&self) -> Result<String, QueryError> {
+        let query = self.build();
+        check_query_syntax(&query)?;
+        Ok(query)
+    }
+
+    /// Builds the query with more text at the end of its patterns.
+    fn build_with(&self, more: &str) -> String {
         let mut query = String::new();
 
         // Prefixes
         for (prefix, uri) in &self.prefixes {
-            query.push_str(&format!("PREFIX {}: <{}>\n", prefix, uri));
+            query.push_str(&prefix_declaration(prefix, uri));
         }
         query.push('\n');
 
@@ -145,6 +181,7 @@ impl SparqlQueryBuilder {
         for pattern in &self.where_patterns {
             query.push_str(&format!("  {}\n", pattern));
         }
+        query.push_str(more);
 
         // Filters
         for filter in &self.filters {
@@ -246,11 +283,12 @@ impl SparqlTemplates {
             .where_pattern("?statute a legalis:Statute .")
             .where_pattern("?statute eli:title ?title .")
             .where_pattern("?statute eli:jurisdiction ?jurisdiction .")
-            .filter(format!("?jurisdiction = \"{}\"", jurisdiction))
+            .filter(format!("?jurisdiction = {}", string_literal(jurisdiction)))
             .build()
     }
 
-    /// Query to find statutes with specific effect type.
+    /// Query to find statutes with specific effect type, given as its name
+    /// in the `legalis:` vocabulary (`GrantEffect`).
     pub fn find_by_effect_type(effect_type: &str) -> String {
         SparqlQueryBuilder::new()
             .select("?statute")
@@ -260,8 +298,8 @@ impl SparqlTemplates {
             .where_pattern("?statute eli:title ?title .")
             .where_pattern("?statute legalis:hasEffect ?effect .")
             .where_pattern(format!(
-                "?effect legalis:effectType legalis:{} .",
-                effect_type
+                "?effect legalis:effectType {} .",
+                legalis_term(effect_type)
             ))
             .build()
     }
@@ -308,13 +346,10 @@ impl SparqlTemplates {
 
     /// Query to count statutes by effect type.
     pub fn count_by_effect_type() -> String {
-        let mut builder = SparqlQueryBuilder::new();
-        builder.add_prefix("rdf", "http://www.w3.org/1999/02/22-rdf-syntax-ns#");
-        builder.add_prefix("legalis", "https://legalis.dev/ontology#");
-
+        let builder = SparqlQueryBuilder::new();
         let mut query = String::new();
         for (prefix, uri) in &builder.prefixes {
-            query.push_str(&format!("PREFIX {}: <{}>\n", prefix, uri));
+            query.push_str(&prefix_declaration(prefix, uri));
         }
         query.push_str("\nSELECT ?effectType (COUNT(?statute) AS ?count)\n");
         query.push_str("WHERE {\n");
@@ -327,33 +362,27 @@ impl SparqlTemplates {
         query
     }
 
-    /// CONSTRUCT query to build a subgraph for a specific statute.
+    /// CONSTRUCT query to build a subgraph for a specific statute: the
+    /// statute and everything that describes it, its effect, preconditions
+    /// and exceptions down to the innermost condition.
     pub fn construct_statute_subgraph(statute_id: &str) -> String {
-        let mut query = String::new();
-        query.push_str("PREFIX legalis: <https://legalis.dev/ontology#>\n");
-        query.push_str("PREFIX eli: <http://data.europa.eu/eli/ontology#>\n");
-        query.push_str("PREFIX dcterms: <http://purl.org/dc/terms/>\n\n");
-        query.push_str("CONSTRUCT {\n");
-        query.push_str("  ?statute ?p ?o .\n");
-        query.push_str("  ?effect ?ep ?eo .\n");
-        query.push_str("  ?condition ?cp ?co .\n");
-        query.push_str("}\n");
-        query.push_str("WHERE {\n");
-        query.push_str(&format!(
-            "  ?statute dcterms:identifier \"{}\" .\n",
-            statute_id
-        ));
-        query.push_str("  ?statute ?p ?o .\n");
-        query.push_str("  OPTIONAL {\n");
-        query.push_str("    ?statute legalis:hasEffect ?effect .\n");
-        query.push_str("    ?effect ?ep ?eo .\n");
-        query.push_str("  }\n");
-        query.push_str("  OPTIONAL {\n");
-        query.push_str("    ?statute legalis:hasPrecondition ?condition .\n");
-        query.push_str("    ?condition ?cp ?co .\n");
-        query.push_str("  }\n");
-        query.push_str("}\n");
-        query
+        format!(
+            r#"PREFIX legalis: <https://legalis.dev/ontology#>
+PREFIX eli: <http://data.europa.eu/eli/ontology#>
+PREFIX dcterms: <http://purl.org/dc/terms/>
+
+CONSTRUCT {{
+  ?part ?p ?o .
+}}
+WHERE {{
+  ?statute a legalis:Statute .
+  ?statute dcterms:identifier {} .
+  ?statute (legalis:hasEffect|legalis:hasPrecondition|legalis:hasException|legalis:derivesFrom|legalis:appliesTo|legalis:hasParameter|legalis:hasCondition|legalis:leftOperand|legalis:rightOperand|legalis:operand|legalis:hasMember|legalis:hasComponent|legalis:hasSummand|legalis:hasPoint)* ?part .
+  ?part ?p ?o .
+}}
+"#,
+            string_literal(statute_id)
+        )
     }
 
     /// CONSTRUCT query to extract all statutes with their basic metadata.
@@ -381,34 +410,26 @@ impl SparqlTemplates {
         query
     }
 
-    /// CONSTRUCT query to extract condition hierarchies for complex statutes.
+    /// CONSTRUCT query to extract condition hierarchies for complex
+    /// statutes: every precondition with all that it is made of. (For the
+    /// exceptions see [`Self::construct_statute_subgraph`].)
     pub fn construct_condition_hierarchy(statute_id: &str) -> String {
-        let mut query = String::new();
-        query.push_str("PREFIX legalis: <https://legalis.dev/ontology#>\n");
-        query.push_str("PREFIX dcterms: <http://purl.org/dc/terms/>\n");
-        query.push_str("PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>\n\n");
-        query.push_str("CONSTRUCT {\n");
-        query.push_str("  ?condition rdf:type ?condType .\n");
-        query.push_str("  ?condition legalis:operator ?operator .\n");
-        query.push_str("  ?condition legalis:value ?value .\n");
-        query.push_str("  ?condition legalis:leftOperand ?left .\n");
-        query.push_str("  ?condition legalis:rightOperand ?right .\n");
-        query.push_str("  ?condition legalis:operand ?operand .\n");
-        query.push_str("}\n");
-        query.push_str("WHERE {\n");
-        query.push_str(&format!(
-            "  ?statute dcterms:identifier \"{}\" .\n",
-            statute_id
-        ));
-        query.push_str("  ?statute legalis:hasPrecondition ?condition .\n");
-        query.push_str("  ?condition rdf:type ?condType .\n");
-        query.push_str("  OPTIONAL { ?condition legalis:operator ?operator . }\n");
-        query.push_str("  OPTIONAL { ?condition legalis:value ?value . }\n");
-        query.push_str("  OPTIONAL { ?condition legalis:leftOperand ?left . }\n");
-        query.push_str("  OPTIONAL { ?condition legalis:rightOperand ?right . }\n");
-        query.push_str("  OPTIONAL { ?condition legalis:operand ?operand . }\n");
-        query.push_str("}\n");
-        query
+        format!(
+            r#"PREFIX legalis: <https://legalis.dev/ontology#>
+PREFIX dcterms: <http://purl.org/dc/terms/>
+
+CONSTRUCT {{
+  ?part ?p ?o .
+}}
+WHERE {{
+  ?statute a legalis:Statute .
+  ?statute dcterms:identifier {} .
+  ?statute legalis:hasPrecondition/(legalis:leftOperand|legalis:rightOperand|legalis:operand|legalis:hasCondition|legalis:hasMember|legalis:hasComponent|legalis:hasSummand|legalis:hasPoint)* ?part .
+  ?part ?p ?o .
+}}
+"#,
+            string_literal(statute_id)
+        )
     }
 
     /// CONSTRUCT query to build a complete SKOS concept scheme.
@@ -427,7 +448,7 @@ impl SparqlTemplates {
         query.push_str("  ?concept skos:narrower ?narrower .\n");
         query.push_str("}\n");
         query.push_str("WHERE {\n");
-        query.push_str(&format!("  BIND(<{}> AS ?scheme)\n", scheme_id));
+        query.push_str(&format!("  BIND({} AS ?scheme)\n", iri_ref(scheme_id)));
         query.push_str("  ?scheme a skos:ConceptScheme .\n");
         query.push_str("  ?scheme skos:prefLabel ?schemeLabel .\n");
         query.push_str("  ?scheme skos:hasTopConcept ?concept .\n");
@@ -487,7 +508,9 @@ impl SparqlTemplates {
     }
 
     /// Query using property paths to find all nested conditions (transitive).
-    /// Uses property path: legalis:hasPrecondition+ for one-or-more hops.
+    /// Follows `legalis:hasPrecondition+` and then the operands of each
+    /// condition to any depth. The conditions of exceptions are not
+    /// preconditions and are not included.
     pub fn find_all_nested_conditions(statute_id: &str) -> String {
         let mut query = String::new();
         query.push_str("PREFIX legalis: <https://legalis.dev/ontology#>\n");
@@ -495,11 +518,14 @@ impl SparqlTemplates {
         query.push_str("PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>\n\n");
         query.push_str("SELECT ?condition ?condType\n");
         query.push_str("WHERE {\n");
+        query.push_str("  ?statute a legalis:Statute .\n");
         query.push_str(&format!(
-            "  ?statute dcterms:identifier \"{}\" .\n",
-            statute_id
+            "  ?statute dcterms:identifier {} .\n",
+            string_literal(statute_id)
         ));
-        query.push_str("  ?statute legalis:hasPrecondition+ ?condition .\n");
+        query.push_str(&format!(
+            "  ?statute legalis:hasPrecondition+/{CONDITION_PARTS} ?condition .\n"
+        ));
         query.push_str("  ?condition rdf:type ?condType .\n");
         query.push_str("}\n");
         query
@@ -516,27 +542,32 @@ impl SparqlTemplates {
         query.push_str("  ?statute a legalis:Statute .\n");
         query.push_str("  ?statute eli:title ?title .\n");
         query.push_str(&format!(
-            "  ?statute legalis:hasEffect/legalis:effectType legalis:{} .\n",
-            effect_type
+            "  ?statute legalis:hasEffect/legalis:effectType {} .\n",
+            legalis_term(effect_type)
         ));
         query.push_str("}\n");
         query
     }
 
-    /// Query using alternative property paths to find conditions.
-    /// Uses alternative path: (legalis:leftOperand|legalis:rightOperand)
+    /// Query using alternative property paths to find the operands of every
+    /// condition among the preconditions, at any depth.
     pub fn find_condition_operands(statute_id: &str) -> String {
         let mut query = String::new();
         query.push_str("PREFIX legalis: <https://legalis.dev/ontology#>\n");
         query.push_str("PREFIX dcterms: <http://purl.org/dc/terms/>\n\n");
         query.push_str("SELECT ?condition ?operand\n");
         query.push_str("WHERE {\n");
+        query.push_str("  ?statute a legalis:Statute .\n");
         query.push_str(&format!(
-            "  ?statute dcterms:identifier \"{}\" .\n",
-            statute_id
+            "  ?statute dcterms:identifier {} .\n",
+            string_literal(statute_id)
         ));
-        query.push_str("  ?statute legalis:hasPrecondition ?condition .\n");
-        query.push_str("  ?condition (legalis:leftOperand|legalis:rightOperand) ?operand .\n");
+        query.push_str(&format!(
+            "  ?statute legalis:hasPrecondition/{CONDITION_PARTS} ?condition .\n"
+        ));
+        query.push_str(
+            "  { ?condition (legalis:leftOperand|legalis:rightOperand) ?operand } UNION { ?condition legalis:operand|legalis:hasComponent/legalis:hasCondition ?operand }\n",
+        );
         query.push_str("}\n");
         query
     }
@@ -550,8 +581,8 @@ impl SparqlTemplates {
         query.push_str("SELECT ?referencingStatute ?title\n");
         query.push_str("WHERE {\n");
         query.push_str(&format!(
-            "  <{}> ^legalis:references ?referencingStatute .\n",
-            statute_uri
+            "  {} ^legalis:references ?referencingStatute .\n",
+            iri_ref(statute_uri)
         ));
         query.push_str("  ?referencingStatute eli:title ?title .\n");
         query.push_str("}\n");
@@ -584,19 +615,26 @@ impl SparqlTemplates {
 
     /// Query to find related statutes using SKOS broader/narrower relationships.
     /// Uses property path: skos:broader* for zero-or-more hops.
+    /// `?relation` tells whether the statutes share the subject itself or a
+    /// broader one.
     pub fn find_related_statutes_skos(statute_uri: &str) -> String {
-        let mut query = String::new();
-        query.push_str("PREFIX skos: <http://www.w3.org/2004/02/skos/core#>\n");
-        query.push_str("PREFIX eli: <http://data.europa.eu/eli/ontology#>\n\n");
-        query.push_str("SELECT ?relatedStatute ?title ?relation\n");
-        query.push_str("WHERE {\n");
-        query.push_str(&format!("  <{}> dcterms:subject ?concept .\n", statute_uri));
-        query.push_str("  ?concept skos:broader* ?relatedConcept .\n");
-        query.push_str("  ?relatedStatute dcterms:subject ?relatedConcept .\n");
-        query.push_str("  ?relatedStatute eli:title ?title .\n");
-        query.push_str(&format!("  FILTER(?relatedStatute != <{}>)\n", statute_uri));
-        query.push_str("}\n");
-        query
+        format!(
+            r#"PREFIX skos: <http://www.w3.org/2004/02/skos/core#>
+PREFIX eli: <http://data.europa.eu/eli/ontology#>
+PREFIX dcterms: <http://purl.org/dc/terms/>
+
+SELECT ?relatedStatute ?title ?relation
+WHERE {{
+  {statute} dcterms:subject ?concept .
+  ?concept skos:broader* ?relatedConcept .
+  ?relatedStatute dcterms:subject ?relatedConcept .
+  ?relatedStatute eli:title ?title .
+  BIND(IF(?concept = ?relatedConcept, "same subject", "broader subject") AS ?relation)
+  FILTER(?relatedStatute != {statute})
+}}
+"#,
+            statute = iri_ref(statute_uri)
+        )
     }
 }
 
@@ -618,8 +656,10 @@ pub struct ServicePattern {
 impl FederatedQueryBuilder {
     /// Creates a new federated query builder.
     pub fn new() -> Self {
+        let mut base_builder = SparqlQueryBuilder::new();
+        base_builder.add_prefix("owl", "http://www.w3.org/2002/07/owl#");
         Self {
-            base_builder: SparqlQueryBuilder::new(),
+            base_builder,
             service_patterns: Vec::new(),
         }
     }
@@ -678,52 +718,30 @@ impl FederatedQueryBuilder {
 
     /// Builds the federated SPARQL query.
     pub fn build(&self) -> String {
-        let mut query = String::new();
-
-        // Prefixes
-        for (prefix, uri) in &self.base_builder.prefixes {
-            query.push_str(&format!("PREFIX {}: <{}>\n", prefix, uri));
-        }
-        query.push('\n');
-
-        // SELECT
-        query.push_str("SELECT ");
-        if self.base_builder.select_vars.is_empty() {
-            query.push('*');
-        } else {
-            query.push_str(&self.base_builder.select_vars.join(" "));
-        }
-        query.push('\n');
-
-        // WHERE
-        query.push_str("WHERE {\n");
-
-        // Local patterns
-        for pattern in &self.base_builder.where_patterns {
-            query.push_str(&format!("  {}\n", pattern));
-        }
-
-        // SERVICE patterns
+        let mut services = String::new();
         for service in &self.service_patterns {
-            if service.silent {
-                query.push_str(&format!("  SERVICE SILENT <{}> {{\n", service.endpoint));
-            } else {
-                query.push_str(&format!("  SERVICE <{}> {{\n", service.endpoint));
-            }
+            let silent = if service.silent { "SILENT " } else { "" };
+            services.push_str(&format!(
+                "  SERVICE {silent}{} {{\n",
+                iri_ref(&service.endpoint)
+            ));
             for pattern in &service.patterns {
-                query.push_str(&format!("    {}\n", pattern));
+                services.push_str(&format!("    {}\n", pattern));
             }
-            query.push_str("  }\n");
+            services.push_str("  }\n");
         }
+        self.base_builder.build_with(&services)
+    }
 
-        query.push_str("}\n");
-
-        // LIMIT
-        if let Some(limit) = self.base_builder.limit {
-            query.push_str(&format!("LIMIT {}\n", limit));
-        }
-
-        query
+    /// Builds the query and checks that it is well-formed SPARQL.
+    ///
+    /// # Errors
+    ///
+    /// [`QueryError::Syntax`].
+    pub fn try_build(&self) -> Result<String, QueryError> {
+        let query = self.build();
+        check_query_syntax(&query)?;
+        Ok(query)
     }
 }
 
@@ -822,7 +840,8 @@ impl SparqlUpdate {
         self
     }
 
-    /// Adds a DELETE WHERE operation.
+    /// Adds a DELETE WHERE operation. `patterns` may hold triples and
+    /// `GRAPH` groups of them only, no `FILTER` or `OPTIONAL`.
     pub fn delete_where(&mut self, patterns: impl Into<String>) -> &mut Self {
         self.operations.push(UpdateOperation::DeleteWhere {
             patterns: patterns.into(),
@@ -890,24 +909,40 @@ impl SparqlUpdate {
         self
     }
 
+    /// Builds the update and checks that it is well-formed SPARQL.
+    ///
+    /// # Errors
+    ///
+    /// [`QueryError::Syntax`], for instance for a `FILTER` given to
+    /// [`Self::delete_where`], which the short form of `DELETE` does not
+    /// allow; use [`Self::modify`] for that.
+    pub fn try_build(&self) -> Result<String, QueryError> {
+        let update = self.build();
+        check_update_syntax(&update)?;
+        Ok(update)
+    }
+
     /// Builds the SPARQL update string.
     pub fn build(&self) -> String {
         let mut update = String::new();
 
         // Prefixes
         for (prefix, uri) in &self.prefixes {
-            update.push_str(&format!("PREFIX {}: <{}>\n", prefix, uri));
+            update.push_str(&prefix_declaration(prefix, uri));
         }
         if !self.prefixes.is_empty() {
             update.push('\n');
         }
 
         // Operations
-        for op in &self.operations {
+        for (i, op) in self.operations.iter().enumerate() {
+            if i > 0 {
+                update.push_str(";\n");
+            }
             match op {
                 UpdateOperation::InsertData { graph, triples } => {
                     if let Some(g) = graph {
-                        update.push_str(&format!("INSERT DATA {{\n  GRAPH <{}> {{\n", g));
+                        update.push_str(&format!("INSERT DATA {{\n  GRAPH {} {{\n", iri_ref(g)));
                         update.push_str(&format!("    {}\n", triples));
                         update.push_str("  }\n}\n\n");
                     } else {
@@ -918,7 +953,7 @@ impl SparqlUpdate {
                 }
                 UpdateOperation::DeleteData { graph, triples } => {
                     if let Some(g) = graph {
-                        update.push_str(&format!("DELETE DATA {{\n  GRAPH <{}> {{\n", g));
+                        update.push_str(&format!("DELETE DATA {{\n  GRAPH {} {{\n", iri_ref(g)));
                         update.push_str(&format!("    {}\n", triples));
                         update.push_str("  }\n}\n\n");
                     } else {
@@ -939,7 +974,7 @@ impl SparqlUpdate {
                     where_clause,
                 } => {
                     if let Some(g) = graph {
-                        update.push_str(&format!("WITH <{}>\n", g));
+                        update.push_str(&format!("WITH {}\n", iri_ref(g)));
                     }
                     update.push_str("DELETE {\n");
                     update.push_str(&format!("  {}\n", delete));
@@ -953,23 +988,23 @@ impl SparqlUpdate {
                 }
                 UpdateOperation::Clear { graph, silent } => {
                     if *silent {
-                        update.push_str(&format!("CLEAR SILENT GRAPH <{}>\n\n", graph));
+                        update.push_str(&format!("CLEAR SILENT GRAPH {}\n\n", iri_ref(graph)));
                     } else {
-                        update.push_str(&format!("CLEAR GRAPH <{}>\n\n", graph));
+                        update.push_str(&format!("CLEAR GRAPH {}\n\n", iri_ref(graph)));
                     }
                 }
                 UpdateOperation::Drop { graph, silent } => {
                     if *silent {
-                        update.push_str(&format!("DROP SILENT GRAPH <{}>\n\n", graph));
+                        update.push_str(&format!("DROP SILENT GRAPH {}\n\n", iri_ref(graph)));
                     } else {
-                        update.push_str(&format!("DROP GRAPH <{}>\n\n", graph));
+                        update.push_str(&format!("DROP GRAPH {}\n\n", iri_ref(graph)));
                     }
                 }
                 UpdateOperation::Create { graph, silent } => {
                     if *silent {
-                        update.push_str(&format!("CREATE SILENT GRAPH <{}>\n\n", graph));
+                        update.push_str(&format!("CREATE SILENT GRAPH {}\n\n", iri_ref(graph)));
                     } else {
-                        update.push_str(&format!("CREATE GRAPH <{}>\n\n", graph));
+                        update.push_str(&format!("CREATE GRAPH {}\n\n", iri_ref(graph)));
                     }
                 }
                 UpdateOperation::Load {
@@ -980,11 +1015,13 @@ impl SparqlUpdate {
                     let silent_str = if *silent { "SILENT " } else { "" };
                     if let Some(g) = graph {
                         update.push_str(&format!(
-                            "LOAD {}<{}> INTO GRAPH <{}>\n\n",
-                            silent_str, source, g
+                            "LOAD {}{} INTO GRAPH {}\n\n",
+                            silent_str,
+                            iri_ref(source),
+                            iri_ref(g)
                         ));
                     } else {
-                        update.push_str(&format!("LOAD {}<{}>\n\n", silent_str, source));
+                        update.push_str(&format!("LOAD {}{}\n\n", silent_str, iri_ref(source)));
                     }
                 }
             }
@@ -1032,21 +1069,21 @@ impl NamedGraphManager {
         id: impl Into<String>,
         label: impl Into<String>,
     ) -> &mut GraphMetadata {
-        let id_str = id.into();
-        let graph_uri = format!("{}graph/{}", self.base_uri, id_str);
-        self.graphs.insert(
-            id_str.clone(),
-            GraphMetadata {
-                graph_uri,
-                label: label.into(),
-                description: None,
-                created_at: None,
-                modified_at: None,
-            },
-        );
-        self.graphs
-            .get_mut(&id_str)
-            .expect("invariant: id_str was just inserted into graphs")
+        let id = id.into();
+        let metadata = GraphMetadata {
+            graph_uri: format!("{}graph/{}", self.base_uri, crate::iri::encode_segment(&id)),
+            label: label.into(),
+            description: None,
+            created_at: None,
+            modified_at: None,
+        };
+        match self.graphs.entry(id) {
+            Entry::Occupied(mut entry) => {
+                entry.insert(metadata);
+                entry.into_mut()
+            }
+            Entry::Vacant(entry) => entry.insert(metadata),
+        }
     }
 
     /// Gets graph metadata.
@@ -1059,9 +1096,11 @@ impl NamedGraphManager {
         self.graphs.get(id).map(|g| g.graph_uri.clone())
     }
 
-    /// Lists all registered graphs.
+    /// Lists all registered graphs, ordered by their IRI.
     pub fn list_graphs(&self) -> Vec<&GraphMetadata> {
-        self.graphs.values().collect()
+        let mut graphs: Vec<_> = self.graphs.values().collect();
+        graphs.sort_by(|a, b| a.graph_uri.cmp(&b.graph_uri));
+        graphs
     }
 
     /// Generates a CREATE operation for a graph.
@@ -1094,7 +1133,7 @@ impl NamedGraphManager {
             query.push_str("PREFIX legalis: <https://legalis.dev/ontology#>\n");
             query.push_str("PREFIX eli: <http://data.europa.eu/eli/ontology#>\n\n");
             query.push_str(&format!("SELECT {}\n", select_vars.join(" ")));
-            query.push_str(&format!("FROM <{}>\n", g.graph_uri));
+            query.push_str(&format!("FROM {}\n", iri_ref(&g.graph_uri)));
             query.push_str("WHERE {\n");
             for pattern in patterns {
                 query.push_str(&format!("  {}\n", pattern));
@@ -1164,24 +1203,16 @@ impl SparqlEndpoint {
         }
     }
 
-    /// Validates a SPARQL query (basic syntax check).
+    /// Whether `query` is a well-formed SPARQL 1.1 query. See
+    /// [`crate::query::check_query_syntax`] for the reason when it is not.
     pub fn validate_query(query: &str) -> bool {
-        let query_upper = query.to_uppercase();
-        query_upper.contains("SELECT")
-            || query_upper.contains("CONSTRUCT")
-            || query_upper.contains("ASK")
-            || query_upper.contains("DESCRIBE")
+        check_query_syntax(query).is_ok()
     }
 
-    /// Validates a SPARQL update (basic syntax check).
+    /// Whether `update` is a well-formed SPARQL 1.1 update. See
+    /// [`crate::query::check_update_syntax`] for the reason when it is not.
     pub fn validate_update(update: &str) -> bool {
-        let update_upper = update.to_uppercase();
-        update_upper.contains("INSERT")
-            || update_upper.contains("DELETE")
-            || update_upper.contains("CLEAR")
-            || update_upper.contains("DROP")
-            || update_upper.contains("CREATE")
-            || update_upper.contains("LOAD")
+        check_update_syntax(update).is_ok()
     }
 }
 
@@ -1385,7 +1416,8 @@ mod tests {
 
         let result = update.build();
         assert!(result.contains("DELETE WHERE"));
-        assert!(result.contains("FILTER"));
+        // SPARQL has no filter in the short form; that is told now.
+        assert!(matches!(update.try_build(), Err(QueryError::Syntax(_))));
     }
 
     #[test]
@@ -1553,6 +1585,7 @@ mod tests {
             "DESCRIBE <http://example.org/resource>"
         ));
         assert!(!SparqlEndpoint::validate_query("INVALID QUERY"));
+        assert!(!SparqlEndpoint::validate_query("SELECT nothing at all"));
     }
 
     #[test]

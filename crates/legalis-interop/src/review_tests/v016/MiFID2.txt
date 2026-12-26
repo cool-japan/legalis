@@ -1,0 +1,11 @@
+{
+  "metadata": {
+    "report_id": "MIFID2-REPORT-001",
+    "entity_lei": "ENTITY123456789012",
+    "period": "2024-Q1",
+    "submission_date": "2024-04-30",
+    "competent_authority": "FCA"
+  },
+  "transactions": [],
+  "best_execution": []
+}

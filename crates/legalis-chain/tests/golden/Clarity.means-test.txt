@@ -1,0 +1,49 @@
+;; Means Test
+;; Contract: means_test
+
+;; Define contract owner
+(define-data-var owner principal tx-sender)
+
+;; Define error codes
+(define-constant ERR-NOT-AUTHORIZED (err u100))
+(define-constant ERR-INVALID-PARAM (err u101))
+(define-constant ERR-NO-CLOCK (err u102))
+
+;; Check eligibility based on conditions. Inputs (a text is its UTF-8 bytes):
+;;   age: age in completed years
+;;   income: income in whole units of currency
+;;   has_disability_card_1ae62388: whether the entity has the attribute "disability card"
+;;   num_assets: attribute "assets" as a whole number
+;;   num_debts: attribute "debts" as a whole number
+;;   duration_years: duration in completed years
+;;   attr_class: value of the attribute "class"
+;;   has_class: whether the entity has the attribute "class"
+(define-read-only (check-eligibility (age uint) (income uint) (has_disability_card_1ae62388 bool) (num_assets uint) (num_debts uint) (duration_years uint) (attr_class (buff 1024)) (has_class bool))
+  (let ((current_time (unwrap! (get-stacks-block-info? time (- stacks-block-height u1)) ERR-NO-CLOCK)))
+    (asserts! (>= (+ (if (>= age u65) u5 u0) (if has_disability_card_1ae62388 u3 u0) (if (<= income u10000) u2 u0)) u5) ERR-INVALID-PARAM)
+    (asserts! (< (* u2 num_assets) (+ num_debts u3000)) ERR-INVALID-PARAM)
+    (asserts! (not (is-eq income u2000)) ERR-INVALID-PARAM)
+    (asserts! (is-eq duration_years u3) ERR-INVALID-PARAM)
+    (asserts! (<= num_assets u1525) ERR-INVALID-PARAM)
+    (asserts! (<= current_time u1962255844) ERR-INVALID-PARAM)
+    (asserts! (>= current_time u1704067200) ERR-INVALID-PARAM)
+    (asserts! (or (not has_class) (not (is-eq attr_class 0x6578636c75646564))) ERR-INVALID-PARAM)
+    (ok true)
+  )
+)
+
+;; To whom the owner has applied the effect
+(define-map eligible principal bool)
+
+(define-read-only (is-eligible (applicant principal))
+  (default-to false (map-get? eligible applicant))
+)
+
+;; Apply effect (only owner). Grant: Relief
+(define-public (apply-effect (applicant principal))
+  (begin
+    (asserts! (is-eq contract-caller (var-get owner)) ERR-NOT-AUTHORIZED)
+    (map-set eligible applicant true)
+    (ok true)
+  )
+)

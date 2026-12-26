@@ -1,0 +1,51 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+/// @title Genes
+/// @notice Register of data sets with anonymized genetic data, by the hash of each set
+/// @dev The contract holds nothing about single persons and no accounts of them. The custodian
+/// anonymizes the data before the set is entered, and answers for it: the contract can check
+/// neither this nor the number of persons that he states.
+contract Genes {
+    struct DataSet {
+        bytes32 dataHash;
+        uint256 persons;
+        uint256 createdAt;
+        uint256 scheduledDeletion;
+    }
+
+    uint256 public constant RETENTION_PERIOD = 30 days;
+    /// @notice Fewest persons in a set
+    uint256 public constant MIN_PERSONS = 10;
+    address public immutable custodian;
+    mapping(uint256 => DataSet) public dataSets;
+    uint256 public dataSetCount;
+
+    event DataSetStored(uint256 indexed dataSetId, bytes32 dataHash, uint256 persons);
+    event DataSetDeleted(uint256 indexed dataSetId);
+
+    constructor() {
+        custodian = msg.sender;
+    }
+
+    /// @notice Enter a data set
+    function storeDataSet(bytes32 dataHash, uint256 persons) external returns (uint256 dataSetId) {
+        require(msg.sender == custodian, "Not the custodian");
+        require(dataHash != bytes32(0), "Invalid data hash");
+        require(persons >= MIN_PERSONS, "Too few persons");
+        dataSetId = dataSetCount++;
+        dataSets[dataSetId] = DataSet(dataHash, persons, block.timestamp, block.timestamp + RETENTION_PERIOD);
+        emit DataSetStored(dataSetId, dataHash, persons);
+    }
+
+    /// @notice Delete a data set: the custodian at any time, anybody after the retention period
+    function deleteDataSet(uint256 dataSetId) external {
+        DataSet storage dataSet = dataSets[dataSetId];
+        require(dataSet.dataHash != bytes32(0), "No such data set");
+        require(
+            msg.sender == custodian || block.timestamp >= dataSet.scheduledDeletion, "Not the custodian"
+        );
+        delete dataSets[dataSetId];
+        emit DataSetDeleted(dataSetId);
+    }
+}

@@ -1,0 +1,38 @@
+;; Housing Allowance Act
+;; Contract: coin_payment
+
+;; Define contract owner
+(define-data-var owner principal tx-sender)
+
+;; Define error codes
+(define-constant ERR-NOT-AUTHORIZED (err u100))
+(define-constant ERR-INVALID-PARAM (err u101))
+
+;; Check eligibility based on conditions. Inputs (a text is its UTF-8 bytes):
+;;   age: age in completed years
+;;   income: income in whole units of currency
+(define-read-only (check-eligibility (age uint) (income uint))
+  (begin
+    (ok true)
+  )
+)
+
+;; What one application of the effect pays, in micro-STX, from the account of the owner
+(define-constant PAYMENT u1500000)
+
+;; Total paid to each beneficiary, in the smallest units
+(define-map paid principal uint)
+
+(define-read-only (get-paid (applicant principal))
+  (default-to u0 (map-get? paid applicant))
+)
+
+;; Apply effect (only owner). MonetaryTransfer: Housing allowance (amount = 1.50, currency = STX)
+(define-public (apply-effect (applicant principal))
+  (begin
+    (asserts! (is-eq contract-caller (var-get owner)) ERR-NOT-AUTHORIZED)
+    (map-set paid applicant (+ (get-paid applicant) PAYMENT))
+    (try! (stx-transfer? PAYMENT tx-sender applicant))
+    (ok true)
+  )
+)

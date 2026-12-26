@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<lkif xmlns="http://www.estrellaproject.org/lkif">
+  <theory>
+    <rule id="adult-rights">
+      <label>Adult Rights</label>
+      <body>
+        <atom pred="age_gte">
+          <var value="18" role="subject"/>
+        </atom>
+      </body>
+      <head>
+        <atom pred="may_Right_to_sign">
+          <var value="Person" role="subject"/>
+        </atom>
+      </head>
+    </rule>
+    <rule id="tax-duty">
+      <label>Tax Duty</label>
+      <body>
+        <and>
+          <atom pred="custom_condition">
+          </atom>
+          <atom pred="custom_condition">
+          </atom>
+        </and>
+      </body>
+      <head>
+        <atom pred="must_Pay_the_tax">
+          <var value="Person" role="subject"/>
+        </atom>
+      </head>
+    </rule>
+    <rule id="ban">
+      <label>Ban</label>
+      <body>
+        <atom pred="age_lt">
+          <var value="20" role="subject"/>
+        </atom>
+      </body>
+      <head>
+        <atom pred="prohibited_Sell_alcohol">
+          <var value="Person" role="subject"/>
+        </atom>
+      </head>
+    </rule>
+  </theory>
+</lkif>

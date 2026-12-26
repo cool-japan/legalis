@@ -101,9 +101,8 @@ impl ImpactForecast {
 
 /// Forecasts the impact (risk) of the next `horizon` revisions from history.
 ///
-/// The slope threshold for classifying the trajectory scales with the
-/// observed history so that small absolute drifts on a long, noisy history are
-/// not over-interpreted: it is fixed at two points of risk score per revision.
+/// The trajectory counts as rising or falling from a slope of two points of
+/// risk score per revision; the threshold does not depend on the history.
 pub fn forecast_impact(history: &[StatuteDiff], horizon: usize) -> ImpactForecast {
     let points: Vec<ChangeSeriesPoint> = history
         .iter()

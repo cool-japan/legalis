@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<definitions xmlns="http://www.omg.org/spec/DMN/20151101/dmn.xsd" id="Definitions_1">
+  <decision id="adult-rights" name="Adult Rights">
+    <decisionTable>
+      <output name="result"/>
+    </decisionTable>
+  </decision>
+  <decision id="tax-duty" name="Tax Duty">
+    <decisionTable>
+      <output name="result"/>
+    </decisionTable>
+  </decision>
+  <decision id="ban" name="Ban">
+    <decisionTable>
+      <output name="result"/>
+    </decisionTable>
+  </decision>
+</definitions>

@@ -290,7 +290,22 @@ impl EvolutionManager {
     }
 
     /// Submits a new proposal.
+    ///
+    /// # Errors
+    ///
+    /// When there is a proposal with this ID, the proposal comes with votes or
+    /// a status other than [`ProposalStatus::Submitted`] (both are given
+    /// here, see [`Self::vote_on_proposal`]), changes nothing, or lacks a
+    /// rationale that is required.
     pub fn submit_proposal(&mut self, proposal: ChangeProposal) -> Result<(), String> {
+        if self.proposals.contains_key(&proposal.id) {
+            return Err(format!("Proposal {} already exists", proposal.id));
+        }
+
+        if proposal.status != ProposalStatus::Submitted || !proposal.votes.is_empty() {
+            return Err("A new proposal has no votes and has not been decided".to_string());
+        }
+
         // Validate proposal
         if self.config.require_rationale && proposal.rationale.is_empty() {
             return Err("Rationale is required".to_string());
@@ -356,6 +371,11 @@ impl EvolutionManager {
     }
 
     /// Applies an approved proposal to the ontology.
+    ///
+    /// # Errors
+    ///
+    /// When there is no such proposal, it is not approved, or its recorded
+    /// votes do not carry it.
     pub fn apply_proposal(
         &mut self,
         proposal_id: &str,
@@ -366,7 +386,9 @@ impl EvolutionManager {
             .get_mut(proposal_id)
             .ok_or("Proposal not found")?;
 
-        if proposal.status != ProposalStatus::Approved {
+        if proposal.status != ProposalStatus::Approved
+            || !proposal.has_consensus(self.config.min_votes, self.config.approval_threshold)
+        {
             return Err("Proposal is not approved".to_string());
         }
 
@@ -550,17 +572,13 @@ mod tests {
     #[test]
     fn test_apply_proposal() {
         let mut manager = EvolutionManager::new();
-        let mut proposal = sample_proposal();
-
-        // Approve the proposal
-        proposal.add_vote(Vote::new("voter1", VoteType::Approve));
-        proposal.add_vote(Vote::new("voter2", VoteType::Approve));
-        proposal.add_vote(Vote::new("voter3", VoteType::Approve));
-        proposal.status = ProposalStatus::Approved;
-
-        manager.submit_proposal(proposal).unwrap();
-
+        manager.submit_proposal(sample_proposal()).unwrap();
         let mut triples = Vec::new();
+        for voter in ["voter1", "voter2", "voter3"] {
+            assert!(manager.apply_proposal("prop-1", &mut triples).is_err());
+            let vote = Vote::new(voter, VoteType::Approve);
+            manager.vote_on_proposal("prop-1", vote).unwrap();
+        }
         manager.apply_proposal("prop-1", &mut triples).unwrap();
 
         assert_eq!(triples.len(), 1);
@@ -626,8 +644,14 @@ mod tests {
             predicate: "rdf:type".to_string(),
             object: RdfValue::Uri("owl:ObjectProperty".to_string()),
         }]);
-        proposal2.status = ProposalStatus::Approved;
+        proposal2.add_vote(Vote::new("user2", VoteType::Approve));
+        assert!(manager.submit_proposal(proposal2.clone()).is_err());
+        proposal2.votes.clear();
         manager.submit_proposal(proposal2).unwrap();
+        for voter in ["voter1", "voter2", "voter3"] {
+            let vote = Vote::new(voter, VoteType::Approve);
+            manager.vote_on_proposal("prop-2", vote).unwrap();
+        }
 
         let stats = manager.get_statistics();
         assert_eq!(stats.total_proposals, 2);

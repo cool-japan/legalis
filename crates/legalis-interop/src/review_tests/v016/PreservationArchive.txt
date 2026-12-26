@@ -1,0 +1,62 @@
+{
+  "schema": "legalis.preservation-archive/v1",
+  "bagit_version": "1.0",
+  "manifest": {
+    "title": "Legalis preservation archive (3 statutes)",
+    "source_software": "legalis-interop",
+    "source_version": "0.1.6",
+    "created_at": "2026-12-25T07:12:06.926127+00:00",
+    "statute_count": 3,
+    "payload_bytes": 431,
+    "profile": "standard"
+  },
+  "crypto": {
+    "envelope_version": 1,
+    "suite": "standard",
+    "digest_algorithm": "sha-512",
+    "created_at": "2026-12-25T07:12:06.926131+00:00"
+  },
+  "payload": [
+    {
+      "id": "adult-rights",
+      "title": "Adult Rights",
+      "version": 1,
+      "effect_type": "grant",
+      "effect_description": "Right to sign",
+      "conditions": [
+        "age >= 18"
+      ]
+    },
+    {
+      "id": "tax-duty",
+      "title": "Tax Duty",
+      "version": 1,
+      "effect_type": "obligation",
+      "effect_description": "Pay the tax",
+      "conditions": [
+        "income > 50000",
+        "has resident"
+      ]
+    },
+    {
+      "id": "ban",
+      "title": "Ban",
+      "version": 1,
+      "effect_type": "prohibition",
+      "effect_description": "Sell alcohol",
+      "conditions": [
+        "age < 20"
+      ]
+    }
+  ],
+  "fixity": [
+    {
+      "algorithm": "sha256",
+      "digest": "0a9c37a63b698508e0981f5ec3b6f2217d5d80ef8ee56f933608529f2d81c646"
+    },
+    {
+      "algorithm": "sha512",
+      "digest": "89ac817a70fcf1d2e9c567b2a183a454c08160da3d40a6aabb2837cf9d6ea67028533a926e1930737fcdf5636da57a62e699f07c580174f234f1517d91d6f26a"
+    }
+  ]
+}

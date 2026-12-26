@@ -17,8 +17,73 @@ use crate::{
 use legalis_core::Statute;
 use std::collections::BTreeMap;
 
-/// Magic header prefix for spatial legal markup.
+/// Magic header prefix of version 1 of the markup, which is still read.
+///
+/// It has no escapes: a line break in a text of a statute became markup.
 pub const HEADER: &str = "#SLM/v1";
+
+/// Magic header prefix of the markup that is written.
+///
+/// Version 2 has the fields of version 1. A backslash in a value is `\\`,
+/// and characters that would end the value or be trimmed (line breaks, other
+/// control characters, white space at its ends, in the id of a node also
+/// spaces and `=`, in the name of a parameter `=`) are `\u{hex}`. An empty
+/// id is `\u{}`.
+pub const HEADER_V2: &str = "#SLM/v2";
+
+/// `text` as a value of version 2; characters for which `special` holds are
+/// escaped as well.
+fn escape_with(text: &str, special: impl Fn(char) -> bool) -> String {
+    let last = text.trim_end().len();
+    let first = text.len() - text.trim_start().len();
+    let mut out = String::with_capacity(text.len());
+    for (at, c) in text.char_indices() {
+        let line = c.is_control() || matches!(c, '\u{2028}' | '\u{2029}');
+        if c == '\\' {
+            out.push_str("\\\\");
+        } else if line || at < first || at >= last || special(c) {
+            out.push_str(&format!("\\u{{{:x}}}", u32::from(c)));
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// `text` as a value of version 2 of the markup.
+pub(crate) fn escape(text: &str) -> String {
+    escape_with(text, |_| false)
+}
+
+fn unescape(text: &str) -> InteropResult<String> {
+    let wrong = || {
+        InteropError::ParseError(format!(
+            "an escape in the spatial markup cannot be read: {}",
+            crate::condition_expr::excerpt(text)
+        ))
+    };
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some((plain, after)) = rest.split_once('\\') {
+        out.push_str(plain);
+        rest = if let Some(after) = after.strip_prefix('\\') {
+            out.push('\\');
+            after
+        } else {
+            let (hex, after) = after
+                .strip_prefix("u{")
+                .and_then(|code| code.split_once('}'))
+                .ok_or_else(wrong)?;
+            if !hex.is_empty() {
+                let code = u32::from_str_radix(hex, 16).map_err(|_| wrong())?;
+                out.push(char::from_u32(code).ok_or_else(wrong)?);
+            }
+            after
+        };
+    }
+    out.push_str(rest);
+    Ok(out)
+}
 
 /// Configuration for spatial markup generation.
 #[derive(Debug, Clone, Copy)]
@@ -99,7 +164,7 @@ impl SpatialMarkupDocument {
     /// Renders the document to `SLM` text.
     pub fn to_markup(&self) -> String {
         let mut out = String::new();
-        out.push_str(HEADER);
+        out.push_str(HEADER_V2);
         out.push('\n');
         out.push_str(&format!(
             "!scene layout={} spacing={} units=meters\n",
@@ -121,6 +186,17 @@ impl SpatialMarkupDocument {
                 "spatial markup must start with an #SLM header".to_string(),
             ));
         }
+        let version = header.strip_prefix("#SLM/v").unwrap_or("1");
+        let version = version.split_whitespace().next().unwrap_or("1");
+        let escaped = match version {
+            "2" => true,
+            other if other.parse::<u32>().is_ok_and(|v| v > 2) => {
+                return Err(InteropError::ParseError(format!(
+                    "version {other} of the spatial markup is not known"
+                )));
+            }
+            _ => false,
+        };
 
         let mut layout = SceneLayout::Grid;
         let mut spacing = SpatialMarkupConfig::default().spacing;
@@ -146,7 +222,7 @@ impl SpatialMarkupDocument {
             }
             if let Some(rest) = line.strip_prefix("@node") {
                 if let Some(builder) = current.take() {
-                    nodes.push(builder.finish());
+                    nodes.push(builder.finish(escaped)?);
                 }
                 current = Some(NodeBuilder::start(rest));
                 continue;
@@ -156,7 +232,7 @@ impl SpatialMarkupDocument {
             }
         }
         if let Some(builder) = current.take() {
-            nodes.push(builder.finish());
+            nodes.push(builder.finish(escaped)?);
         }
 
         Ok(Self {
@@ -171,7 +247,11 @@ fn render_node(out: &mut String, node: &MarkupNode) {
     let statute = &node.statute;
     out.push_str(&format!(
         "@node {} anchor={}\n",
-        statute.id,
+        if statute.id.is_empty() {
+            "\\u{}".to_string()
+        } else {
+            escape_with(&statute.id, |c| c.is_whitespace() || c == '=')
+        },
         node.anchor_kind.as_str()
     ));
     let position = node.transform.position;
@@ -196,26 +276,31 @@ fn render_node(out: &mut String, node: &MarkupNode) {
         round3(scale.y),
         round3(scale.z)
     ));
-    out.push_str(&format!("  title: {}\n", statute.title));
+    out.push_str(&format!("  title: {}\n", escape(&statute.title)));
     if let Some(jurisdiction) = &statute.jurisdiction {
-        out.push_str(&format!("  jurisdiction: {}\n", jurisdiction));
+        out.push_str(&format!("  jurisdiction: {}\n", escape(jurisdiction)));
     }
     out.push_str(&format!("  version: {}\n", statute.version));
     out.push_str(&format!(
         "  effect: {} -- {}\n",
-        statute.effect_type, statute.effect_description
+        statute.effect_type,
+        escape(&statute.effect_description)
     ));
     for (key, value) in &statute.parameters {
-        out.push_str(&format!("  param: {} = {}\n", key, value));
+        out.push_str(&format!(
+            "  param: {} = {}\n",
+            escape_with(key, |c| c == '='),
+            escape(value)
+        ));
     }
     for condition in &statute.conditions {
-        out.push_str(&format!("  cond: {}\n", condition));
+        out.push_str(&format!("  cond: {}\n", escape(condition)));
     }
     for entity in &statute.applies_to {
-        out.push_str(&format!("  applies: {}\n", entity));
+        out.push_str(&format!("  applies: {}\n", escape(entity)));
     }
     for source in &statute.derives_from {
-        out.push_str(&format!("  derives: {}\n", source));
+        out.push_str(&format!("  derives: {}\n", escape(source)));
     }
 }
 
@@ -305,23 +390,35 @@ impl NodeBuilder {
         }
     }
 
-    fn finish(self) -> MarkupNode {
-        MarkupNode {
+    /// `escaped`: the values are those of version 2.
+    fn finish(self, escaped: bool) -> InteropResult<MarkupNode> {
+        let text = |text: String| if escaped { unescape(&text) } else { Ok(text) };
+        let list = |list: Vec<String>| {
+            list.into_iter()
+                .map(text)
+                .collect::<InteropResult<Vec<_>>>()
+        };
+        Ok(MarkupNode {
             anchor_kind: self.anchor_kind,
             transform: Transform::new(self.position, self.rotation, self.scale),
             statute: StructuredStatute {
-                id: self.id,
-                title: self.title,
-                jurisdiction: self.jurisdiction,
+                id: text(self.id)?,
+                title: text(self.title)?,
+                jurisdiction: self.jurisdiction.map(text).transpose()?,
                 version: self.version,
                 effect_type: self.effect_type,
-                effect_description: self.effect_description,
-                parameters: self.parameters,
-                conditions: self.conditions,
-                applies_to: self.applies_to,
-                derives_from: self.derives_from,
+                effect_description: text(self.effect_description)?,
+                parameters: self
+                    .parameters
+                    .into_iter()
+                    .map(|(key, value)| Ok((text(key)?, text(value)?)))
+                    .collect::<InteropResult<_>>()?,
+                conditions: list(self.conditions)?,
+                applies_to: list(self.applies_to)?,
+                derives_from: list(self.derives_from)?,
+                exact: None,
             },
-        }
+        })
     }
 }
 
@@ -418,21 +515,28 @@ impl Default for SpatialMarkupExporter {
     }
 }
 
-impl FormatExporter for SpatialMarkupExporter {
-    fn format(&self) -> LegalFormat {
-        LegalFormat::SpatialMarkup
-    }
-
-    fn export(&self, statutes: &[Statute]) -> InteropResult<(String, ConversionReport)> {
+impl SpatialMarkupExporter {
+    /// Writes the document. Its report does not name every loss.
+    fn render(&self, statutes: &[Statute]) -> InteropResult<(String, ConversionReport)> {
         let document = SpatialMarkupDocument::build(statutes, self.config);
         let markup = document.to_markup();
         let mut report = ConversionReport::new(LegalFormat::Legalis, LegalFormat::SpatialMarkup);
         report.statutes_converted = statutes.len();
         Ok((markup, report))
     }
+}
 
-    fn can_represent(&self, _statute: &Statute) -> Vec<String> {
-        vec![]
+impl FormatExporter for SpatialMarkupExporter {
+    fn format(&self) -> LegalFormat {
+        LegalFormat::SpatialMarkup
+    }
+
+    fn export(&self, statutes: &[Statute]) -> InteropResult<(String, ConversionReport)> {
+        crate::loss::with_report(statutes, self.format(), |s| self.render(s))
+    }
+
+    fn can_represent(&self, statute: &Statute) -> Vec<String> {
+        crate::loss::unrepresented(statute, self.format(), |s| self.render(s))
     }
 }
 
@@ -472,7 +576,7 @@ mod tests {
     fn test_markup_has_header_and_blocks() {
         let document = SpatialMarkupDocument::build(&statutes(), SpatialMarkupConfig::default());
         let markup = document.to_markup();
-        assert!(markup.starts_with(HEADER));
+        assert!(markup.starts_with(HEADER_V2));
         assert!(markup.contains("!scene layout=grid"));
         assert!(markup.contains("@node voting-rights anchor=world"));
         assert!(markup.contains("effect: grant -- Grant the right to vote"));

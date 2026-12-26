@@ -19,6 +19,11 @@
 use super::{constant_time_eq, sha256, sha512, sha512_256, to_hex};
 use serde::{Deserialize, Serialize};
 
+/// Most rounds of [`ChecksumAlgorithm::IteratedSha512`] that are verified,
+/// for one checksum and for all checksums of an archive together: the number
+/// comes from the document, and the largest one keeps a processor busy for long.
+pub const MAX_ROUNDS: u32 = 1_000_000;
+
 /// A pluggable, quantum-aware checksum algorithm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -33,6 +38,7 @@ pub enum ChecksumAlgorithm {
     /// (`rounds >= 1`), adding a tunable work factor while staying 512-bit.
     IteratedSha512 {
         /// Total number of SHA-512 applications (clamped to at least 1).
+        /// [`Checksum::verify`] accepts at most [`MAX_ROUNDS`].
         rounds: u32,
     },
     /// Concatenation combiner `SHA-512(x) ‖ SHA-256(x)` (768-bit; secure if
@@ -41,6 +47,15 @@ pub enum ChecksumAlgorithm {
 }
 
 impl ChecksumAlgorithm {
+    /// How often the hash function is applied; more than once only by the
+    /// iterated one.
+    pub(crate) fn rounds(&self) -> u32 {
+        match self {
+            ChecksumAlgorithm::IteratedSha512 { rounds } => (*rounds).max(1),
+            _ => 1,
+        }
+    }
+
     /// Computes the raw digest bytes for `data`.
     pub fn digest(&self, data: &[u8]) -> Vec<u8> {
         match self {
@@ -131,8 +146,12 @@ impl Checksum {
     }
 
     /// Re-computes the digest of `data` and compares it in constant time against
-    /// the stored value.
+    /// the stored value. A checksum with more than [`MAX_ROUNDS`] rounds is
+    /// not computed and does not verify.
     pub fn verify(&self, data: &[u8]) -> bool {
+        if self.algorithm.rounds() > MAX_ROUNDS {
+            return false;
+        }
         let expected = to_hex(&self.algorithm.digest(data));
         constant_time_eq(self.digest.as_bytes(), expected.as_bytes())
     }

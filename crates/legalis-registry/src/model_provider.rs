@@ -33,13 +33,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use legalis_net::http::{HttpClient, HttpClientOptions, Request};
+use legalis_net::llm::{ChatAnswer, ChatRequest, Family};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::error::{ServiceError, ServiceResult};
 
 /// Version of the `anthropic-version` header sent to the Messages API.
-pub const ANTHROPIC_API_VERSION: &str = "2023-06-01";
+pub const ANTHROPIC_API_VERSION: &str = legalis_net::llm::ANTHROPIC_VERSION;
 
 /// Default limit of one model call (connect, send, read).
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
@@ -68,6 +69,16 @@ impl ProviderFamily {
     #[must_use]
     pub fn needs_api_key(self) -> bool {
         !matches!(self, ProviderFamily::LocalOpenAiCompatible)
+    }
+
+    fn protocol(self) -> Family {
+        match self {
+            ProviderFamily::OpenAiCompatible | ProviderFamily::LocalOpenAiCompatible => {
+                Family::OpenAiCompatible
+            }
+            ProviderFamily::Anthropic => Family::Anthropic,
+            ProviderFamily::Cohere => Family::Cohere,
+        }
     }
 }
 
@@ -293,21 +304,30 @@ impl HttpModelClient {
             return Err(ServiceError::invalid("max_tokens must be at least 1"));
         }
         let config = &self.inner.config;
-        let (path, body) = match config.family {
-            ProviderFamily::OpenAiCompatible | ProviderFamily::LocalOpenAiCompatible => (
-                "/v1/chat/completions",
-                openai_chat_body(&config.model, request),
-            ),
-            ProviderFamily::Anthropic => ("/v1/messages", anthropic_body(&config.model, request)),
-            ProviderFamily::Cohere => ("/v2/chat", cohere_chat_body(&config.model, request)),
+        let family = config.family.protocol();
+        let chat = ChatRequest {
+            system: request.system.clone(),
+            temperature: request.temperature,
+            ..ChatRequest::new(
+                &config.model,
+                &request.prompt,
+                usize::try_from(request.max_tokens).unwrap_or(usize::MAX),
+            )
         };
-        let response = self.post(path, &body, false).await?;
-        match config.family {
-            ProviderFamily::OpenAiCompatible | ProviderFamily::LocalOpenAiCompatible => {
-                parse_openai_chat(&response, &config.model)
-            }
-            ProviderFamily::Anthropic => parse_anthropic(&response, &config.model),
-            ProviderFamily::Cohere => parse_cohere_chat(&response, &config.model),
+        let url = format!("{}{}", config.base_url, family.chat_path());
+        let request = chat.to_request(family, &url, config.api_key.as_deref())?;
+        let response = self.inner.http.send(request).await?.json::<Value>()?;
+        let answer =
+            ChatAnswer::read(family, &response).map_err(|e| format_error(&e.to_string()))?;
+        match answer.text {
+            Some(text) if !text.trim().is_empty() => Ok(Completion {
+                text,
+                model: answer.model.unwrap_or_else(|| config.model.clone()),
+                finish_reason: answer.finish_reason,
+                input_tokens: answer.input_tokens,
+                output_tokens: answer.output_tokens,
+            }),
+            _ => Err(format_error("no text in the answer")),
         }
     }
 
@@ -335,7 +355,7 @@ impl HttpModelClient {
         let vectors = match config.family {
             ProviderFamily::OpenAiCompatible | ProviderFamily::LocalOpenAiCompatible => {
                 let body = json!({ "model": model, "input": texts });
-                let response = self.post("/v1/embeddings", &body, true).await?;
+                let response = self.post("/v1/embeddings", &body).await?;
                 parse_openai_embeddings(&response)?
             }
             ProviderFamily::Cohere => {
@@ -345,7 +365,7 @@ impl HttpModelClient {
                     "input_type": "search_document",
                     "embedding_types": ["float"],
                 });
-                let response = self.post("/v2/embed", &body, true).await?;
+                let response = self.post("/v2/embed", &body).await?;
                 parse_cohere_embeddings(&response)?
             }
             ProviderFamily::Anthropic => {
@@ -359,18 +379,14 @@ impl HttpModelClient {
         Ok(vectors)
     }
 
-    async fn post(&self, path: &str, body: &Value, idempotent: bool) -> ServiceResult<Value> {
+    /// The embedding requests; they change nothing and are repeated.
+    async fn post(&self, path: &str, body: &Value) -> ServiceResult<Value> {
         let config = &self.inner.config;
-        let url = format!("{}{path}", config.base_url);
-        let mut request = Request::post(&url)?.json(body)?.idempotent(idempotent);
-        match (config.family, config.api_key.as_deref()) {
-            (ProviderFamily::Anthropic, Some(key)) => {
-                request = request
-                    .header("x-api-key", key)?
-                    .header("anthropic-version", ANTHROPIC_API_VERSION)?;
-            }
-            (_, Some(key)) => request = request.bearer_auth(key)?,
-            (_, None) => {}
+        let mut request = Request::post(&format!("{}{path}", config.base_url))?
+            .json(body)?
+            .idempotent(true);
+        if let Some(key) = config.api_key.as_deref() {
+            request = config.family.protocol().authorize(request, key)?;
         }
         let response = self.inner.http.send(request).await?;
         response.json::<Value>().map_err(ServiceError::from)
@@ -393,146 +409,8 @@ impl EmbeddingModel for HttpModelClient {
     }
 }
 
-fn messages(request: &CompletionRequest, with_system: bool) -> Vec<Value> {
-    let mut messages = Vec::new();
-    if with_system && let Some(system) = &request.system {
-        messages.push(json!({ "role": "system", "content": system }));
-    }
-    messages.push(json!({ "role": "user", "content": request.prompt }));
-    messages
-}
-
-fn with_temperature(mut body: Value, request: &CompletionRequest) -> Value {
-    if let (Some(t), Some(map)) = (request.temperature, body.as_object_mut()) {
-        map.insert("temperature".into(), json!(t));
-    }
-    body
-}
-
-fn openai_chat_body(model: &str, request: &CompletionRequest) -> Value {
-    with_temperature(
-        json!({
-            "model": model,
-            "messages": messages(request, true),
-            "max_tokens": request.max_tokens,
-        }),
-        request,
-    )
-}
-
-fn anthropic_body(model: &str, request: &CompletionRequest) -> Value {
-    let mut body = json!({
-        "model": model,
-        "messages": messages(request, false),
-        "max_tokens": request.max_tokens,
-    });
-    if let (Some(system), Some(map)) = (&request.system, body.as_object_mut()) {
-        map.insert("system".into(), json!(system));
-    }
-    with_temperature(body, request)
-}
-
-fn cohere_chat_body(model: &str, request: &CompletionRequest) -> Value {
-    with_temperature(
-        json!({
-            "model": model,
-            "messages": messages(request, true),
-            "max_tokens": request.max_tokens,
-        }),
-        request,
-    )
-}
-
 fn format_error(what: &str) -> ServiceError {
     ServiceError::Integrity(format!("model response: {what}"))
-}
-
-fn reported_model(response: &Value, configured: &str) -> String {
-    response
-        .get("model")
-        .and_then(Value::as_str)
-        .unwrap_or(configured)
-        .to_string()
-}
-
-fn text_or_error(text: String) -> ServiceResult<String> {
-    if text.trim().is_empty() {
-        Err(format_error("no text in the answer"))
-    } else {
-        Ok(text)
-    }
-}
-
-fn parse_openai_chat(response: &Value, configured: &str) -> ServiceResult<Completion> {
-    let choice = response
-        .get("choices")
-        .and_then(Value::as_array)
-        .and_then(|choices| choices.first())
-        .ok_or_else(|| format_error("no choices"))?;
-    let text = choice
-        .pointer("/message/content")
-        .and_then(Value::as_str)
-        .ok_or_else(|| format_error("choice without message content"))?;
-    Ok(Completion {
-        text: text_or_error(text.to_string())?,
-        model: reported_model(response, configured),
-        finish_reason: choice
-            .get("finish_reason")
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        input_tokens: response
-            .pointer("/usage/prompt_tokens")
-            .and_then(Value::as_u64),
-        output_tokens: response
-            .pointer("/usage/completion_tokens")
-            .and_then(Value::as_u64),
-    })
-}
-
-fn text_blocks(blocks: Option<&Value>) -> ServiceResult<String> {
-    let blocks = blocks
-        .and_then(Value::as_array)
-        .ok_or_else(|| format_error("no content blocks"))?;
-    let text: String = blocks
-        .iter()
-        .filter(|block| block.get("type").and_then(Value::as_str) == Some("text"))
-        .filter_map(|block| block.get("text").and_then(Value::as_str))
-        .collect();
-    text_or_error(text)
-}
-
-fn parse_anthropic(response: &Value, configured: &str) -> ServiceResult<Completion> {
-    Ok(Completion {
-        text: text_blocks(response.get("content"))?,
-        model: reported_model(response, configured),
-        finish_reason: response
-            .get("stop_reason")
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        input_tokens: response
-            .pointer("/usage/input_tokens")
-            .and_then(Value::as_u64),
-        output_tokens: response
-            .pointer("/usage/output_tokens")
-            .and_then(Value::as_u64),
-    })
-}
-
-fn parse_cohere_chat(response: &Value, configured: &str) -> ServiceResult<Completion> {
-    Ok(Completion {
-        text: text_blocks(response.pointer("/message/content"))?,
-        model: reported_model(response, configured),
-        finish_reason: response
-            .get("finish_reason")
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        input_tokens: response
-            .pointer("/usage/tokens/input_tokens")
-            .and_then(Value::as_u64),
-        output_tokens: response
-            .pointer("/usage/tokens/output_tokens")
-            .and_then(Value::as_u64),
-    })
 }
 
 fn vector(value: &Value) -> ServiceResult<Vec<f32>> {

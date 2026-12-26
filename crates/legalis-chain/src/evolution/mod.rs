@@ -1,6 +1,6 @@
 //! Dynamic contract-evolution generators.
 //!
-//! This module extends [`ContractGenerator`] with production-grade generators for
+//! This module extends [`ContractGenerator`] with generators for
 //! evolving a deployed contract system *after* launch without redeploying from
 //! scratch — the "Governance & Upgradability" toolkit:
 //!
@@ -287,17 +287,29 @@ pub fn scope_constant_name(scope: &str) -> String {
 
 /// Computes the quorum vote count for a snapshot supply and basis-point fraction.
 ///
-/// Mirrors the on-chain `(supply * QUORUM_BPS) / 10000` integer arithmetic so
-/// off-chain tooling agrees with the generated governor.
-///
-/// Returns `0` if the multiplication would overflow `u128` (the on-chain code
-/// uses `uint256`, so this only bounds the *off-chain* preview).
+/// The same as the on-chain `(supply * QUORUM_BPS) / 10000`, for every supply:
+/// nothing is lost to the narrower type. A fraction over 100%, which the
+/// generator refuses, gives at most [`u128::MAX`].
 pub fn quorum_votes(total_supply: u128, quorum_basis_points: u32) -> u128 {
     let denominator = u128::from(BASIS_POINTS_DENOMINATOR);
-    match total_supply.checked_mul(u128::from(quorum_basis_points)) {
-        Some(product) => product / denominator,
-        None => 0,
+    let fraction = u128::from(quorum_basis_points);
+    let whole = (total_supply / denominator).saturating_mul(fraction);
+    let rest = (total_supply % denominator) * fraction / denominator;
+    whole.saturating_add(rest)
+}
+
+/// Refuses constants that a contract would declare twice: `a-b` and `a_b`
+/// have one name.
+pub(crate) fn distinct_constants<'a>(names: impl Iterator<Item = &'a str>) -> ChainResult<()> {
+    let mut seen = std::collections::BTreeSet::new();
+    for name in names {
+        if !seen.insert(name) {
+            return Err(ChainError::GenerationError(format!(
+                "two keys have the constant {name}"
+            )));
+        }
     }
+    Ok(())
 }
 
 /// Validates an [`UpgradeGovernanceConfig`] for coherence before codegen.

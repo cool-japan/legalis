@@ -1,0 +1,232 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+/// @dev Carries out intents
+interface IIntentSolver {
+    /// @notice Bring about the outcome of an intent, with the ether that comes along
+    /// @param intentId The name of the intent at the contract that calls
+    /// @param instructions What the owner of the intent and the solver agreed on
+    function solve(bytes32 intentId, bytes calldata instructions) external payable;
+}
+
+/// @dev Accepts EIP-712 statements of registered signers
+abstract contract AttestedStatements {
+    address public immutable signerAdmin;
+    mapping(address => bool) public isSigner;
+    /// @notice The nonce of the next statement about a subject
+    mapping(bytes32 => uint256) public nonces;
+    bytes32 private immutable _nameHash;
+
+    event SignerSet(address indexed signer, bool accepted);
+
+    constructor(string memory name, address firstSigner) {
+        require(firstSigner != address(0), "Signer required");
+        signerAdmin = msg.sender;
+        _nameHash = keccak256(bytes(name));
+        isSigner[firstSigner] = true;
+        emit SignerSet(firstSigner, true);
+    }
+
+    /// @notice Register or remove a signer
+    function setSigner(address signer, bool accepted) external {
+        require(msg.sender == signerAdmin, "Not authorized");
+        require(signer != address(0), "Signer required");
+        isSigner[signer] = accepted;
+        emit SignerSet(signer, accepted);
+    }
+
+    /// @notice The EIP-712 domain separator
+    function domainSeparator() public view returns (bytes32) {
+        return keccak256(abi.encode(
+            keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"),
+            _nameHash,
+            keccak256("1"),
+            block.chainid,
+            address(this)
+        ));
+    }
+
+    /// @dev Whether a registered signer signed the statement
+    function _isAttested(bytes32 structHash, uint256 deadline, bytes calldata signature)
+        internal view returns (bool)
+    {
+        if (block.timestamp > deadline || signature.length != 65) return false;
+        bytes32 r = bytes32(signature[0:32]);
+        bytes32 s = bytes32(signature[32:64]);
+        uint8 v = uint8(signature[64]);
+        // Of the two signatures (r, s) and (r, -s) only the lower one is accepted.
+        if (uint256(s) > 0x7fffffffffffffffffffffffffffffff5d576e7357a4501ddfe92f46681b20a0) return false;
+        bytes32 digest = keccak256(abi.encodePacked("\x19\x01", domainSeparator(), structHash));
+        address signer = ecrecover(digest, v, r, s);
+        return signer != address(0) && isSigner[signer];
+    }
+
+    /// @dev Requires the statement and uses up the nonce it was signed with
+    function _requireAttested(
+        bytes32 subject,
+        bytes32 structHash,
+        uint256 deadline,
+        bytes calldata signature
+    ) internal {
+        require(_isAttested(structHash, deadline, signature), "Statement not attested");
+        nonces[subject] += 1;
+    }
+}
+
+/// @title MevProtectedIntentPlain
+/// @notice The deposit is returned
+/// @dev An intent: a solver brings the outcome about, and is paid when it is there.
+/// Its owner signs orders for a relay that keeps them to itself
+/// Wishes for the solver, not checked here: network default, protection against reordering, other chains allowed
+contract MevProtectedIntentPlain is AttestedStatements {
+    enum IntentStatus { Pending, Completed, Cancelled }
+
+    struct Intent {
+        string id;
+        string outcome;
+        uint256 deadline;
+        IntentStatus status;
+        address solver;
+        uint256 solverFee;
+    }
+
+    Intent public intent;
+    address public immutable owner;
+    /// @notice The name of the intent for solvers
+    bytes32 public immutable intentId;
+    /// @notice Most that a solver is paid, in basis points of the ether it is given
+    uint256 public constant MAX_FEE_BPS = 1000;
+    bool private entered;
+
+    event IntentCreated(string id, string outcome, uint256 deadline);
+    event IntentCompleted(string id, address indexed solver, uint256 fee, uint256 timestamp);
+    event IntentCancelled(string id);
+
+    modifier onlyOwner() {
+        require(msg.sender == owner, "Not authorized");
+        _;
+    }
+
+    modifier nonReentrant() {
+        require(!entered, "Reentrant call");
+        entered = true;
+        _;
+        entered = false;
+    }
+
+    /// @notice State the intent. The ether for it comes along or later
+    constructor(address relay) payable AttestedStatements("MevProtectedIntentPlain", msg.sender) {
+        owner = msg.sender;
+        intentId = keccak256(abi.encode(block.chainid, address(this), "plain"));
+        intent = Intent({
+            id: "plain",
+            outcome: "The deposit is returned",
+            deadline: 4000000000,
+            status: IntentStatus.Pending,
+            solver: address(0),
+            solverFee: 0
+        });
+        require(relay != address(0), "Relay required");
+        privateRelay = relay;
+        emit IntentCreated(intent.id, intent.outcome, intent.deadline);
+    }
+
+    receive() external payable {}
+
+    /// @notice Whether all preconditions hold now
+    function checkPreconditions() public view returns (bool) {
+        return true;
+    }
+
+    /// @notice Whether all postconditions hold now
+    function checkPostconditions() public view returns (bool) {
+        if (!(0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed.balance >= 1000)) return false;
+        return true;
+    }
+
+    /// @notice Who hands in the orders; the owner gives them to nobody else
+    address public privateRelay;
+
+    event RelaySet(address indexed relay);
+
+    /// @notice Type of the statement a signer signs
+    bytes32 public constant EXECUTION_TYPEHASH = keccak256(
+        "Execution(address solver,uint256 value,uint256 fee,bytes instructions,uint256 nonce,uint256 deadline)"
+    );
+
+    modifier onlyPrivateRelay() {
+        require(msg.sender == privateRelay, "Use the private relay");
+        _;
+    }
+
+    /// @notice Name another relay
+    function setRelay(address relay) external onlyOwner {
+        require(relay != address(0), "Relay required");
+        privateRelay = relay;
+        emit RelaySet(relay);
+    }
+
+    /// @notice Execute what the owner signed and gave to the relay
+    function executeOrder(
+        address solver,
+        uint256 value,
+        uint256 fee,
+        bytes calldata instructions,
+        uint256 deadline,
+        bytes calldata signature
+    ) external onlyPrivateRelay nonReentrant {
+        bytes32 subject = keccak256(abi.encode(EXECUTION_TYPEHASH));
+        bytes32 statement = keccak256(abi.encode(
+            EXECUTION_TYPEHASH, solver, value, fee, keccak256(instructions), nonces[subject], deadline
+        ));
+        _requireAttested(subject, statement, deadline, signature);
+        _execute(solver, value, fee, instructions);
+    }
+
+    /// @notice Give up the intent, and take back the ether
+    function cancelIntent() external onlyOwner nonReentrant {
+        require(intent.status == IntentStatus.Pending, "Cannot cancel");
+        intent.status = IntentStatus.Cancelled;
+        emit IntentCancelled(intent.id);
+        _send(owner, _available());
+    }
+
+    /// @notice Take the ether that is left when the intent is completed or cancelled
+    function withdraw() external onlyOwner nonReentrant {
+        require(intent.status != IntentStatus.Pending, "Intent pending");
+        _send(owner, _available());
+    }
+
+    function _available() private view returns (uint256) {
+        return address(this).balance;
+    }
+
+    function _requireReady(uint256 value, uint256 fee) private view {
+        require(intent.status == IntentStatus.Pending, "Intent not pending");
+        require(block.timestamp <= intent.deadline, "Intent expired");
+        require(fee <= value * MAX_FEE_BPS / 10_000, "Fee too high");
+        require(_available() >= value + fee, "Not enough ether");
+        require(checkPreconditions(), "Preconditions not met");
+        // Nobody is paid for what is there already.
+        require(!checkPostconditions(), "Outcome already there");
+    }
+
+    function _execute(address solver, uint256 value, uint256 fee, bytes memory instructions) private {
+        _requireReady(value, fee);
+        require(solver.code.length > 0, "Solver has no code");
+        intent.status = IntentStatus.Completed;
+        intent.solver = solver;
+        intent.solverFee = fee;
+        IIntentSolver(solver).solve{value: value}(intentId, instructions);
+        _send(solver, fee);
+        require(checkPostconditions(), "Postconditions not met");
+        emit IntentCompleted(intent.id, solver, fee, block.timestamp);
+    }
+
+    function _send(address to, uint256 amount) private {
+        if (amount > 0) {
+            (bool sent, ) = to.call{value: amount}("");
+            require(sent, "Transfer failed");
+        }
+    }
+}

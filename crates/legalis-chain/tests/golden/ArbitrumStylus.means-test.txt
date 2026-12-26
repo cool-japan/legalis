@@ -1,0 +1,68 @@
+// Arbitrum Stylus contract (Rust)
+#![no_main]
+#![no_std]
+
+extern crate alloc;
+use alloc::string::String;
+use alloc::vec::Vec;
+use stylus_sdk::{alloy_primitives::{Address, U256}, prelude::*};
+
+// Means Test
+sol_storage! {
+    #[entrypoint]
+    pub struct MeansTest {
+        address owner;
+        mapping(address => bool) record;
+    }
+}
+
+#[public]
+impl MeansTest {
+    #[constructor]
+    pub fn constructor(&mut self) {
+        // The deployer may be a factory contract; the signer is the owner.
+        self.owner.set(self.vm().tx_origin());
+    }
+
+    /// Whether the statute applies to the stated facts:
+    ///
+    /// * age: age in completed years
+    /// * income: income in whole units of currency
+    /// * has_disability_card_1ae62388: whether the entity has the attribute "disability card"
+    /// * num_assets: attribute "assets" as a whole number
+    /// * num_debts: attribute "debts" as a whole number
+    /// * duration_years: duration in completed years
+    /// * attr_class: value of the attribute "class"
+    /// * has_class: whether the entity has the attribute "class"
+    pub fn check_eligibility(&self, age: U256, income: U256, has_disability_card_1ae62388: bool, num_assets: U256, num_debts: U256, duration_years: U256, attr_class: String, has_class: bool) -> bool {
+        let current_time = U256::from(self.vm().block_timestamp());
+        if num_assets > U256::from(u64::MAX) { return false; }
+        if num_debts > U256::from(u64::MAX) { return false; }
+        if !((if age >= U256::from(65u64) { 5_u64 } else { 0_u64 }) + (if has_disability_card_1ae62388 { 3_u64 } else { 0_u64 }) + (if income <= U256::from(10000u64) { 2_u64 } else { 0_u64 }) >= 5) { return false; }
+        if !(U256::from(2u64) * num_assets < num_debts + U256::from(3000u64)) { return false; }
+        if !(income != U256::from(2000u64)) { return false; }
+        if !(duration_years == U256::from(3u64)) { return false; }
+        if !(num_assets <= U256::from(1525u64)) { return false; }
+        if !(current_time <= U256::from(1962255844u64)) { return false; }
+        if !(current_time >= U256::from(1704067200u64)) { return false; }
+        if !(!has_class || (attr_class != "excluded")) { return false; }
+        true
+    }
+
+    /// Only the owner. Grant: Relief
+    pub fn apply(&mut self, beneficiary: Address) -> Result<bool, Vec<u8>> {
+        if self.vm().msg_sender() != self.owner.get() {
+            return Err(b"Only owner".to_vec());
+        }
+        if beneficiary == Address::ZERO {
+            return Err(b"Invalid beneficiary".to_vec());
+        }
+        self.record.setter(beneficiary).set(true);
+        Ok(true)
+    }
+
+    /// Whether the owner has applied the effect to a beneficiary
+    pub fn is_eligible(&self, beneficiary: Address) -> bool {
+        self.record.get(beneficiary)
+    }
+}

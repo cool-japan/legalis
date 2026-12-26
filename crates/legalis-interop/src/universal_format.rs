@@ -11,7 +11,7 @@
 //! - Support for format-specific extensions
 //! - JSON and binary serialization
 
-use crate::{InteropError, InteropResult, LegalFormat};
+use crate::{InteropError, InteropResult, LegalFormat, measured, ulf_mapping};
 use chrono::{DateTime, Utc};
 use legalis_core::Statute;
 use serde::{Deserialize, Serialize};
@@ -150,11 +150,48 @@ impl UlfFeatures {
     }
 }
 
+/// The parameter that keeps the id of an exception.
+const EXCEPTION_ID: &str = "exception_id";
+/// The entry of `format_specific` that keeps what has no field of its own.
+const STATUTE_REST: &str = "legalis:statute";
+
+/// The parts of a statute without a field in [`LegalProvision`].
+#[derive(Serialize, Deserialize)]
+struct StatuteRest {
+    version: u32,
+    derives_from: Vec<String>,
+    enacted_at: Option<DateTime<Utc>>,
+    amended_at: Option<DateTime<Utc>>,
+}
+
+impl StatuteRest {
+    fn of(statute: &Statute) -> HashMap<String, serde_json::Value> {
+        let rest = Self {
+            version: statute.version,
+            derives_from: statute.derives_from.clone(),
+            enacted_at: statute.temporal_validity.enacted_at,
+            amended_at: statute.temporal_validity.amended_at,
+        };
+        serde_json::to_value(rest)
+            .map(|value| HashMap::from([(STATUTE_REST.to_string(), value)]))
+            .unwrap_or_default()
+    }
+}
+
 /// Version migration manager
 pub struct VersionMigrator;
 
 impl VersionMigrator {
-    /// Migrates a ULF document to a target version
+    /// Migrates a ULF document to a target version.
+    ///
+    /// ULF 1.0.0 is the only version there is, so there is no migration
+    /// yet: a target that is not in [`SUPPORTED_ULF_VERSIONS`] is refused.
+    ///
+    /// # Errors
+    ///
+    /// [`InteropError::UnsupportedFeature`] for any other version, and
+    /// [`InteropError::ParseError`] for a text that is not a version. The
+    /// document is unchanged then.
     pub fn migrate(
         doc: &mut UniversalLegalDocument,
         target_version: &str,
@@ -166,61 +203,15 @@ impl VersionMigrator {
             return Ok(vec!["No migration needed".to_string()]);
         }
 
-        let mut warnings = Vec::new();
-
-        // Check compatibility
-        if !target.is_compatible_with(&current) && !current.is_compatible_with(&target) {
-            warnings.push(format!(
-                "Warning: Migrating between incompatible versions {} -> {}",
-                current, target
-            ));
+        // Only versions that this library defines can be migrated to.
+        if !SUPPORTED_ULF_VERSIONS.contains(&target.to_string().as_str()) {
+            return Err(InteropError::UnsupportedFeature(format!(
+                "migrating a ULF document from {current} to {target}: this library defines ULF {} only",
+                SUPPORTED_ULF_VERSIONS.join(", ")
+            )));
         }
-
-        // Perform version-specific migrations
-        Self::migrate_1_0_to_target(doc, &current, &target, &mut warnings)?;
-
-        // Update version
-        doc.ulf_version = target_version.to_string();
-
-        Ok(warnings)
-    }
-
-    /// Migrates from version 1.0 to target
-    fn migrate_1_0_to_target(
-        _doc: &mut UniversalLegalDocument,
-        current: &UlfVersion,
-        target: &UlfVersion,
-        warnings: &mut Vec<String>,
-    ) -> InteropResult<()> {
-        if current.major == 1 && current.minor == 0 {
-            match (target.major, target.minor) {
-                (1, 0) => {
-                    // Same version, no migration needed
-                    Ok(())
-                }
-                (1, 1) => {
-                    // Future: migrate to 1.1
-                    warnings.push("Migration to 1.1 not yet implemented".to_string());
-                    Ok(())
-                }
-                (2, _) => {
-                    // Future: migrate to 2.x
-                    warnings.push("Migration to 2.x not yet implemented".to_string());
-                    Ok(())
-                }
-                _ => Err(InteropError::UnsupportedFormat(format!(
-                    "Unknown target version: {}",
-                    target
-                ))),
-            }
-        } else {
-            // Document is from a future version
-            warnings.push(format!(
-                "Downgrading from {} to {} may lose features",
-                current, target
-            ));
-            Ok(())
-        }
+        doc.ulf_version = target.to_string();
+        Ok(Vec::new())
     }
 
     /// Validates a ULF document version
@@ -632,7 +623,7 @@ impl UniversalLegalDocument {
             conditions: statute
                 .preconditions
                 .iter()
-                .map(Self::map_condition)
+                .map(ulf_mapping::map_condition)
                 .collect(),
             effects: vec![Self::map_effect(&statute.effect)],
             exceptions: statute
@@ -644,7 +635,7 @@ impl UniversalLegalDocument {
             temporal: Some(Self::map_temporal(&statute.temporal_validity)),
             scope: Some(Self::map_scope(statute)),
             provenance: None,
-            format_specific: HashMap::new(),
+            format_specific: StatuteRest::of(statute),
         };
 
         doc.provisions.push(provision);
@@ -653,7 +644,13 @@ impl UniversalLegalDocument {
         doc
     }
 
-    /// Converts ULF back to legalis_core::Statute
+    /// Converts the first provision back to a statute.
+    ///
+    /// # Errors
+    ///
+    /// [`InteropError::ConversionError`] for a document without provisions,
+    /// for one that has something no statute can say, and when the provision
+    /// has several effects: [`Self::to_statutes`] makes a statute of each.
     pub fn to_statute(&self) -> InteropResult<Statute> {
         if self.provisions.is_empty() {
             return Err(InteropError::ConversionError(
@@ -662,24 +659,108 @@ impl UniversalLegalDocument {
         }
 
         let provision = &self.provisions[0];
+        if provision.effects.len() > 1 {
+            return Err(InteropError::ConversionError(format!(
+                "provision '{}' has {} effects; a statute has one",
+                provision.id,
+                provision.effects.len()
+            )));
+        }
+        self.statute_of(provision, provision.effects.first())
+    }
 
-        // Map back to core types
-        let effect_type = Self::unmap_effect_type(&provision.provision_type)?;
-        let effect_description = provision
-            .effects
-            .first()
-            .map(|e| e.description.clone())
-            .unwrap_or_default();
+    /// Converts every provision back to statutes, in document order.
+    ///
+    /// A provision with several effects gives a statute for each, with the
+    /// same conditions: the first has the id of the provision, the others
+    /// `<id>-effect-2` and so on.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::to_statute`], for the first provision that cannot be read,
+    /// and when an id made in this way is that of another provision.
+    pub fn to_statutes(&self) -> InteropResult<Vec<Statute>> {
+        let known: std::collections::HashSet<&str> =
+            self.provisions.iter().map(|p| p.id.as_str()).collect();
+        let mut statutes = Vec::with_capacity(self.provisions.len());
+        for provision in &self.provisions {
+            statutes.push(self.statute_of(provision, provision.effects.first())?);
+            for (n, effect) in provision.effects.iter().enumerate().skip(1) {
+                let mut statute = self.statute_of(provision, Some(effect))?;
+                statute.id = format!("{}-effect-{}", provision.id, n + 1);
+                if known.contains(statute.id.as_str()) {
+                    return Err(InteropError::ConversionError(format!(
+                        "effect {} of provision '{}' needs the id '{}', which another provision has",
+                        n + 1,
+                        provision.id,
+                        statute.id
+                    )));
+                }
+                statutes.push(statute);
+            }
+        }
+        Ok(statutes)
+    }
 
-        let effect = legalis_core::Effect::new(effect_type, effect_description);
+    fn statute_of(
+        &self,
+        provision: &LegalProvision,
+        effect: Option<&Effect>,
+    ) -> InteropResult<Statute> {
+        let effect = match effect {
+            Some(effect) => {
+                let mut core = legalis_core::Effect::new(
+                    ulf_mapping::unmap_effect_type(&effect.effect_type)?,
+                    effect.description.clone(),
+                );
+                core.parameters = effect.parameters.clone();
+                core
+            }
+            None => legalis_core::Effect::new(
+                Self::unmap_effect_type(&provision.provision_type)?,
+                String::new(),
+            ),
+        };
 
         let mut statute = Statute::new(&provision.id, &provision.title, effect);
-
-        // Add preconditions
         for condition in &provision.conditions {
-            if let Ok(cond) = Self::unmap_condition(condition) {
-                statute = statute.with_precondition(cond);
-            }
+            statute
+                .preconditions
+                .push(ulf_mapping::unmap_condition(condition)?);
+        }
+        for (n, exception) in provision.exceptions.iter().enumerate() {
+            let id = exception
+                .parameters
+                .get(EXCEPTION_ID)
+                .cloned()
+                .unwrap_or_else(|| format!("{}-exception-{}", provision.id, n + 1));
+            // 0.1.6 wrote the description of an exception only.
+            let condition = match exception.sub_conditions.first() {
+                Some(condition) => ulf_mapping::unmap_condition(condition)?,
+                None => legalis_core::Condition::custom(exception.description.clone()),
+            };
+            statute.exceptions.push(legalis_core::StatuteException::new(
+                id,
+                exception.description.clone(),
+                condition,
+            ));
+        }
+        statute.discretion_logic = provision.discretion.clone();
+        if let Some(temporal) = &provision.temporal {
+            statute.temporal_validity.effective_date = temporal.start.map(|t| t.date_naive());
+            statute.temporal_validity.expiry_date = temporal.end.map(|t| t.date_naive());
+        }
+        if let Some(scope) = &provision.scope {
+            statute.applies_to = scope.entities.clone();
+        }
+        if let Some(rest) = provision.format_specific.get(STATUTE_REST) {
+            let rest: StatuteRest = serde_json::from_value(rest.clone()).map_err(|e| {
+                InteropError::ConversionError(format!("ULF provision '{}': {e}", provision.id))
+            })?;
+            statute.version = rest.version;
+            statute.derives_from = rest.derives_from;
+            statute.temporal_validity.enacted_at = rest.enacted_at;
+            statute.temporal_validity.amended_at = rest.amended_at;
         }
 
         // Add jurisdiction
@@ -694,7 +775,15 @@ impl UniversalLegalDocument {
             legalis_core::EffectType::Grant => ProvisionType::Grant,
             legalis_core::EffectType::Obligation => ProvisionType::Obligation,
             legalis_core::EffectType::Prohibition => ProvisionType::Prohibition,
-            _ => ProvisionType::Grant,
+            other => ProvisionType::Custom(
+                match other {
+                    legalis_core::EffectType::Revoke => REVOKE,
+                    legalis_core::EffectType::MonetaryTransfer => TRANSFER,
+                    legalis_core::EffectType::StatusChange => STATUS_CHANGE,
+                    _ => "custom",
+                }
+                .to_string(),
+            ),
         }
     }
 
@@ -705,94 +794,19 @@ impl UniversalLegalDocument {
             ProvisionType::Grant => legalis_core::EffectType::Grant,
             ProvisionType::Obligation => legalis_core::EffectType::Obligation,
             ProvisionType::Prohibition => legalis_core::EffectType::Prohibition,
+            ProvisionType::Custom(name) => match name.as_str() {
+                REVOKE => legalis_core::EffectType::Revoke,
+                TRANSFER => legalis_core::EffectType::MonetaryTransfer,
+                STATUS_CHANGE => legalis_core::EffectType::StatusChange,
+                _ => legalis_core::EffectType::Custom,
+            },
             _ => legalis_core::EffectType::Custom,
         })
     }
 
-    fn map_condition(condition: &legalis_core::Condition) -> Condition {
-        match condition {
-            legalis_core::Condition::Age { operator, value } => Condition {
-                condition_type: ConditionType::Age,
-                description: format!("age {} {}", Self::format_operator(operator), value),
-                operator: None,
-                sub_conditions: Vec::new(),
-                parameters: [
-                    ("operator".to_string(), format!("{:?}", operator)),
-                    ("value".to_string(), value.to_string()),
-                ]
-                .iter()
-                .cloned()
-                .collect(),
-            },
-            legalis_core::Condition::Custom { description } => Condition {
-                condition_type: ConditionType::Custom,
-                description: description.clone(),
-                operator: None,
-                sub_conditions: Vec::new(),
-                parameters: HashMap::new(),
-            },
-            _ => Condition {
-                condition_type: ConditionType::Custom,
-                description: format!("{:?}", condition),
-                operator: None,
-                sub_conditions: Vec::new(),
-                parameters: HashMap::new(),
-            },
-        }
-    }
-
-    fn unmap_condition(condition: &Condition) -> InteropResult<legalis_core::Condition> {
-        Ok(match condition.condition_type {
-            ConditionType::Age => {
-                let operator = condition
-                    .parameters
-                    .get("operator")
-                    .and_then(|s| match s.as_str() {
-                        "Equal" => Some(legalis_core::ComparisonOp::Equal),
-                        "GreaterThan" => Some(legalis_core::ComparisonOp::GreaterThan),
-                        "GreaterOrEqual" => Some(legalis_core::ComparisonOp::GreaterOrEqual),
-                        "LessThan" => Some(legalis_core::ComparisonOp::LessThan),
-                        "LessOrEqual" => Some(legalis_core::ComparisonOp::LessOrEqual),
-                        _ => None,
-                    })
-                    .unwrap_or(legalis_core::ComparisonOp::GreaterOrEqual);
-
-                let value = condition
-                    .parameters
-                    .get("value")
-                    .and_then(|s| s.parse::<u32>().ok())
-                    .unwrap_or(18);
-
-                legalis_core::Condition::Age { operator, value }
-            }
-            _ => legalis_core::Condition::Custom {
-                description: condition.description.clone(),
-            },
-        })
-    }
-
-    fn format_operator(op: &legalis_core::ComparisonOp) -> &'static str {
-        match op {
-            legalis_core::ComparisonOp::Equal => "==",
-            legalis_core::ComparisonOp::NotEqual => "!=",
-            legalis_core::ComparisonOp::GreaterThan => ">",
-            legalis_core::ComparisonOp::GreaterOrEqual => ">=",
-            legalis_core::ComparisonOp::LessThan => "<",
-            legalis_core::ComparisonOp::LessOrEqual => "<=",
-        }
-    }
-
     fn map_effect(effect: &legalis_core::Effect) -> Effect {
         Effect {
-            effect_type: match effect.effect_type {
-                legalis_core::EffectType::Grant => EffectType::Grant,
-                legalis_core::EffectType::Revoke => EffectType::Revoke,
-                legalis_core::EffectType::Obligation => EffectType::Obligation,
-                legalis_core::EffectType::Prohibition => EffectType::Prohibition,
-                legalis_core::EffectType::MonetaryTransfer => EffectType::Transfer,
-                legalis_core::EffectType::StatusChange => EffectType::StatusChange,
-                legalis_core::EffectType::Custom => EffectType::Custom("custom".to_string()),
-            },
+            effect_type: ulf_mapping::map_effect_type(&effect.effect_type),
             description: effect.description.clone(),
             target: None,
             action: effect.description.clone(),
@@ -805,23 +819,21 @@ impl UniversalLegalDocument {
             condition_type: ConditionType::Custom,
             description: exception.description.clone(),
             operator: None,
-            sub_conditions: Vec::new(),
-            parameters: HashMap::new(),
+            sub_conditions: vec![ulf_mapping::map_condition(&exception.condition)],
+            parameters: HashMap::from([(EXCEPTION_ID.to_string(), exception.id.clone())]),
         }
     }
 
     fn map_temporal(temporal: &legalis_core::TemporalValidity) -> TemporalValidity {
         TemporalValidity {
-            start: temporal.effective_date.map(|d| {
-                d.and_hms_opt(0, 0, 0)
-                    .expect("invariant: 0,0,0 is a valid time")
-                    .and_utc()
-            }),
-            end: temporal.expiry_date.map(|d| {
-                d.and_hms_opt(23, 59, 59)
-                    .expect("invariant: 23,59,59 is a valid time")
-                    .and_utc()
-            }),
+            start: temporal
+                .effective_date
+                .and_then(|d| d.and_hms_opt(0, 0, 0))
+                .map(|t| t.and_utc()),
+            end: temporal
+                .expiry_date
+                .and_then(|d| d.and_hms_opt(23, 59, 59))
+                .map(|t| t.and_utc()),
             duration: None,
             renewal: None,
         }
@@ -849,6 +861,11 @@ impl UniversalLegalDocument {
             .map_err(|e| InteropError::ParseError(format!("JSON parsing failed: {}", e)))
     }
 }
+
+/// The provision types that ULF has no own variant for.
+const REVOKE: &str = "revoke";
+const TRANSFER: &str = "monetary_transfer";
+const STATUS_CHANGE: &str = "status_change";
 
 /// Conversion path recommendation
 #[derive(Debug, Clone, PartialEq)]
@@ -885,7 +902,12 @@ impl FormatNegotiator {
         Self
     }
 
-    /// Analyzes and recommends conversion strategy
+    /// Recommends a way from `source` to `target` by a conversion: a statute
+    /// with conditions, an exception, a parameter and a date is written in the
+    /// source format and read, and what that gives is written in the target
+    /// format and read again. The direct way is recommended when that keeps
+    /// every statute and at least half of what it says as law. ULF keeps all
+    /// of a statute; the target itself loses the same on both ways.
     pub fn negotiate(&self, source: LegalFormat, target: LegalFormat) -> NegotiationResult {
         // Same format - no conversion needed
         if source == target {
@@ -898,38 +920,33 @@ impl FormatNegotiator {
             };
         }
 
-        // Calculate format compatibility
-        let compatibility = self.calculate_compatibility(source, target);
-
-        // Determine optimal path
-        let (path, confidence, reasoning) = if compatibility > 0.7 {
-            // High compatibility - use direct conversion
-            (
-                ConversionPath::Direct,
-                compatibility,
-                format!(
-                    "Direct conversion supported with {:.0}% compatibility",
-                    compatibility * 100.0
-                ),
-            )
+        let measured = measured::conversion(source, target);
+        let confidence = measured.as_ref().map_or(0.0, measured::confidence);
+        let path = if measured.as_ref().is_ok_and(measured::keeps_the_law) {
+            ConversionPath::Direct
         } else {
-            // Lower compatibility - use ULF as intermediate
-            let ulf_confidence = self.calculate_ulf_confidence(source, target);
-            (
-                ConversionPath::ViaULF,
-                ulf_confidence,
-                format!(
-                    "Using ULF intermediate format for lossless conversion ({:.0}% confidence)",
-                    ulf_confidence * 100.0
-                ),
-            )
+            ConversionPath::ViaULF
+        };
+        let reasoning = match &measured {
+            Ok(score) => format!(
+                "a measured statute keeps {:.0}% of what it says as law, {:.0}% of its origin and {:.0}% of its names{}",
+                score.semantic * 100.0,
+                score.metadata * 100.0,
+                score.syntax * 100.0,
+                if path == ConversionPath::Direct {
+                    ""
+                } else {
+                    "; a ULF document beside the target keeps the rest"
+                }
+            ),
+            Err(error) => format!("the measured conversion fails: {error}"),
         };
 
         // Identify potential warnings
         let warnings = self.identify_warnings(source, target);
 
         // Generate alternatives
-        let alternatives = self.generate_alternatives(source, target, &path);
+        let alternatives = Self::generate_alternatives(&path, confidence);
 
         NegotiationResult {
             path,
@@ -938,74 +955,6 @@ impl FormatNegotiator {
             warnings,
             alternatives,
         }
-    }
-
-    /// Calculates compatibility score between two formats
-    fn calculate_compatibility(&self, source: LegalFormat, target: LegalFormat) -> f64 {
-        use LegalFormat::*;
-
-        // Perfect compatibility groups
-        let xml_formats = vec![
-            AkomaNtoso,
-            LegalRuleML,
-            LegalDocML,
-            LKIF,
-            LegalCite,
-            MetaLex,
-            Formex,
-            Niem,
-            RegML,
-        ];
-        let json_formats = vec![
-            CommonForm,
-            ClauseIo,
-            FinReg,
-            MiFID2,
-            Basel3,
-            SapLegal,
-            SalesforceContract,
-            DocuSign,
-            MsWordLegal,
-            PdfLegal,
-        ];
-        let dsl_formats = [Catala, Stipula, L4];
-        let blockchain_formats = [Solidity, Vyper, Cadence, Move];
-        let process_formats = [Bpmn, Dmn, Cmmn];
-        let license_formats = [CreativeCommons, Spdx, Mpeg21Rel];
-
-        // Same category = high compatibility
-        if (xml_formats.contains(&source) && xml_formats.contains(&target))
-            || (json_formats.contains(&source) && json_formats.contains(&target))
-            || (dsl_formats.contains(&source) && dsl_formats.contains(&target))
-            || (blockchain_formats.contains(&source) && blockchain_formats.contains(&target))
-            || (process_formats.contains(&source) && process_formats.contains(&target))
-            || (license_formats.contains(&source) && license_formats.contains(&target))
-        {
-            return 0.85;
-        }
-
-        // Cross-category compatibility
-        match (source, target) {
-            // DSL to blockchain - moderate compatibility
-            (Catala | Stipula | L4, Solidity | Vyper | Cadence | Move) => 0.6,
-            (Solidity | Vyper | Cadence | Move, Catala | Stipula | L4) => 0.6,
-
-            // Process models to DSL - moderate
-            (Bpmn | Dmn | Cmmn, Catala | Stipula | L4) => 0.5,
-
-            // XML to JSON - structural similarity
-            _ if xml_formats.contains(&source) && json_formats.contains(&target) => 0.55,
-            _ if json_formats.contains(&source) && xml_formats.contains(&target) => 0.55,
-
-            // Default - use ULF
-            _ => 0.4,
-        }
-    }
-
-    /// Calculates confidence when using ULF as intermediate
-    fn calculate_ulf_confidence(&self, _source: LegalFormat, _target: LegalFormat) -> f64 {
-        // ULF is designed for lossless conversion
-        0.95
     }
 
     /// Identifies potential data loss warnings
@@ -1051,33 +1000,22 @@ impl FormatNegotiator {
         warnings
     }
 
-    /// Generates alternative conversion paths
-    fn generate_alternatives(
-        &self,
-        source: LegalFormat,
-        target: LegalFormat,
-        current_path: &ConversionPath,
-    ) -> Vec<(ConversionPath, f64)> {
-        let mut alternatives = Vec::new();
-
-        // If current recommendation is Direct, offer ULF as alternative
-        if matches!(current_path, ConversionPath::Direct) {
-            let ulf_confidence = self.calculate_ulf_confidence(source, target);
-            alternatives.push((ConversionPath::ViaULF, ulf_confidence));
+    /// The other path, which is a choice only when the conversion works.
+    fn generate_alternatives(path: &ConversionPath, confidence: f64) -> Vec<(ConversionPath, f64)> {
+        let other = match path {
+            ConversionPath::Direct => ConversionPath::ViaULF,
+            _ => ConversionPath::Direct,
+        };
+        if confidence > 0.0 {
+            vec![(other, confidence)]
+        } else {
+            Vec::new()
         }
-
-        // If current recommendation is ULF, offer Direct as alternative (if compatible)
-        if matches!(current_path, ConversionPath::ViaULF) {
-            let direct_confidence = self.calculate_compatibility(source, target);
-            if direct_confidence > 0.5 {
-                alternatives.push((ConversionPath::Direct, direct_confidence));
-            }
-        }
-
-        alternatives
     }
 
-    /// Recommends best target format for a given source
+    /// The five formats that keep the most of a document of `source`, by the
+    /// same measurement as [`Self::negotiate`], the best first. There are none
+    /// when documents of `source` cannot be written and read.
     pub fn recommend_target_format(&self, source: LegalFormat) -> Vec<(LegalFormat, f64)> {
         use LegalFormat::*;
 
@@ -1123,10 +1061,16 @@ impl FormatNegotiator {
             Move,
         ];
 
+        let Ok(statutes) = measured::carried(source) else {
+            return Vec::new();
+        };
         let mut recommendations: Vec<(LegalFormat, f64)> = all_formats
             .into_iter()
             .filter(|&f| f != source)
-            .map(|f| (f, self.calculate_compatibility(source, f)))
+            .filter_map(|f| {
+                let score = measured::kept(&statutes, f).ok()?;
+                Some((f, measured::confidence(&score)))
+            })
             .collect();
 
         // Sort by compatibility score
@@ -1238,11 +1182,18 @@ mod tests {
     #[test]
     fn test_negotiator_low_compatibility() {
         let negotiator = FormatNegotiator::new();
-        let result = negotiator.negotiate(LegalFormat::Solidity, LegalFormat::CreativeCommons);
+        let result = negotiator.negotiate(LegalFormat::Solidity, LegalFormat::Spdx);
 
         assert_eq!(result.path, ConversionPath::ViaULF);
-        assert!(result.confidence >= 0.9);
+        // Measured: a licence expression keeps nothing of a contract.
+        assert!(result.confidence < 0.5, "{result:?}");
         assert!(!result.warnings.is_empty());
+
+        // A report to a supervisor needs data that no contract has.
+        let result = negotiator.negotiate(LegalFormat::Solidity, LegalFormat::Basel3);
+        assert_eq!(result.confidence, 0.0);
+        assert!(result.reasoning.contains("fails"), "{result:?}");
+        assert!(result.alternatives.is_empty());
     }
 
     #[test]
@@ -1379,5 +1330,15 @@ mod tests {
                 .iter()
                 .any(|w| w.contains("not officially supported"))
         );
+    }
+
+    #[test]
+    fn a_conversion_that_loses_the_law_is_not_direct() {
+        // LegalCite keeps id, title and jurisdiction, and nothing of the law.
+        let result =
+            FormatNegotiator::new().negotiate(LegalFormat::Legalis, LegalFormat::LegalCite);
+        assert_eq!(result.path, ConversionPath::ViaULF, "{result:?}");
+        assert!(result.confidence < 0.01);
+        assert!(result.reasoning.contains(" 0% of what"), "{result:?}");
     }
 }

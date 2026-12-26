@@ -6,6 +6,8 @@
 use crate::{RdfValue, Triple};
 use std::collections::HashMap;
 
+mod assignment;
+
 /// Represents an entity across multiple modalities.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MultiModalEntity {
@@ -60,7 +62,9 @@ impl Modality {
             Modality::Audio => "legalis:AudioModality".to_string(),
             Modality::Video => "legalis:VideoModality".to_string(),
             Modality::Layout => "legalis:LayoutModality".to_string(),
-            Modality::Custom(s) => format!("legalis:{}Modality", s.replace(' ', "")),
+            Modality::Custom(s) => {
+                crate::iri::legalis_iri(&format!("{}Modality", s.replace(' ', "")))
+            }
         }
     }
 }
@@ -111,33 +115,29 @@ impl MultiModalAligner {
     }
 
     /// Aligns entities across modalities based on similarity.
+    ///
+    /// Entities of one type that have no modality in common are matched by
+    /// their labels (trigram similarity; what numbers them has to be equal),
+    /// each pair of modalities by the assignment with the largest total
+    /// similarity. Only pairs at least as similar as the threshold count. The
+    /// matches are joined, the best first, as long as a result has no
+    /// modality twice.
+    ///
+    /// Every result with two or more modalities and a confidence of at least
+    /// the threshold is returned, ordered by type and identifier. The
+    /// confidence of a joined one is the smallest of its matching
+    /// similarities and of the confidences of its parts.
     pub fn align(&self) -> Vec<EntityAlignment> {
+        let mut types: Vec<_> = self.entity_index.iter().collect();
+        types.sort_by(|a, b| a.0.cmp(b.0));
         let mut alignments = Vec::new();
-
-        // For each entity type, find cross-modal alignments
-        for entities in self.entity_index.values() {
-            for entity in entities {
-                if entity.modality_refs.len() >= 2 {
-                    // Entity already has multi-modal references
-                    let alignment = EntityAlignment {
-                        entity_id: entity.id.clone(),
-                        entity_label: entity.label.clone(),
-                        aligned_modalities: entity
-                            .modality_refs
-                            .iter()
-                            .map(|r| r.modality.clone())
-                            .collect(),
-                        confidence: entity.confidence,
-                        references: entity.modality_refs.clone(),
-                    };
-                    alignments.push(alignment);
-                }
-            }
+        for (_, entities) in types {
+            alignments.extend(assignment::align_one_type(
+                entities,
+                self.confidence_threshold,
+            ));
         }
-
-        // Filter by confidence
         alignments.retain(|a| a.confidence >= self.confidence_threshold);
-
         alignments
     }
 
@@ -146,7 +146,11 @@ impl MultiModalAligner {
         let mut triples = Vec::new();
 
         for alignment in alignments {
-            let entity_uri = format!("{}multimodal/{}", self.base_uri, alignment.entity_id);
+            let entity_uri = format!(
+                "{}multimodal/{}",
+                self.base_uri,
+                crate::iri::encode_segment(&alignment.entity_id)
+            );
 
             // Entity type
             triples.push(Triple {
@@ -176,7 +180,9 @@ impl MultiModalAligner {
             for (idx, reference) in alignment.references.iter().enumerate() {
                 let ref_uri = format!(
                     "{}multimodal/{}/ref/{}",
-                    self.base_uri, alignment.entity_id, idx
+                    self.base_uri,
+                    crate::iri::encode_segment(&alignment.entity_id),
+                    idx
                 );
 
                 triples.push(Triple {
@@ -525,6 +531,33 @@ mod tests {
         assert_eq!(stats.avg_confidence, 0.92);
         assert!(!stats.by_modality.is_empty());
         assert!(!stats.modality_pairs.is_empty());
+    }
+
+    #[test]
+    fn matches_join_across_three_modalities_but_never_one_twice() {
+        let seen = |id: &str, label: &str, modality: Modality| {
+            let mut entity = create_test_entity();
+            entity.id = id.to_string();
+            entity.label = label.to_string();
+            entity.modality_refs.truncate(1);
+            entity.modality_refs[0].modality = modality;
+            entity.confidence = 0.95;
+            entity
+        };
+        let mut aligner = MultiModalAligner::new("http://example.org/");
+        for entity in [
+            seen("t", "Data Protection Act", Modality::Text),
+            seen("i", "data protection act", Modality::Image),
+            seen("a", "Data Protection Act", Modality::Audio),
+            seen("z", "Data Protection Act", Modality::Image),
+        ] {
+            aligner.add_entity(entity);
+        }
+        let alignments = aligner.align();
+        assert_eq!(alignments.len(), 1, "{alignments:?}");
+        assert_eq!(alignments[0].aligned_modalities.len(), 3);
+        assert_eq!(alignments[0].entity_id, "a");
+        assert_eq!(alignments[0].confidence, 0.95);
     }
 
     #[test]

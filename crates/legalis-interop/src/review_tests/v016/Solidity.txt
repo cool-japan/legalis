@@ -1,0 +1,20 @@
+pragma solidity ^0.8.0;
+
+/// @title Generated from Legalis statutes
+contract LegalisContract {
+
+    /// @notice Right to sign
+    function adult-rights() public {
+        // Implementation
+    }
+
+    /// @notice Pay the tax
+    function tax-duty() public {
+        // Implementation
+    }
+
+    /// @notice Sell alcohol
+    function ban() public {
+        // Implementation
+    }
+}

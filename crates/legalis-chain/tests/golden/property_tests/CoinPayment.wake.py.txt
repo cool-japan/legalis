@@ -1,0 +1,46 @@
+# Tests for CoinPayment, derived from its source.
+# Needs: pip install eth-wake, and anvil from Foundry
+# Expects the contract in contracts/CoinPayment.sol and this file in tests/. Run with:
+#   wake up pytypes
+#   wake test tests/test_coinpayment.py
+from wake.testing import *
+
+from pytypes.contracts.CoinPayment import CoinPayment
+
+
+def deploy(owner):
+    return CoinPayment.deploy(from_=owner)
+
+
+@chain.connect()
+def test_belongs_to_who_deployed_it():
+    owner = chain.accounts[0]
+    data = Abi.encode_with_signature("owner()", [], [])
+    answer = deploy(owner).call(data)
+    assert Abi.decode(["address"], answer)[0] == owner.address
+
+
+@chain.connect()
+def test_only_the_owner_calls_applyEffect():
+    owner, stranger = chain.accounts[0], chain.accounts[1]
+    contract = deploy(owner)
+    data = Abi.encode_with_signature("applyEffect(address)", ["address"], [chain.accounts[3].address])
+    with must_revert("Only owner can apply effects"):
+        contract.transact(data, from_=stranger)
+
+
+@chain.connect()
+def test_accepts_facts_that_meet_every_condition():
+    contract = deploy(chain.accounts[0])
+    data = Abi.encode_with_signature("checkEligibility()", [], [])
+    assert Abi.decode(["bool"], contract.call(data))[0] is True
+
+
+@chain.connect()
+def test_records_the_effect():
+    owner, beneficiary = chain.accounts[0], chain.accounts[2]
+    contract = deploy(owner)
+    [payment] = Abi.decode(["uint256"], contract.call(Abi.encode_with_signature("PAYMENT()", [], [])))
+    contract.transact(Abi.encode_with_signature("applyEffect(address)", ["address"], [beneficiary.address]), from_=owner, value=payment)
+    answer = contract.call(Abi.encode_with_signature("paid(address)", ["address"], [beneficiary.address]))
+    assert Abi.decode(["uint256"], answer)[0] == payment

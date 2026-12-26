@@ -4,7 +4,7 @@
 //! in HTML documents, allowing semantic web data to be included in web pages.
 
 use crate::{LodResult, Namespaces, RdfValue, Triple};
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 /// RDFa version to use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -93,7 +93,7 @@ impl RdfaExporter {
         html.push_str(&format!("  <h1>{}</h1>\n", escape_html(title)));
 
         // Group triples by subject
-        let mut by_subject: HashMap<&str, Vec<&Triple>> = HashMap::new();
+        let mut by_subject: BTreeMap<&str, Vec<&Triple>> = BTreeMap::new();
         for triple in triples {
             by_subject.entry(&triple.subject).or_default().push(triple);
         }
@@ -107,118 +107,89 @@ impl RdfaExporter {
         Ok(html)
     }
 
-    /// Exports a single resource as an RDFa div.
+    /// Exports a single resource as an RDFa div. Every triple is written once.
     fn export_resource(&self, subject: &str, triples: &[&Triple]) -> LodResult<String> {
-        let mut html = String::new();
-
-        // Find the type for better display
-        let rdf_type = triples
+        let mut html = format!(
+            "  <div class=\"resource\" about=\"{}\"",
+            escape_html(subject)
+        );
+        let types: Vec<String> = triples
             .iter()
-            .find(|t| t.predicate == "rdf:type")
-            .and_then(|t| match &t.object {
-                RdfValue::Uri(uri) => Some(uri.as_str()),
+            .filter(|t| t.predicate == "rdf:type")
+            .filter_map(|t| match &t.object {
+                RdfValue::Uri(uri) => Some(self.curie_or_uri(uri)),
                 _ => None,
-            });
-
-        // Resource container
-        html.push_str("  <div class=\"resource\" about=\"");
-        html.push_str(subject);
-        html.push('"');
-
-        if let Some(type_uri) = rdf_type {
-            html.push_str(" typeof=\"");
-            html.push_str(&self.curie_or_uri(type_uri));
-            html.push('"');
+            })
+            .collect();
+        if !types.is_empty() {
+            html.push_str(&format!(" typeof=\"{}\"", escape_html(&types.join(" "))));
         }
-
         html.push_str(">\n");
 
         // Display title/label if available
-        let title = triples
-            .iter()
-            .find(|t| {
-                t.predicate == "eli:title"
-                    || t.predicate == "dcterms:title"
-                    || t.predicate == "rdfs:label"
-            })
-            .and_then(|t| match &t.object {
-                RdfValue::Literal(s, _) => Some(s.as_str()),
-                _ => None,
-            });
-
-        if let Some(title_text) = title {
-            html.push_str("    <h2 property=\"");
-            html.push_str(&self.curie_or_uri("dcterms:title"));
-            html.push_str("\">");
-            html.push_str(&escape_html(title_text));
-            html.push_str("</h2>\n");
+        let title = triples.iter().position(|t| {
+            matches!(
+                t.predicate.as_str(),
+                "eli:title" | "dcterms:title" | "rdfs:label"
+            ) && matches!(t.object, RdfValue::Literal(..))
+        });
+        if let Some(title) = title.and_then(|at| triples.get(at)) {
+            html.push_str(&format!(
+                "    <h2{}</h2>\n",
+                self.property(&title.predicate, &title.object, None)
+            ));
         }
 
-        // Properties
-        for triple in triples {
-            // Skip type (already handled) and title (already displayed)
-            if triple.predicate == "rdf:type"
-                || triple.predicate == "eli:title"
-                || triple.predicate == "dcterms:title"
-                || triple.predicate == "rdfs:label"
-            {
+        for (at, triple) in triples.iter().enumerate() {
+            let is_type =
+                triple.predicate == "rdf:type" && matches!(triple.object, RdfValue::Uri(_));
+            if is_type || Some(at) == title {
                 continue;
             }
-
             html.push_str("    <div class=\"property\">\n");
-            html.push_str("      <span class=\"property-name\">");
-            html.push_str(&self.curie_or_uri(&triple.predicate));
-            html.push_str(":</span>\n");
-            html.push_str("      <span class=\"property-value\"");
-
-            match &triple.object {
-                RdfValue::Uri(uri) => {
-                    html.push_str(" property=\"");
-                    html.push_str(&self.curie_or_uri(&triple.predicate));
-                    html.push_str("\" resource=\"");
-                    html.push_str(uri);
-                    html.push_str("\">");
-                    html.push_str(&self.curie_or_uri(uri));
-                }
-                RdfValue::Literal(s, None) => {
-                    html.push_str(" property=\"");
-                    html.push_str(&self.curie_or_uri(&triple.predicate));
-                    html.push_str("\">");
-                    html.push_str(&escape_html(s));
-                }
-                RdfValue::Literal(s, Some(lang)) => {
-                    html.push_str(" property=\"");
-                    html.push_str(&self.curie_or_uri(&triple.predicate));
-                    html.push_str("\" lang=\"");
-                    html.push_str(lang);
-                    html.push_str("\">");
-                    html.push_str(&escape_html(s));
-                }
-                RdfValue::TypedLiteral(s, dtype) => {
-                    html.push_str(" property=\"");
-                    html.push_str(&self.curie_or_uri(&triple.predicate));
-                    html.push_str("\" datatype=\"");
-                    html.push_str(&self.curie_or_uri(dtype));
-                    html.push_str("\">");
-                    html.push_str(&escape_html(s));
-                }
-                RdfValue::BlankNode(id) => {
-                    html.push_str(" property=\"");
-                    html.push_str(&self.curie_or_uri(&triple.predicate));
-                    html.push_str("\" resource=\"_:");
-                    html.push_str(id);
-                    html.push_str("\">");
-                    html.push_str("_:");
-                    html.push_str(id);
-                }
-            }
-
-            html.push_str("</span>\n");
+            html.push_str(&format!(
+                "      <span class=\"property-name\">{}:</span>\n",
+                escape_html(&self.curie_or_uri(&triple.predicate))
+            ));
+            html.push_str(&format!(
+                "      <span class=\"property-value\"{}</span>\n",
+                self.property(&triple.predicate, &triple.object, None)
+            ));
             html.push_str("    </div>\n");
         }
 
         html.push_str("  </div>\n");
         Ok(html)
+    }
+
+    /// The attributes for a property and its value, the end of the start tag
+    /// and the text.
+    fn property(&self, predicate: &str, object: &RdfValue, text: Option<&str>) -> String {
+        let (attribute, own_text) = match object {
+            RdfValue::Uri(uri) => (Some(("resource", uri.clone())), self.curie_or_uri(uri)),
+            RdfValue::BlankNode(id) => (Some(("resource", format!("_:{id}"))), format!("_:{id}")),
+            RdfValue::Literal(s, Some(lang)) => (Some(("lang", lang.clone())), s.clone()),
+            RdfValue::Literal(s, None) => (None, s.clone()),
+            RdfValue::TypedLiteral(s, datatype) => {
+                (Some(("datatype", self.curie_or_uri(datatype))), s.clone())
+            }
+        };
+        let mut html = format!(
+            " property=\"{}\"",
+            escape_html(&self.curie_or_uri(predicate))
+        );
+        if let Some((name, value)) = attribute {
+            html.push_str(&format!(" {name}=\"{}\"", escape_html(&value)));
+        }
+        // The text is the value of a literal; another one to be displayed
+        // must not change it.
+        let is_literal = matches!(object, RdfValue::Literal(..) | RdfValue::TypedLiteral(..));
+        if is_literal && text.is_some() {
+            html.push_str(&format!(" content=\"{}\"", escape_html(&own_text)));
+        }
+        html.push('>');
+        html.push_str(&escape_html(text.unwrap_or(&own_text)));
+        html
     }
 
     /// Converts a URI to a CURIE (Compact URI) if possible, otherwise returns the full URI.
@@ -251,7 +222,7 @@ impl RdfaExporter {
         let mut html = String::new();
 
         // Group triples by subject
-        let mut by_subject: HashMap<&str, Vec<&Triple>> = HashMap::new();
+        let mut by_subject: BTreeMap<&str, Vec<&Triple>> = BTreeMap::new();
         for triple in triples {
             by_subject.entry(&triple.subject).or_default().push(triple);
         }
@@ -271,49 +242,15 @@ impl RdfaExporter {
         object: &RdfValue,
         display_text: Option<&str>,
     ) -> String {
-        let mut html = String::new();
-        html.push_str("<span property=\"");
-        html.push_str(&self.curie_or_uri(predicate));
-        html.push('"');
-
-        match object {
-            RdfValue::Uri(uri) => {
-                html.push_str(" resource=\"");
-                html.push_str(uri);
-                html.push_str("\">");
-                html.push_str(&escape_html(display_text.unwrap_or(uri)));
-            }
-            RdfValue::Literal(s, Some(lang)) => {
-                html.push_str(" lang=\"");
-                html.push_str(lang);
-                html.push_str("\">");
-                html.push_str(&escape_html(display_text.unwrap_or(s)));
-            }
-            RdfValue::TypedLiteral(s, dtype) => {
-                html.push_str(" datatype=\"");
-                html.push_str(&self.curie_or_uri(dtype));
-                html.push_str("\">");
-                html.push_str(&escape_html(display_text.unwrap_or(s)));
-            }
-            RdfValue::Literal(s, None) => {
-                html.push('>');
-                html.push_str(&escape_html(display_text.unwrap_or(s)));
-            }
-            RdfValue::BlankNode(id) => {
-                html.push_str(" resource=\"_:");
-                html.push_str(id);
-                html.push_str("\">");
-                html.push_str(&escape_html(display_text.unwrap_or(&format!("_:{}", id))));
-            }
-        }
-
-        html.push_str("</span>");
-        html
+        format!(
+            "<span{}</span>",
+            self.property(predicate, object, display_text)
+        )
     }
 }
 
 /// Escapes HTML special characters.
-fn escape_html(s: &str) -> String {
+pub(crate) fn escape_html(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
@@ -412,5 +349,55 @@ mod tests {
         assert_eq!(escape_html("<script>"), "&lt;script&gt;");
         assert_eq!(escape_html("A & B"), "A &amp; B");
         assert_eq!(escape_html("'quote'"), "&#39;quote&#39;");
+    }
+
+    #[test]
+    fn nothing_leaves_its_attribute() {
+        let evil = "x\"><script>alert(1)</script>";
+        let values = [
+            RdfValue::Uri(evil.to_string()),
+            RdfValue::BlankNode(evil.to_string()),
+            RdfValue::Literal(evil.to_string(), Some(evil.to_string())),
+            RdfValue::TypedLiteral(evil.to_string(), evil.to_string()),
+        ];
+        let triples: Vec<Triple> = values
+            .iter()
+            .flat_map(|object| {
+                [evil, "rdf:type", "eli:title"].map(|predicate| Triple {
+                    subject: evil.to_string(),
+                    predicate: predicate.to_string(),
+                    object: object.clone(),
+                })
+            })
+            .collect();
+        let exporter = RdfaExporter::new();
+        let html = exporter.export_as_html(&triples, evil).unwrap();
+        assert!(!html.contains("<script"), "{html}");
+        for object in &values {
+            let html = exporter.export_inline_property(evil, object, Some(evil));
+            assert!(!html.contains("<script"), "{html}");
+        }
+    }
+
+    #[test]
+    fn no_triple_is_left_out() {
+        let triple = |predicate: &str, object| Triple {
+            subject: "https://example.org/s".to_string(),
+            predicate: predicate.to_string(),
+            object,
+        };
+        let html = RdfaExporter::new()
+            .export_rdfa_fragment(&[
+                triple("rdf:type", RdfValue::Uri("eli:LegalResource".into())),
+                triple("rdf:type", RdfValue::Uri("legalis:Statute".into())),
+                triple("eli:title", RdfValue::lang_string("Act", "en")),
+                triple("eli:title", RdfValue::lang_string("Gesetz", "de")),
+                triple("rdfs:label", RdfValue::string("Label")),
+            ])
+            .unwrap();
+        assert!(html.contains("typeof=\"eli:LegalResource legalis:Statute\""));
+        assert!(html.contains("<h2 property=\"eli:title\" lang=\"en\">Act</h2>"));
+        assert!(html.contains("lang=\"de\">Gesetz<"));
+        assert!(html.contains("property=\"rdfs:label\">Label<"));
     }
 }

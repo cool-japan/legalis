@@ -1,0 +1,140 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+import {ECDSA} from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
+import {MessageHashUtils} from "@openzeppelin/contracts/utils/cryptography/MessageHashUtils.sol";
+
+/// @dev A user operation as the entry points of ERC-4337 take it from v0.7 on
+struct PackedUserOperation {
+    address sender;
+    uint256 nonce;
+    bytes initCode;
+    bytes callData;
+    bytes32 accountGasLimits;
+    uint256 preVerificationGas;
+    bytes32 gasFees;
+    bytes paymasterAndData;
+    bytes signature;
+}
+
+interface IEntryPoint {
+    function balanceOf(address account) external view returns (uint256);
+
+    function depositTo(address account) external payable;
+
+    function withdrawTo(address payable withdrawAddress, uint256 withdrawAmount) external;
+
+    function addStake(uint32 unstakeDelaySec) external payable;
+
+    function unlockStake() external;
+
+    function withdrawStake(address payable withdrawAddress) external;
+}
+
+/// @title Payer
+/// @notice An ERC-4337 paymaster that pays the gas of operations its signer has approved
+/// @dev After the 52 bytes of address and gas limits, `paymasterAndData` holds
+/// abi.encodePacked(uint48 validUntil, uint48 validAfter, signature), where the signature is
+/// that of the signer over `approvalHash` as an Ethereum signed message
+contract Payer {
+    /// @notice The entry point, v0.7 or later
+    IEntryPoint public immutable entryPoint;
+    address public immutable owner;
+    address public verifyingSigner;
+
+    event SignerChanged(address indexed previousSigner, address indexed newSigner);
+
+    modifier onlyOwner() {
+        require(msg.sender == owner, "Only owner");
+        _;
+    }
+
+    modifier onlyEntryPoint() {
+        require(msg.sender == address(entryPoint), "Only the entry point");
+        _;
+    }
+
+    constructor(address entryPoint_, address signer_) {
+        require(entryPoint_.code.length > 0, "Entry point has no code");
+        entryPoint = IEntryPoint(entryPoint_);
+        owner = msg.sender;
+        require(signer_ != address(0), "Signer required");
+        verifyingSigner = signer_;
+        emit SignerChanged(address(0), signer_);
+    }
+
+    /// @notice Add to what this contract can pay at the entry point
+    function deposit() external payable {
+        entryPoint.depositTo{value: msg.value}(address(this));
+    }
+
+    function getDeposit() external view returns (uint256) {
+        return entryPoint.balanceOf(address(this));
+    }
+
+    function withdrawTo(address payable to, uint256 amount) external onlyOwner {
+        entryPoint.withdrawTo(to, amount);
+    }
+
+    /// @notice Stake at the entry point, which bundlers may ask a paymaster for
+    function addStake(uint32 unstakeDelaySec) external payable onlyOwner {
+        entryPoint.addStake{value: msg.value}(unstakeDelaySec);
+    }
+
+    function unlockStake() external onlyOwner {
+        entryPoint.unlockStake();
+    }
+
+    function withdrawStake(address payable to) external onlyOwner {
+        entryPoint.withdrawStake(to);
+    }
+
+    function setSigner(address newSigner) external onlyOwner {
+        require(newSigner != address(0), "Signer required");
+        emit SignerChanged(verifyingSigner, newSigner);
+        verifyingSigner = newSigner;
+    }
+
+    /// @notice What the signer signs: the operation without its signatures, for this contract
+    /// on this chain. It is good once, since it holds the nonce of the account.
+    function approvalHash(PackedUserOperation calldata userOp, uint48 validUntil, uint48 validAfter)
+        public
+        view
+        returns (bytes32)
+    {
+        return keccak256(abi.encode(
+            userOp.sender,
+            userOp.nonce,
+            keccak256(userOp.initCode),
+            keccak256(userOp.callData),
+            userOp.accountGasLimits,
+            bytes32(userOp.paymasterAndData[20:52]),
+            userOp.preVerificationGas,
+            userOp.gasFees,
+            block.chainid,
+            address(this),
+            validUntil,
+            validAfter
+        ));
+    }
+
+    /// @notice Called by the entry point: has the signer approved the operation?
+    /// @return context Empty: there is nothing to do after the operation
+    /// @return validationData The time in which the approval is good, with 1 for no approval
+    function validatePaymasterUserOp(PackedUserOperation calldata userOp, bytes32, uint256)
+        external
+        view
+        onlyEntryPoint
+        returns (bytes memory context, uint256 validationData)
+    {
+        require(userOp.paymasterAndData.length == 52 + 12 + 65, "Wrong length of paymasterAndData");
+        uint48 validUntil = uint48(bytes6(userOp.paymasterAndData[52:58]));
+        uint48 validAfter = uint48(bytes6(userOp.paymasterAndData[58:64]));
+        bytes32 digest = MessageHashUtils.toEthSignedMessageHash(approvalHash(userOp, validUntil, validAfter));
+        (address signer, ECDSA.RecoverError problem, ) =
+            ECDSA.tryRecoverCalldata(digest, userOp.paymasterAndData[64:]);
+        bool approved = problem == ECDSA.RecoverError.NoError && signer == verifyingSigner;
+        validationData = (uint256(validAfter) << 208) | (uint256(validUntil) << 160) | (approved ? 0 : 1);
+        return ("", validationData);
+    }
+}

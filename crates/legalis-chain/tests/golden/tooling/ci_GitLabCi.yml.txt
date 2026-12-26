@@ -1,0 +1,39 @@
+stages:
+  - test
+  - deploy
+
+variables:
+  GIT_SUBMODULE_STRATEGY: recursive
+
+test:
+  stage: test
+  image:
+    name: ghcr.io/foundry-rs/foundry:stable
+    entrypoint: [""]
+  script:
+    - forge test -vvv
+    - forge test --gas-report
+
+security:
+  stage: test
+  image: python:3.12
+  script:
+    - curl -L https://foundry.paradigm.xyz | bash
+    - export PATH="$HOME/.foundry/bin:$PATH"
+    - foundryup
+    - pip install slither-analyzer==0.11.6
+    - slither .
+
+# Started by hand, on the default branch only. Needs script/Deploy.s.sol with a contract
+# Deploy, and the protected variables RPC_URL and PRIVATE_KEY
+deploy:
+  stage: deploy
+  image:
+    name: ghcr.io/foundry-rs/foundry:stable
+    entrypoint: [""]
+  environment: production
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      when: manual
+  script:
+    - forge script script/Deploy.s.sol:Deploy --rpc-url "$RPC_URL" --private-key "$PRIVATE_KEY" --broadcast

@@ -9,9 +9,18 @@
 //!
 //! This module provides bidirectional conversion between Salesforce Contract
 //! format and legalis_core::Statute format.
+//!
+//! The fields of the contract record come from the effect parameters
+//! `salesforce_contract_id`, `salesforce_contract_number`,
+//! `salesforce_account_id`, `salesforce_status`, `salesforce_start_date`,
+//! `salesforce_contract_term` (months), `salesforce_owner_id` and
+//! `salesforce_special_terms`, which the importer sets. The exporter leaves
+//! what is not there empty and names it in a warning. The trigger condition of
+//! a term is an expression such as `age >= 18 AND member EXISTS`.
 
 use crate::{
     ConversionReport, FormatExporter, FormatImporter, InteropError, InteropResult, LegalFormat,
+    condition_expr, loss, prose, report_fields, xml_write,
 };
 use legalis_core::{Condition, Effect, EffectType, Statute};
 use serde::{Deserialize, Serialize};
@@ -132,14 +141,28 @@ impl SalesforceContractImporter {
         })
     }
 
-    fn convert_term_to_statute(&self, term: &SalesforceContractTerm) -> Statute {
+    fn convert_term_to_statute(
+        &self,
+        term: &SalesforceContractTerm,
+        report: &mut ConversionReport,
+    ) -> Statute {
         let effect_type = match term.term_type.as_str() {
             "Payment" => EffectType::Obligation,
             "Delivery" => EffectType::Grant,
             "Service Level" => EffectType::Obligation,
             "Warranty" => EffectType::Grant,
             "Termination" => EffectType::Revoke,
-            _ => EffectType::Obligation,
+            "Restriction" => EffectType::Prohibition,
+            "Monetary Transfer" => EffectType::MonetaryTransfer,
+            "Status Change" => EffectType::StatusChange,
+            "Custom" => EffectType::Custom,
+            other => {
+                report.add_warning(format!(
+                    "term '{}' has an unknown type ('{other}'); it is imported as an obligation",
+                    term.id
+                ));
+                EffectType::Obligation
+            }
         };
 
         let mut effect = Effect::new(effect_type, &term.description);
@@ -167,20 +190,39 @@ impl SalesforceContractImporter {
 
         // Add trigger condition if present
         if let Some(trigger) = &term.trigger_condition {
-            statute = statute.with_precondition(Condition::Custom {
-                description: trigger.clone(),
-            });
+            if trigger.starts_with('[') && trigger.ends_with(']') {
+                // Up to 0.1.6 the export wrote its own data structures here.
+                report.add_unsupported(format!(
+                    "the trigger condition of term '{}' is kept as text: {}",
+                    term.id,
+                    condition_expr::excerpt(trigger)
+                ));
+                statute = statute.with_precondition(Condition::custom(trigger));
+            } else {
+                statute.preconditions =
+                    xml_write::preconditions(prose::expression(trigger, report));
+            }
         }
 
         statute
     }
 
-    fn convert_clause_to_statute(&self, clause: &SalesforceContractClause) -> Statute {
+    fn convert_clause_to_statute(
+        &self,
+        clause: &SalesforceContractClause,
+        report: &mut ConversionReport,
+    ) -> Statute {
         let effect_type = match clause.clause_type.as_str() {
             "Indemnity" | "Warranty" => EffectType::Grant,
             "Limitation" | "Liability" => EffectType::Prohibition,
             "Termination" => EffectType::Revoke,
-            _ => EffectType::Grant,
+            other => {
+                report.add_warning(format!(
+                    "clause '{}' has an unknown type ('{other}'); it is imported as a grant",
+                    clause.id
+                ));
+                EffectType::Grant
+            }
         };
 
         let mut effect = Effect::new(effect_type, &clause.title);
@@ -200,7 +242,9 @@ impl SalesforceContractImporter {
                 .insert("risk_level".to_string(), risk_level.clone());
         }
 
-        Statute::new(&clause.id, &clause.title, effect)
+        let mut statute = Statute::new(&clause.id, &clause.title, effect);
+        statute.preconditions = prose::conditions(&clause.clause_text, report);
+        statute
     }
 }
 
@@ -224,14 +268,43 @@ impl FormatImporter for SalesforceContractImporter {
         // Convert contract terms
         if let Some(terms) = &contract.contract_terms {
             for term in terms {
-                statutes.push(self.convert_term_to_statute(term));
+                statutes.push(self.convert_term_to_statute(term, &mut report));
             }
         }
 
         // Convert contract clauses
         if let Some(clauses) = &contract.contract_clauses {
             for clause in clauses {
-                statutes.push(self.convert_clause_to_statute(clause));
+                statutes.push(self.convert_clause_to_statute(clause, &mut report));
+            }
+        }
+
+        // The values of the contract as a whole.
+        let term = Some(contract.contract_term).filter(|&months| months > 0);
+        let values = [
+            ("salesforce_contract_id", Some(contract.id.clone())),
+            (
+                "salesforce_contract_number",
+                Some(contract.contract_number.clone()),
+            ),
+            ("salesforce_account_id", Some(contract.account_id.clone())),
+            ("salesforce_status", Some(contract.status.clone())),
+            ("salesforce_start_date", Some(contract.start_date.clone())),
+            (
+                "salesforce_contract_term",
+                term.map(|months| months.to_string()),
+            ),
+            ("salesforce_owner_id", Some(contract.owner_id.clone())),
+            ("salesforce_special_terms", contract.special_terms.clone()),
+        ];
+        for statute in &mut statutes {
+            for (name, value) in &values {
+                if let Some(value) = value.as_ref().filter(|v| !v.is_empty()) {
+                    statute
+                        .effect
+                        .parameters
+                        .insert((*name).to_string(), value.clone());
+                }
             }
         }
 
@@ -274,37 +347,46 @@ impl SalesforceContractExporter {
         Self
     }
 
-    fn convert_statute_to_term(&self, statute: &Statute) -> SalesforceContractTerm {
-        let term_type = match statute.effect.effect_type {
-            EffectType::Grant => "Delivery",
-            EffectType::Obligation => "Payment",
-            EffectType::Prohibition => "Restriction",
-            EffectType::Revoke => "Termination",
-            _ => "General",
+    fn convert_statute_to_term(
+        &self,
+        statute: &Statute,
+        report: &mut ConversionReport,
+    ) -> InteropResult<SalesforceContractTerm> {
+        let own = |name| report_fields::optional(statute, name);
+        // The type that the term was read with, when it says the effect.
+        let kinds: &[&str] = match statute.effect.effect_type {
+            EffectType::Grant => &["Delivery", "Warranty"],
+            EffectType::Obligation => &["Payment", "Service Level"],
+            EffectType::Prohibition => &["Restriction"],
+            EffectType::Revoke => &["Termination"],
+            EffectType::MonetaryTransfer => &["Monetary Transfer"],
+            EffectType::StatusChange => &["Status Change"],
+            EffectType::Custom => &["Custom"],
         };
+        let term_type = own("term_type")
+            .filter(|kind| kinds.contains(kind))
+            .or(kinds.first().copied())
+            .unwrap_or_default();
 
-        let obligation_party = statute
-            .effect
-            .parameters
-            .get("obligation_party")
-            .cloned()
-            .unwrap_or_else(|| "Customer".to_string());
+        let obligation_party = own("obligation_party").unwrap_or_default().to_string();
+        if obligation_party.is_empty() {
+            report.add_warning(format!(
+                "statute '{}' names no obligation_party; the term is written without one",
+                statute.id
+            ));
+        }
+        let due_days = own("due_days")
+            .map(|text| {
+                text.parse::<i32>().map_err(|_| {
+                    report_fields::invalid(statute, "'due_days' is not a whole number")
+                })
+            })
+            .transpose()?;
+        let penalty = own("penalty").map(str::to_string);
+        loss::text_conditions(statute, report)?;
+        let trigger_condition = xml_write::expression(statute)?;
 
-        let due_days = statute
-            .effect
-            .parameters
-            .get("due_days")
-            .and_then(|s| s.parse::<i32>().ok());
-
-        let penalty = statute.effect.parameters.get("penalty").cloned();
-
-        let trigger_condition = if !statute.preconditions.is_empty() {
-            Some(format!("{:?}", statute.preconditions))
-        } else {
-            None
-        };
-
-        SalesforceContractTerm {
+        Ok(SalesforceContractTerm {
             id: statute.id.clone(),
             term_type: term_type.to_string(),
             description: statute.title.clone(),
@@ -312,7 +394,7 @@ impl SalesforceContractExporter {
             trigger_condition,
             due_days,
             penalty,
-        }
+        })
     }
 }
 
@@ -322,36 +404,57 @@ impl Default for SalesforceContractExporter {
     }
 }
 
-impl FormatExporter for SalesforceContractExporter {
-    fn format(&self) -> LegalFormat {
-        LegalFormat::SalesforceContract
-    }
-
-    fn export(&self, statutes: &[Statute]) -> InteropResult<(String, ConversionReport)> {
+impl SalesforceContractExporter {
+    /// Writes the document. Its report does not name every loss.
+    fn render(&self, statutes: &[Statute]) -> InteropResult<(String, ConversionReport)> {
         let mut report =
             ConversionReport::new(LegalFormat::Legalis, LegalFormat::SalesforceContract);
 
         let terms: Vec<SalesforceContractTerm> = statutes
             .iter()
-            .map(|s| self.convert_statute_to_term(s))
-            .collect();
+            .map(|s| self.convert_statute_to_term(s, &mut report))
+            .collect::<InteropResult<_>>()?;
+
+        // A record that is not known stays empty; none is made up.
+        let mut missing = Vec::new();
+        let mut value = |name: &'static str| -> InteropResult<String> {
+            let value = report_fields::agreed(statutes, name)?;
+            if value.is_none() {
+                missing.push(name);
+            }
+            Ok(value.unwrap_or_default())
+        };
 
         let contract = SalesforceContract {
             attributes: SalesforceAttributes {
                 object_type: "Contract".to_string(),
                 url: None,
             },
-            id: "SFDC-CONTRACT-001".to_string(),
-            contract_number: "C-001".to_string(),
-            account_id: "ACCT-001".to_string(),
-            status: "Draft".to_string(),
-            start_date: chrono::Utc::now().format("%Y-%m-%d").to_string(),
-            contract_term: 12,
-            owner_id: "OWNER-001".to_string(),
-            special_terms: None,
+            id: value("salesforce_contract_id")?,
+            contract_number: value("salesforce_contract_number")?,
+            account_id: value("salesforce_account_id")?,
+            status: value("salesforce_status")?,
+            start_date: value("salesforce_start_date")?,
+            contract_term: match value("salesforce_contract_term")?.as_str() {
+                "" => 0,
+                months => months.parse().map_err(|_| {
+                    InteropError::ValidationError(format!(
+                        "'salesforce_contract_term' is not a number of months: '{months}'"
+                    ))
+                })?,
+            },
+            owner_id: value("salesforce_owner_id")?,
+            special_terms: report_fields::agreed(statutes, "salesforce_special_terms")?,
             contract_terms: Some(terms),
             contract_clauses: None,
         };
+
+        if !missing.is_empty() {
+            report.add_warning(format!(
+                "the contract record is incomplete; no statute has the effect parameters {}",
+                missing.join(", ")
+            ));
+        }
 
         let json = serde_json::to_string_pretty(&contract).map_err(|e| {
             InteropError::SerializationError(format!("JSON serialization failed: {}", e))
@@ -368,10 +471,19 @@ impl FormatExporter for SalesforceContractExporter {
 
         Ok((json, report))
     }
+}
 
-    fn can_represent(&self, _statute: &Statute) -> Vec<String> {
-        // Salesforce Contract can represent most legal concepts
-        Vec::new()
+impl FormatExporter for SalesforceContractExporter {
+    fn format(&self) -> LegalFormat {
+        LegalFormat::SalesforceContract
+    }
+
+    fn export(&self, statutes: &[Statute]) -> InteropResult<(String, ConversionReport)> {
+        crate::loss::with_report(statutes, self.format(), |s| self.render(s))
+    }
+
+    fn can_represent(&self, statute: &Statute) -> Vec<String> {
+        crate::loss::unrepresented(statute, self.format(), |s| self.render(s))
     }
 }
 
@@ -442,13 +554,21 @@ mod tests {
         let statute = Statute::new(
             "test-term",
             "Test Payment Term",
-            Effect::new(EffectType::Obligation, "Payment due"),
+            Effect::new(EffectType::Obligation, "Payment due")
+                .with_parameter("salesforce_contract_id", "SFDC-CONTRACT-001"),
         );
 
         let (output, report) = exporter.export(&[statute]).unwrap();
         assert_eq!(report.statutes_converted, 1);
         assert!(output.contains("SFDC-CONTRACT-001"));
         assert!(output.contains("Test Payment Term"));
+        // What no statute says is not in the record.
+        for invented in ["ACCT-001", "C-001\"", "OWNER-001", "Customer"] {
+            assert!(!output.contains(invented), "{invented}\n{output}");
+        }
+        let warnings = report.warnings.join("\n");
+        assert!(warnings.contains("salesforce_account_id"), "{warnings}");
+        assert!(!warnings.contains("salesforce_contract_id"), "{warnings}");
     }
 
     #[test]

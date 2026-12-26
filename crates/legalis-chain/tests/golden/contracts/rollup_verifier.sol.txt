@@ -1,0 +1,109 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+
+/// @title Sample
+/// @notice Verifies Groth16 proofs over BN254 with 6 public inputs
+/// @dev Checks e(-A, B) * e(alpha, beta) * e(vk_x, gamma) * e(C, delta) == 1.
+/// The precompiled contracts get fixed amounts of gas, at least twice the prices of EIP-1108,
+/// because one that fails takes all it was given. Where they cost more, no proof is accepted
+contract Sample {
+    /// @dev Order of the groups; public inputs are below it
+    uint256 private constant R = 21888242871839275222246405745257275088548364400416034343698204186575808495617;
+    /// @dev Field of the coordinates
+    uint256 private constant P = 21888242871839275222246405745257275088696311157297823662689037894645226208583;
+    uint256 private constant ADD_GAS = 1000;
+    uint256 private constant MUL_GAS = 12000;
+    uint256 private constant PAIRING_GAS = 362000;
+
+    uint256 private constant ALPHA_X = 14956798371084219838196474558217240778414086706640858639162575741803407008120;
+    uint256 private constant ALPHA_Y = 13889491796112453990344286766226387589791083546179589484476919669285153916073;
+    uint256 private constant BETA_X1 = 15787804045590164908651767217939670029718242082717539599720961660442059675683;
+    uint256 private constant BETA_X0 = 1196142191753389407914831068998961932670465006166075300582096030352457962310;
+    uint256 private constant BETA_Y1 = 18136877369923799851510525246853819469305205398296791489073083737176581767120;
+    uint256 private constant BETA_Y0 = 2823239621100001033258708837563613065910203384813576181515419501143267541816;
+    uint256 private constant GAMMA_X1 = 11559732032986387107991004021392285783925812861821192530917403151452391805634;
+    uint256 private constant GAMMA_X0 = 10857046999023057135944570762232829481370756359578518086990519993285655852781;
+    uint256 private constant GAMMA_Y1 = 4082367875863433681332203403145435568316851327593401208105741076214120093531;
+    uint256 private constant GAMMA_Y0 = 8495653923123431417604973247489272438418190587263600148770280649306958101930;
+    uint256 private constant DELTA_X1 = 13462329715818121292772607402059665182106474185004968572915430363750750585566;
+    uint256 private constant DELTA_X0 = 16016260552430845043629143138769012850741876590827167501601379615852302280625;
+    uint256 private constant DELTA_Y1 = 10525975098680099602304969251207577627904376753994747435129408078922286019504;
+    uint256 private constant DELTA_Y0 = 16657694234858728239124759665834250560032931206065012477232861573529746707865;
+
+    /// @notice Whether the proof is valid for the public inputs
+    /// @param a Point A
+    /// @param b Point B, imaginary parts first
+    /// @param c Point C
+    /// @param publicInputs Public inputs in the order of the circuit
+    function verifyProof(
+        uint256[2] calldata a,
+        uint256[2][2] calldata b,
+        uint256[2] calldata c,
+        uint256[] calldata publicInputs
+    ) external view returns (bool) {
+        if (publicInputs.length != 6) return false;
+        if (a[0] >= P || a[1] >= P) return false;
+
+        uint256[2] memory sum = [
+            uint256(21003359192739126880032721680217780973792033221378097877920129162876091757909),
+            uint256(7721816477104287629883205856315672254116615671680002211879302577085803913924)
+        ];
+        if (!_addScaled(sum, 14416110128800218121542167730810479127609849223729428595888589408089399670855, 21526853583374084583703548071917890621358952375038396767123327090038359262097, publicInputs[0])) return false;
+        if (!_addScaled(sum, 2604561671466173745336328024998947668458596667858026756891971034768792276379, 3684421769546502648206444244051708368620699914967330078308732940169279362377, publicInputs[1])) return false;
+        if (!_addScaled(sum, 4834268373215469694209281837150737698226310804571838559292593227871828246390, 16862787528902835635081233402340477910531512697779152199009065618221070836162, publicInputs[2])) return false;
+        if (!_addScaled(sum, 3880227403301895672548467015552687108105277378998399882116253226965591693203, 6224625744341913247198563575257659796964048252338567654673395686523394265204, publicInputs[3])) return false;
+        if (!_addScaled(sum, 10983389717915937411494769297263392512285289276406486822689572937310706165154, 1662453298632458576222421157573173987218103811223386494803413540813431569887, publicInputs[4])) return false;
+        if (!_addScaled(sum, 19881011452681267474411012184238300818876842351890161052501976879046558619725, 9214534920384367666093296052356722593736319065657514430919724903119633615522, publicInputs[5])) return false;
+
+        uint256[24] memory pairs;
+        pairs[0] = a[0];
+        pairs[1] = a[1] == 0 ? 0 : P - a[1];
+        pairs[2] = b[0][0];
+        pairs[3] = b[0][1];
+        pairs[4] = b[1][0];
+        pairs[5] = b[1][1];
+        pairs[6] = ALPHA_X;
+        pairs[7] = ALPHA_Y;
+        pairs[8] = BETA_X1;
+        pairs[9] = BETA_X0;
+        pairs[10] = BETA_Y1;
+        pairs[11] = BETA_Y0;
+        pairs[12] = sum[0];
+        pairs[13] = sum[1];
+        pairs[14] = GAMMA_X1;
+        pairs[15] = GAMMA_X0;
+        pairs[16] = GAMMA_Y1;
+        pairs[17] = GAMMA_Y0;
+        pairs[18] = c[0];
+        pairs[19] = c[1];
+        pairs[20] = DELTA_X1;
+        pairs[21] = DELTA_X0;
+        pairs[22] = DELTA_Y1;
+        pairs[23] = DELTA_Y0;
+
+        uint256[1] memory result;
+        bool success;
+        assembly {
+            success := staticcall(PAIRING_GAS, 0x08, pairs, 768, result, 32)
+        }
+        return success && result[0] == 1;
+    }
+
+    /// @dev sum += scalar * (x, y); false when the scalar is out of range
+    function _addScaled(uint256[2] memory sum, uint256 x, uint256 y, uint256 scalar)
+        private view returns (bool success)
+    {
+        if (scalar >= R) return false;
+        uint256[3] memory product = [x, y, scalar];
+        uint256[4] memory addends;
+        assembly {
+            success := staticcall(MUL_GAS, 0x07, product, 96, addends, 64)
+        }
+        if (!success) return false;
+        addends[2] = sum[0];
+        addends[3] = sum[1];
+        assembly {
+            success := staticcall(ADD_GAS, 0x06, addends, 128, sum, 64)
+        }
+    }
+}

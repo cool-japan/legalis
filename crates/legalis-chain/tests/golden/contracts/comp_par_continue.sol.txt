@@ -1,0 +1,272 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+/// @dev Carries out intents
+interface IIntentSolver {
+    /// @notice Bring about the outcome of an intent, with the ether that comes along
+    /// @param intentId The name of the intent at the contract that calls
+    /// @param instructions What the owner of the intent and the solver agreed on
+    function solve(bytes32 intentId, bytes calldata instructions) external payable;
+}
+
+/// @title IntentCompositionTenancy
+/// @notice Several intents that belong together
+/// @dev Order: any. One that fails is given up, and the others go on.
+/// A solver brings each outcome about, and is paid when it is there.
+/// Intent 0. Wishes for the solver, not checked here: network default, protection against reordering, other chains allowed
+/// Intent 1. Wishes for the solver, not checked here: network default, protection against reordering, other chains allowed
+/// Intent 2. Wishes for the solver, not checked here: network default, protection against reordering, other chains allowed
+contract IntentCompositionTenancy {
+    enum CompositionStatus { Pending, Executing, Completed, PartiallyCompleted }
+    enum IntentStatus { Pending, Completed, Failed }
+
+    /// @notice How one intent is carried out
+    struct Step {
+        uint256 index;
+        /// @dev A contract with the interface IIntentSolver, or 0 for an outcome that is there
+        address solver;
+        /// @dev Wei that the solver is given, and wei that it is paid afterwards
+        uint256 value;
+        uint256 fee;
+        /// @dev Most gas for the solver
+        uint256 gasLimit;
+        bytes instructions;
+    }
+
+    string public compositionId;
+    address public immutable owner;
+    uint256 public constant INTENT_COUNT = 3;
+    bool public constant ATOMIC = false;
+    CompositionStatus public status;
+    IntentStatus[INTENT_COUNT] public intentStatus;
+    bool private entered;
+
+    event CompositionStarted(string id, uint256 intentCount);
+    event IntentExecuted(uint256 indexed intentIndex, address indexed solver, uint256 fee);
+    event IntentFailed(uint256 indexed intentIndex, bytes reason);
+    event IntentSkipped(uint256 indexed intentIndex);
+    event CompositionCompleted(string id, uint256 completedCount);
+
+    modifier onlyOwner() {
+        require(msg.sender == owner, "Not authorized");
+        _;
+    }
+
+    modifier nonReentrant() {
+        require(!entered, "Reentrant call");
+        entered = true;
+        _;
+        entered = false;
+    }
+
+    constructor() payable {
+        owner = msg.sender;
+        compositionId = "tenancy";
+    }
+
+    receive() external payable {}
+
+    /// @notice Carry out every intent; one that fails is given up, and the others go on
+    /// @param steps One step per intent, in an order that `mayRun` allows
+    function executeComposition(Step[] calldata steps) external payable onlyOwner nonReentrant {
+        require(status == CompositionStatus.Pending, "Invalid status");
+        require(steps.length == INTENT_COUNT, "Every intent needs a step");
+        status = CompositionStatus.Executing;
+        emit CompositionStarted(compositionId, INTENT_COUNT);
+        uint256 completed = 0;
+        for (uint256 i = 0; i < steps.length; i++) {
+            uint256 index = steps[i].index;
+            require(mayRun(index), "Not its turn");
+            if (!_needsAreMet(index)) {
+                intentStatus[index] = IntentStatus.Failed;
+                emit IntentSkipped(index);
+            } else if (_tryStep(steps[i])) {
+                completed++;
+            } else {
+                intentStatus[index] = IntentStatus.Failed;
+            }
+        }
+        status = completed == INTENT_COUNT
+            ? CompositionStatus.Completed
+            : CompositionStatus.PartiallyCompleted;
+        emit CompositionCompleted(compositionId, completed);
+    }
+
+    /// @notice Whether an intent is open and all that come before it are done
+    /// @dev or failed
+    function mayRun(uint256 index) public view returns (bool) {
+        require(index < INTENT_COUNT, "Invalid index");
+        if (intentStatus[index] != IntentStatus.Pending) return false;
+        uint256 before = _before(index);
+        for (uint256 i = 0; i < INTENT_COUNT; i++) {
+            if ((before >> i) & 1 == 1) {
+                if (intentStatus[i] == IntentStatus.Pending) return false;
+            }
+        }
+        return true;
+    }
+
+    /// @notice Get completion status
+    /// @return completed Number of completed intents
+    /// @return total Total number of intents
+    function getProgress() public view returns (uint256 completed, uint256 total) {
+        for (uint256 i = 0; i < INTENT_COUNT; i++) {
+            if (intentStatus[i] == IntentStatus.Completed) {
+                completed++;
+            }
+        }
+        total = INTENT_COUNT;
+    }
+
+    /// @notice The name of an intent for solvers
+    function intentIdOf(uint256 index) public view returns (bytes32) {
+        return keccak256(abi.encode(block.chainid, address(this), index));
+    }
+
+    /// @notice Take ether that the intents do not need
+    function withdraw(uint256 amount) external onlyOwner nonReentrant {
+        _send(owner, amount);
+    }
+
+    /// @notice The id of an intent
+    function intentName(uint256 index) public pure returns (string memory) {
+        if (index == 0) {
+            return "first";
+        }
+        if (index == 1) {
+            return "second";
+        }
+        if (index == 2) {
+            return "third";
+        }
+        revert("Invalid index");
+    }
+
+    /// @notice Last second for an intent
+    function deadlineOf(uint256 index) public pure returns (uint256) {
+        if (index == 0) {
+            return 4000000000;
+        }
+        if (index == 1) {
+            return 4000000000;
+        }
+        if (index == 2) {
+            return 4000000000;
+        }
+        revert("Invalid index");
+    }
+
+    /// @notice Most that the solver of an intent is paid, in basis points of its ether
+    function maxFeeBpsOf(uint256 index) public pure returns (uint256) {
+        if (index == 0) {
+            return 1000;
+        }
+        if (index == 1) {
+            return 1000;
+        }
+        if (index == 2) {
+            return 1000;
+        }
+        revert("Invalid index");
+    }
+
+    /// @notice Whether the preconditions of an intent hold now
+    function checkPreconditions(uint256 index) public view returns (bool) {
+        require(index < INTENT_COUNT, "Invalid index");
+        return true;
+    }
+
+    /// @notice Whether the postconditions of an intent hold now
+    function checkPostconditions(uint256 index) public view returns (bool) {
+        require(index < INTENT_COUNT, "Invalid index");
+        if (index == 0) {
+            if (!(0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed.balance >= 1000)) return false;
+        }
+        if (index == 1) {
+            if (!(0x000000000000000000000000000000000000dEaD.balance >= 2000)) return false;
+        }
+        return true;
+    }
+
+    /// @dev Whether an intent has postconditions
+    function _hasPostconditions(uint256 index) private pure returns (bool) {
+        return (uint256(3) >> index) & 1 == 1;
+    }
+
+    /// @dev Bit i is set when intent i comes before this one
+    function _before(uint256) private pure returns (uint256) {
+        return 0;
+    }
+
+    /// @dev Whether the intents that this one asks for were completed
+    function _needsAreMet(uint256) private view returns (bool) {
+        uint256 needs = 0;
+        for (uint256 i = 0; i < INTENT_COUNT; i++) {
+            if ((needs >> i) & 1 == 1 && intentStatus[i] != IntentStatus.Completed) return false;
+        }
+        return true;
+    }
+
+    function _tryStep(Step calldata step) private returns (bool) {
+        // Too little gas would look like a failure of the solver.
+        uint256 needed = step.gasLimit + step.gasLimit / 32 + 200_000;
+        require(gasleft() > needed + needed / 32 + 100_000, "More gas needed");
+        try this.executeStep(step) {
+            _completed(step);
+            return true;
+        } catch (bytes memory reason) {
+            emit IntentFailed(step.index, reason);
+            return false;
+        }
+    }
+
+    /// @dev The call that `executeComposition` can catch
+    function executeStep(Step calldata step) external {
+        require(msg.sender == address(this), "Internal only");
+        _carryOut(step);
+    }
+
+    function _completed(Step calldata step) private {
+        intentStatus[step.index] = IntentStatus.Completed;
+        emit IntentExecuted(step.index, step.solver, step.fee);
+    }
+
+    function _carryOut(Step calldata step) private {
+        uint256 index = step.index;
+        require(block.timestamp <= deadlineOf(index), "Intent expired");
+        require(checkPreconditions(index), "Preconditions not met");
+        if (step.solver == address(0)) {
+            require(_hasPostconditions(index) && checkPostconditions(index), "Solver required");
+            require(step.value == 0 && step.fee == 0, "Nobody to pay");
+            return;
+        }
+        // Nobody is paid for what is there already.
+        require(!_hasPostconditions(index) || !checkPostconditions(index), "Outcome already there");
+        require(step.solver.code.length > 0, "Solver has no code");
+        require(step.fee <= step.value * maxFeeBpsOf(index) / 10_000, "Fee too high");
+        require(address(this).balance >= step.value + step.fee, "Not enough ether");
+        uint256 maxGas = type(uint256).max;
+        if (index == 2) {
+            maxGas = 300000;
+        }
+        require(step.gasLimit <= maxGas, "Above the gas limit");
+        uint256 rest = address(this).balance - step.value;
+        IIntentSolver(step.solver).solve{value: step.value, gas: step.gasLimit}(
+            intentIdOf(index), step.instructions
+        );
+        uint256 minOutput = 0;
+        if (index == 2) {
+            minOutput = 500;
+        }
+        require(address(this).balance >= rest + minOutput, "Output too small");
+        _send(step.solver, step.fee);
+        require(checkPostconditions(index), "Postconditions not met");
+    }
+
+    function _send(address to, uint256 amount) private {
+        if (amount > 0) {
+            (bool sent, ) = to.call{value: amount}("");
+            require(sent, "Transfer failed");
+        }
+    }
+}

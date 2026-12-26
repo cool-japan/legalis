@@ -279,30 +279,35 @@ fn test_complexity_report_snapshot() {
     assert_snapshot!(report);
 }
 
-// Note: These tests are commented out because the APIs are not available yet
-// Uncomment when the APIs are implemented
+#[test]
+fn test_lod_turtle_output_snapshot() {
+    use legalis_lod::{LodExporter, Namespaces, RdfFormat};
 
-// #[test]
-// fn test_lod_turtle_output_snapshot() {
-//     use legalis_lod::{LegalOntologyMapper, RdfFormat};
-//
-//     let statute = create_simple_statute();
-//     let mapper = LegalOntologyMapper::new("https://example.org/legalis/");
-//     let rdf = mapper.statute_to_rdf(&statute, RdfFormat::Turtle).unwrap();
-//
-//     assert_snapshot!(rdf);
-// }
-//
-// #[test]
-// fn test_solidity_export_snapshot() {
-//     use legalis_chain::SolidityGenerator;
-//
-//     let statute = create_simple_statute();
-//     let generator = SolidityGenerator::new();
-//     let solidity = generator.generate(&statute).unwrap();
-//
-//     assert_snapshot!(solidity);
-// }
+    let namespaces = Namespaces::with_base("https://example.org/legalis/");
+    let exporter = LodExporter::with_namespaces(RdfFormat::Turtle, namespaces);
+    let turtle = exporter.export(&create_simple_statute()).unwrap();
+
+    assert_snapshot!(turtle);
+}
+
+/// From the DSL to a contract that pays what the statute says.
+#[test]
+fn test_solidity_export_snapshot() {
+    use legalis_chain::{ContractGenerator, TargetPlatform};
+
+    let statute = legalis_dsl::LegalDslParser::new()
+        .parse_statute(
+            "STATUTE support: \"Housing Support\" {\n WHEN INCOME <= 20000\n \
+             THEN TRANSFER \"Support\" WITH amount = \"0.25\", currency = \"ETH\"\n}",
+        )
+        .unwrap();
+    let contract = ContractGenerator::new(TargetPlatform::Solidity)
+        .generate(&statute)
+        .unwrap();
+    assert!(contract.source.contains("250000000000000000"));
+
+    assert_snapshot!(contract.source);
+}
 
 #[test]
 fn test_table_format_output_snapshot() {

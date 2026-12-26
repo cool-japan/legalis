@@ -1,0 +1,55 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+/// @dev A contract that implements the verification of CRYSTALS-Dilithium, level 3
+interface IPostQuantumVerifier {
+    function verify(bytes calldata publicKey, bytes32 messageHash, bytes calldata signature)
+        external view returns (bool);
+}
+
+/// @title Sample - Quantum-Resistant Contract
+/// @notice Records messages signed with CRYSTALS-Dilithium, security level 3
+/// @dev The deployed verifier decides about the post-quantum signature
+contract Sample {
+    IPostQuantumVerifier public immutable pqVerifier;
+    /// @notice Post-quantum public key
+    bytes public quantumResistantPublicKey;
+    /// @notice Address of the ECDSA key
+    address public immutable classicalAddress;
+
+    /// @notice Messages whose signatures were verified
+    mapping(bytes32 => bool) public verifiedSignatures;
+
+    event SignatureVerified(bytes32 indexed messageHash);
+
+    constructor(address verifierAddress, bytes memory _pqPublicKey, address _classicalAddress) {
+        require(verifierAddress.code.length > 0, "Verifier required");
+        require(_pqPublicKey.length == 1952, "Invalid public key");
+        pqVerifier = IPostQuantumVerifier(verifierAddress);
+        quantumResistantPublicKey = _pqPublicKey;
+        require(_classicalAddress != address(0), "Classical address required");
+        classicalAddress = _classicalAddress;
+    }
+
+    /// @notice Record a message that both keys signed
+    function verifyHybridSignature(
+        bytes32 messageHash,
+        bytes calldata pqSignature,
+        uint8 v,
+        bytes32 r,
+        bytes32 s
+    ) external returns (bool) {
+        require(ecrecover(messageHash, v, r, s) == classicalAddress, "Invalid classical signature");
+        return _accept(messageHash, pqSignature);
+    }
+
+    function _accept(bytes32 messageHash, bytes calldata signature) internal returns (bool) {
+        require(
+            pqVerifier.verify(quantumResistantPublicKey, messageHash, signature),
+            "Invalid post-quantum signature"
+        );
+        verifiedSignatures[messageHash] = true;
+        emit SignatureVerified(messageHash);
+        return true;
+    }
+}

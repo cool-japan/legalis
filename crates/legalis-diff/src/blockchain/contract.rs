@@ -8,8 +8,19 @@
 //! can drive a [`LegalWorkflow`] state machine, providing the "automated
 //! workflow" behaviour — e.g. a breaking change automatically routes a statute
 //! into review and freezes it until approved.
+//!
+//! A [`LegalWorkflow`] is a plain record of the state without the names of
+//! those who approved, so it counts one approval at most. Where several people
+//! have to approve, or it matters who did, use a
+//! [`ReviewWorkflow`] with
+//! [`ContractEngine::execute_with_review`].
+//!
+//! The engine records what a contract asks for: [`Action::TransferTokens`] and
+//! [`Action::MintNft`] move and mint nothing, they give an event for the
+//! caller to act on.
 
 use super::ledger::DiffRecord;
+use super::review::ReviewWorkflow;
 use crate::{DiffError, DiffResult, Severity};
 use serde::{Deserialize, Serialize};
 
@@ -22,7 +33,7 @@ const TRIGGER_GAS: u64 = 1;
 const ACTION_BASE_GAS: u64 = 10;
 
 /// A predicate over a recorded diff. Triggers compose with [`Trigger::and`],
-/// [`Trigger::or`] and [`Trigger::not`] into an evaluable AST.
+/// [`Trigger::or`] and [`Trigger::negate`] into an evaluable AST.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Trigger {
     /// Always fires.
@@ -219,6 +230,10 @@ pub enum WorkflowState {
 }
 
 /// A small state machine modelling a statute change's review lifecycle.
+///
+/// Its fields are public and it does not know who approved: it keeps the state
+/// for a program that decides that itself. A
+/// [`ReviewWorkflow`] checks the approvers.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LegalWorkflow {
     /// Current state.
@@ -244,16 +259,17 @@ impl LegalWorkflow {
         self.approvals_required = n.max(1);
     }
 
-    /// Moves a proposed change into review.
+    /// Moves a proposed or frozen change into review, without the approvals of
+    /// an earlier review.
     ///
     /// # Errors
     ///
-    /// Returns [`DiffError::ContractError`] from a non-[`WorkflowState::Proposed`]
-    /// state.
+    /// Returns [`DiffError::ContractError`] from another state.
     pub fn submit_for_review(&mut self) -> DiffResult<()> {
         match self.state {
             WorkflowState::Proposed | WorkflowState::Frozen => {
                 self.state = WorkflowState::UnderReview;
+                self.approvals = 0;
                 Ok(())
             }
             other => Err(DiffError::ContractError(format!(
@@ -266,9 +282,14 @@ impl LegalWorkflow {
     /// Registers an approval, transitioning to [`WorkflowState::Approved`] once
     /// the required count is met.
     ///
+    /// The approval has no name, so a second one could be of the same party.
+    /// Therefore only one counts: a change that requires more cannot be
+    /// approved here, but in a [`ReviewWorkflow`].
+    ///
     /// # Errors
     ///
-    /// Returns [`DiffError::ContractError`] if not under review.
+    /// Returns [`DiffError::ContractError`] if not under review, and for a
+    /// second approval when that is not enough.
     pub fn approve(&mut self) -> DiffResult<()> {
         if self.state != WorkflowState::UnderReview {
             return Err(DiffError::ContractError(format!(
@@ -276,7 +297,14 @@ impl LegalWorkflow {
                 self.state
             )));
         }
-        self.approvals += 1;
+        if self.approvals > 0 && self.approvals < self.approvals_required {
+            return Err(DiffError::ContractError(format!(
+                "{} approvals are required, and an approval without a name counts only once; \
+                 use a ReviewWorkflow with signed approvals",
+                self.approvals_required
+            )));
+        }
+        self.approvals = self.approvals.saturating_add(1);
         if self.approvals >= self.approvals_required {
             self.state = WorkflowState::Approved;
         }
@@ -287,12 +315,13 @@ impl LegalWorkflow {
     ///
     /// # Errors
     ///
-    /// Returns [`DiffError::ContractError`] if not approved.
+    /// Returns [`DiffError::ContractError`] if not approved, or if more
+    /// approvals are required since.
     pub fn enact(&mut self) -> DiffResult<()> {
-        if self.state != WorkflowState::Approved {
+        if self.state != WorkflowState::Approved || self.approvals < self.approvals_required {
             return Err(DiffError::ContractError(format!(
-                "cannot enact from {:?}",
-                self.state
+                "cannot enact from {:?} with {} of {} approvals",
+                self.state, self.approvals, self.approvals_required
             )));
         }
         self.state = WorkflowState::Enacted;
@@ -332,6 +361,28 @@ impl LegalWorkflow {
                 Ok(())
             }
         }
+    }
+}
+
+/// What a contract can do to a workflow.
+pub(super) trait WorkflowTarget {
+    /// Requires `n` approvals, and starts the review of a proposed change.
+    fn require_approvals(&mut self, n: u32) -> DiffResult<()>;
+    fn freeze(&mut self) -> DiffResult<()>;
+    fn apply_step(&mut self, step: WorkflowStep) -> DiffResult<()>;
+}
+
+impl WorkflowTarget for LegalWorkflow {
+    fn require_approvals(&mut self, n: u32) -> DiffResult<()> {
+        self.set_required(n);
+        if self.state == WorkflowState::Proposed {
+            self.submit_for_review()?;
+        }
+        Ok(())
+    }
+
+    fn freeze(&mut self) -> DiffResult<()> {
+        LegalWorkflow::freeze(self)
     }
 
     fn apply_step(&mut self, step: WorkflowStep) -> DiffResult<()> {
@@ -381,26 +432,55 @@ impl ContractEngine {
     }
 
     /// Executes a contract against a record, applying workflow transitions to
-    /// `workflow` as actions request them.
+    /// `workflow` as actions request them. [`WorkflowStep::Approve`] is the one
+    /// approval that counts, given by the contract.
     ///
     /// # Errors
     ///
     /// Returns [`DiffError::ContractError`] if the gas budget is exceeded or an
-    /// action requests an illegal workflow transition.
+    /// action requests an illegal workflow transition. `workflow` is unchanged
+    /// then.
     pub fn execute_with_workflow(
         &self,
         contract: &SmartContract,
         record: &DiffRecord,
         workflow: &mut LegalWorkflow,
     ) -> DiffResult<ContractReceipt> {
-        self.run(contract, record, Some(workflow))
+        let mut next = workflow.clone();
+        let receipt = self.run(contract, record, Some(&mut next))?;
+        *workflow = next;
+        Ok(receipt)
+    }
+
+    /// Executes a contract against the record that `review` is about. The
+    /// contract can require more approvals, freeze, reject and enact;
+    /// [`WorkflowStep::Approve`] is refused, because a contract is not an
+    /// approver.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DiffError::ContractError`] if the review is about another
+    /// diff, the gas budget is exceeded or an action requests an illegal
+    /// transition, and [`DiffError::ChainIntegrity`] if the record does not
+    /// state the hash of its diff. `review` is unchanged then.
+    pub fn execute_with_review(
+        &self,
+        contract: &SmartContract,
+        record: &DiffRecord,
+        review: &mut ReviewWorkflow,
+    ) -> DiffResult<ContractReceipt> {
+        review.check_record(record)?;
+        let mut next = review.clone();
+        let receipt = self.run(contract, record, Some(&mut next))?;
+        *review = next;
+        Ok(receipt)
     }
 
     fn run(
         &self,
         contract: &SmartContract,
         record: &DiffRecord,
-        mut workflow: Option<&mut LegalWorkflow>,
+        mut workflow: Option<&mut dyn WorkflowTarget>,
     ) -> DiffResult<ContractReceipt> {
         let mut gas_used: u64 = 0;
         let mut events = Vec::new();
@@ -417,7 +497,7 @@ impl ContractEngine {
                             contract.id, self.gas_limit
                         )));
                     }
-                    let event = execute_action(action, record, workflow.as_deref_mut())?;
+                    let event = execute_action(action, record, &mut workflow)?;
                     events.push(event);
                 }
             }
@@ -480,7 +560,7 @@ fn eval_trigger(
 fn execute_action(
     action: &Action,
     record: &DiffRecord,
-    workflow: Option<&mut LegalWorkflow>,
+    workflow: &mut Option<&mut dyn WorkflowTarget>,
 ) -> DiffResult<ContractEvent> {
     let statute_id = record.statute_id.clone();
     let event = match action {
@@ -496,10 +576,7 @@ fn execute_action(
         },
         Action::RequireApprovals(n) => {
             if let Some(wf) = workflow {
-                wf.set_required(*n);
-                if wf.state == WorkflowState::Proposed {
-                    wf.submit_for_review()?;
-                }
+                wf.require_approvals(*n)?;
             }
             ContractEvent {
                 kind: EventKind::ApprovalRequest,
@@ -648,15 +725,39 @@ mod tests {
     fn test_workflow_happy_path() {
         let mut wf = LegalWorkflow::new();
         assert_eq!(wf.state, WorkflowState::Proposed);
-        wf.set_required(2);
         wf.submit_for_review().expect("review");
         assert_eq!(wf.state, WorkflowState::UnderReview);
-        wf.approve().expect("approve 1");
-        assert_eq!(wf.state, WorkflowState::UnderReview);
-        wf.approve().expect("approve 2");
+        wf.approve().expect("approve");
         assert_eq!(wf.state, WorkflowState::Approved);
         wf.enact().expect("enact");
         assert_eq!(wf.state, WorkflowState::Enacted);
+    }
+
+    #[test]
+    fn an_approval_without_a_name_counts_once() {
+        let mut wf = LegalWorkflow::new();
+        wf.set_required(2);
+        wf.submit_for_review().expect("review");
+        wf.approve().expect("one");
+        assert!(wf.approve().is_err());
+        assert_eq!((wf.state, wf.approvals), (WorkflowState::UnderReview, 1));
+        // Nor does it count again after a freeze.
+        wf.freeze().expect("freeze");
+        wf.submit_for_review().expect("review");
+        assert_eq!(wf.approvals, 0);
+
+        // One is enough again, also after a freeze.
+        let mut wf = LegalWorkflow::new();
+        for _ in 0..2 {
+            wf.submit_for_review().expect("review");
+            wf.approve().expect("approve");
+            assert_eq!(wf.state, WorkflowState::Approved);
+            wf.freeze().expect("freeze");
+        }
+        wf.submit_for_review().expect("review");
+        wf.approve().expect("approve");
+        wf.set_required(2);
+        assert!(wf.enact().is_err(), "more are required since");
     }
 
     #[test]
@@ -724,6 +825,19 @@ mod tests {
                 .execute_with_workflow(&contract, &record("s", false), &mut wf)
                 .is_err()
         );
+        let partly = SmartContract::new("bad", "bad").with_clause(Clause::new(
+            Trigger::Always,
+            vec![
+                Action::AdvanceWorkflow(WorkflowStep::SubmitForReview),
+                Action::AdvanceWorkflow(WorkflowStep::Enact),
+            ],
+        ));
+        assert!(
+            engine
+                .execute_with_workflow(&partly, &record("s", false), &mut wf)
+                .is_err()
+        );
+        assert_eq!(wf, LegalWorkflow::new(), "unchanged");
     }
 
     #[test]

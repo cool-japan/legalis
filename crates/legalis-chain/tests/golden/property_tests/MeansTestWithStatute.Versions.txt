@@ -1,0 +1,296 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+import {Test, Vm} from "forge-std/Test.sol";
+import {MeansTest as OldVersion} from "../src/MeansTest.sol";
+import {MeansTest as NewVersion} from "../src/v2/MeansTest.sol";
+
+// Both versions of MeansTest get the same calls and have to behave alike: accept the same
+// calls, give the same answers and reasons, write the same events, pay the same, and read the same
+// afterwards.
+// Run with: forge test --match-contract MeansTestVersions
+
+address constant OWNER = address(0xA11CE);
+address constant STRANGER = address(0xBAD);
+
+abstract contract MeansTestVersions is Test {
+    OldVersion internal oldVersion;
+    NewVersion internal newVersion;
+
+    function _deploy() internal {
+        vm.startPrank(OWNER);
+        oldVersion = new OldVersion();
+        newVersion = new NewVersion();
+        vm.stopPrank();
+    }
+
+    function _owner() internal view returns (address) {
+        return oldVersion.owner();
+    }
+
+    /// Makes the same call to both versions and says what differs: whether they accept it,
+    /// the answer or the reason of the refusal, the events, and the money that `who` gets
+    function _call(address caller, address who, uint256 value, bytes memory data)
+        internal
+        returns (string memory)
+    {
+        (bool oldAccepts, bytes memory oldAnswer, uint256 oldChange, bytes32 oldEvents) =
+            _callOne(address(oldVersion), caller, who, value, data);
+        (bool newAccepts, bytes memory newAnswer, uint256 newChange, bytes32 newEvents) =
+            _callOne(address(newVersion), caller, who, value, data);
+        if (oldAccepts && !newAccepts) return "only the old version accepts the call";
+        if (newAccepts && !oldAccepts) return "only the new version accepts the call";
+        if (keccak256(oldAnswer) != keccak256(newAnswer)) {
+            return oldAccepts ? "the answers differ" : "the reasons of the refusal differ";
+        }
+        if (oldChange != newChange) return "the payments differ";
+        if (oldEvents != newEvents) return "the events differ";
+        if (keccak256(_state(address(oldVersion))) != keccak256(_state(address(newVersion)))) {
+            return "the states differ";
+        }
+        return "";
+    }
+
+    function _callOne(address version, address caller, address who, uint256 value, bytes memory data)
+        private
+        returns (bool accepted, bytes memory answer, uint256 change, bytes32 events)
+    {
+        vm.deal(caller, value);
+        uint256 before = _money(who);
+        vm.recordLogs();
+        vm.prank(caller);
+        (accepted, answer) = version.call{value: value}(data);
+        unchecked {
+            change = _money(who) - before;
+        }
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+        for (uint256 i = 0; i < logs.length; i++) {
+            // The versions have different addresses
+            address from = logs[i].emitter == version ? address(0) : logs[i].emitter;
+            events = keccak256(abi.encode(events, from, logs[i].topics, logs[i].data));
+        }
+    }
+
+    function _money(address who) private view returns (uint256) {
+        return who.balance;
+    }
+
+    /// What the functions without parameters say that only read
+    function _state(address version) internal view returns (bytes memory state) {
+        state = abi.encode(state, _read(version, abi.encodeWithSignature("owner()")));
+    }
+
+    function _read(address version, bytes memory data) internal view returns (bytes memory) {
+        (bool accepted, bytes memory answer) = version.staticcall(data);
+        return abi.encode(accepted, answer);
+    }
+
+    function _saySame(bytes memory data) internal view returns (bool) {
+        return keccak256(_read(address(oldVersion), data)) == keccak256(_read(address(newVersion), data));
+    }
+}
+
+contract MeansTestVersionsTest is MeansTestVersions {
+    function setUp() public {
+        _deploy();
+    }
+
+    function _assumeApart(address who) private view {
+        vm.assume(who != address(oldVersion) && who != address(newVersion));
+    }
+
+    function test_versionsStartAlike() public view {
+        assertEq(_state(address(newVersion)), _state(address(oldVersion)), "the states differ");
+    }
+
+    /// Both versions decide alike on the same facts
+    /// forge-config: default.fuzz.runs = 2000
+    function testFuzz_same_checkEligibility(Facts memory f, uint256 seed) public {
+        _aim(f, seed);
+        assertEq(_call(STRANGER, STRANGER, 0, abi.encodeWithSignature("checkEligibility(uint256,string,uint256,bool,bool,uint256,uint256,uint256)", f.age, f.attr_class, f.duration_years, f.has_class, f.has_disability_card_1ae62388, f.income, f.num_assets, f.num_debts)), "");
+    }
+
+    struct Facts {
+        uint256 age;
+        string attr_class;
+        uint256 duration_years;
+        bool has_class;
+        bool has_disability_card_1ae62388;
+        uint256 income;
+        uint256 num_assets;
+        uint256 num_debts;
+    }
+
+    /// The rule of the statute
+    function expected(Facts memory f) external view returns (bool) {
+        return (((f.age >= 65) ? uint256(5) : uint256(0)) + ((f.has_disability_card_1ae62388) ? uint256(3) : uint256(0)) + ((f.income <= 10000) ? uint256(2) : uint256(0)) >= 5) && (2 * f.num_assets < f.num_debts + 3000) && (f.income != 2000) && (f.duration_years == 3) && (f.num_assets <= 1525) && (block.timestamp <= 1962255844) && (block.timestamp >= 1704067200) && (!f.has_class || (keccak256(bytes(f.attr_class)) != 0xf73fdb35152ce6e1f5faa0cb05256df9b576f1f2bdb022521bf224a1bcb3a991));
+    }
+
+    /// Looks for facts that the rule accepts, and changes one of them. A change that
+    /// meets fewer conditions than before is taken back.
+    function _aim(Facts memory f, uint256 seed) private {
+        uint256[] memory seeds = new uint256[](9);
+        for (uint256 i = 0; i < 9; i++) {
+            seeds[i] = uint256(keccak256(abi.encode(seed, i)));
+            _vary(f, i, seeds[i]);
+        }
+        uint256 best = _met(f);
+        for (uint256 step = 9; step < 128 && best < 8; step++) {
+            uint256 which = step % 9;
+            uint256 next = uint256(keccak256(abi.encode(seed, step)));
+            _vary(f, which, next);
+            uint256 count = _met(f);
+            if (count < best) {
+                _vary(f, which, seeds[which]);
+            } else {
+                best = count;
+                seeds[which] = next;
+            }
+        }
+        _vary(f, seed % 9, uint256(keccak256(abi.encode(seed))));
+    }
+
+    function _met(Facts memory f) private view returns (uint256) {
+        try this.conditionsMet(f) returns (uint256 count) {
+            return count;
+        } catch {
+            return 0;
+        }
+    }
+
+    /// How many conditions of the rule the facts meet
+    function conditionsMet(Facts memory f) external view returns (uint256 count) {
+        if (((f.age >= 65) ? uint256(5) : uint256(0)) + ((f.has_disability_card_1ae62388) ? uint256(3) : uint256(0)) + ((f.income <= 10000) ? uint256(2) : uint256(0)) >= 5) count++;
+        if (2 * f.num_assets < f.num_debts + 3000) count++;
+        if (f.income != 2000) count++;
+        if (f.duration_years == 3) count++;
+        if (f.num_assets <= 1525) count++;
+        if (block.timestamp <= 1962255844) count++;
+        if (block.timestamp >= 1704067200) count++;
+        if (!f.has_class || (keccak256(bytes(f.attr_class)) != 0xf73fdb35152ce6e1f5faa0cb05256df9b576f1f2bdb022521bf224a1bcb3a991)) count++;
+    }
+
+    function _vary(Facts memory f, uint256 which, uint256 seed) private {
+        if (which == 0) {
+            uint256[] memory near = new uint256[](14);
+            near[1] = 1;
+            near[2] = 2;
+            near[3] = 3;
+            near[4] = 5;
+            near[5] = 13;
+            near[6] = 21;
+            near[7] = 32;
+            near[8] = 65;
+            near[9] = 153;
+            near[10] = 2000;
+            near[11] = 3333;
+            near[12] = 5000;
+            near[13] = 10000;
+            f.age = uint256(_near(seed, near));
+        }
+        if (which == 1) {
+            f.attr_class = "";
+            if (seed % 2 == 0) f.attr_class = "excluded";
+        }
+        if (which == 2) {
+            uint256[] memory near = new uint256[](2);
+            near[1] = 3;
+            f.duration_years = uint256(_near(seed, near));
+        }
+        if (which == 3) f.has_class = seed % 2 == 0;
+        if (which == 4) f.has_disability_card_1ae62388 = seed % 2 == 0;
+        if (which == 5) {
+            uint256[] memory near = new uint256[](14);
+            near[1] = 1;
+            near[2] = 2;
+            near[3] = 3;
+            near[4] = 5;
+            near[5] = 13;
+            near[6] = 21;
+            near[7] = 32;
+            near[8] = 65;
+            near[9] = 153;
+            near[10] = 2000;
+            near[11] = 3333;
+            near[12] = 5000;
+            near[13] = 10000;
+            f.income = uint256(_near(seed, near));
+        }
+        if (which == 6) {
+            uint256[] memory near = new uint256[](5);
+            near[1] = 2;
+            near[2] = 1500;
+            near[3] = 1525;
+            near[4] = 3000;
+            f.num_assets = uint256(_near(seed, near));
+        }
+        if (which == 7) {
+            uint256[] memory near = new uint256[](4);
+            near[1] = 2;
+            near[2] = 1500;
+            near[3] = 3000;
+            f.num_debts = uint256(_near(seed, near));
+        }
+        if (which == 8) {
+            uint256[] memory near = new uint256[](3);
+            near[1] = 1704067200;
+            near[2] = 1962255844;
+            vm.warp(_near(seed, near));
+        }
+    }
+
+    /// One of the numbers, one more or less, or any other number
+    function _near(uint256 seed, uint256[] memory near) private pure returns (uint256) {
+        uint256 pick = seed % (4 * near.length);
+        if (pick >= 3 * near.length) return seed >> 128;
+        uint256 number = near[pick / 3] + pick % 3;
+        return number == 0 ? 0 : number - 1;
+    }
+
+    /// applyEffect(address)
+    function testFuzz_same_applyEffect(address caller, bool asOwner, address a0) public {
+        if (asOwner) caller = _owner();
+        _assumeApart(caller);
+        _assumeApart(a0);
+        assertEq(_call(caller, a0, 0, abi.encodeWithSignature("applyEffect(address)", a0)), "");
+        assertTrue(_saySame(abi.encodeWithSignature("eligible(address)", a0)), "eligible(address) differs");
+    }
+}
+
+/// Calls that Foundry puts together at random, each made to both versions
+contract MeansTestSameCalls is MeansTestVersions {
+    /// The first difference that a call has shown
+    string public difference;
+
+    constructor() {
+        _deploy();
+    }
+
+    function _account(uint256 seed) private pure returns (address) {
+        return address(uint160(0xBE0000 + seed % 4));
+    }
+
+    function _note(string memory found) private {
+        if (bytes(difference).length == 0) difference = found;
+    }
+
+    function same_applyEffect(uint256 seed, address a0) public {
+        address caller = seed % 2 == 0 ? _owner() : _account(seed / 2);
+        _note(_call(caller, _account(uint160(a0)), 0, abi.encodeWithSignature("applyEffect(address)", _account(uint160(a0)))));
+        if (!_saySame(abi.encodeWithSignature("eligible(address)", _account(uint160(a0))))) _note("eligible(address) differs");
+    }
+}
+
+contract MeansTestVersionsInvariantTest is Test {
+    MeansTestSameCalls internal calls;
+
+    function setUp() public {
+        calls = new MeansTestSameCalls();
+        targetContract(address(calls));
+    }
+
+    /// No sequence of calls tells the versions apart
+    function invariant_versionsStayAlike() public view {
+        assertEq(calls.difference(), "");
+    }
+}

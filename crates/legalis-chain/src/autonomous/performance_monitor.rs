@@ -9,6 +9,8 @@
 //! gas via a `measured` modifier that records `gasleft()` deltas autonomously.
 
 use super::{PerformanceMonitorConfig, operation_constant_name, validate_performance_monitor};
+use crate::evolution::distinct_constants;
+use crate::ident::{checked_name, quoted};
 use crate::tokenization::jurisdiction_compliance_tag;
 use crate::{ChainResult, ContractGenerator, GeneratedContract};
 
@@ -19,12 +21,19 @@ impl ContractGenerator {
         config: &PerformanceMonitorConfig,
     ) -> ChainResult<GeneratedContract> {
         validate_performance_monitor(config)?;
+        checked_name("PerformanceMonitorConfig.name", &config.name)?;
         let compliance_tag = jurisdiction_compliance_tag(config.jurisdiction);
         let operation_constants: Vec<(String, &String)> = config
             .operations
             .iter()
             .map(|op| (operation_constant_name(op), op))
             .collect();
+
+        distinct_constants(
+            operation_constants
+                .iter()
+                .map(|(constant, _)| constant.as_str()),
+        )?;
 
         let mut source = String::from("// SPDX-License-Identifier: MIT\n");
         source.push_str("pragma solidity ^0.8.20;\n\n");
@@ -69,7 +78,8 @@ impl ContractGenerator {
         source.push_str("    // Monitored operations.\n");
         for (constant, raw) in &operation_constants {
             source.push_str(&format!(
-                "    bytes32 public constant {constant} = keccak256(bytes(\"{raw}\"));\n"
+                "    bytes32 public constant {constant} = keccak256(bytes(\"{}\"));\n",
+                quoted(raw)
             ));
         }
         source.push('\n');

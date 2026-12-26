@@ -3,7 +3,19 @@
 //! 🤖 Part of the `tokenization` module.
 
 use super::{CommodityToken, jurisdiction_compliance_tag};
+use crate::ident::{checked_name, comment, quoted};
 use crate::{ChainError, ChainResult, ContractGenerator, GeneratedContract};
+
+const ATTESTED_RESERVES: &str = r#"    /// @notice Reserves (nano-units) of the latest attestation; fails when there is none or it is too old.
+    function attestedReserves() public view returns (uint256) {
+        (, int256 reserves, , uint256 updatedAt, ) = reserveFeed.latestRoundData();
+        require(reserves > 0, "Commodity: no reserves attested");
+        require(updatedAt != 0 && updatedAt <= block.timestamp, "Commodity: no attestation");
+        require(block.timestamp - updatedAt <= maxReserveAge, "Commodity: attestation too old");
+        return uint256(reserves) / 10 ** reserveFeed.decimals();
+    }
+
+"#;
 
 impl ContractGenerator {
     /// Emits the Solidity source for an asset-backed commodity token.
@@ -16,13 +28,14 @@ impl ContractGenerator {
         &self,
         config: &CommodityToken,
     ) -> ChainResult<GeneratedContract> {
+        checked_name("CommodityToken.name", &config.name)?;
         if config.backing_units_per_token == 0 {
             return Err(ChainError::GenerationError(
                 "CommodityToken.backing_units_per_token must be greater than zero".to_string(),
             ));
         }
         let compliance_tag = jurisdiction_compliance_tag(config.jurisdiction);
-        let commodity_label = config.commodity_type.label();
+        let commodity_label = comment(config.commodity_type.label());
         let allows_physical = config.redemption.allows_physical();
         let allows_cash = config.redemption.allows_cash();
 
@@ -35,6 +48,7 @@ impl ContractGenerator {
         source.push_str("import \"@openzeppelin/contracts/access/Ownable2Step.sol\";\n");
         source.push_str("import \"@openzeppelin/contracts/utils/Pausable.sol\";\n");
         source.push_str("import \"@openzeppelin/contracts/utils/ReentrancyGuard.sol\";\n");
+        source.push_str("import \"@openzeppelin/contracts/utils/math/Math.sol\";\n");
         if config.proof_of_reserves {
             source.push_str(
                 "import \"@chainlink/contracts/src/v0.8/interfaces/AggregatorV3Interface.sol\";\n",
@@ -50,7 +64,9 @@ impl ContractGenerator {
         ));
         source.push_str(&format!(
             "/// @notice Each whole token is backed by {} nano-{} held by {}.\n",
-            config.backing_units_per_token, config.unit_label, config.custodian
+            config.backing_units_per_token,
+            comment(&config.unit_label),
+            comment(&config.custodian)
         ));
         source.push_str(&format!(
             "/// @notice Redemption policy: {}.\n",
@@ -84,11 +100,11 @@ impl ContractGenerator {
         // -- Constants & storage ----------------------------------------------
         source.push_str(&format!(
             "    /// @notice Custodian operating the physical reserve.\n    string public constant CUSTODIAN = \"{}\";\n",
-            config.custodian
+            quoted(&config.custodian)
         ));
         source.push_str(&format!(
             "    /// @notice Label of the physical backing unit.\n    string public constant UNIT_LABEL = \"{}\";\n",
-            config.unit_label
+            quoted(&config.unit_label)
         ));
         source.push_str(&format!(
             "    /// @notice Backing nano-units represented by one whole token.\n    uint256 public constant BACKING_UNITS_PER_TOKEN = {};\n",
@@ -99,13 +115,17 @@ impl ContractGenerator {
                 "    /// @notice Whether minting is gated by proof-of-reserves.\n    bool public constant PROOF_OF_RESERVES = true;\n",
             );
             source.push_str(
-                "    /// @notice Chainlink proof-of-reserves feed (reports backing nano-units).\n",
+                "    /// @notice Chainlink proof-of-reserves feed: backing nano-units, with its own decimals().\n",
             );
             source.push_str("    AggregatorV3Interface public immutable reserveFeed;\n");
+            source.push_str(
+                "    /// @notice Oldest attestation, in seconds, that still backs new tokens.\n",
+            );
+            source.push_str("    uint256 public immutable maxReserveAge;\n");
         }
         if allows_cash {
             source.push_str(
-                "    /// @notice Cash-settlement price per token in wei (set by the issuer).\n    uint256 public settlementPricePerToken;\n",
+                "    /// @notice Cash-settlement price in wei of one whole token, 10**decimals() units (set by the issuer).\n    uint256 public settlementPricePerToken;\n",
             );
         }
         if allows_physical {
@@ -117,6 +137,10 @@ impl ContractGenerator {
             source.push_str("        bool fulfilled;\n");
             source.push_str("    }\n");
             source.push_str("    Redemption[] public redemptions;\n");
+            source.push_str(
+                "    /// @notice Backing nano-units of burned tokens that are not yet delivered.\n",
+            );
+            source.push_str("    uint256 public undeliveredNanoUnits;\n");
         }
         source.push('\n');
 
@@ -139,37 +163,47 @@ impl ContractGenerator {
         // -- Constructor -------------------------------------------------------
         if config.proof_of_reserves {
             source.push_str(&format!(
-                "    constructor(address reserveFeed_) ERC20(\"{}\", \"{}\") Ownable(msg.sender) {{\n",
-                config.name, config.symbol
+                "    constructor(address reserveFeed_, uint256 maxReserveAge_) ERC20(\"{}\", \"{}\") Ownable(msg.sender) {{\n",
+                config.name,
+                quoted(&config.symbol)
             ));
             source.push_str(
                 "        require(reserveFeed_ != address(0), \"Commodity: zero feed\");\n",
             );
+            source.push_str("        require(maxReserveAge_ > 0, \"Commodity: zero age\");\n");
             source.push_str("        reserveFeed = AggregatorV3Interface(reserveFeed_);\n");
+            source.push_str("        maxReserveAge = maxReserveAge_;\n");
             source.push_str("    }\n\n");
         } else {
             source.push_str(&format!(
                 "    constructor() ERC20(\"{}\", \"{}\") Ownable(msg.sender) {{}}\n\n",
-                config.name, config.symbol
+                config.name,
+                quoted(&config.symbol)
             ));
         }
 
         // -- Reserve view ------------------------------------------------------
         source.push_str(
-            "    /// @notice Total backing (nano-units) implied by the circulating supply.\n",
+            "    /// @notice Backing (nano-units) that the supply, and what is burned but not delivered, need.\n",
         );
         source.push_str("    function requiredReserveBacking() public view returns (uint256) {\n");
-        source.push_str("        return totalSupply() * BACKING_UNITS_PER_TOKEN;\n");
+        source.push_str("        return _backingFor(totalSupply());\n");
+        source.push_str("    }\n\n");
+        source.push_str(
+            "    /// @dev BACKING_UNITS_PER_TOKEN is per whole token, of 10**decimals() units; rounded up.\n",
+        );
+        source.push_str(
+            "    function _backingFor(uint256 supply) private view returns (uint256) {\n",
+        );
+        source.push_str("        return Math.mulDiv(\n            supply, BACKING_UNITS_PER_TOKEN, 10 ** decimals(), Math.Rounding.Ceil\n        )");
+        source.push_str(if allows_physical {
+            " + undeliveredNanoUnits;\n"
+        } else {
+            ";\n"
+        });
         source.push_str("    }\n\n");
         if config.proof_of_reserves {
-            source.push_str(
-                "    /// @notice Latest attested reserves (nano-units) from the oracle.\n",
-            );
-            source.push_str("    function attestedReserves() public view returns (uint256) {\n");
-            source.push_str("        (, int256 reserves, , , ) = reserveFeed.latestRoundData();\n");
-            source.push_str("        require(reserves >= 0, \"Commodity: negative reserves\");\n");
-            source.push_str("        return uint256(reserves);\n");
-            source.push_str("    }\n\n");
+            source.push_str(ATTESTED_RESERVES);
         }
 
         // -- Mint --------------------------------------------------------------
@@ -180,7 +214,7 @@ impl ContractGenerator {
         source.push_str("        require(amount > 0, \"Commodity: zero amount\");\n");
         if config.proof_of_reserves {
             source.push_str(
-                "        require((totalSupply() + amount) * BACKING_UNITS_PER_TOKEN <= attestedReserves(), \"Commodity: insufficient reserves\");\n",
+                "        require(_backingFor(totalSupply() + amount) <= attestedReserves(), \"Commodity: insufficient reserves\");\n",
             );
         }
         source.push_str("        _mint(to, amount);\n");
@@ -225,12 +259,18 @@ impl ContractGenerator {
                 "    function requestPhysicalRedemption(uint256 amount) external whenNotPaused returns (uint256) {\n",
             );
             source.push_str("        require(amount > 0, \"Commodity: zero amount\");\n");
+            source.push_str(
+                "        // Rounded down: the holder gets no more than the tokens stood for.\n",
+            );
+            source.push_str("        uint256 nanoUnits = Math.mulDiv(amount, BACKING_UNITS_PER_TOKEN, 10 ** decimals());\n");
+            source.push_str("        require(nanoUnits > 0, \"Commodity: amount too small\");\n");
             source.push_str("        _burn(msg.sender, amount); // effects before bookkeeping\n");
+            source.push_str("        undeliveredNanoUnits += nanoUnits;\n");
             source.push_str("        uint256 id = redemptions.length;\n");
             source.push_str("        redemptions.push(Redemption({\n");
             source.push_str("            holder: msg.sender,\n");
             source.push_str("            amount: amount,\n");
-            source.push_str("            backingNanoUnits: amount * BACKING_UNITS_PER_TOKEN,\n");
+            source.push_str("            backingNanoUnits: nanoUnits,\n");
             source.push_str("            fulfilled: false\n");
             source.push_str("        }));\n");
             source.push_str("        emit PhysicalRedemptionRequested(id, msg.sender, amount);\n");
@@ -244,6 +284,7 @@ impl ContractGenerator {
                 "        require(!redemptions[id].fulfilled, \"Commodity: already fulfilled\");\n",
             );
             source.push_str("        redemptions[id].fulfilled = true;\n");
+            source.push_str("        undeliveredNanoUnits -= redemptions[id].backingNanoUnits;\n");
             source.push_str("        emit PhysicalRedemptionFulfilled(id);\n");
             source.push_str("    }\n\n");
         }
@@ -271,7 +312,8 @@ impl ContractGenerator {
             source.push_str(
                 "        require(settlementPricePerToken > 0, \"Commodity: price unset\");\n",
             );
-            source.push_str("        uint256 payout = amount * settlementPricePerToken;\n");
+            source.push_str("        uint256 payout = Math.mulDiv(amount, settlementPricePerToken, 10 ** decimals());\n");
+            source.push_str("        require(payout > 0, \"Commodity: amount too small\");\n");
             source.push_str(
                 "        require(address(this).balance >= payout, \"Commodity: insufficient funds\");\n",
             );

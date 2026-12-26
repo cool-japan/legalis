@@ -1,0 +1,145 @@
+use cosmwasm_std::{
+    entry_point, from_json, to_json_binary, Addr, BankMsg, Coin, Uint256, Binary, Deps, DepsMut, Env,
+    MessageInfo, Response, StdError, StdResult, Storage,
+};
+use serde::{Deserialize, Serialize};
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct State {
+    pub owner: Addr,
+    /// Base denomination of the payments and the decimal places of its display unit
+    pub payment: Option<(String, u32)>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct InstantiateMsg {}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecuteMsg {
+    ApplyEffect { beneficiary: String },
+    /// Set the denomination of the payments, once; the owner answers for its value
+    SetPayment { denom: String, decimals: u32 },
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum QueryMsg {
+    CheckEligibility {
+    },
+    /// Total paid, in base units
+    Paid { beneficiary: String },
+}
+
+fn load_state(storage: &dyn Storage) -> StdResult<State> {
+    let stored = storage
+        .get(b"state")
+        .ok_or_else(|| StdError::msg("No state"))?;
+    from_json(stored)
+}
+
+fn record_key(beneficiary: &Addr) -> Vec<u8> {
+    [b"record/".as_slice(), beneficiary.as_bytes()].concat()
+}
+
+/// What one application of the effect pays. The owner attaches it.
+fn payment(state: &State) -> StdResult<Coin> {
+    let (denom, decimals) = state
+        .payment
+        .clone()
+        .ok_or_else(|| StdError::msg("Payment denomination not set"))?;
+    let units = 10_u128
+        .checked_pow(decimals)
+        .and_then(|scale| scale.checked_mul(15))
+        .ok_or_else(|| StdError::msg("Payment too large"))?;
+    if units % 10 != 0 {
+        return Err(StdError::msg("Denomination has too few decimals"));
+    }
+    Ok(Coin {
+        denom,
+        amount: Uint256::from(units / 10),
+    })
+}
+
+fn paid(storage: &dyn Storage, beneficiary: &Addr) -> StdResult<Uint256> {
+    storage
+        .get(&record_key(beneficiary))
+        .map_or(Ok(Uint256::zero()), from_json)
+}
+
+/// Housing Allowance Act
+#[entry_point]
+pub fn instantiate(
+    deps: DepsMut,
+    _env: Env,
+    info: MessageInfo,
+    _msg: InstantiateMsg,
+) -> StdResult<Response> {
+    let state = State {
+        owner: info.sender.clone(),
+        payment: None,
+    };
+    deps.storage.set(b"state", &to_json_binary(&state)?);
+    Ok(Response::new()
+        .add_attribute("method", "instantiate")
+        .add_attribute("owner", info.sender))
+}
+
+#[entry_point]
+pub fn execute(
+    deps: DepsMut,
+    _env: Env,
+    info: MessageInfo,
+    msg: ExecuteMsg,
+) -> StdResult<Response> {
+    let mut state = load_state(deps.storage)?;
+    if info.sender != state.owner {
+        return Err(StdError::msg("Unauthorized"));
+    }
+    match msg {
+        // MonetaryTransfer: Housing allowance (amount = 1.50, currency = ATOM)
+        ExecuteMsg::ApplyEffect { beneficiary } => {
+            let beneficiary = deps.api.addr_validate(&beneficiary)?;
+            let key = record_key(&beneficiary);
+            let payment = payment(&state)?;
+            if info.funds != [payment.clone()] {
+                return Err(StdError::msg(format!("Send exactly {payment}")));
+            }
+            let total = paid(deps.storage, &beneficiary)?.checked_add(payment.amount)?;
+            deps.storage.set(&key, &to_json_binary(&total)?);
+            Ok(Response::new()
+                .add_message(BankMsg::Send {
+                    to_address: beneficiary.to_string(),
+                    amount: vec![payment],
+                })
+                .add_attribute("method", "apply_effect")
+                .add_attribute("beneficiary", beneficiary))
+        }
+        ExecuteMsg::SetPayment { denom, decimals } => {
+            if state.payment.is_some() {
+                return Err(StdError::msg("Payment already set"));
+            }
+            state.payment = Some((denom, decimals));
+            payment(&state)?;
+            deps.storage.set(b"state", &to_json_binary(&state)?);
+            Ok(Response::new().add_attribute("method", "set_payment"))
+        }
+    }
+}
+
+#[entry_point]
+pub fn query(
+    deps: Deps,
+    _env: Env,
+    msg: QueryMsg,
+) -> StdResult<Binary> {
+    match msg {
+        QueryMsg::CheckEligibility {  } => {
+            to_json_binary(&true)
+        }
+        QueryMsg::Paid { beneficiary } => {
+            let beneficiary = deps.api.addr_validate(&beneficiary)?;
+            to_json_binary(&paid(deps.storage, &beneficiary)?)
+        }
+    }
+}

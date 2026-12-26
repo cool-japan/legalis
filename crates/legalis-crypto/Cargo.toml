@@ -27,6 +27,8 @@ oxicrypto-rand = { workspace = true, features = ["std"] }
 # compiles no C and no assembly.
 blake3 = { workspace = true, features = ["pure"] }
 sha3.workspace = true
+whirlpool.workspace = true
+groestl.workspace = true
 argon2.workspace = true
 subtle.workspace = true
 zeroize.workspace = true

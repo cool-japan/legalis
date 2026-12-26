@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<definitions xmlns="http://www.omg.org/spec/CMMN/20151109/MODEL" id="Definitions_1">
+  <case id="adult-rights" name="Adult Rights">
+    <casePlanModel/>
+  </case>
+  <case id="tax-duty" name="Tax Duty">
+    <casePlanModel/>
+  </case>
+  <case id="ban" name="Ban">
+    <casePlanModel/>
+  </case>
+</definitions>

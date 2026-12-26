@@ -12,7 +12,8 @@
 use crate::{
     ConversionReport, FormatExporter, FormatImporter, InteropError, InteropResult, LegalFormat,
 };
-use legalis_core::{ComparisonOp, Condition, Effect, EffectType, Statute};
+use legalis_core::{ComparisonOp, Condition, Statute};
+use quick_xml::escape::escape;
 
 /// LegalDocML format importer.
 pub struct LegalDocMLImporter {
@@ -34,77 +35,6 @@ impl LegalDocMLImporter {
         self
     }
 
-    /// Parses a LegalDocML document element into a statute.
-    fn parse_document(&self, content: &str, report: &mut ConversionReport) -> Option<Statute> {
-        // Look for section or article elements
-        let section_re = regex_lite::Regex::new(
-            r#"<(?:section|article)\s+(?:id|eId)="([^"]+)"[^>]*>(.*?)</(?:section|article)>"#,
-        )
-        .ok()?;
-
-        let captures = section_re.captures(content)?;
-        let id = captures.get(1)?.as_str();
-        let body = captures.get(2)?.as_str();
-
-        // Extract heading/title
-        let heading_re = regex_lite::Regex::new(r"<heading>([^<]+)</heading>").ok()?;
-        let title = heading_re
-            .captures(body)
-            .and_then(|c| c.get(1))
-            .map(|m| m.as_str())
-            .unwrap_or(id);
-
-        // Extract content text
-        let content_re = regex_lite::Regex::new(r"<content>(.*?)</content>").ok()?;
-        let content_text = content_re
-            .captures(body)
-            .and_then(|c| c.get(1))
-            .map(|m| m.as_str())
-            .unwrap_or("");
-
-        // Create statute
-        let mut statute = Statute::new(
-            id.to_lowercase().replace(' ', "-"),
-            title,
-            Effect::new(EffectType::Grant, "Document provision"),
-        );
-
-        // Parse conditions from content
-        if let Some(cond) = self.parse_conditions_from_text(content_text, report) {
-            statute.preconditions.push(cond);
-        }
-
-        // Track metadata if enabled
-        if self.preserve_metadata {
-            self.extract_metadata(body, report);
-        }
-
-        Some(statute)
-    }
-
-    /// Parses conditions from natural language text.
-    fn parse_conditions_from_text(
-        &self,
-        text: &str,
-        _report: &mut ConversionReport,
-    ) -> Option<Condition> {
-        // Simple heuristic-based parsing
-        let text_lower = text.to_lowercase();
-
-        // Look for age conditions
-        let age_re = regex_lite::Regex::new(r"(?:age|years?)\s+(?:of\s+)?(\d+)").ok()?;
-        if let Some(cap) = age_re.captures(&text_lower)
-            && let Ok(age) = cap.get(1)?.as_str().parse::<u32>()
-        {
-            return Some(Condition::Age {
-                operator: ComparisonOp::GreaterOrEqual,
-                value: age,
-            });
-        }
-
-        None
-    }
-
     /// Extracts metadata from document.
     fn extract_metadata(&self, content: &str, report: &mut ConversionReport) {
         // Look for metadata elements
@@ -113,9 +43,33 @@ impl LegalDocMLImporter {
         if let Some(re) = meta_re {
             let count = re.captures_iter(content).count();
             if count > 0 {
-                report.add_warning(format!("Preserved {} metadata element(s)", count));
+                report.add_warning(format!("{} metadata element(s) are not imported", count));
             }
         }
+    }
+
+    /// Reads a part of a document, after a number of statutes.
+    pub(crate) fn import_from(
+        &self,
+        source: &str,
+        before: usize,
+    ) -> InteropResult<(Vec<Statute>, ConversionReport)> {
+        let mut report = ConversionReport::new(LegalFormat::LegalDocML, LegalFormat::Legalis);
+        let statutes = crate::akoma_ntoso::provisions(source, "ldml", before, &mut report)?;
+        if self.preserve_metadata {
+            self.extract_metadata(source, &mut report);
+        }
+
+        // Note unsupported features
+        if source.contains("<amendment") {
+            report.add_unsupported("LegalDocML amendments");
+        }
+        if source.contains("<quotedStructure") {
+            report.add_unsupported("LegalDocML quoted structures");
+        }
+
+        report.statutes_converted = statutes.len();
+        Ok((statutes, report))
     }
 }
 
@@ -131,29 +85,12 @@ impl FormatImporter for LegalDocMLImporter {
     }
 
     fn import(&self, source: &str) -> InteropResult<(Vec<Statute>, ConversionReport)> {
-        let mut report = ConversionReport::new(LegalFormat::LegalDocML, LegalFormat::Legalis);
-        let mut statutes = Vec::new();
-
-        // Try to parse document sections
-        if let Some(statute) = self.parse_document(source, &mut report) {
-            statutes.push(statute);
-        }
-
+        let (statutes, report) = self.import_from(source, 0)?;
         if statutes.is_empty() {
             return Err(InteropError::ParseError(
                 "No valid LegalDocML elements found".to_string(),
             ));
         }
-
-        // Note unsupported features
-        if source.contains("<amendment") {
-            report.add_unsupported("LegalDocML amendments");
-        }
-        if source.contains("<quotedStructure") {
-            report.add_unsupported("LegalDocML quoted structures");
-        }
-
-        report.statutes_converted = statutes.len();
         Ok((statutes, report))
     }
 
@@ -219,16 +156,16 @@ impl LegalDocMLExporter {
             Condition::And(left, right) => {
                 let l = Self::condition_to_text(left, report);
                 let r = Self::condition_to_text(right, report);
-                format!("{} and {}", l, r)
+                format!("({} and {})", l, r)
             }
             Condition::Or(left, right) => {
                 let l = Self::condition_to_text(left, report);
                 let r = Self::condition_to_text(right, report);
-                format!("{} or {}", l, r)
+                format!("({} or {})", l, r)
             }
             Condition::Not(inner) => {
                 let i = Self::condition_to_text(inner, report);
-                format!("not {}", i)
+                format!("not ({})", i)
             }
             _ => {
                 report.add_unsupported(format!("Condition type: {:?}", condition));
@@ -244,12 +181,9 @@ impl Default for LegalDocMLExporter {
     }
 }
 
-impl FormatExporter for LegalDocMLExporter {
-    fn format(&self) -> LegalFormat {
-        LegalFormat::LegalDocML
-    }
-
-    fn export(&self, statutes: &[Statute]) -> InteropResult<(String, ConversionReport)> {
+impl LegalDocMLExporter {
+    /// Writes the document. Its report does not name every loss.
+    fn render(&self, statutes: &[Statute]) -> InteropResult<(String, ConversionReport)> {
         let mut report = ConversionReport::new(LegalFormat::Legalis, LegalFormat::LegalDocML);
         let mut output = String::new();
 
@@ -278,8 +212,14 @@ impl FormatExporter for LegalDocMLExporter {
         output.push_str("  <body>\n");
 
         for statute in statutes {
-            output.push_str(&format!("    <section eId=\"{}\">\n", statute.id));
-            output.push_str(&format!("      <heading>{}</heading>\n", statute.title));
+            output.push_str(&format!(
+                "    <section eId=\"{}\">\n",
+                escape(statute.id.as_str())
+            ));
+            output.push_str(&format!(
+                "      <heading>{}</heading>\n",
+                escape(statute.title.as_str())
+            ));
             output.push_str("      <content>\n");
 
             // Build content text
@@ -297,7 +237,10 @@ impl FormatExporter for LegalDocMLExporter {
 
             content_parts.push(format!("then {}", statute.effect.description));
 
-            output.push_str(&format!("        <p>{}</p>\n", content_parts.join(", ")));
+            output.push_str(&format!(
+                "        <p>{}</p>\n",
+                escape(content_parts.join(", "))
+            ));
             output.push_str("      </content>\n");
             output.push_str("    </section>\n");
 
@@ -309,15 +252,26 @@ impl FormatExporter for LegalDocMLExporter {
 
         Ok((output, report))
     }
+}
 
-    fn can_represent(&self, _statute: &Statute) -> Vec<String> {
-        vec![]
+impl FormatExporter for LegalDocMLExporter {
+    fn format(&self) -> LegalFormat {
+        LegalFormat::LegalDocML
+    }
+
+    fn export(&self, statutes: &[Statute]) -> InteropResult<(String, ConversionReport)> {
+        crate::loss::with_report(statutes, self.format(), |s| self.render(s))
+    }
+
+    fn can_represent(&self, statute: &Statute) -> Vec<String> {
+        crate::loss::unrepresented(statute, self.format(), |s| self.render(s))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use legalis_core::{Effect, EffectType};
 
     #[test]
     fn test_legaldocml_importer_validate() {

@@ -1,0 +1,72 @@
+#[starknet::contract]
+mod means_test {
+    use starknet::ContractAddress;
+    use starknet::get_caller_address;
+    use starknet::storage::{
+        Map, StorageMapReadAccess, StorageMapWriteAccess, StoragePointerReadAccess,
+        StoragePointerWriteAccess,
+    };
+    use core::num::traits::Zero;
+
+    #[storage]
+    struct Storage {
+        owner: ContractAddress,
+        record: Map<ContractAddress, bool>,
+    }
+
+    #[event]
+    #[derive(Drop, starknet::Event)]
+    enum Event {
+        EffectApplied: EffectApplied,
+    }
+
+    #[derive(Drop, starknet::Event)]
+    struct EffectApplied {
+        beneficiary: ContractAddress,
+    }
+
+    #[constructor]
+    fn constructor(ref self: ContractState, owner: ContractAddress) {
+        assert(owner.is_non_zero(), 'No owner');
+        self.owner.write(owner);
+    }
+
+    /// Means Test
+    ///
+    /// Inputs:
+    ///   age: age in completed years
+    ///   attr_class: value of the attribute "class"
+    ///   duration_years: duration in completed years
+    ///   has_class: whether the entity has the attribute "class"
+    ///   has_disability_card_1ae62388: whether the entity has the attribute "disability card"
+    ///   income: income in whole units of currency
+    ///   num_assets: attribute "assets" as a whole number
+    ///   num_debts: attribute "debts" as a whole number
+    #[external(v0)]
+    fn check_eligibility(self: @ContractState, age: u64, attr_class: ByteArray, duration_years: u64, has_class: bool, has_disability_card_1ae62388: bool, income: u64, num_assets: u64, num_debts: u64) -> bool {
+        let current_time: u64 = starknet::get_block_timestamp();
+        assert((if age >= 65 { 5_u64 } else { 0_u64 }) + (if has_disability_card_1ae62388 { 3_u64 } else { 0_u64 }) + (if income <= 10000 { 2_u64 } else { 0_u64 }) >= 5, 'Score requirement not met');
+        assert(2_u128 * core::traits::Into::<u64, u128>::into(num_assets) < core::traits::Into::<u64, u128>::into(num_debts) + 3000_u128, 'Numeric requirement not met');
+        assert(income != 2000, 'Income requirement not met');
+        assert(duration_years == 3, 'Numeric requirement not met');
+        assert(num_assets <= 1525, 'Numeric requirement not met');
+        assert(current_time <= 1962255844, 'Not in the required period');
+        assert(current_time >= 1704067200, 'Not in the required period');
+        assert(!has_class || (@attr_class != @"excluded"), 'OR condition not met');
+        true
+    }
+
+    /// Only the owner. Grant: Relief
+    #[external(v0)]
+    fn apply_effect(ref self: ContractState, beneficiary: ContractAddress) {
+        assert(get_caller_address() == self.owner.read(), 'Only owner');
+        assert(beneficiary.is_non_zero(), 'No beneficiary');
+        self.record.write(beneficiary, true);
+        self.emit(EffectApplied { beneficiary });
+    }
+
+    #[external(v0)]
+    fn is_eligible(self: @ContractState, beneficiary: ContractAddress) -> bool {
+        self.record.read(beneficiary)
+    }
+}

@@ -6,7 +6,14 @@
 //! - Compliance obligations
 //! - Reporting requirements
 //! - Enforcement rules
+//!
+//! The export writes the JSON form. It needs, in the effect parameters of the
+//! statutes, `regulation_id`, `regulation_title` and `authority` (or
+//! [`RegMLExporter::export_with_metadata`]) and a jurisdiction; nothing is
+//! made up in their place.
 
+use crate::report_fields;
+use crate::xml_tree::{Element, Node};
 use crate::{
     ConversionReport, FormatExporter, FormatImporter, InteropError, InteropResult, LegalFormat,
 };
@@ -90,67 +97,131 @@ impl RegMLImporter {
         }
     }
 
+    /// Reads the XML form. What the document does not say stays empty; a
+    /// provision without an `id` is an error.
     fn parse_regml_xml(&self, source: &str) -> InteropResult<RegMLDocument> {
-        // Simple XML parsing
-        let mut doc = RegMLDocument {
-            metadata: RegMLMetadata {
-                regulation_id: "reg-001".to_string(),
-                title: "Regulation".to_string(),
-                authority: "Regulatory Authority".to_string(),
-                jurisdiction: "Global".to_string(),
-                publication_date: None,
-                effective_date: None,
-            },
-            provisions: Vec::new(),
+        let root = crate::xml_tree::read(source)?;
+        let document = root
+            .elements()
+            .find(|e| e.is(&["RegML", "regml"]))
+            .ok_or_else(|| {
+                InteropError::ParseError("the document element is not RegML".to_string())
+            })?;
+        let text = |element: &Element, name: &str| {
+            element
+                .elements()
+                .find(|e| e.name == name)
+                .map(|e| text_of(e).trim().to_string())
+                .filter(|t| !t.is_empty())
+        };
+        let header = document.elements().find(|e| e.name == "metadata");
+        let field = |name: &str| header.and_then(|h| text(h, name));
+        let title = field("title").or_else(|| text(document, "title"));
+        let metadata = RegMLMetadata {
+            regulation_id: field("regulation_id").unwrap_or_default(),
+            title: title.unwrap_or_default(),
+            authority: field("authority").unwrap_or_default(),
+            jurisdiction: field("jurisdiction").unwrap_or_default(),
+            publication_date: field("publication_date"),
+            effective_date: field("effective_date"),
         };
 
-        // Extract title
-        if let Some(start) = source.find("<title>")
-            && let Some(end) = source[start..].find("</title>")
-        {
-            doc.metadata.title = source[start + 7..start + end].trim().to_string();
-        }
-
-        // Extract provisions
-        let mut search_start = 0;
-        while let Some(prov_start) = source[search_start..].find("<provision") {
-            let abs_start = search_start + prov_start;
-            if let Some(prov_end) = source[abs_start..].find("</provision>") {
-                let prov_content = &source[abs_start..abs_start + prov_end];
-
-                let mut provision = RegMLProvision {
-                    id: "prov".to_string(),
-                    title: "Provision".to_string(),
-                    text: "".to_string(),
-                    provision_type: "obligation".to_string(),
-                    conditions: Vec::new(),
-                    sanctions: Vec::new(),
-                };
-
-                // Extract ID
-                if let Some(id_start) = prov_content.find("id=\"")
-                    && let Some(id_end) = prov_content[id_start + 4..].find('"')
-                {
-                    provision.id = prov_content[id_start + 4..id_start + 4 + id_end].to_string();
-                }
-
-                // Extract text
-                if let Some(text_start) = prov_content.find("<text>")
-                    && let Some(text_end) = prov_content[text_start..].find("</text>")
-                {
-                    provision.text = prov_content[text_start + 6..text_start + text_end]
-                        .trim()
-                        .to_string();
-                }
-
-                doc.provisions.push(provision);
-                search_start = abs_start + prov_end + 12;
-            } else {
-                break;
+        let mut provisions = Vec::new();
+        let mut open: Vec<&Element> = vec![document];
+        while let Some(element) = open.pop() {
+            if element.name != "provision" {
+                let children: Vec<&Element> = element.elements().collect();
+                open.extend(children.into_iter().rev());
+                continue;
             }
+            let id = element
+                .attribute("id")
+                .ok_or_else(|| InteropError::ParseError("a provision without an id".to_string()))?;
+            let all = |name: &str| {
+                let found = element.elements().flat_map(|e| {
+                    if e.name == name {
+                        vec![e]
+                    } else {
+                        e.elements().filter(|c| c.name == name).collect()
+                    }
+                });
+                found.collect::<Vec<_>>()
+            };
+            let conditions = all("condition")
+                .into_iter()
+                .map(|c| RegMLCondition {
+                    description: text_of(c).trim().to_string(),
+                    condition_type: c.attribute("type").unwrap_or_default().to_string(),
+                    threshold: c.attribute("threshold").map(str::to_string),
+                })
+                .collect();
+            let sanctions = all("sanction")
+                .into_iter()
+                .map(|c| text_of(c).trim().to_string())
+                .collect();
+            provisions.push(RegMLProvision {
+                id: id.to_string(),
+                title: element
+                    .attribute("title")
+                    .map(str::to_string)
+                    .or_else(|| text(element, "title"))
+                    .unwrap_or_default(),
+                text: text(element, "text").unwrap_or_default(),
+                provision_type: element
+                    .attribute("type")
+                    .map(str::to_string)
+                    .or_else(|| text(element, "provision_type"))
+                    .unwrap_or_default(),
+                conditions,
+                sanctions,
+            });
         }
 
-        Ok(doc)
+        Ok(RegMLDocument {
+            metadata,
+            provisions,
+        })
+    }
+}
+
+/// All text within `element`, without recursion.
+fn text_of(element: &Element) -> String {
+    let mut text = String::new();
+    let mut open: Vec<&Node> = element.children.iter().rev().collect();
+    while let Some(node) = open.pop() {
+        match node {
+            Node::Text(part) => text.push_str(part),
+            Node::Element(inner) => open.extend(inner.children.iter().rev()),
+        }
+    }
+    text
+}
+
+/// The effect of a provision type, and whether the type is known.
+fn effect_type_of(provision_type: &str) -> (EffectType, bool) {
+    let effect = match provision_type.to_lowercase().as_str() {
+        "prohibition" => EffectType::Prohibition,
+        "permission" | "grant" => EffectType::Grant,
+        "obligation" | "requirement" => EffectType::Obligation,
+        "revoke" => EffectType::Revoke,
+        "monetary_transfer" => EffectType::MonetaryTransfer,
+        "status_change" => EffectType::StatusChange,
+        "custom" => EffectType::Custom,
+        _ => return (EffectType::Custom, false),
+    };
+    (effect, true)
+}
+
+/// What [`effect_type_of`] reads back as `effect`.
+fn provision_type_of(effect: &EffectType) -> &'static str {
+    match effect {
+        EffectType::Prohibition => "prohibition",
+        EffectType::Grant => "permission",
+        EffectType::Obligation => "obligation",
+        EffectType::Revoke => "revoke",
+        EffectType::MonetaryTransfer => "monetary_transfer",
+        EffectType::StatusChange => "status_change",
+        EffectType::Custom => "custom",
     }
 }
 
@@ -170,57 +241,66 @@ impl FormatImporter for RegMLImporter {
         let mut statutes = Vec::new();
         let mut report = ConversionReport::new(LegalFormat::RegML, LegalFormat::Legalis);
 
+        let in_force = report_fields::effective_day(doc.metadata.effective_date.as_ref())?;
         for provision in &doc.provisions {
-            let effect_type = match provision.provision_type.to_lowercase().as_str() {
-                "prohibition" => EffectType::Prohibition,
-                "permission" => EffectType::Grant,
-                "obligation" | "requirement" => EffectType::Obligation,
-                _ => EffectType::Obligation,
-            };
+            let (effect_type, known) = effect_type_of(&provision.provision_type);
+            if !known {
+                report.add_warning(format!(
+                    "provision '{}' has no known provision type ('{}'); its effect is Custom",
+                    provision.id, provision.provision_type
+                ));
+            }
 
             let effect = Effect::new(effect_type, &provision.text);
 
             let mut statute = Statute::new(&provision.id, &provision.title, effect);
 
-            // Add conditions
+            // Add conditions. A threshold has no operator in this format, so
+            // none is made up: the condition stays text.
             for condition in &provision.conditions {
-                let desc = if let Some(threshold) = &condition.threshold {
-                    format!("{} >= {}", condition.condition_type, threshold)
-                } else {
-                    condition.description.clone()
+                let description = match &condition.threshold {
+                    Some(threshold) if condition.description.is_empty() => {
+                        format!("{}: {threshold}", condition.condition_type)
+                    }
+                    Some(threshold) => format!(
+                        "{} ({}: {threshold})",
+                        condition.description, condition.condition_type
+                    ),
+                    None => condition.description.clone(),
                 };
-                statute = statute.with_precondition(Condition::Custom { description: desc });
+                statute = statute.with_precondition(Condition::Custom { description });
             }
 
             // Add metadata to parameters
-            statute.effect.parameters.insert(
-                "regulation_id".to_string(),
-                doc.metadata.regulation_id.clone(),
-            );
-            statute
-                .effect
-                .parameters
-                .insert("authority".to_string(), doc.metadata.authority.clone());
-            statute.effect.parameters.insert(
-                "provision_type".to_string(),
-                provision.provision_type.clone(),
-            );
-
-            if let Some(pub_date) = &doc.metadata.publication_date {
+            let metadata = &doc.metadata;
+            let values = [
+                ("regulation_id", Some(&metadata.regulation_id)),
+                ("regulation_title", Some(&metadata.title)),
+                ("authority", Some(&metadata.authority)),
+                ("provision_type", Some(&provision.provision_type)),
+                ("publication_date", metadata.publication_date.as_ref()),
+                ("effective_date", metadata.effective_date.as_ref()),
+            ];
+            for (name, value) in values {
+                if let Some(value) = value.filter(|v| !v.is_empty()) {
+                    statute
+                        .effect
+                        .parameters
+                        .insert(name.to_string(), value.clone());
+                }
+            }
+            if !provision.sanctions.is_empty() {
+                let sanctions = serde_json::Value::from(provision.sanctions.clone());
                 statute
                     .effect
                     .parameters
-                    .insert("publication_date".to_string(), pub_date.clone());
+                    .insert("sanctions".to_string(), sanctions.to_string());
             }
 
-            if let Some(eff_date) = &doc.metadata.effective_date {
-                statute
-                    .effect
-                    .parameters
-                    .insert("effective_date".to_string(), eff_date.clone());
+            statute.temporal_validity.effective_date = in_force;
+            if !doc.metadata.jurisdiction.is_empty() {
+                statute = statute.with_jurisdiction(&doc.metadata.jurisdiction);
             }
-
-            statute = statute.with_jurisdiction(&doc.metadata.jurisdiction);
 
             statutes.push(statute);
         }
@@ -252,65 +332,85 @@ impl Default for RegMLExporter {
     }
 }
 
-impl FormatExporter for RegMLExporter {
-    fn format(&self) -> LegalFormat {
-        LegalFormat::RegML
+impl RegMLExporter {
+    /// [`FormatExporter::export`] with the metadata of the regulation given
+    /// beside the statutes, which then need none of it in their parameters.
+    pub fn export_with_metadata(
+        &self,
+        statutes: &[Statute],
+        metadata: &RegMLMetadata,
+    ) -> InteropResult<(String, ConversionReport)> {
+        let mut statutes = report_fields::with_parameters(
+            statutes,
+            &[
+                ("regulation_id", Some(&metadata.regulation_id)),
+                ("regulation_title", Some(&metadata.title)),
+                ("authority", Some(&metadata.authority)),
+                ("publication_date", metadata.publication_date.as_deref()),
+                ("effective_date", metadata.effective_date.as_deref()),
+            ],
+        )?;
+        report_fields::set_jurisdiction(&mut statutes, &metadata.jurisdiction)?;
+        self.export(&statutes)
     }
 
-    fn export(&self, statutes: &[Statute]) -> InteropResult<(String, ConversionReport)> {
+    /// Writes the document. Its report does not name every loss.
+    fn render(&self, statutes: &[Statute]) -> InteropResult<(String, ConversionReport)> {
         let mut report = ConversionReport::new(LegalFormat::Legalis, LegalFormat::RegML);
 
-        let first_statute = statutes.first();
-
         let metadata = RegMLMetadata {
-            regulation_id: first_statute
-                .and_then(|s| s.effect.parameters.get("regulation_id"))
-                .unwrap_or(&"reg-001".to_string())
-                .clone(),
-            title: first_statute
-                .map(|s| s.title.clone())
-                .unwrap_or_else(|| "Regulation".to_string()),
-            authority: first_statute
-                .and_then(|s| s.effect.parameters.get("authority"))
-                .unwrap_or(&"Regulatory Authority".to_string())
-                .clone(),
-            jurisdiction: first_statute
-                .and_then(|s| s.jurisdiction.as_ref())
-                .unwrap_or(&"Global".to_string())
-                .clone(),
-            publication_date: first_statute
-                .and_then(|s| s.effect.parameters.get("publication_date"))
-                .cloned(),
-            effective_date: first_statute
-                .and_then(|s| s.effect.parameters.get("effective_date"))
-                .cloned(),
+            regulation_id: report_fields::of_the_report(statutes, "regulation_id")?,
+            title: report_fields::of_the_report(statutes, "regulation_title")?,
+            authority: report_fields::of_the_report(statutes, "authority")?,
+            jurisdiction: report_fields::jurisdiction(statutes)?,
+            publication_date: report_fields::agreed(statutes, "publication_date")?,
+            effective_date: report_fields::effective_date(statutes)?,
         };
 
-        let provisions: Vec<RegMLProvision> = statutes
-            .iter()
-            .map(|statute| {
-                let provision_type = statute
-                    .effect
-                    .parameters
-                    .get("provision_type")
-                    .map(|s| s.to_string())
-                    .unwrap_or_else(|| match statute.effect.effect_type {
-                        EffectType::Prohibition => "prohibition".to_string(),
-                        EffectType::Grant => "permission".to_string(),
-                        EffectType::Obligation => "obligation".to_string(),
-                        _ => "provision".to_string(),
-                    });
-
-                RegMLProvision {
-                    id: statute.id.clone(),
-                    title: statute.title.clone(),
-                    text: statute.effect.description.clone(),
-                    provision_type,
-                    conditions: Vec::new(),
-                    sanctions: Vec::new(),
-                }
-            })
-            .collect();
+        let mut provisions = Vec::with_capacity(statutes.len());
+        for statute in statutes {
+            let provision_type = report_fields::optional(statute, "provision_type")
+                .filter(|t| effect_type_of(t).0 == statute.effect.effect_type)
+                .map_or_else(
+                    || provision_type_of(&statute.effect.effect_type).to_string(),
+                    str::to_string,
+                );
+            let mut conditions = Vec::new();
+            for condition in &statute.preconditions {
+                let description = match condition {
+                    Condition::Custom { description } => description.clone(),
+                    other => {
+                        condition
+                            .check_nesting()
+                            .map_err(|e| report_fields::invalid(statute, e))?;
+                        report.add_unsupported(format!(
+                            "a condition of statute '{}' is written as text",
+                            statute.id
+                        ));
+                        other.to_string()
+                    }
+                };
+                conditions.push(RegMLCondition {
+                    description,
+                    condition_type: "text".to_string(),
+                    threshold: None,
+                });
+            }
+            let sanctions = match report_fields::optional(statute, "sanctions") {
+                Some(text) => serde_json::from_str(text).map_err(|e| {
+                    report_fields::invalid(statute, format!("'sanctions' is no list: {e}"))
+                })?,
+                None => Vec::new(),
+            };
+            provisions.push(RegMLProvision {
+                id: statute.id.clone(),
+                title: statute.title.clone(),
+                text: statute.effect.description.clone(),
+                provision_type,
+                conditions,
+                sanctions,
+            });
+        }
 
         let doc = RegMLDocument {
             metadata,
@@ -324,9 +424,19 @@ impl FormatExporter for RegMLExporter {
         report.statutes_converted = statutes.len();
         Ok((json, report))
     }
+}
 
-    fn can_represent(&self, _statute: &Statute) -> Vec<String> {
-        vec![]
+impl FormatExporter for RegMLExporter {
+    fn format(&self) -> LegalFormat {
+        LegalFormat::RegML
+    }
+
+    fn export(&self, statutes: &[Statute]) -> InteropResult<(String, ConversionReport)> {
+        crate::loss::with_report(statutes, self.format(), |s| self.render(s))
+    }
+
+    fn can_represent(&self, statute: &Statute) -> Vec<String> {
+        crate::loss::unrepresented(statute, self.format(), |s| self.render(s))
     }
 }
 
@@ -386,6 +496,10 @@ mod tests {
         statute
             .effect
             .parameters
+            .insert("regulation_title".to_string(), "Processing".to_string());
+        statute
+            .effect
+            .parameters
             .insert("provision_type".to_string(), "prohibition".to_string());
 
         let exporter = RegMLExporter::new();
@@ -410,9 +524,36 @@ mod tests {
         "#;
 
         let importer = RegMLImporter::new();
-        let (statutes, _) = importer.import(source).unwrap();
+        let (statutes, report) = importer.import(source).unwrap();
 
-        assert!(!statutes.is_empty());
+        assert_eq!(statutes.len(), 1);
+        assert_eq!(statutes[0].id, "p1");
+        assert_eq!(
+            statutes[0].effect.parameters["regulation_title"],
+            "Test Regulation"
+        );
+        // Nothing is made up for what the document does not say.
+        assert_eq!(statutes[0].title, "");
+        assert_eq!(statutes[0].jurisdiction, None);
+        assert_eq!(statutes[0].effect.effect_type, EffectType::Custom);
+        assert!(!statutes[0].effect.parameters.contains_key("authority"));
+        assert!(report.warnings.iter().any(|w| w.contains("provision type")));
+    }
+
+    #[test]
+    fn a_document_is_written_back_with_all_it_says() {
+        let source = r#"{"metadata": {"regulation_id": "R", "title": "T &amp; C",
+            "authority": "A", "jurisdiction": "EU", "publication_date": "2024-01-01",
+            "effective_date": null},
+          "provisions": [{"id": "p", "title": "P", "text": "x", "provision_type": "Obligation",
+            "conditions": [{"description": "the firm is listed", "condition_type": "text",
+              "threshold": null}],
+            "sanctions": ["a fine"]}]}"#;
+        let (statutes, _) = RegMLImporter::new().import(source).unwrap();
+        let (output, _) = RegMLExporter::new().export(&statutes).unwrap();
+        let original: serde_json::Value = serde_json::from_str(source).unwrap();
+        let written: serde_json::Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(original, written);
     }
 
     #[test]

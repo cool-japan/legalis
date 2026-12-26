@@ -12,9 +12,31 @@
 //!
 //! Reference: <https://op.europa.eu/en/web/eu-vocabularies/formex>
 
-use crate::{ConversionReport, FormatExporter, FormatImporter, InteropResult, LegalFormat};
-use legalis_core::{Condition, Effect, EffectType, Statute};
-use regex_lite::Regex;
+use crate::{
+    ConversionReport, FormatExporter, FormatImporter, InteropResult, LegalFormat, prose, xml_tree,
+};
+use legalis_core::{Effect, EffectType, Statute};
+use quick_xml::escape::escape;
+
+/// What an article says: of the sentence that the exporter writes the effect,
+/// else the whole content.
+fn statement(content: &str) -> &str {
+    let sentence = content
+        .strip_prefix("The party ")
+        .and_then(|rest| rest.strip_suffix('.'))
+        .filter(|rest| !rest.contains(". "));
+    let verbs = [
+        "may ",
+        "shall not ",
+        "shall transfer ",
+        "shall change ",
+        "shall apply ",
+        "shall ",
+    ];
+    sentence
+        .and_then(|rest| verbs.iter().find_map(|verb| rest.strip_prefix(verb)))
+        .unwrap_or(content)
+}
 
 /// FORMEX format importer.
 pub struct FormexImporter;
@@ -25,76 +47,37 @@ impl FormexImporter {
         Self
     }
 
-    fn extract_articles(&self, text: &str) -> Vec<(String, String, String)> {
-        let mut articles = Vec::new();
-
-        // Simple manual parsing since regex_lite doesn't support look-ahead/behind
-        // Split by ARTICLE tags
-        let parts: Vec<&str> = text.split("<ARTICLE").collect();
-
-        for part in parts.iter().skip(1) {
-            if let Some(end_pos) = part.find("</ARTICLE>") {
-                let article_content = &part[..end_pos];
-
-                // Extract NO.P (number)
-                let number = if let (Some(start), Some(end)) = (
-                    article_content.find("<NO.P>"),
-                    article_content.find("</NO.P>"),
-                ) {
-                    article_content[start + 6..end].trim().to_string()
-                } else {
-                    "1".to_string()
-                };
-
-                // Extract TITRE (title)
-                let title = if let (Some(start), Some(end)) = (
-                    article_content.find("<TITRE>"),
-                    article_content.find("</TITRE>"),
-                ) {
-                    article_content[start + 7..end].trim().to_string()
-                } else {
-                    String::new()
-                };
-
-                // Extract ALINEA (content)
-                let content = if let (Some(start), Some(end)) = (
-                    article_content.find("<ALINEA>"),
-                    article_content.find("</ALINEA>"),
-                ) {
-                    article_content[start + 8..end].trim().to_string()
-                } else {
-                    String::new()
-                };
-
-                articles.push((number, title, content));
-            }
-        }
-
-        articles
+    /// Number, title and content of every article.
+    fn extract_articles(
+        source: &str,
+        before: usize,
+    ) -> InteropResult<Vec<(String, String, String)>> {
+        let document = xml_tree::read(source)?;
+        Ok(document
+            .find_all(&["ARTICLE"])
+            .into_iter()
+            .enumerate()
+            .map(|(n, article)| {
+                let number = article
+                    .text_of("NO.P")
+                    .unwrap_or_else(|| (before + n + 1).to_string());
+                let title = article.text_of("TITRE").unwrap_or_default();
+                // Paragraphs, points and all: every text that is not one of
+                // the two above.
+                let content = article.text_without(&["NO.P", "TITRE"]);
+                (number, title, content)
+            })
+            .collect())
     }
 
-    fn parse_conditions(&self, text: &str) -> Vec<Condition> {
-        let mut conditions = Vec::new();
-
-        // Look for condition patterns in content
-        if text.contains("age") || text.contains("years") {
-            let re = Regex::new(r"(?:age|years)\s*(?:of\s*)?(?:at least|minimum|>=|greater than or equal to)\s*(\d+)").expect("regex pattern is valid");
-            if let Some(cap) = re.captures(text)
-                && let Some(age_str) = cap.get(1)
-                && let Ok(age_val) = age_str.as_str().parse::<u32>()
-            {
-                conditions.push(Condition::Age {
-                    operator: legalis_core::ComparisonOp::GreaterOrEqual,
-                    value: age_val,
-                });
-            }
-        }
-
-        conditions
-    }
-
-    fn article_to_statute(&self, number: &str, title: &str, content: &str) -> Statute {
-        let conditions = self.parse_conditions(content);
+    fn article_to_statute(
+        &self,
+        number: &str,
+        title: &str,
+        content: &str,
+        report: &mut ConversionReport,
+    ) -> Statute {
+        let conditions = prose::conditions(content, report);
 
         let statute_id = format!(
             "article-{}",
@@ -109,25 +92,9 @@ impl FormexImporter {
             format!("Article {} - {}", number, title)
         };
 
-        // Determine effect type from content
-        let effect_type = if content.to_lowercase().contains("shall")
-            || content.to_lowercase().contains("must")
-            || content.to_lowercase().contains("required")
-        {
-            EffectType::Obligation
-        } else if content.to_lowercase().contains("may")
-            || content.to_lowercase().contains("permitted")
-        {
-            EffectType::Grant
-        } else if content.to_lowercase().contains("prohibited")
-            || content.to_lowercase().contains("shall not")
-        {
-            EffectType::Prohibition
-        } else {
-            EffectType::Grant
-        };
+        let effect_type = prose::modality(content, &format!("'{statute_title}'"), report);
 
-        let mut effect = Effect::new(effect_type, "eu regulation");
+        let mut effect = Effect::new(effect_type, statement(content));
         effect
             .parameters
             .insert("content".to_string(), content.to_string());
@@ -143,6 +110,32 @@ impl FormexImporter {
 
         statute
     }
+
+    /// Reads a part of a document, after a number of records.
+    pub(crate) fn import_from(
+        &self,
+        source: &str,
+        before: usize,
+    ) -> InteropResult<(Vec<Statute>, ConversionReport)> {
+        let mut report = ConversionReport::new(LegalFormat::Formex, LegalFormat::Legalis);
+
+        let articles = Self::extract_articles(source, before)?;
+
+        let mut statutes = Vec::new();
+
+        for (number, title, content) in articles {
+            let statute = self.article_to_statute(&number, &title, &content, &mut report);
+            statutes.push(statute);
+        }
+
+        report.statutes_converted = statutes.len();
+
+        if statutes.is_empty() {
+            report.add_warning("No valid FORMEX articles found");
+        }
+
+        Ok((statutes, report))
+    }
 }
 
 impl Default for FormexImporter {
@@ -157,23 +150,10 @@ impl FormatImporter for FormexImporter {
     }
 
     fn import(&self, source: &str) -> InteropResult<(Vec<Statute>, ConversionReport)> {
-        let mut report = ConversionReport::new(LegalFormat::Formex, LegalFormat::Legalis);
-
-        let articles = self.extract_articles(source);
-
-        let mut statutes = Vec::new();
-
-        for (number, title, content) in articles {
-            let statute = self.article_to_statute(&number, &title, &content);
-            statutes.push(statute);
-        }
-
-        report.statutes_converted = statutes.len();
-
+        let (statutes, report) = self.import_from(source, 0)?;
         if statutes.is_empty() {
-            report.add_warning("No valid FORMEX articles found");
+            crate::check_marks(self, source)?;
         }
-
         Ok((statutes, report))
     }
 
@@ -201,7 +181,10 @@ impl FormexExporter {
         xml.push_str(&format!("  <NO.P>{}</NO.P>\n", number));
 
         // Title
-        xml.push_str(&format!("  <TITRE>{}</TITRE>\n", statute.title));
+        xml.push_str(&format!(
+            "  <TITRE>{}</TITRE>\n",
+            escape(statute.title.as_str())
+        ));
 
         // Content
         let content = statute
@@ -222,7 +205,10 @@ impl FormexExporter {
                 format!("The party {} {}.", effect_verb, statute.effect.description)
             });
 
-        xml.push_str(&format!("  <ALINEA>{}</ALINEA>\n", content));
+        xml.push_str(&format!(
+            "  <ALINEA>{}</ALINEA>\n",
+            escape(content.as_str())
+        ));
 
         xml.push_str("</ARTICLE>\n");
 
@@ -236,12 +222,9 @@ impl Default for FormexExporter {
     }
 }
 
-impl FormatExporter for FormexExporter {
-    fn format(&self) -> LegalFormat {
-        LegalFormat::Formex
-    }
-
-    fn export(&self, statutes: &[Statute]) -> InteropResult<(String, ConversionReport)> {
+impl FormexExporter {
+    /// Writes the document. Its report does not name every loss.
+    fn render(&self, statutes: &[Statute]) -> InteropResult<(String, ConversionReport)> {
         let mut report = ConversionReport::new(LegalFormat::Legalis, LegalFormat::Formex);
         let mut output = String::new();
 
@@ -252,6 +235,7 @@ impl FormatExporter for FormexExporter {
         output.push_str("    <ENACTING.TERMS>\n");
 
         for (i, statute) in statutes.iter().enumerate() {
+            prose::report_effect(statute, &mut report);
             output.push_str(&format!(
                 "      {}",
                 self.statute_to_article(statute, i + 1)
@@ -265,10 +249,19 @@ impl FormatExporter for FormexExporter {
         report.statutes_converted = statutes.len();
         Ok((output, report))
     }
+}
 
-    fn can_represent(&self, _statute: &Statute) -> Vec<String> {
-        // FORMEX can represent most legal provisions
-        Vec::new()
+impl FormatExporter for FormexExporter {
+    fn format(&self) -> LegalFormat {
+        LegalFormat::Formex
+    }
+
+    fn export(&self, statutes: &[Statute]) -> InteropResult<(String, ConversionReport)> {
+        crate::loss::with_report(statutes, self.format(), |s| self.render(s))
+    }
+
+    fn can_represent(&self, statute: &Statute) -> Vec<String> {
+        crate::loss::unrepresented(statute, self.format(), |s| self.render(s))
     }
 }
 
@@ -339,5 +332,18 @@ mod tests {
 
         assert_eq!(imported.len(), 1);
         assert!(imported[0].title.contains("Article 1"));
+    }
+
+    #[test]
+    fn an_article_comes_back_with_its_duty() {
+        let own = Statute::new(
+            "ban",
+            "Sales",
+            Effect::new(EffectType::Prohibition, "sell alcohol"),
+        );
+        let (text, _) = FormexExporter::new().export(&[own]).unwrap();
+        let (read, _) = FormexImporter::new().import(&text).unwrap();
+        assert_eq!(read[0].effect.effect_type, EffectType::Prohibition);
+        assert_eq!(read[0].effect.description, "sell alcohol");
     }
 }

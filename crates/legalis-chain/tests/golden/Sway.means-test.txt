@@ -1,0 +1,66 @@
+contract;
+
+// Means Test
+// Contract: MeansTest
+
+use std::{auth::msg_sender, block::timestamp, hash::Hash};
+
+configurable {
+    /// The only account that can apply the effect: set it for the deployment
+    OWNER: Address = Address::zero(),
+}
+
+storage {
+    record: StorageMap<Identity, bool> = StorageMap {},
+}
+
+// Inputs (a text is the SHA-256 digest of its UTF-8 bytes):
+//   age: age in completed years
+//   income: income in whole units of currency
+//   has_disability_card_1ae62388: whether the entity has the attribute "disability card"
+//   num_assets: attribute "assets" as a whole number
+//   num_debts: attribute "debts" as a whole number
+//   duration_years: duration in completed years
+//   attr_class: value of the attribute "class"
+//   has_class: whether the entity has the attribute "class"
+abi Statute {
+    fn check_eligibility(age: u64, income: u64, has_disability_card_1ae62388: bool, num_assets: u64, num_debts: u64, duration_years: u64, attr_class: b256, has_class: bool) -> bool;
+
+    #[storage(write)]
+    fn apply_effect(applicant: Identity) -> bool;
+
+    #[storage(read)]
+    fn is_eligible(applicant: Identity) -> bool;
+}
+
+impl Statute for Contract {
+    fn check_eligibility(age: u64, income: u64, has_disability_card_1ae62388: bool, num_assets: u64, num_debts: u64, duration_years: u64, attr_class: b256, has_class: bool) -> bool {
+        // timestamp() is TAI64: Unix seconds + 2^62 + 10
+        let current_time: u64 = timestamp() - 4611686018427387914;
+        require((if age >= 65 { 5_u64 } else { 0_u64 }) + (if has_disability_card_1ae62388 { 3_u64 } else { 0_u64 }) + (if income <= 10000 { 2_u64 } else { 0_u64 }) >= 5, "Score requirement not met");
+        require(2u64.as_u256() * num_assets.as_u256() < num_debts.as_u256() + 3000u64.as_u256(), "Numeric requirement not met");
+        require(income != 2000, "Income requirement not met");
+        require(duration_years == 3, "Numeric requirement not met");
+        require(num_assets <= 1525, "Numeric requirement not met");
+        require(current_time <= 1962255844, "Not in the required period");
+        require(current_time >= 1704067200, "Not in the required period");
+        require(!has_class || (attr_class != 0xcfa5ad96f5be4fc290f591b8afd957551315abbb0a68cdf7660849d8829d644f), "OR condition not met");
+        true
+    }
+
+    /// Grant: Relief
+    #[storage(write)]
+    fn apply_effect(applicant: Identity) -> bool {
+        require(
+            msg_sender().unwrap() == Identity::Address(OWNER),
+            "Only owner can apply effect",
+        );
+        storage.record.insert(applicant, true);
+        true
+    }
+
+    #[storage(read)]
+    fn is_eligible(applicant: Identity) -> bool {
+        storage.record.get(applicant).try_read().unwrap_or(false)
+    }
+}

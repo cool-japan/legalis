@@ -67,7 +67,7 @@ use legalis_lod::linked_data::{CoolUriScheme, UriPattern};
 let scheme = CoolUriScheme::new("legislation.example.org")
     .with_pattern(UriPattern::EliStyle);
 
-// Generate URI for a statute
+// Generate URI for a statute of the jurisdiction "UK", effective in 2023
 let uri = scheme.generate_uri(&statute);
 // https://legislation.example.org/id/uk/statute/2023/adult-rights-act
 
@@ -155,7 +155,7 @@ let hierarchy = exporter.add_skos_hierarchy(
 ## Streaming Large Datasets
 
 ```rust
-use legalis_lod::{RdfFormat, Namespaces};
+use legalis_lod::{LodExporter, Namespaces, RdfFormat, rdf_io};
 use legalis_lod::streaming::StreamingSerializer;
 use std::fs::File;
 
@@ -171,26 +171,25 @@ let mut serializer = StreamingSerializer::new(
 serializer.write_header().unwrap();
 
 for statute in large_statute_collection {
-    let exporter = LodExporter::new(RdfFormat::Turtle);
-    let triples = exporter.statute_to_triples(&statute).unwrap();
+    let exporter = LodExporter::new(RdfFormat::NTriples);
+    let text = exporter.export(&statute).unwrap();
+    let triples = rdf_io::parse(RdfFormat::NTriples, &text, None).unwrap();
     serializer.write_triples(&triples).unwrap();
 }
 
 serializer.finalize().unwrap();
 ```
 
-## SHACL Validation
+## SHACL Shapes
 
 ```rust
-use legalis_lod::shacl::ShaclGenerator;
+use legalis_lod::shacl::ShaclShapeGenerator;
 
-let generator = ShaclGenerator::new("https://example.org/shapes/");
+let generator = ShaclShapeGenerator::new();
 
-// Generate SHACL shapes for statute validation
+// Shapes for statutes, as triples and as Turtle
 let shapes = generator.generate_statute_shapes();
-
-// Export to Turtle
-let shapes_ttl = generator.to_turtle(&shapes).unwrap();
+let shapes_ttl = generator.try_export_shapes_turtle().unwrap();
 ```
 
 ## SPARQL Query Generation
@@ -350,77 +349,93 @@ if let Some(query) = manager.select_from_graph(
 }
 ```
 
+## SPARQL Queries in Memory
+
+```rust
+use legalis_lod::{Namespaces, RdfValue, Triple};
+use legalis_lod::query::{Dataset, QueryResults};
+
+let triples = vec![Triple {
+    subject: "https://example.org/statute/1".to_string(),
+    predicate: "eli:title".to_string(),
+    object: RdfValue::string("Data Act"),
+}];
+let data = Dataset::from_triples(&triples, &Namespaces::default()).unwrap();
+
+// The standard prefixes are declared for every query.
+let answer = data.query("SELECT ?title WHERE { ?s eli:title ?title }").unwrap();
+if let QueryResults::Solutions(solutions) = answer {
+    for title in solutions.column("title") {
+        println!("{:?}", title);
+    }
+}
+```
+
 ## SPARQL Endpoint Framework
+
+`SparqlEndpoint` hands requests to executors that you supply. Here queries are
+run by the engine above; without an executor a request is an error.
 
 ```rust
 use legalis_lod::sparql::SparqlEndpoint;
-use std::collections::HashMap;
 
-// Create a simple in-memory endpoint
-let mut data_store: HashMap<String, Vec<String>> = HashMap::new();
+let endpoint = SparqlEndpoint::new().with_query_executor(move |query| {
+    let answer = data.query(query).map_err(|e| e.to_string())?;
+    Ok(format!("{answer:?}"))
+});
 
-let endpoint = SparqlEndpoint::new()
-    .with_query_executor(move |query| {
-        // Validate query
-        if !SparqlEndpoint::validate_query(query) {
-            return Err("Invalid SPARQL query".to_string());
-        }
-
-        // Execute query logic here
-        // This is a stub - real implementation would parse and execute
-        Ok(r#"{"results": {"bindings": []}}"#.to_string())
-    })
-    .with_update_executor(|update| {
-        // Validate update
-        if !SparqlEndpoint::validate_update(update) {
-            return Err("Invalid SPARQL update".to_string());
-        }
-
-        // Execute update logic here
-        Ok(())
-    });
-
-// Execute a query
 match endpoint.execute_query("SELECT * WHERE { ?s ?p ?o } LIMIT 10") {
     Ok(results) => println!("Results: {}", results),
     Err(e) => eprintln!("Error: {}", e),
 }
 
-// Execute an update
-match endpoint.execute_update("INSERT DATA { <s> <p> <o> }") {
-    Ok(_) => println!("Update successful"),
-    Err(e) => eprintln!("Error: {}", e),
-}
-
-// Validate queries
+// Both check the syntax with a SPARQL 1.1 parser
 assert!(SparqlEndpoint::validate_query("SELECT * WHERE { ?s ?p ?o }"));
 assert!(SparqlEndpoint::validate_update("INSERT DATA { <s> <p> <o> }"));
+```
+
+## Verifiable Credentials
+
+```rust
+use legalis_crypto::sign::{SignatureAlgorithm, SigningKey, Validity};
+use legalis_lod::credential_proof::CredentialTrust;
+use legalis_lod::verifiable::{CredentialSubject, VerifiableCredential};
+
+let key = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
+let issuer = "did:web:justice.example";
+let method = "did:web:justice.example#key-1";
+
+let mut subject = CredentialSubject::new("https://justice.example/statute/1");
+subject.add_claim("title", "Data Act");
+let credential = VerifiableCredential::new(issuer, subject);
+let now = chrono::Utc::now();
+let credential = credential.sign_with(&key, method, now).unwrap();
+
+// Whose keys count is for the verifier to decide
+let mut trust = CredentialTrust::new();
+trust.authorize(issuer, method, key.public_key(), Validity::unbounded()).unwrap();
+credential.verify_with(&trust, now).unwrap();
 ```
 
 ## VOID Dataset Description
 
 ```rust
-use legalis_lod::void_desc::{VoidDataset, VoidBuilder};
+use legalis_lod::void_desc::VoidDataset;
 
-let mut dataset = VoidDataset::new(
+let dataset = VoidDataset::new(
     "https://example.org/dataset/statutes",
-    "Legal Statutes Dataset"
-);
+    "Legal Statutes Dataset",
+)
+.with_description("A comprehensive dataset of legal statutes")
+.with_publisher("https://example.org/agent/legal-authority")
+.with_license("http://creativecommons.org/licenses/by/4.0/")
+.with_sparql_endpoint("https://example.org/sparql")
+// Triples, entities, classes and properties
+.with_statistics(Some(10000), Some(500), None, None);
 
-dataset.description = Some("A comprehensive dataset of legal statutes".to_string());
-dataset.publisher = Some("Example Legal Authority".to_string());
-dataset.license = Some("http://creativecommons.org/licenses/by/4.0/".to_string());
-
-// Add statistics
-dataset.add_statistic("triples", 10000);
-dataset.add_statistic("entities", 500);
-
-// Add SPARQL endpoint
-dataset.add_sparql_endpoint("https://example.org/sparql");
-
-// Generate VOID description
-let builder = VoidBuilder::new("https://example.org/");
-let void_triples = builder.dataset_to_triples(&dataset);
+// `dcterms:created` is written only with a date you give:
+// `dataset.to_triples_created(date)`.
+let void_ttl = dataset.try_to_turtle().unwrap();
 ```
 
 ## Content Negotiation
@@ -447,42 +462,37 @@ let aliases = RdfFormat::Turtle.mime_type_aliases();
 ## Caching Exports
 
 ```rust
-use legalis_lod::cache::ExportCache;
+use legalis_lod::cache::{ExportCache, statute_cache_key};
 use std::time::Duration;
 
-let mut cache = ExportCache::new();
+// At most 100 entries, each for an hour
+let mut cache: ExportCache<String, String> =
+    ExportCache::new(100, Duration::from_secs(3600));
 
-// Set cache TTL
-cache.set_ttl(Duration::from_secs(3600)); // 1 hour
-
-// Export with caching
-let key = "statute:adult-rights-act:turtle";
-if let Some(cached) = cache.get(key) {
-    println!("Using cached export");
-    return cached;
-}
-
-let output = exporter.export(&statute).unwrap();
-cache.insert(key.to_string(), output.clone());
+let key = statute_cache_key("adult-rights-act", "turtle");
+let output = match cache.get(&key) {
+    Some(cached) => cached,
+    None => {
+        let output = exporter.export(&statute).unwrap();
+        cache.insert(key, output.clone());
+        output
+    }
+};
 ```
 
 ## Validation Reports
 
 ```rust
-use legalis_lod::validation::RdfValidator;
-
-let validator = RdfValidator::new();
-
-// Validate statute triples
+// Validate the triples of a statute
 let report = exporter.validate_statute(&statute).unwrap();
 
 println!("Triples: {}", report.triple_count);
 println!("Subjects: {}", report.subject_count);
-println!("Issues: {}", report.issues.len());
+println!("Issues: {}", report.issue_count());
 
 // Check for specific issues
 for issue in &report.issues {
-    println!("- {}", issue.message);
+    println!("- {:?}", issue);
 }
 ```
 

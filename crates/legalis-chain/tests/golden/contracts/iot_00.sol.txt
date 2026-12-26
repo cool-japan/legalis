@@ -1,0 +1,60 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+/// @title Sensors
+/// @notice Readings of sensors (temperature), sent by the sensors that the admin has authorized
+contract Sensors {
+    struct SensorReading {
+        uint256 timestamp;
+        int256 value;
+        address sensor;
+    }
+
+    /// @notice Readings above it raise an alert; in the unit of the sensors
+    int256 public constant ALERT_THRESHOLD = 40;
+    address public immutable admin;
+    SensorReading[] public readings;
+    mapping(address => bool) public authorizedSensors;
+    /// @notice Number of the latest reading that counts, plus 1
+    uint256 private latest;
+
+    event ReadingRecorded(uint256 indexed readingId, address indexed sensor, int256 value);
+    event AlertTriggered(uint256 indexed readingId, int256 value);
+    event SensorSet(address indexed sensor, bool authorized);
+
+    constructor() {
+        admin = msg.sender;
+    }
+
+    /// @notice Authorize a sensor, or stop it
+    function setSensor(address sensor, bool authorized) external {
+        require(msg.sender == admin, "Not authorized");
+        authorizedSensors[sensor] = authorized;
+        emit SensorSet(sensor, authorized);
+    }
+
+    /// @notice Record a reading of the calling sensor
+    function recordReading(int256 value) external returns (uint256 readingId) {
+        require(authorizedSensors[msg.sender], "Sensor not authorized");
+        readingId = readings.length;
+        readings.push(SensorReading(block.timestamp, value, msg.sender));
+        emit ReadingRecorded(readingId, msg.sender, value);
+        _count(readingId, value);
+    }
+
+    function getReadingCount() external view returns (uint256) {
+        return readings.length;
+    }
+
+    /// @notice Time and value of the latest reading that counts
+    function getLatestReading() external view returns (uint256, int256) {
+        require(latest > 0, "No readings");
+        SensorReading memory reading = readings[latest - 1];
+        return (reading.timestamp, reading.value);
+    }
+
+    function _count(uint256 readingId, int256 value) private {
+        if (readingId >= latest) latest = readingId + 1;
+        if (value > ALERT_THRESHOLD) emit AlertTriggered(readingId, value);
+    }
+}

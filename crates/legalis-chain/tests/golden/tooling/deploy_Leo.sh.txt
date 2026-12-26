@@ -1,0 +1,13 @@
+#!/bin/bash
+# Leo (Aleo) deployment script
+set -euo pipefail
+
+echo "Deploying aid to Aleo..."
+
+# Build the Leo program
+leo build
+
+# Deploy to Aleo network
+leo deploy --broadcast --network "$ALEO_NETWORK" --endpoint "$ALEO_ENDPOINT" --private-key "$PRIVATE_KEY"
+
+echo "Deployment complete!"

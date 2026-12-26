@@ -2,9 +2,9 @@
 
 ## Status Summary
 
-Version: 0.3.0 | Status: Stable | Tests: 700 passing (717 with all features) | Warnings: 0
+Released with the Legalis-RS workspace; the version numbers below are those of this crate's own feature series, not releases.
 
-All v0.1.x, v0.2.x, and v0.3.0 series features complete, plus the v0.3.2 AI-Native Formats batch, the v0.3.3 Quantum-Safe Format Migration batch, and the v0.3.4 Cross-Reality Legal Formats batch. Supports 51+ legal formats including Catala, Stipula, L4, Akoma Ntoso, LegalRuleML, LKIF, BPMN, DMN, CMMN, RuleML, SBVR, OpenLaw, Cicero, CommonForm, Clause.io, ContractExpress, FORMEX, NIEM, FinReg, XBRL, RegML, MiFID II, Basel III, SAP Legal Module, Salesforce Contract, DocuSign, MS Word Legal, PDF Legal, Solidity, Vyper, Cadence, and Move, plus AI-native formats (LLM-native, embedding, neural-document, attention-markup, semantic-chunk), a long-term preservation archive (BagIt-like container with quantum-resistant fixity, post-quantum hash-based signatures, migration metadata, and a cryptographic-agility layer), and cross-reality formats (VR/AR annotation, 3D document, holographic display, spatial markup, metaverse-native). Universal Legal Format (ULF) v1.0.0 with format negotiation, versioning, and compatibility layers now available as canonical interchange format for lossless conversions.
+All v0.1.x, v0.2.x, and v0.3.0 series features complete, plus the v0.3.2 AI-Native Formats batch, the v0.3.3 Quantum-Safe Format Migration batch, and the v0.3.4 Cross-Reality Legal Formats batch. Supports 51+ legal formats including Catala, Stipula, L4, Akoma Ntoso, LegalRuleML, LKIF, BPMN, DMN, CMMN, RuleML, SBVR, OpenLaw, Cicero, CommonForm, Clause.io, ContractExpress, FORMEX, NIEM, FinReg, XBRL, RegML, MiFID II, Basel III, SAP Legal Module, Salesforce Contract, DocuSign, MS Word Legal, PDF Legal, Solidity, Vyper, Cadence, and Move, plus AI-native formats (LLM-native, embedding, neural-document, attention-markup, semantic-chunk), a long-term preservation archive (BagIt-like container with quantum-resistant fixity, post-quantum signatures, migration metadata, and a cryptographic-agility layer), and cross-reality formats (VR/AR annotation, 3D document, holographic display, spatial markup, metaverse-native). Universal Legal Format (ULF) v1.0.0 with format negotiation, versioning, and compatibility layers now available as canonical interchange format; `ConversionReport` says what a conversion lost.
 
 ---
 
@@ -36,7 +36,7 @@ All v0.1.x, v0.2.x, and v0.3.0 series features complete, plus the v0.3.2 AI-Nati
 - [x] Handle scope inheritance
 
 ### Stipula
-- [x] Convert state machines to condition logic
+- [ ] Convert state machines to condition logic (the report names the transitions; they are not converted)
 - [x] Support for temporal obligations
 - [x] Handle asset transfer semantics
 
@@ -71,11 +71,11 @@ All v0.1.x, v0.2.x, and v0.3.0 series features complete, plus the v0.3.2 AI-Nati
 
 ## Advanced Features (New)
 
-- [x] Streaming API for processing large documents without full memory load
-  - [x] StreamingImporter for chunked reading
-  - [x] StreamingExporter for batched writing
-  - [x] StreamingConverter for end-to-end streaming
-  - [x] 7 comprehensive tests
+- [x] Streaming API
+  - [x] StreamingImporter: ten formats whose records stand for themselves are
+        read a chunk at a time, the others as a whole
+  - [x] StreamingExporter: one document for all statutes
+  - [x] StreamingConverter: both together; the statutes are in memory
 - [x] Async conversion APIs with tokio support (optional `async` feature)
   - [x] AsyncConverter with file-based operations
   - [x] Concurrent batch processing
@@ -83,11 +83,11 @@ All v0.1.x, v0.2.x, and v0.3.0 series features complete, plus the v0.3.2 AI-Nati
 - [x] Performance optimizations module
   - [x] String interning for memory efficiency
   - [x] Pre-compiled regex cache for common patterns
-  - [x] Whitespace normalization utilities
+  - [x] Whitespace normalization utilities (not applied to sources before import)
   - [x] Identifier conversion utilities (CamelCase <-> snake_case)
   - [x] 18 comprehensive tests
 - [x] Enhanced converter with integrated optimizations
-  - [x] EnhancedConverter combining all optimizations
+  - [x] EnhancedConverter: `LegalConverter` with statistics and source analysis
   - [x] Conversion statistics tracking
   - [x] Source analysis capabilities
   - [x] 9 comprehensive tests
@@ -105,11 +105,6 @@ All v0.1.x, v0.2.x, and v0.3.0 series features complete, plus the v0.3.2 AI-Nati
 
 ## Summary
 
-**Total Test Coverage**: 502 tests (with all features enabled)
-- Default features: 502 tests passing
-- Async feature: 502 tests
-- Batch feature: 502 tests
-- All features: 502 tests
 - **5 new format support modules added (v0.1.1)**
   - OASIS LegalCite
   - CEN MetaLex
@@ -124,11 +119,11 @@ All v0.1.x, v0.2.x, and v0.3.0 series features complete, plus the v0.3.2 AI-Nati
   - Conversion confidence calibration
   - 9 comprehensive tests
 - **Schema validation module added (v0.1.3)**
-  - XML Schema (XSD) validation
-  - JSON Schema validation
+  - XML Schema (XSD 1.0 and 1.1) and RELAX NG validation, with line and column (feature `schema`)
+  - JSON Schema validation, drafts 4 to 2020-12 (feature `schema`)
   - Custom schema extension points
-  - Schema migration utilities
-  - Schema compatibility checking
+  - Schema migration of JSON and XML by structure, with a report (`SchemaMigrator::migrate_with_report`)
+  - Schema compatibility checking: compatible, breaking or undecided (`SchemaCompatibilityChecker::compare`)
   - 5 comprehensive tests
 - **Format detection module added (v0.1.4)**
   - Automatic format detection with confidence scoring
@@ -148,7 +143,7 @@ All v0.1.x, v0.2.x, and v0.3.0 series features complete, plus the v0.3.2 AI-Nati
   - 9 comprehensive tests
 - **Advanced error handling module added (v0.1.7)**
   - Graceful degradation for unsupported features
-  - Partial conversion with detailed warnings
+  - Partial conversion record by record, for XML and JSON formats with separate records and L4
   - Configurable error recovery strategies (Skip, UseDefault, TryAlternative, AskUser, Abort)
   - Interactive error resolution with callbacks
   - Error pattern analysis with smart suggestions
@@ -167,13 +162,13 @@ All v0.1.x, v0.2.x, and v0.3.0 series features complete, plus the v0.3.2 AI-Nati
   - TransformationSupport trait for LegalConverter integration
   - 19 comprehensive tests
 - **Performance enhancements module added (v0.1.8)**
-  - Lazy parsing for large documents with configurable chunk size
-  - Memory-mapped file support for efficient large file handling
-  - Persistent conversion cache with LRU eviction
+  - Lazy import in parts of a configurable size (FinReg, MiFID II, Basel III, RegML, NIEM)
+  - Reading of large files in ranges and lines (not memory-mapped: that needs unsafe code)
+  - Conversion cache in memory or on disk, with LRU eviction
   - Incremental re-conversion to avoid redundant work
   - Parallel parsing with work stealing (rayon-based)
   - HighPerformanceConverter combining all optimizations
-  - LazyParser, MmapFileReader, PersistentCache, IncrementalConverter
+  - LazyParser, LazyImport, BufferedFileReader, PersistentCache, IncrementalConverter
   - ParallelParser for multi-core utilization (parallel feature)
   - 14 comprehensive tests
 - **Integration modules added (v0.1.9)**
@@ -185,7 +180,7 @@ All v0.1.x, v0.2.x, and v0.3.0 series features complete, plus the v0.3.2 AI-Nati
   - 44 comprehensive tests (9 metrics, 8 CLI, 10 webhooks, 8 DMS, 9 REST API)
 - **New format support modules added (v0.2.0)**
   - BPMN (Business Process Model and Notation) - OMG standard
-  - DMN (Decision Model and Notation) - OMG standard
+  - DMN 1.3 (Decision Model and Notation) - OMG standard: decision tables with FEEL conditions
   - CMMN (Case Management Model and Notation) - OMG standard
   - RuleML (Rule Markup Language)
   - SBVR (Semantics of Business Vocabulary and Business Rules) - OMG standard
@@ -207,36 +202,37 @@ All v0.1.x, v0.2.x, and v0.3.0 series features complete, plus the v0.3.2 AI-Nati
   - FinReg - Financial Regulatory format for compliance rules
   - XBRL - eXtensible Business Reporting Language for financial reporting
   - RegML - Regulation Markup Language for regulatory provisions
-  - MiFID II - Markets in Financial Instruments Directive II reporting
+  - MiFID II - a JSON form of transaction and best execution reports; a part of the ISO 20022 message auth.016 (written only)
   - Basel III - International banking regulatory framework
   - 19 comprehensive tests (4 FinReg, 4 XBRL, 4 RegML, 3 MiFID II, 4 Basel III)
 - **AI Format Converters module added (v0.2.4)**
-  - LLM-assisted format detection with confidence scoring
-  - AI-powered lossy conversion recovery
+  - Format detection by markers; a language model can be asked through `LegalTextModel` (feature `llm`)
+  - Recovery of lost parts by reading the source again
   - Semantic structure inference for unstructured legal text
   - Format migration suggestions with reasoning
   - Automated format documentation generator
   - 9 comprehensive tests
 - **Streaming Conversion v2 module added (v0.2.5)**
-  - Chunked conversion for large files with configurable chunk size
+  - Chunked reading of large files for the formats of `ChunkedConverter::reads_in_chunks`
   - Parallel format processing for simultaneous multi-format conversion
-  - Incremental conversion updates with modification tracking
+  - Incremental conversion updates by the SHA-256 of the content
   - Resumable conversion jobs with checkpoint/restore capabilities
   - Progress tracking with time estimation and throughput metrics
   - ChunkedConverter, ParallelFormatProcessor, IncrementalUpdater, ResumableJob, ProgressTracker
   - 18 comprehensive tests
 - **Round-Trip Fidelity module added (v0.2.6)**
-  - Lossless round-trip verification with detailed analysis
+  - Round-trip verification that compares the statutes field by field
   - Multi-dimensional fidelity scoring (structure, metadata, semantic, syntax)
   - Conversion delta tracking to identify changes
   - Format capability matrices for understanding format limitations
-  - Automatic fallback strategies for unsupported features
-  - Format recommendation system based on capabilities
+  - Fallback strategies for what a target cannot hold, applied by `convert` and `verify_roundtrip`
+  - Format recommendation from a measured conversion
   - FidelityAnalyzer, FidelityScore, ConversionDelta, FormatCapabilityMatrix, FallbackConfig
   - 24 comprehensive tests
 - **Format Validation module added (v0.2.7)**
-  - Schema validation for XML and JSON formats (well-formedness checking)
-  - Semantic validation rules for legal content (statute structure, completeness)
+  - Structure of XML and JSON formats: well-formed (conforming parser), document element of the format
+  - Validation against registered schemas (`FormatValidator::register_schema`); no schemas are included
+  - Semantic validation: the document is imported, and its statutes are examined (fields, conditions that exclude each other, contradictions between statutes)
   - Cross-format consistency checking for comparing conversions
   - Custom validation plugin support for extensibility
   - Detailed validation reports with severity levels (Error, Warning, Info)
@@ -244,22 +240,22 @@ All v0.1.x, v0.2.x, and v0.3.0 series features complete, plus the v0.3.2 AI-Nati
   - ValidationIssue, ValidationReport, FormatValidator, SchemaValidator, SemanticValidator, ConsistencyChecker
   - 24 comprehensive tests
 - **Enterprise integration format support modules added (v0.2.8 - Complete)**
-  - SAP Legal Module - Enterprise legal management system integration
+  - SAP Legal Module - a JSON interchange form defined by Legalis (no SAP system is contacted or known to read it)
   - Salesforce Contract - Salesforce CPQ contract management format
-  - DocuSign - Electronic signature and digital transaction platform
-  - MS Word Legal - Microsoft Word legal add-in format support
-  - PDF Legal - Adobe PDF legal annotations and form fields
+  - DocuSign - envelope JSON (the service is not called)
+  - MS Word Legal - clauses in the content controls of `.docx` files, and a JSON form
+  - PDF Legal - annotations and form fields of PDF files, and a JSON form
   - Contract terms, obligations, clauses, and signing workflows
   - Document metadata, responsible parties, routing order, and annotations
   - Form fields, signatures, legal categories, and conditional logic
   - 20 comprehensive tests (4 per format × 5 formats)
 - **Blockchain format support modules added (v0.2.9 - Complete)**
-  - Solidity - Ethereum smart contract language with NatSpec documentation
+  - Solidity - function declarations and require guards of Ethereum contracts (NatSpec is not read)
   - Vyper - Pythonic Ethereum smart contract language with decorators
   - Cadence - Flow blockchain resource-oriented programming language
   - Move - Aptos/Sui blockchain smart contract language with resource types
   - Blockchain documentation generator - Generate Markdown, HTML, JSON, NatSpec docs
-  - Contract functions, modifiers, state variables, events, and access control
+  - Contract functions, parameters, modifiers and access control (state variables and events are not imported)
   - Resource ownership semantics, capabilities, and abilities
   - Smart contract legal annotation extraction and mapping
   - 37 comprehensive tests (4 Solidity + 5 Vyper + 5 Cadence + 5 Move + 5 blockchain docs + 13 integration)
@@ -320,7 +316,7 @@ All v0.1.x, v0.2.x, and v0.3.0 series features complete, plus the v0.3.2 AI-Nati
 
 ### Performance (v0.1.8) - COMPLETED
 - [x] Add lazy parsing for large documents
-- [x] Add memory-mapped file support
+- [x] Add reading of large files in ranges (`BufferedFileReader`; not memory-mapped)
 - [x] Add conversion result caching
 - [x] Add incremental re-conversion
 - [x] Add parallel parsing with work stealing
@@ -328,7 +324,7 @@ All v0.1.x, v0.2.x, and v0.3.0 series features complete, plus the v0.3.2 AI-Nati
 ### Integration (v0.1.9) - COMPLETED
 - [x] Add CLI tool for standalone conversion
 - [x] Add REST API for conversion service
-- [x] Add webhook notifications for conversions
+- [x] Add webhook notifications for conversions (signed HTTP delivery, feature `net`)
 - [x] Add conversion metrics and logging
 - [x] Add integration with document management systems
 
@@ -359,12 +355,14 @@ All v0.1.x, v0.2.x, and v0.3.0 series features complete, plus the v0.3.2 AI-Nati
 - [x] Add FinReg (Financial Regulatory) format
 - [x] Implement XBRL (eXtensible Business Reporting)
 - [x] Add RegML (Regulation Markup Language)
-- [x] Create MiFID II reporting format
+- [x] Create MiFID II reporting format (JSON form of this library)
+- [x] ISO 20022 auth.016.001.01 transaction report for legal entities, ESMA schema 1.0.3
+- [ ] auth.016: natural persons, other quantity and price kinds, header and file wrapper, a current ESMA schema version
 - [x] Add Basel III compliance format
 
 ### AI Format Converters (v0.2.4) ✅
-- [x] Add LLM-assisted format detection
-- [x] Implement AI-powered lossy conversion recovery
+- [x] Add format detection by markers, with an optional language model
+- [x] Implement lossy conversion recovery from the source
 - [x] Add semantic structure inference
 - [x] Create format migration suggestions
 - [x] Add automated format documentation
@@ -384,7 +382,7 @@ All v0.1.x, v0.2.x, and v0.3.0 series features complete, plus the v0.3.2 AI-Nati
 - [x] Add automatic fallback strategies
 
 ### Format Validation (v0.2.7) ✅
-- [x] Add schema validation for all formats
+- [x] Add validation against registered schemas for the XML and JSON formats (texts of another grammar are checked by their importers)
 - [x] Implement semantic validation rules
 - [x] Add cross-format consistency checking
 - [x] Create custom validation plugins
@@ -394,8 +392,8 @@ All v0.1.x, v0.2.x, and v0.3.0 series features complete, plus the v0.3.2 AI-Nati
 - [x] Add SAP legal module integration
 - [x] Implement Salesforce contract format
 - [x] Add DocuSign envelope conversion
-- [x] Create Microsoft Word legal add-in format
-- [x] Add Adobe PDF legal annotations
+- [x] Read and write clauses in `.docx` files (not: `.doc`, files with a password)
+- [x] Read and write annotations and form fields of PDF files (not: page text, encrypted files, signature validation)
 
 ### Blockchain Format Support (v0.2.9) ✅
 - [x] Add Solidity contract to legal format
@@ -410,16 +408,16 @@ All v0.1.x, v0.2.x, and v0.3.0 series features complete, plus the v0.3.2 AI-Nati
 ### Universal Legal Format (v0.3.0) ✅ Complete
 - [x] Define universal legal interchange format (ULF v1.0.0)
 - [x] Implement canonical form representation (UniversalLegalDocument with provisions, metadata, provenance)
-- [x] Add format negotiation protocol (FormatNegotiator with compatibility scoring)
+- [x] Add format negotiation protocol (FormatNegotiator, by a measured conversion)
 - [x] Create format evolution versioning (UlfVersion, VersionMigrator, UlfFeatures)
-- [x] Add backward/forward compatibility layers (version validation, migration warnings)
+- [x] Add backward/forward compatibility layers (version validation)
 - **Implementation Details**:
   - Created `universal_format.rs` module with 1289 lines
   - ULF v1.0.0 supports temporal validity, cross-references, provenance, extensions, and document structure
-  - Format negotiator analyzes 40+ format compatibility with confidence scoring
-  - Version system supports semantic versioning with migration framework
+  - Format negotiator converts a statute from one format to the other and scores what is kept
+  - Version system supports semantic versioning
   - Added 21 comprehensive tests (6 ULF, 7 negotiation, 8 versioning)
-  - All conversions can now use ULF as lossless intermediate format
+  - ULF can be the intermediate format of a conversion; other versions than 1.0.x have no schema and are refused by `VersionMigrator`
 
 ### Real-Time Format Translation (v0.3.1) ✅ Complete
 - [x] Add live document format translation
@@ -545,9 +543,8 @@ deps (`serde`, `serde_json`, `sha2`); no new dependency, no `scirs2`.
 - [x] Create format archival strategies
 - [x] Add cryptographic agility support
 - **Implementation Details** (completed 2026-06-14):
-  - New module `future_proof/` (mod + 4 submodules), pure-Rust and `scirs2`-free,
-    deterministic and dependency-light (reuses the workspace's `sha2` crate,
-    enabled via `sha2.workspace = true`; no new workspace dependency):
+  - Module `future_proof/` (mod + 5 submodules), pure-Rust and `scirs2`-free,
+    on `legalis-crypto`:
     - `mod.rs` — shared primitives: SHA-256/512/512-256 wrappers, a
       length-prefixed domain-separated `tagged_hash`, constant-time comparison,
       and hex codecs (`to_hex`/`from_hex`/`from_hex_array`).
@@ -562,23 +559,28 @@ deps (`serde`, `serde_json`, `sha2`); no new dependency, no `scirs2`.
       in memory only: across processes the caller keeps the used leaves) and
       authentication paths. Documented as a hash-based OTS, **not** a standardized PQ scheme.
     - `agility.rs` — `AlgorithmRegistry` of digest/signature/KEM descriptors
-      (classical & quantum security bits, life-cycle status) with `recommended`
+      (classical and quantum security bits, life-cycle status) with `recommended`
       and `migration_target`; a versioned `CryptoEnvelope` with
       `is_quantum_resistant`/`weaknesses`/`upgraded` (in-place scheme upgrade);
-      `CryptoSuite` presets; `SignatureScheme` (hash-based implemented; ML-DSA /
-      SLH-DSA / ML-KEM **deferred** as `AlgorithmStatus::Planned` — no heavy
-      lattice dependency added).
+      `CryptoSuite` presets; `SignatureScheme` (hash-based, ML-DSA-65,
+      SLH-DSA-SHA2-128s, all implemented). The catalogue has every post-quantum
+      algorithm of `legalis-crypto`; what is only `Planned` is never
+      quantum-resistant.
     - `archive.rs` — `PreservationArchive`, a self-describing, BagIt-like
-      container with a manifest, lossless `StructuredStatute` payload (reused
-      from `formats_nextgen`), redundant fixity checksums, `MigrationRecord`
+      container with a manifest, `StructuredStatute` payload (reused from
+      `formats_nextgen`, with the exact parts, so that statutes are held whole), redundant fixity checksums, `MigrationRecord`
       history, an optional post-quantum hash-based signature, and a crypto
-      envelope. Includes `verify_fixity`/`sign`/`verify_signature`,
-      `to_bagit_files`/`from_bagit_files`, and `ArchivalStrategy`
+      envelope. Includes `verify_fixity`/`sign`/
+      `verify_signature_with` (a trusted key)/`reprotected`,
+      `to_bagit_files`/`from_bagit_files` (checks all checksums), and `ArchivalStrategy`
       (minimal/standard/maximum-security presets) + `ArchivalPlan` dry-run
       planning with quantum-resistance warnings.
+    - `signed.rs` — `SignedArchive`, an archive signed as a whole with ML-DSA,
+      SLH-DSA or a hybrid, encryption to a recipient with ML-KEM, and
+      `VerifyingArchiveImporter`, which reads only from trusted signers.
   - 1 new `LegalFormat` variant (`PreservationArchive`, extension `lpa.json`)
     with `extension`/`from_extension` and importer/exporter registration; the
-    importer verifies fixity and signatures on import; schema-tagged JSON enables
+    importer verifies fixity on import and warns that it cannot know the signer; schema-tagged JSON enables
     auto-detection. `enhanced.rs` and `coverage.rs` exhaustive matches updated.
   - 39 new tests (7 shared primitives + 6 checksum + 8 hash-signature +
     6 agility + 12 archive/strategy/converter-integration; BagIt round-trip uses
@@ -612,7 +614,7 @@ deps (`serde`, `serde_json`, `sha2`); no new dependency, no `scirs2`.
       `LightFieldParams`; salience-ordered depth-plane assignment, per-element
       ring-spiral placement, depth-derived parallax, and luminance.
     - `spatial_markup.rs` — `SpatialMarkupDocument`/`MarkupNode`; a compact,
-      fully-parseable textual DSL (`#SLM/v1`) encoding per-node transforms,
+      fully-parseable textual DSL (`#SLM/v2`; v1 is read) encoding per-node transforms,
       anchors, and the complete statute payload — lossless without a separate
       provenance blob (`to_markup`/`from_markup`).
     - `metaverse.rs` — `MetaverseScene`/`MetaverseEntity`/`Portal` with

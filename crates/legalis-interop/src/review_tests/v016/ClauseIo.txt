@@ -1,0 +1,65 @@
+[
+  {
+    "name": "Adult Rights",
+    "description": "",
+    "version": "1.0.0",
+    "variables": [],
+    "sections": [
+      {
+        "title": "Main Provision",
+        "content": "The party MAY Right to sign.",
+        "subsections": []
+      },
+      {
+        "title": "Age Requirement 1",
+        "content": "The party must meet the age requirement of 18 years.",
+        "condition": "age >= 18",
+        "subsections": []
+      }
+    ]
+  },
+  {
+    "name": "Tax Duty",
+    "description": "",
+    "version": "1.0.0",
+    "variables": [],
+    "sections": [
+      {
+        "title": "Main Provision",
+        "content": "The party SHALL Pay the tax.",
+        "subsections": []
+      },
+      {
+        "title": "Condition 1",
+        "content": "Additional condition applies.",
+        "condition": "custom_condition",
+        "subsections": []
+      },
+      {
+        "title": "Condition 2",
+        "content": "Additional condition applies.",
+        "condition": "custom_condition",
+        "subsections": []
+      }
+    ]
+  },
+  {
+    "name": "Ban",
+    "description": "",
+    "version": "1.0.0",
+    "variables": [],
+    "sections": [
+      {
+        "title": "Main Provision",
+        "content": "The party SHALL NOT Sell alcohol.",
+        "subsections": []
+      },
+      {
+        "title": "Age Requirement 1",
+        "content": "The party must meet the age requirement of 20 years.",
+        "condition": "age < 20",
+        "subsections": []
+      }
+    ]
+  }
+]

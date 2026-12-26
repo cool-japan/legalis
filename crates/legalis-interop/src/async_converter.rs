@@ -7,8 +7,43 @@
 //!
 //! Requires the `async` feature to be enabled.
 
+use crate::output_names::identity;
 use crate::{ConversionReport, InteropError, InteropResult, LegalConverter, LegalFormat};
 use legalis_core::Statute;
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+
+/// Most files that [`AsyncConverter::batch_convert_files`] works on at a time.
+pub const MAX_CONCURRENT_FILES: usize = 16;
+
+/// Runs `work` for every item, at most `limit` at a time. The results are in
+/// the order of the items; `None` stands for a task that panicked.
+async fn run_bounded<T, R, F>(items: Vec<T>, limit: usize, work: impl Fn(T) -> F) -> Vec<Option<R>>
+where
+    R: Send + 'static,
+    F: Future<Output = R> + Send + 'static,
+{
+    let mut results: Vec<Option<R>> = std::iter::repeat_with(|| None).take(items.len()).collect();
+    let mut running = tokio::task::JoinSet::new();
+    let mut items = items.into_iter().enumerate();
+    loop {
+        while running.len() < limit.max(1)
+            && let Some((n, item)) = items.next()
+        {
+            let task = work(item);
+            running.spawn(async move { (n, task.await) });
+        }
+        match running.join_next().await {
+            Some(Ok((n, result))) => {
+                if let Some(slot) = results.get_mut(n) {
+                    *slot = Some(result);
+                }
+            }
+            Some(Err(_)) => {}
+            None => return results,
+        }
+    }
+}
 
 /// Async wrapper for LegalConverter with async file I/O support.
 pub struct AsyncConverter {
@@ -109,42 +144,73 @@ impl AsyncConverter {
 
     /// Batch converts multiple files asynchronously.
     ///
-    /// Processes all files concurrently for maximum performance.
+    /// At most [`MAX_CONCURRENT_FILES`] files are open and converted at a
+    /// time. Of several conversions with the same output file only the first
+    /// is carried out; the others are errors, and so is a conversion whose
+    /// output is the input of another one.
     ///
     /// # Arguments
     /// * `conversions` - Vector of (input_path, output_path, source_format, target_format) tuples
     ///
     /// # Returns
-    /// Vector of conversion reports
+    /// Vector of conversion reports, in the order of `conversions`
     pub async fn batch_convert_files(
         &mut self,
         conversions: Vec<(String, String, LegalFormat, LegalFormat)>,
     ) -> Vec<InteropResult<ConversionReport>> {
-        let mut tasks = Vec::new();
-
-        for (input, output, source_fmt, target_fmt) in conversions {
-            // Create a new converter for each task to avoid mutable borrow issues
-            let mut converter = AsyncConverter::new();
-            let task = tokio::spawn(async move {
-                converter
+        // Two spellings of a path are one file.
+        let inputs: Vec<String> = conversions
+            .iter()
+            .map(|(input, ..)| identity(Path::new(input)))
+            .collect();
+        let mut readers: HashMap<&str, usize> = HashMap::new();
+        for input in &inputs {
+            *readers.entry(input).or_insert(0) += 1;
+        }
+        let mut outputs = HashSet::new();
+        let conversions: Vec<_> = conversions
+            .into_iter()
+            .zip(&inputs)
+            .map(|(conversion, own)| {
+                let output = identity(Path::new(&conversion.1));
+                // A file may be converted in place, when no other conversion
+                // of the batch reads it.
+                let others = readers.get(output.as_str()).copied().unwrap_or(0)
+                    - usize::from(&output == own);
+                let refused = if others > 0 {
+                    Some("reads")
+                } else if outputs.insert(output) {
+                    None
+                } else {
+                    Some("writes")
+                };
+                (conversion, refused)
+            })
+            .collect();
+        run_bounded(
+            conversions,
+            MAX_CONCURRENT_FILES,
+            |((input, output, source_fmt, target_fmt), refused)| async move {
+                if let Some(what) = refused {
+                    return Err(InteropError::ValidationError(format!(
+                        "another conversion of this batch {what} '{output}'"
+                    )));
+                }
+                AsyncConverter::new()
                     .convert_file(&input, &output, source_fmt, target_fmt)
                     .await
-            });
-            tasks.push(task);
-        }
-
-        let mut results = Vec::new();
-        for task in tasks {
-            match task.await {
-                Ok(result) => results.push(result),
-                Err(e) => results.push(Err(InteropError::ConversionError(format!(
-                    "Task join error: {}",
-                    e
-                )))),
-            }
-        }
-
-        results
+            },
+        )
+        .await
+        .into_iter()
+        .map(|result| {
+            result.unwrap_or_else(|| {
+                Err(InteropError::ConversionError(
+                    "the conversion task did not finish".to_string(),
+                ))
+            })
+        })
+        .collect()
     }
 
     /// Imports from a string (non-async, convenience method).
@@ -288,6 +354,54 @@ scope VotingRights:
         // Cleanup
         fs::remove_file(&input_path).await.ok();
         fs::remove_file(&output_path).await.ok();
+    }
+
+    #[tokio::test]
+    async fn the_number_of_running_tasks_is_bounded() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let running = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let results = run_bounded((0..50usize).collect(), 4, |n| {
+            let (running, peak) = (running.clone(), peak.clone());
+            async move {
+                let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(now, Ordering::SeqCst);
+                // Later items finish earlier within a group.
+                for _ in 0..(4 - n % 4) {
+                    tokio::task::yield_now().await;
+                }
+                running.fetch_sub(1, Ordering::SeqCst);
+                assert_ne!(n, 7, "this task panics");
+                n
+            }
+        })
+        .await;
+        assert_eq!(peak.load(Ordering::SeqCst), 4);
+        for (n, result) in results.into_iter().enumerate() {
+            assert_eq!(result, (n != 7).then_some(n));
+        }
+    }
+
+    #[tokio::test]
+    async fn two_conversions_never_write_one_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name).to_string_lossy().to_string();
+        std::fs::write(path("a"), "RULE A WHEN age >= 1 THEN P MAY one").unwrap();
+        std::fs::write(path("b"), "RULE B WHEN age >= 2 THEN P MAY two").unwrap();
+        let job = |input: &str| {
+            let (from, to) = (LegalFormat::L4, LegalFormat::L4);
+            (path(input), path("out"), from, to)
+        };
+        let results = AsyncConverter::new()
+            .batch_convert_files(vec![job("a"), job("b")])
+            .await;
+        assert!(results[0].is_ok() && results[1].is_err());
+        assert!(
+            std::fs::read_to_string(path("out"))
+                .unwrap()
+                .contains("one")
+        );
     }
 
     #[tokio::test]

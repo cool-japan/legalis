@@ -158,45 +158,45 @@ All 74 workspace crates (16 core + 23 jurisdictions + 35 examples) compile clean
 ### Core Layer
 | Crate | Version | Tests | Description |
 |-------|---------|-------|-------------|
-| `legalis-core` | 0.3.0 | 631 | Core type definitions: `LegalResult`, `Statute`, `Condition`, `Effect`. Case law database, TypedEntity system, hierarchical relationships. |
-| `legalis-dsl` | 0.2.0 | 453 | Parser for the Legal DSL syntax with LSP support, REPL, error recovery, AST optimization. |
-| `legalis-registry` | 0.2.9 | 680 | Central statute registry with distributed Raft consensus, vector search, blockchain anchoring, real-time collaboration. |
+| `legalis-core` | 0.1.7 | 2101 | Core type definitions: `LegalResult`, `Statute`, `Condition`, `Effect`. Case law database, TypedEntity system, hierarchical relationships. |
+| `legalis-dsl` | 0.1.7 | 749 | Parser for the Legal DSL syntax with LSP support, REPL, error recovery, AST optimization. |
+| `legalis-registry` | 0.1.7 | 1419 | Central statute registry with distributed Raft consensus, vector search, blockchain anchoring, real-time collaboration. |
 
 ### Intelligence Layer
 | Crate | Version | Tests | Description |
 |-------|---------|-------|-------------|
-| `legalis-llm` | 0.4.8 | 543 | LLM provider abstraction (OpenAI, Anthropic, Gemini, Ollama) with law compiler, federated learning, neuro-symbolic integration. |
-| `legalis-verifier` | 0.2.9 | 392 | Static analysis with OxiZ SMT solver (Pure Rust), temporal logic (LTL/CTL), formal methods (Coq, Lean 4), distributed verification. |
+| `legalis-llm` | 0.1.7 | 863 | LLM provider abstraction (OpenAI, Anthropic, Gemini, Ollama) with law compiler, federated learning, neuro-symbolic integration. |
+| `legalis-verifier` | 0.1.7 | 1040 | Static analysis with OxiZ SMT solver (Pure Rust), temporal logic (LTL/CTL), formal methods (Coq, Lean 4), distributed verification. |
 
 ### Simulation & Analysis Layer
 | Crate | Version | Tests | Description |
 |-------|---------|-------|-------------|
-| `legalis-sim` | 0.2.9 | 643 | Async simulation engine with GPU acceleration, distributed execution, agent-based modeling, economic/healthcare/urban simulation. |
-| `legalis-diff` | 0.4.0 | ✓ | Statute diffing with AI-powered analysis, ML integration, quantum-ready algorithms, time-travel diffing. |
+| `legalis-sim` | 0.1.7 | 893 | Async simulation engine with GPU acceleration, distributed execution, agent-based modeling, economic/healthcare/urban simulation. |
+| `legalis-diff` | 0.1.7 | 1284 | Statute diffing over every field, three-way merge, Git repositories of statutes, impact analysis, optional language-model explanations, signed audit trails. |
 
 ### Internationalization & Porting Layer
 | Crate | Version | Tests | Description |
 |-------|---------|-------|-------------|
-| `legalis-i18n` | 0.3.4 | 584 | Multi-language support (60+ languages), ICU message format, legal citation formatting (Bluebook, OSCOLA, etc.), RTL support. |
-| `legalis-porting` | 0.3.0 | 298 | Cross-jurisdiction law transfer with cultural adaptation (Soft ODA), multi-hop porting chains, confidence scoring. |
+| `legalis-i18n` | 0.1.7 | 595 | Multi-language support (60+ languages), ICU message format, legal citation formatting (Bluebook, OSCOLA, etc.), RTL support. |
+| `legalis-porting` | 0.1.7 | 486 | Cross-jurisdiction law transfer with cultural adaptation (Soft ODA), multi-hop porting chains, confidence scoring. |
 
 ### Interoperability Layer
 | Crate | Version | Tests | Description |
 |-------|---------|-------|-------------|
-| `legalis-interop` | 0.2.8 | 465 | Import/export for Catala, Stipula, L4, Akoma Ntoso, LegalRuleML, BPMN, DMN formats. |
+| `legalis-interop` | 0.1.7 | 1079 | Import/export for Catala, Stipula, L4, Akoma Ntoso, LegalRuleML, BPMN, DMN formats. |
 
 ### Output Layer
 | Crate | Version | Tests | Description |
 |-------|---------|-------|-------------|
-| `legalis-viz` | 0.2.0 | 453 | Visualization with VR/AR support, 3D/holographic display, AI-powered selection, legal history scrollytelling. |
-| `legalis-chain` | 0.3.7 | ✓ | Smart contract generation (Solidity, WASM, Ink!, Move, Cairo, CosmWasm) with gas optimization, L2 support. |
-| `legalis-lod` | 0.3.9 | 799 | Linked Open Data (RDF/TTL) export, SPARQL queries, OWL reasoning, triple store integration. |
+| `legalis-viz` | 0.1.7 | 718 | Visualization with VR/AR support, 3D/holographic display, AI-powered selection, legal history scrollytelling. |
+| `legalis-chain` | 0.1.7 | 677 | Smart contract generation (Solidity, WASM, Ink!, Move, Cairo, CosmWasm) with gas optimization, L2 support. |
+| `legalis-lod` | 0.1.7 | 1225 | Linked Open Data (RDF/TTL) export, SPARQL queries, OWL reasoning, triple store integration. |
 
 ### Infrastructure Layer
 | Crate | Version | Tests | Description |
 |-------|---------|-------|-------------|
-| `legalis-audit` | 0.2.4 | 529 | Audit trail with blockchain anchoring, Merkle trees, SIEM integration, compliance frameworks (GDPR, SOX, ISO 27001). |
-| `legalis-api` | 0.2.3 | 200 | REST + gRPC + GraphQL APIs with OAuth2/OIDC, WebSocket, SSE, API Gateway features. |
+| `legalis-audit` | 0.1.7 | 1372 | Audit trail with blockchain anchoring, Merkle trees, SIEM integration, compliance frameworks (GDPR, SOX, ISO 27001). |
+| `legalis-api` | 0.1.7 | 524 | REST + gRPC + GraphQL APIs with OAuth2/OIDC, WebSocket, SSE, API Gateway features. |
 | `legalis` (CLI) | 0.2.3 | ✓ | Command-line tool with AI-powered features, interactive TUI, workflow automation, cloud integration. |
 
 ### Jurisdictions

@@ -94,6 +94,10 @@ tls-server = []
 blob-s3 = []
 blob-azure = []
 blob-gcs = []
+# `llm`: the chat requests and answers of language-model services (OpenAI and
+# compatible, Anthropic, Cohere) on this crate's HTTP client. Adds no
+# dependency.
+llm = []
 # Messaging clients, each off by default and implemented in this crate on
 # its TLS configuration: Redis (RESP2 / RESP3, pub/sub), NATS (core protocol
 # and JetStream) and MQTT 3.1.1 / 5.0. None adds a dependency.

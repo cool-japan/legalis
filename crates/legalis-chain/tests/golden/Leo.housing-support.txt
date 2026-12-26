@@ -1,0 +1,54 @@
+// Housing Support Act
+// Contract: housing_support
+//
+// Inputs (a text is the first 31 bytes of the Keccak-256 digest of its UTF-8 bytes, big-endian;
+// current_time is Unix seconds, UTC, and has to be checked by the verifier):
+//   age: age in completed years
+//   income: income in whole units of currency
+//   rel_employment: whether the entity has any relationship employment
+//   residency_months: completed months of residence
+//   in_country_JP: whether the entity is in the country "JP"
+//   has_status: whether the entity has the attribute "status"
+//   attr_status: value of the attribute "status"
+//   pct_ownership: percentage of "ownership"
+
+program statute.aleo {
+    mapping eligible: address => bool;
+
+    // The program cannot be changed after its deployment
+    @noupgrade
+    constructor() {}
+
+    // Check eligibility transition
+    fn check_eligibility(
+        public age: u64,
+        public income: u64,
+        public current_time: u64,
+        public rel_employment: bool,
+        public residency_months: u64,
+        public in_country_JP: bool,
+        public has_status: bool,
+        public attr_status: field,
+        public pct_ownership: u64
+    ) -> bool {
+        assert(current_time >= 1711929600u64);
+        assert(current_time < 2027462400u64);
+        assert(age >= 18u64);
+        assert((income < 30000u64) || ((income < 45000u64) && !rel_employment));
+        assert(residency_months >= 24u64);
+        assert(in_country_JP);
+        assert(has_status);
+        assert((attr_status == 326990385851183136422327464586750518257561456837744505499889716576518002599field) || (attr_status == 405088730762669318877863787745649701902652548218268360807691828288055073509field));
+        assert(pct_ownership <= 50u64);
+        return true;
+    }
+
+    // Apply effect transition (only owner). Grant: Support
+    fn apply_effect(public applicant: address) -> Final {
+        let caller: address = std::ctx::caller();
+        return final {
+            assert_eq(caller, std::ctx::program_owner());
+            eligible.set(applicant, true);
+        };
+    }
+}

@@ -11,7 +11,11 @@
 //! This module provides bidirectional conversion between Cadence contracts
 //! and legalis_core::Statute format.
 
-use crate::{ConversionReport, FormatExporter, FormatImporter, InteropResult, LegalFormat};
+use crate::contract_source::{self, Names, Syntax, UniqueIds, declarations, title};
+use crate::{
+    ConversionReport, FormatExporter, FormatImporter, InteropResult, LegalFormat, loss, prose,
+};
+use legalis_core::text::comment_text;
 use legalis_core::{Condition, Effect, EffectType, Statute};
 use serde::{Deserialize, Serialize};
 
@@ -114,13 +118,13 @@ impl CadenceImporter {
             return Ok(contract);
         }
 
-        // Simple Cadence source code parser
+        // Declarations and conditions of a source
         self.parse_cadence_source(source)
     }
 
     fn parse_cadence_source(&self, source: &str) -> InteropResult<CadenceContract> {
         let mut contract = CadenceContract {
-            name: "Contract".to_string(),
+            name: String::new(),
             resources: Vec::new(),
             functions: Vec::new(),
             fields: Vec::new(),
@@ -145,18 +149,30 @@ impl CadenceImporter {
             }
         }
 
-        // Extract functions (simplified)
-        for line in source.lines() {
-            let trimmed = line.trim();
-            if (trimmed.starts_with("pub fun ") || trimmed.starts_with("access("))
-                && trimmed.contains(" fun ")
-                && let Some(func) = self.parse_function_signature(trimmed)
-            {
-                contract.functions.push(func);
-            }
+        // Extract functions
+        for declaration in declarations(source, Syntax::Fun) {
+            let access = declaration
+                .modifiers
+                .iter()
+                .find(|w| w.starts_with("access(") || w.starts_with("pub") || *w == "priv")
+                .cloned();
+            contract.functions.push(CadenceFunction {
+                name: declaration.name,
+                access: access.unwrap_or_else(|| "access(self)".to_string()),
+                parameters: declaration
+                    .parameters
+                    .into_iter()
+                    .map(|(name, param_type)| CadenceParameter { name, param_type })
+                    .collect(),
+                return_type: declaration.returns,
+                pre_conditions: Vec::new(),
+                post_conditions: Vec::new(),
+                documentation: None,
+            });
         }
 
-        // Extract resources (simplified)
+        // Resources: their names only. Fields, functions and interfaces are
+        // named as missing by `import`.
         for line in source.lines() {
             let trimmed = line.trim();
             if (trimmed.starts_with("pub resource ")
@@ -176,35 +192,6 @@ impl CadenceImporter {
         Ok(contract)
     }
 
-    fn parse_function_signature(&self, line: &str) -> Option<CadenceFunction> {
-        let fun_pos = line.find(" fun ")?;
-        let name_start = fun_pos + " fun ".len();
-        let name_end = line[name_start..].find('(')?;
-        let name = line[name_start..name_start + name_end].to_string();
-
-        let access = if line.starts_with("pub ") {
-            "pub".to_string()
-        } else if line.contains("access(all)") {
-            "access(all)".to_string()
-        } else if line.contains("access(self)") {
-            "access(self)".to_string()
-        } else if line.contains("access(contract)") {
-            "access(contract)".to_string()
-        } else {
-            "access(self)".to_string()
-        };
-
-        Some(CadenceFunction {
-            name,
-            access,
-            parameters: Vec::new(),
-            return_type: None,
-            pre_conditions: Vec::new(),
-            post_conditions: Vec::new(),
-            documentation: None,
-        })
-    }
-
     fn extract_resource_name(&self, line: &str) -> Option<String> {
         let resource_pos = line.find(" resource ")?;
         let name_start = resource_pos + " resource ".len();
@@ -213,17 +200,22 @@ impl CadenceImporter {
             .map(|name_end| line[name_start..name_start + name_end].to_string())
     }
 
-    fn convert_to_statutes(&self, contract: &CadenceContract) -> Vec<Statute> {
+    /// `ids` are the ids that the source states for its functions.
+    fn convert_to_statutes(
+        &self,
+        contract: &CadenceContract,
+        ids: &[Option<String>],
+    ) -> Vec<Statute> {
         let mut statutes = Vec::new();
+        let mut unique = UniqueIds::default();
 
         // Convert each function to a statute
-        for function in &contract.functions {
-            let statute_id = format!(
-                "{}_{}",
-                contract.name.to_lowercase(),
-                function.name.to_lowercase()
-            );
-            let title = format!("{} - {}", contract.name, function.name);
+        for (n, function) in contract.functions.iter().enumerate() {
+            let statute_id = match ids.get(n) {
+                Some(Some(id)) => unique.join(&[id]),
+                _ => unique.join(&[&contract.name.to_lowercase(), &function.name.to_lowercase()]),
+            };
+            let title = title(&contract.name, &function.name);
 
             let effect_type = if function.return_type.is_some() {
                 EffectType::Custom
@@ -250,6 +242,24 @@ impl CadenceImporter {
                 });
             }
 
+            if !function.parameters.is_empty() {
+                let parameters: Vec<String> = function
+                    .parameters
+                    .iter()
+                    .map(|p| format!("{}: {}", p.name, p.param_type))
+                    .collect();
+                statute
+                    .effect
+                    .parameters
+                    .insert("parameters".to_string(), parameters.join(", "));
+            }
+            if let Some(returns) = &function.return_type {
+                statute
+                    .effect
+                    .parameters
+                    .insert("returns".to_string(), returns.clone());
+            }
+
             // Add contract metadata
             statute
                 .effect
@@ -269,11 +279,11 @@ impl CadenceImporter {
 
         // Convert each resource to a statute
         for resource in &contract.resources {
-            let statute_id = format!(
+            let statute_id = unique.join(&[&format!(
                 "{}_resource_{}",
                 contract.name.to_lowercase(),
                 resource.name.to_lowercase()
-            );
+            )]);
             let title = format!("{} - Resource: {}", contract.name, resource.name);
 
             let mut statute = Statute::new(
@@ -315,9 +325,56 @@ impl FormatImporter for CadenceImporter {
 
     fn import(&self, source: &str) -> InteropResult<(Vec<Statute>, ConversionReport)> {
         let contract = self.parse_cadence(source)?;
-        let statutes = self.convert_to_statutes(&contract);
-
         let mut report = ConversionReport::new(LegalFormat::Cadence, LegalFormat::Legalis);
+        let is_source = serde_json::from_str::<serde::de::IgnoredAny>(source).is_err();
+        let read = if is_source {
+            contract_source::read(source, Syntax::Fun)
+        } else {
+            contract_source::Declarations::default()
+        };
+        read.report_unreadable(&mut report);
+        let lines: Vec<usize> = read.functions.iter().map(|d| d.line).collect();
+        let ids = contract_source::stated_ids(source, &lines);
+        let mut statutes = self.convert_to_statutes(&contract, &ids);
+
+        if is_source {
+            if !contract.resources.is_empty() {
+                report.add_warning(
+                    "Of resources only the names are imported, not their fields and interfaces",
+                );
+            }
+            // The lines of `pre { ... }` and `assert(...)`.
+            let inside = std::cell::Cell::new(false);
+            // The statutes of the functions come first, in their order.
+            let functions: Vec<(usize, Option<usize>)> = lines
+                .iter()
+                .enumerate()
+                .map(|(n, line)| (*line, Some(n)))
+                .collect();
+            prose::add_guards(
+                source,
+                &functions,
+                |line| {
+                    if let Some(rest) = line.strip_prefix("pre") {
+                        let rest = rest.trim_start().strip_prefix('{')?.trim();
+                        inside.set(!rest.ends_with('}'));
+                        let guard = rest.trim_end_matches('}').trim();
+                        return (!guard.is_empty()).then(|| guard.to_string());
+                    }
+                    if inside.get() {
+                        inside.set(!line.starts_with('}'));
+                        let guard = !line.starts_with('}') && !line.is_empty();
+                        return guard.then(|| line.to_string());
+                    }
+                    line.strip_prefix("assert(").map(str::to_string)
+                },
+                &mut statutes,
+                &mut report,
+            );
+        }
+        if statutes.is_empty() {
+            crate::check_marks(self, source)?;
+        }
         report.statutes_converted = statutes.len();
 
         if contract.resources.is_empty() && contract.functions.is_empty() {
@@ -346,98 +403,79 @@ impl CadenceExporter {
         Self
     }
 
-    fn convert_to_cadence(&self, statutes: &[Statute]) -> CadenceContract {
-        let contract_name = statutes
-            .first()
-            .and_then(|s| s.effect.parameters.get("contract"))
-            .cloned()
-            .unwrap_or_else(|| "LegalisContract".to_string());
+    fn convert_to_cadence(
+        &self,
+        statutes: &[Statute],
+        report: &mut ConversionReport,
+    ) -> CadenceContract {
+        let name = statutes.first();
+        let name = name.and_then(|s| s.effect.parameters.get("contract"));
+        let name = name.filter(|name| !name.is_empty());
+        contract_source::report_other_values(statutes, "contract", report);
+        let contract_name =
+            Names::new(Syntax::Fun).name(name.map_or("LegalisContract", String::as_str), report);
+        let mut names = Names::new(Syntax::Fun);
 
         let mut functions = Vec::new();
         let mut resources = Vec::new();
 
         for statute in statutes {
             // Check if this is a resource statute
-            if statute.effect.parameters.contains_key("resource") {
-                let resource_name = statute
-                    .effect
-                    .parameters
-                    .get("resource")
-                    .cloned()
-                    .unwrap_or_else(|| statute.id.clone());
-
+            if let Some(resource) = statute.effect.parameters.get("resource") {
                 resources.push(CadenceResource {
-                    name: resource_name,
+                    name: names.name(resource, report),
                     access: "pub".to_string(),
                     fields: Vec::new(),
                     functions: Vec::new(),
                     interfaces: Vec::new(),
                 });
-            } else {
-                // This is a function statute
-                let function_name = statute
-                    .effect
-                    .parameters
-                    .get("function")
-                    .cloned()
-                    .unwrap_or_else(|| statute.id.clone());
-
-                let access = statute
-                    .preconditions
-                    .iter()
-                    .find_map(|cond| {
-                        if let Condition::Custom { description, .. } = cond {
-                            if description.starts_with("Access: ") {
-                                Some(
-                                    description
-                                        .strip_prefix("Access: ")
-                                        .expect(
-                                            "invariant: starts_with checked before strip_prefix",
-                                        )
-                                        .to_string(),
-                                )
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
-                    })
-                    .unwrap_or_else(|| "pub".to_string());
-
-                let pre_conditions: Vec<String> = statute
-                    .preconditions
-                    .iter()
-                    .filter_map(|cond| {
-                        if let Condition::Custom { description, .. } = cond {
-                            if description.starts_with("Precondition: ") {
-                                Some(
-                                    description
-                                        .strip_prefix("Precondition: ")
-                                        .expect(
-                                            "invariant: starts_with checked before strip_prefix",
-                                        )
-                                        .to_string(),
-                                )
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
-                    })
-                    .collect();
-
-                functions.push(CadenceFunction {
-                    name: function_name,
-                    access,
-                    parameters: Vec::new(),
-                    return_type: None,
-                    pre_conditions,
-                    post_conditions: Vec::new(),
-                    documentation: Some(statute.effect.description.clone()),
-                });
+                continue;
             }
+            // This is a function statute
+            let stated = statute.effect.parameters.get("function");
+            let stated = stated.filter(|name| !name.is_empty());
+            let function_name = names.name(stated.unwrap_or(&statute.id), report);
+
+            let texts = || {
+                statute.preconditions.iter().filter_map(|cond| match cond {
+                    Condition::Custom { description } => Some(description.as_str()),
+                    _ => None,
+                })
+            };
+            let access = match texts().find_map(|text| text.strip_prefix("Access: ")) {
+                Some(access) if is_access(access) => access,
+                // One that is not known is lost, and the report says so.
+                Some(_) => "access(self)",
+                None => {
+                    // The importer leaves out `pub`.
+                    if stated.is_none() {
+                        report.add_warning(format!(
+                            "statute '{}' states no access; its function is public",
+                            statute.id
+                        ));
+                    }
+                    "pub"
+                }
+            };
+            // Text that is no expression is not written: the report names
+            // the condition as lost.
+            let pre_conditions = texts()
+                .filter_map(|text| {
+                    text.strip_prefix("Precondition: ")
+                        .or_else(|| text.strip_prefix("Requires: "))
+                })
+                .filter_map(|text| contract_source::expression(text, Syntax::Fun))
+                .collect();
+
+            functions.push(CadenceFunction {
+                name: function_name,
+                access: access.to_string(),
+                parameters: Vec::new(),
+                return_type: None,
+                pre_conditions,
+                post_conditions: Vec::new(),
+                documentation: Some(statute.effect.description.clone()),
+            });
         }
 
         CadenceContract {
@@ -450,7 +488,8 @@ impl CadenceExporter {
         }
     }
 
-    fn generate_cadence_source(&self, contract: &CadenceContract) -> String {
+    /// `ids` are the ids of the statutes of the functions.
+    fn generate_cadence_source(&self, contract: &CadenceContract, ids: &[&str]) -> String {
         let mut output = String::new();
 
         // Contract declaration
@@ -464,17 +503,16 @@ impl CadenceExporter {
         }
 
         // Functions
-        for func in &contract.functions {
+        for (n, func) in contract.functions.iter().enumerate() {
             output.push('\n');
 
             // Function documentation
             if let Some(doc) = &func.documentation {
-                output.push_str(&format!("    /// {}\n", doc));
+                output.push_str(&format!("    /// {}\n", comment_text(doc)));
             }
 
-            // Pre-conditions
-            for pre in &func.pre_conditions {
-                output.push_str(&format!("    // Pre: {}\n", pre));
+            if let Some(id) = ids.get(n) {
+                output.push_str(&format!("    /// {}\n", contract_source::id_comment(id)));
             }
 
             // Function signature
@@ -486,6 +524,13 @@ impl CadenceExporter {
             }
 
             output.push_str(" {\n");
+            if !func.pre_conditions.is_empty() {
+                output.push_str("        pre {\n");
+                for pre in &func.pre_conditions {
+                    output.push_str(&format!("            {pre}\n"));
+                }
+                output.push_str("        }\n");
+            }
             output.push_str("        // Implementation\n");
             output.push_str("    }\n");
         }
@@ -499,6 +544,36 @@ impl CadenceExporter {
 
         output
     }
+
+    /// The source, and what of the statutes had to be changed for it.
+    fn render(&self, statutes: &[Statute]) -> InteropResult<(String, ConversionReport)> {
+        let mut report = ConversionReport::new(LegalFormat::Legalis, LegalFormat::Cadence);
+        report.statutes_converted = statutes.len();
+        if statutes.is_empty() {
+            report.add_warning("No statutes to convert");
+        }
+        let contract = self.convert_to_cadence(statutes, &mut report);
+        let ids: Vec<&str> = statutes
+            .iter()
+            .filter(|s| !s.effect.parameters.contains_key("resource"))
+            .map(|s| s.id.as_str())
+            .collect();
+        Ok((self.generate_cadence_source(&contract, &ids), report))
+    }
+}
+
+/// Whether `text` is an access modifier.
+fn is_access(text: &str) -> bool {
+    let inside = text
+        .strip_prefix("access(")
+        .and_then(|rest| rest.strip_suffix(')'));
+    matches!(text, "pub" | "priv" | "pub(set)")
+        || inside.is_some_and(|inside| {
+            matches!(inside, "all" | "self" | "contract" | "account")
+                || inside
+                    .split([',', '|'])
+                    .all(|name| contract_source::is_identifier(name.trim(), Syntax::Fun))
+        })
 }
 
 impl Default for CadenceExporter {
@@ -513,21 +588,11 @@ impl FormatExporter for CadenceExporter {
     }
 
     fn export(&self, statutes: &[Statute]) -> InteropResult<(String, ConversionReport)> {
-        let contract = self.convert_to_cadence(statutes);
-        let output = self.generate_cadence_source(&contract);
-
-        let mut report = ConversionReport::new(LegalFormat::Legalis, LegalFormat::Cadence);
-        report.statutes_converted = statutes.len();
-
-        if statutes.is_empty() {
-            report.add_warning("No statutes to convert");
-        }
-
-        Ok((output, report))
+        loss::with_report(statutes, LegalFormat::Cadence, |s| self.render(s))
     }
 
-    fn can_represent(&self, _statute: &Statute) -> Vec<String> {
-        Vec::new()
+    fn can_represent(&self, statute: &Statute) -> Vec<String> {
+        loss::unrepresented(statute, LegalFormat::Cadence, |s| self.render(s))
     }
 }
 

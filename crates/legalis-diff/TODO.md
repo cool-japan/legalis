@@ -2,11 +2,44 @@
 
 ## Status Summary
 
-Version: 0.5.9 | Status: Stable | Tests: Passing (862 nextest + 308 doctests) | Warnings: 0
+Crate version: 0.1.7 (the v0.x.y numbers below are roadmap labels, not releases)
 
-All v0.1.x series features through v0.1.9 (Integration) are complete including advanced analytics (v0.2.5) and testing/quality (v0.2.9). Natural Language Processing (v0.2.1) with multi-language support, Collaborative Features (v0.2.4), and Cloud Integration (v0.2.3) including cloud storage backends (S3, Azure, GCS) and distributed diff computation are now complete. Legal-Domain Aware Diffing (v0.3.1) with legislative history, Compliance-Focused Diffing (v0.3.4), Collaborative Diff Review (v0.3.2), and Version Control Integration (v0.3.3) are now complete. Machine Learning Integration (v0.2.0), Time-Travel Diffing (v0.3.5), Cross-Jurisdiction Diffing (v0.3.6), Enterprise Diff Management (v0.3.7), and Machine-Readable Diff Formats (v0.3.8) are now complete. AI-Powered Diff Analysis (v0.3.0) with LLM-based semantic explanations, intent detection, automatic categorization, impact prediction, and AI-assisted merge conflict resolution is now complete. GPU acceleration for large diffs (v0.2.7) and Quantum-Ready Diff Algorithms (v0.3.9) including quantum-inspired similarity, quantum fingerprinting, quantum-safe signing, hybrid classical-quantum computation, and quantum random sampling are now complete. Real-time Diff Streaming (v0.5.1) with WebSocket support, live collaborative editing, incremental streaming, server-sent events, and real-time conflict resolution is now complete. Advanced Caching & Memoization (v0.5.2) with Redis integration, Memcached support, cache invalidation strategies, smart preloading, and multi-level cache hierarchies is now complete. Machine Learning Model Integration (v0.5.3) with custom model training, transfer learning, automated retraining pipeline, model versioning and rollback, and A/B testing is now complete. Blockchain & Distributed Ledger (v0.5.4) — immutable Merkle/proof-of-work diff recording, a gas-metered smart-contract engine driving review workflows, distributed consensus (PoA/PoS/BFT) for diff verification, a metered token ledger for paid API access, and ERC-721-style NFTs for important diffs — is now complete (pure Rust; live public-chain settlement deferred behind the `ChainAnchor` trait). Advanced Visualization (v0.5.5) — a navigable 3-D `Scene3d` diff graph with deterministic force-directed/sphere/layered/grid layouts, VR/AR scene export (A-Frame/X3D/glTF-JSON), interactive graph navigation, real-time collaborative view sessions (shared camera/cursors/annotations with last-writer-wins convergence), and a custom visualization-plugin registry — is now complete (pure Rust; live GPU/WebXR rasterisation deferred behind the `SceneRenderer` trait). Enterprise Features (v0.5.6) — single sign-on (SAML 2.0 / OIDC with real HMAC-SHA256 token validation), LDAP/Active-Directory support (DN parsing, RFC 4515 filters, bind/scoped-search, transitive nested-group resolution), advanced hierarchical RBAC (role inheritance, resource-pattern + ABAC-conditioned permissions, deny-override, group→role mapping), compliance reporting (SOC 2 / GDPR / HIPAA control catalogues + scored reports), and tamper-evident hash-chained enterprise audit logs with retention policies and legal holds — is now complete, implemented as the pure-Rust `governance` module (live IdP-over-HTTP and networked LDAP deferred behind the `SsoProvider` / `DirectoryService` traits). Mobile & Edge Computing (v0.5.7) — a mobile SDK facade (synchronous JSON-in/JSON-out boundary over the diff engine, ready for a UniFFI/cbindgen Swift/Kotlin wrapper), a latency/work-budgeted edge diff engine with a deterministic node scheduler, offline-first diff computation (local snapshot store + append-only replayable operation queue + durable persistence), a Progressive Web App generator (real W3C manifest + Service Worker + offline diff-viewer shell), and cross-platform synchronization (vector-clock causality, delta sync and convergent conflict resolution) — is now complete, implemented as the pure-Rust `mobile` module (the native language binding is deferred behind the `MobileBridge` trait and PWA hosting/browser runtime is external; both have pure-Rust backends/generators). Advanced Analytics & Insights (v0.5.8) — OLS trend-extrapolation predictive analytics, robust (z-score / MAD modified-z) anomaly detection over configurable change metrics, risk-trajectory change-impact forecasting, explainable factor-weighted risk-assessment automation, and a render-agnostic analytics-dashboard data model with JSON export — is now complete as the pure-Rust `analytics` module. Interoperability & Standards (v0.5.9) legal-XML formats — Akoma Ntoso (OASIS LegalDocML act/meta/body/section/article), OASIS LegalRuleML (prescriptive/constitutive statements with obligation/permission/prohibition deontic operators), and CEN MetaLex (FRBR work/expression interchange with a recursive fragment hierarchy) — are now complete as the pure-Rust `legal_xml` module (parsing via the workspace `quick-xml` reader), each round-tripping both the XML document and a `Statute`; ISO/IEC 27001 (organizational ISMS certification) and the umbrella "W3C Web Standards integration" item are deferred as having no actionable code target.
+Items that an earlier version of this file listed as done, and that were found
+not to do what they said, are open again below, with the reason. Not every
+other item has been examined again yet: the modules outside "Work of 0.1.7" are
+under review one after another. The entries
+dated 2026-06-14 describe the state of that day; what changed since then is
+noted next to them.
+
+### Work of 0.1.7
+
+- [x] `diff` compares all fields of a statute; preconditions are aligned by
+  longest common subsequence, exceptions by id
+- [x] Three-way merge of every field, with a conflict per field; no base means
+  that every difference is a conflict
+- [x] Signatures (Ed25519 + ML-DSA by default, checked against a trust store),
+  authenticated encryption and a signed audit trail through `legalis-crypto`;
+  data of 0.1.6 is recognised and never counts as signed
+- [x] Limits on time, operations, depth and sizes for Rhai scripts
+- [x] Anchors on Ethereum, at RFC 3161 time-stamp authorities and in Bitcoin
+  (OpenTimestamps, feature `opentimestamps`); diffs on IPFS (feature `ipfs`)
+- [x] LDAP / Active Directory client behind `DirectoryService`
+- [x] Actions of CI/CD triggers (allow-listed commands without a shell, signed
+  webhooks, mail, commits, pull requests), comments on GitHub and GitLab, and a
+  client of the diff API
+- [x] Word documents with tracked changes and PDF files
+- [x] Similarity by content: Jaccard index and MinHash fingerprints
+- [x] Semantic diff that decides from the conditions whom a change lets in or
+  keeps out, statute equivalence with "not decided" as an answer, and counts in
+  a population of the caller
+- [x] `llm`: OpenAI, Anthropic, local servers and any `LlmBackend`; answers are
+  checked for form, and rule-based descriptions are apart in `llm::rules`
+- [x] `advanced_cache`: Redis and memcached levels, preloading of wanted keys
+- [x] Reviews are approved by every approver, for the diff as it is
+- [x] `learning`: training and measurement for the ML modules to build on
 
 ---
+
 
 ## Completed
 
@@ -45,7 +78,7 @@ All v0.1.x series features through v0.1.9 (Integration) are complete including a
 ## Integration
 
 - [x] Git-style diff interface
-- [x] Hook into version control systems
+- [x] Hook into version control systems (the hooks check something since 0.1.7: `legalis-diff-hook`)
 - [x] Create diff templates for common patterns
 
 ## Testing
@@ -56,7 +89,7 @@ All v0.1.x series features through v0.1.9 (Integration) are complete including a
 
 ## Performance & Optimization
 
-- [x] Implement diff caching and memoization
+- [x] Implement diff caching and memoization (keyed by the whole content since 0.1.7)
 - [x] Add incremental diff support
 - [x] Create batch diff computation
 - [x] Optimize for repeated diffs
@@ -64,7 +97,8 @@ All v0.1.x series features through v0.1.9 (Integration) are complete including a
 ## Advanced Algorithms
 
 - [x] Implement Myers diff algorithm
-- [x] Implement Patience diff algorithm
+- [x] Implement Patience diff algorithm (unique anchors since 0.1.7)
+- [x] Implement Histogram diff algorithm (0.1.7)
 - [x] Add edit distance calculation
 - [x] Support for advanced diff operations
 
@@ -103,8 +137,8 @@ All v0.1.x series features through v0.1.9 (Integration) are complete including a
 ## Enhanced Summarization
 
 - [x] Add detailed summary with confidence scores
-- [x] Provide change detection confidence metrics
-- [x] Include impact assessment confidence
+- [x] Provide change detection confidence metrics (1: the comparison is exact; 0.1.7)
+- [x] Include impact assessment confidence (share of changes with readable values; 0.1.7)
 - [x] Generate analytical insights
 - [x] Break down changes by type (added/removed/modified)
 
@@ -142,7 +176,8 @@ All v0.1.x series features through v0.1.9 (Integration) are complete including a
 
 - [x] CSV export for spreadsheet analysis
 - [x] Batch CSV export for multiple diffs
-- [x] Proper CSV escaping for special characters
+- [x] Proper CSV escaping for special characters (since 0.1.7 also carriage returns
+  and texts that a spreadsheet would run as a formula)
 
 ## Integrated Analysis & Batch Operations
 
@@ -228,7 +263,7 @@ All v0.1.x series features through v0.1.9 (Integration) are complete including a
 ### Pattern Recognition (v0.1.5)
 - [x] Add common amendment pattern library
 - [x] Add pattern-based change suggestions
-- [x] Add anti-pattern detection
+- [x] Add anti-pattern detection (on typed values since 0.1.7; vague wording is an English word list)
 - [x] Add best practice recommendations
 - [x] Add historical pattern learning
 
@@ -243,26 +278,26 @@ All v0.1.x series features through v0.1.9 (Integration) are complete including a
 - [x] Add streaming diff for large statutes
 - [x] Add incremental diff updates
 - [x] Add diff result caching (already implemented in optimization module)
-- [x] Add memory-efficient diff algorithms
+- [x] Add memory-efficient diff algorithms (a byte limit on the changes and batched delivery; 0.1.7)
 
 ### Export Formats (v0.1.8)
-- [x] Add Word track-changes format
-- [x] Add PDF with highlighted changes
+- [x] Add Word track-changes format (`generate_docx`, feature `docx`; a real `.docx` since 0.1.7)
+- [x] Add PDF with highlighted changes (`generate_pdf`, feature `pdf`; HTML only before 0.1.7)
 - [x] Add LaTeX redline format
-- [x] Add unified diff format (patch files)
+- [x] Add unified diff format (a listing to read; `patch` cannot apply it)
 - [x] Add structured changelog (CHANGELOG.md)
 
 ### Integration (v0.1.9)
 - [x] Add Git integration for version control (already implemented in git/vcs modules)
-- [x] Add GitHub/GitLab PR diff integration
-- [x] Add notification webhooks for changes
-- [x] Add diff-based CI/CD triggers
-- [x] Add diff API for external tools
+- [x] Add GitHub/GitLab PR diff integration (`HostingClient`: comments, new pull requests)
+- [x] Add notification webhooks for changes (`WebhookClient`, signed)
+- [x] Add diff-based CI/CD triggers (`TriggerExecutor` carries the actions out)
+- [x] Add diff API for external tools (protocol and client; no server in this workspace answers it yet)
 
 ## Roadmap for 0.2.0 Series
 
 ### Machine Learning Integration (v0.2.0)
-- [x] Add ML-based change classification
+- [x] Add ML-based change classification (logistic regression, measured accuracy; 0.1.7)
 - [x] Implement pattern learning from historical diffs
 - [x] Add anomaly detection for unusual changes
 - [x] Create predictive models for change impact
@@ -284,9 +319,9 @@ All v0.1.x series features through v0.1.9 (Integration) are complete including a
 
 ### Cloud Integration (v0.2.3)
 - [x] Add cloud storage backends (S3, Azure, GCS)
-- [x] Implement distributed diff computation
-- [x] Add webhook integration with cloud services
-- [x] Create REST API for diff operations
+- [x] Implement distributed diff computation (on other machines since 0.1.7: `DiffWorker`, `DistributedCoordinator::connected`)
+- [x] Add webhook integration with cloud services (`integration::WebhookClient` sends to any HTTPS receiver; `api::WebhookNotification` is a data type only)
+- [x] Create REST API for diff operations (types and client; no server)
 - [x] Add authentication and authorization
 
 ### Collaborative Features (v0.2.4)
@@ -297,7 +332,7 @@ All v0.1.x series features through v0.1.9 (Integration) are complete including a
 - [x] Add conflict resolution collaboration
 
 ### Advanced Analytics (v0.2.5)
-- [x] Add time-series analysis of changes
+- [x] Add time-series analysis of changes (with seasonality by calendar month since 0.1.7)
 - [x] Implement change velocity metrics
 - [x] Create compliance drift detection
 - [x] Add risk scoring over time
@@ -305,22 +340,24 @@ All v0.1.x series features through v0.1.9 (Integration) are complete including a
 
 ### Extensibility (v0.2.6)
 - [x] Add plugin system for custom analyzers
-- [x] Create DSL for custom diff rules
+- [x] Create DSL for custom diff rules (regular expressions, formulas, strict parsing since 0.1.7)
 - [x] Implement custom export format plugins
 - [x] Add scripting support (Rhai)
 - [x] Create extension API
 
 ### Performance Optimization (v0.2.7)
-- [x] Implement GPU acceleration for large diffs
+- [ ] Implement GPU acceleration for large diffs — `gpu` uses a device that the
+  application attaches (`compute::ComputeBackend`); this crate has no driver and
+  runs on the CPU, and says so, without one
 - [x] Add incremental compilation for diff cache
 - [x] Create adaptive algorithms based on input
 - [x] Optimize memory usage for streaming
-- [x] Add SIMD optimizations
+- [x] Add SIMD optimizations (vector instructions since 0.1.7, through `wide`; not measured against the standard library)
 
 ### Security Features (v0.2.8)
-- [x] Add cryptographic signing of diffs
+- [x] Add cryptographic signing of diffs (real since 0.1.7)
 - [x] Implement tamper detection
-- [x] Add encryption for sensitive changes
+- [x] Add encryption for sensitive changes (real since 0.1.7)
 - [x] Create audit trail integrity verification
 - [x] Add access control for diff operations
 
@@ -334,28 +371,29 @@ All v0.1.x series features through v0.1.9 (Integration) are complete including a
 ## Roadmap for 0.3.0 Series (Next-Gen Features)
 
 ### AI-Powered Diff Analysis (v0.3.0)
-- [x] Add LLM-based semantic diff explanation
-- [x] Implement intent detection for changes
+- [x] Add LLM-based semantic diff explanation (asks a model since 0.1.7)
+- [x] Implement intent detection for changes (asks a model since 0.1.7)
 - [x] Add automatic change categorization
-- [x] Create impact prediction from diffs
-- [x] Add AI-assisted merge conflict resolution
+- [x] Create impact prediction from diffs (asks a model since 0.1.7)
+- [x] Add AI-assisted merge conflict resolution (asks a model since 0.1.7)
 
 ### Legal-Domain Aware Diffing (v0.3.1)
 - [x] Add article/section structure awareness
-- [x] Implement citation reference tracking
-- [x] Add defined term propagation analysis
-- [x] Create cross-reference impact detection
-- [x] Add legislative history integration
+- [x] Implement citation reference tracking (a fixed grammar of citation forms; 0.1.7)
+- [x] Add defined term propagation analysis (definitions written as `"Term" means` or `「用語」とは`)
+- [x] Create cross-reference impact detection (ids and cited sections; 0.1.7)
+- [x] Add legislative history integration (quotes statements of purpose; 0.1.7)
 
 ### Collaborative Diff Review (v0.3.2)
-- [x] Add real-time collaborative diff viewing
+- [ ] Add real-time collaborative diff viewing — `collaborative_review` keeps the
+  state of a session in memory and sends nothing
 - [x] Implement commenting and annotation system
 - [x] Add approval workflow integration
 - [x] Create change request management
-- [x] Add stakeholder notification system
+- [x] Add stakeholder notification system (kept per user in memory; not sent)
 
 ### Version Control Integration (v0.3.3)
-- [x] Add native Git integration for statutes
+- [x] Add native Git integration for statutes (local repositories; fetch, push and commit signatures are left to Git)
 - [x] Implement Git LFS for large statute sets
 - [x] Add branch comparison for statute variants
 - [x] Create pull request diff integration
@@ -364,7 +402,7 @@ All v0.1.x series features through v0.1.9 (Integration) are complete including a
 ### Compliance-Focused Diffing (v0.3.4)
 - [x] Add regulatory change impact assessment
 - [x] Implement breaking change detection
-- [x] Add backward compatibility analysis
+- [x] Add backward compatibility analysis (breaking changes decided on values; 0.1.7)
 - [x] Create compliance gap identification
 - [x] Add enforcement date tracking
 
@@ -377,10 +415,10 @@ All v0.1.x series features through v0.1.9 (Integration) are complete including a
 
 ### Cross-Jurisdiction Diffing (v0.3.6)
 - [x] Add equivalent statute matching
-- [x] Implement jurisdiction-aware normalization
-- [x] Add multilingual diff alignment
+- [x] Implement jurisdiction-aware normalization (small tables of English terms; 0.1.7)
+- [x] Add multilingual diff alignment (sentence alignment by length, Gale-Church; says nothing about meaning)
 - [x] Create harmonization gap detection
-- [x] Add treaty comparison support
+- [x] Add treaty comparison support (`compare_treaty_coverage`, against the articles given)
 
 ### Enterprise Diff Management (v0.3.7)
 - [x] Add diff archiving and retention
@@ -391,17 +429,17 @@ All v0.1.x series features through v0.1.9 (Integration) are complete including a
 
 ### Machine-Readable Diff Formats (v0.3.8)
 - [x] Add OpenAPI diff specification
-- [x] Implement JSON Patch (RFC 6902) support
+- [x] Implement JSON Patch (RFC 6902) support (over the statute JSON, with apply; 0.1.7)
 - [x] Add JSON Merge Patch (RFC 7386) support
 - [x] Create GraphQL schema diff
-- [x] Add protobuf diff serialization
+- [x] Add protobuf diff serialization (`encode_protobuf` / `decode_protobuf`; 0.1.7)
 
 ### Quantum-Ready Diff Algorithms (v0.3.9)
-- [x] Add quantum-inspired similarity algorithms
-- [x] Implement quantum fingerprinting for large statutes
-- [x] Add quantum-safe diff signing
+- [x] Add quantum-inspired similarity algorithms (classical since 0.1.7: Jaccard index of shingles)
+- [x] Implement quantum fingerprinting for large statutes (classical: MinHash)
+- [x] Add quantum-safe diff signing (real since 0.1.7)
 - [x] Create hybrid classical-quantum diff computation
-- [x] Add quantum random sampling for large comparisons
+- [x] Add quantum random sampling for large comparisons (classical: pseudo-random excerpts)
 
 ## Roadmap for 0.4.0 Enhancements (Completed)
 
@@ -416,33 +454,33 @@ All v0.1.x series features through v0.1.9 (Integration) are complete including a
 ### Performance Benchmarks (v0.4.0)
 - [x] Cloud storage operation benchmarks
 - [x] Distributed computation benchmarks
-- [x] GPU batch processing benchmarks
-- [x] LLM analysis benchmarks
+- [x] Batch processing benchmark of `gpu` (without a device)
+- [x] Benchmarks of the analysis by rules (`llm::rules`)
 - [x] Quantum algorithm benchmarks
 - [x] Comprehensive pipeline benchmarks
 
 ## Roadmap for 0.5.0 Series (Future)
 
 ### Real-time Diff Streaming (v0.5.1)
-- [x] WebSocket-based real-time diff updates
-- [x] Live collaborative editing with diff tracking
+- [x] WebSocket-based real-time diff updates (`EventServer`, since 0.1.7)
+- [x] Live collaborative editing with diff tracking (changes are carried out since 0.1.7; sessions live in memory)
 - [x] Incremental diff streaming for large documents
-- [x] Server-sent events for diff notifications
-- [x] Real-time conflict resolution
+- [x] Server-sent events for diff notifications (sent since 0.1.7)
+- [x] Real-time conflict resolution (a real merge since 0.1.7)
 
 ### Advanced Caching & Memoization (v0.5.2)
-- [x] Redis integration for distributed caching
-- [x] Memcached support for high-performance caching
+- [x] Redis integration for distributed caching (real since 0.1.7)
+- [x] Memcached support for high-performance caching (real since 0.1.7)
 - [x] Cache invalidation strategies
-- [x] Smart cache preloading
-- [x] Multi-level cache hierarchies
+- [x] Cache preloading of wanted keys (`preload_with`, since 0.1.7)
+- [x] Two cache levels (the configured backends are used since 0.1.7)
 
 ### Machine Learning Model Integration (v0.5.3)
-- [x] Custom ML model training from diff history
-- [x] Transfer learning for domain-specific diffs
-- [x] Automated model retraining pipeline
+- [x] Custom ML model training from diff history (logistic regression by mini-batch gradient descent, measured history; real since 0.1.7)
+- [x] Transfer learning for domain-specific diffs (fine-tuning with a pull towards the base coefficients; 0.1.7)
+- [x] Automated model retraining pipeline (metrics measured on held-out examples; 0.1.7)
 - [x] Model versioning and rollback
-- [x] A/B testing for ML predictions
+- [x] A/B testing for ML predictions (recorded outcomes and a two-proportion z-test; 0.1.7)
 
 ### Blockchain & Distributed Ledger (v0.5.4)
 - [x] Immutable diff recording on blockchain
@@ -464,24 +502,32 @@ All v0.1.x series features through v0.1.9 (Integration) are complete including a
 - **Smart contracts** (`contract.rs`): `SmartContract`/`Clause`/`Trigger`
   (composable predicate AST) /`Action`, executed by a deterministic,
   gas-metered `ContractEngine` that drives a `LegalWorkflow` lifecycle state
-  machine (proposed → review → approved → enacted, plus freeze/reject).
+  machine (proposed → review → approved → enacted, plus freeze/reject). Since
+  0.1.7 a `LegalWorkflow` counts one approval at most, because it has no names;
+  `ReviewWorkflow` (`review.rs`) takes the signed approvals of a fixed set of
+  approvers, one each.
 - **Distributed consensus** (`consensus.rs`): `ConsensusEngine`/`Validator`/
   `Vote`/`Proposal`/`ConsensusOutcome` — PoA round-robin proposer selection,
-  stake-weighted deterministic PoS election, and a BFT 2/3 voting tally with
-  equivocation detection and `f = (n-1)/3` fault tolerance.
+  stake-weighted deterministic PoS election, and a 2/3 voting tally with
+  equivocation detection. Since 0.1.7 only a `SignedVote` counts, and an
+  `Equivocation` is a proof. Votes are brought to the engine by the caller; it
+  is no network protocol.
 - **Token ledger for paid API** (`token.rs`): `TokenLedger`/`TokenTransaction`/
   `PricingTable`/`ApiOperation`/`UsageReport` — integer-exact, overflow-checked
   accounting with key-derived address ownership, nonce replay protection,
   supply conservation, a deterministic state root, and metered pay-per-call
-  pricing.
+  pricing. Since 0.1.7 the owner of an account signs every operation
+  (`SignedTransaction`); a secret of 0.1.6 no longer spends.
 - **NFTs for important diffs** (`nft.rs`): `NftRegistry`/`DiffNft`/`NftMetadata`/
   `ProvenanceEntry` — ERC-721-style minting (deterministic token ids, duplicate
   rejection), ownership transfer/burn with a tamper-evident provenance
-  hash-chain, token-URI serialization, and an `is_mint_worthy` heuristic.
-- **Deferred external binding**: live public-chain settlement (Ethereum/Bitcoin
-  RPC) is abstracted behind the `ChainAnchor` trait with `InMemoryAnchor` and
-  `FileAnchor` backends provided; a networked backend can be added without
-  changing callers.
+  hash-chain, token-URI serialization, and an `is_mint_worthy` heuristic. Since
+  0.1.7 the owner signs a transfer or burn (`SignedNftOperation`), and an
+  `NftProof` shows it to others.
+- **Public chains**: `ChainAnchor` has the local `InMemoryAnchor` and
+  `FileAnchor`; 0.1.7 added `blockchain::anchoring` (Ethereum, RFC 3161,
+  OpenTimestamps) and `blockchain::content_address` (IPFS). Consensus votes
+  are signed with `blockchain::authorization`.
 
 Tests: 84 new `#[test]`s + 3 doctests, all green. Crate suite 529 → 613 tests
 (nextest), 285 doctests; `cargo clippy -p legalis-diff --all-targets -- -D
@@ -569,16 +615,17 @@ SHA-256 / HMAC-SHA256 throughout (existing workspace `sha2` + `hex` deps).
   (SOC 2 / GDPR / HIPAA) built-in `Control` catalogues, `ComplianceAssessment`,
   scored `ComplianceReport` (`generate_report`, JSON + Markdown) with findings /
   recommendations, and a `SecurityPosture` capability mapping that auto-populates
-  controls (tying RBAC / audit-log / encryption posture to controls).
+  controls (tying RBAC / audit-log / encryption posture to controls). Its flags
+  are declarations; since 0.1.7 a control that asks for more than its flag states
+  counts as partially fulfilled at most.
 - **Enterprise audit logs** (`audit_log.rs`): `EnterpriseAuditLog` — an
   append-only **SHA-256 hash-chained**, tamper-evident log (`verify_integrity`),
   `RetentionPolicy` (max-age / max-entries / min-retention floor / freeze),
   **legal holds**, verifiable prefix purge with checkpoint hashing, query
   filtering and CSV/JSON export.
-- **Deferred external bindings**: live IdP-over-HTTP (SAML redirect/POST, OIDC
-  discovery + JWKS + RSA) and live networked LDAP/AD are abstracted behind the
-  `SsoProvider` and `DirectoryService` traits with pure-Rust in-memory backends
-  provided; networked backends can be added without changing callers.
+- **External systems**: 0.1.7 added `LdapDirectory`, and `OidcSignIn` and
+  `SamlSignIn` for OpenID Connect and SAML 2.0 identity providers. The in-memory
+  provider only checks tokens it issued.
 
 Tests: 49 new `#[test]`s + 6 doctests, all green. Crate suite 680 → 729 tests
 (nextest), 289 → 295 doctests; `cargo clippy -p legalis-diff --all-targets -- -D
@@ -606,7 +653,8 @@ helpers (existing workspace `sha2` + `hex`) underpin the five sub-modules.
 - **Edge low-latency diffing** (`edge.rs`): `EdgeDiffer` computes a diff under an
   explicit `EdgeBudget` (work-unit budget + optional wall-clock deadline) — change
   cap, value truncation to bound memory, byte-identical fast-path, early-exit
-  `truncated` flag, and an O(1) `quick_severity` triage mode; `EdgeScheduler`
+  `truncated` flag, and a `quick_severity` mode that gives the severity of the
+  full diff without keeping its changes; `EdgeScheduler`
   deterministically places `EdgeJob`s onto the best `EdgeNode` by
   capacity/load/network, skipping unhealthy, offline or under-provisioned nodes.
 - **Offline-first** (`offline.rs`): `OfflineEngine` keeps a local snapshot store
@@ -623,7 +671,9 @@ helpers (existing workspace `sha2` + `hex`) underpin the five sub-modules.
   devices using `VectorClock` causality, `delta_since` delta sync and a convergent
   total-order resolution (Lamport-projection primary key + `ConflictResolution`
   tiebreak), so `sync_pair` drives two replicas to an identical `state_digest`;
-  concurrent edits are recorded as `SyncConflict`s and tombstones replicate.
+  concurrent edits are recorded as `SyncConflict`s and tombstones replicate. Since
+  0.1.7 an operation whose id is not that of its content is refused; who sent it
+  is not checked here.
 - **Deferred external bindings**: the *native* mobile language binding (UniFFI /
   cbindgen + Swift/Kotlin, Keychain / Android Keystore, APNs / FCM) is abstracted
   behind the `sdk::MobileBridge` trait with a complete pure-Rust

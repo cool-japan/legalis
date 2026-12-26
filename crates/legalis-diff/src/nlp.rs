@@ -32,6 +32,8 @@
 //! // Output: "The statute 'tax-credit' has been modified with moderate impact..."
 //! ```
 
+use crate::fields::{MetadataField, metadata_decides_applicability, metadata_field};
+use crate::semantic::{SemanticChangeType, analyze_semantic_change};
 use crate::{Change, ChangeTarget, ChangeType, Severity, StatuteDiff};
 use serde::{Deserialize, Serialize};
 
@@ -338,49 +340,52 @@ pub fn extract_intent(diff: &StatuteDiff) -> String {
 
     let mut intents = Vec::new();
 
-    // Analyze the pattern of changes
-    let has_precondition_relaxation = diff.changes.iter().any(|c| {
-        matches!(&c.target, ChangeTarget::Precondition { .. })
-            && c.change_type == ChangeType::Removed
+    let types_of = |concerned: &dyn Fn(&ChangeTarget) -> bool| -> Vec<SemanticChangeType> {
+        let changes = diff.changes.iter();
+        changes
+            .filter(|c| concerned(&c.target))
+            .map(|c| analyze_semantic_change(c).semantic_type)
+            .collect()
+    };
+    let requirements = types_of(&|target| {
+        matches!(target, ChangeTarget::Precondition { .. })
+            || metadata_field(target) == Some(MetadataField::Exception)
     });
-
-    let has_precondition_tightening = diff.changes.iter().any(|c| {
-        matches!(&c.target, ChangeTarget::Precondition { .. }) && c.change_type == ChangeType::Added
+    let reach = types_of(&|target| {
+        metadata_decides_applicability(target)
+            && metadata_field(target) != Some(MetadataField::Exception)
     });
-
-    let has_effect_change = diff
-        .changes
-        .iter()
-        .any(|c| matches!(&c.target, ChangeTarget::Effect));
-
-    let has_title_change = diff
-        .changes
-        .iter()
-        .any(|c| matches!(&c.target, ChangeTarget::Title));
-
-    let has_discretion_change = diff
-        .changes
-        .iter()
-        .any(|c| matches!(&c.target, ChangeTarget::DiscretionLogic));
+    let has_effect_change = !types_of(&|t| matches!(t, ChangeTarget::Effect)).is_empty();
+    let has_title_change = !types_of(&|t| matches!(t, ChangeTarget::Title)).is_empty();
+    let has_discretion_change =
+        !types_of(&|t| matches!(t, ChangeTarget::DiscretionLogic)).is_empty();
 
     // Infer intent from change patterns
-    if has_precondition_relaxation {
+    if requirements.contains(&SemanticChangeType::ScopeExpansion) {
         intents.push("expand eligibility to include more people or entities".to_string());
     }
 
-    if has_precondition_tightening {
+    if requirements.contains(&SemanticChangeType::ScopeReduction) {
         intents.push("restrict eligibility to a more specific group".to_string());
+    }
+
+    if requirements.contains(&SemanticChangeType::IntentChange) {
+        intents.push("change who is eligible".to_string());
+    }
+
+    if !requirements.is_empty() && intents.is_empty() {
+        intents.push("restate requirements without changing who is eligible".to_string());
+    }
+
+    if reach.contains(&SemanticChangeType::IntentChange) {
+        intents.push("change when, where or to whom the statute applies".to_string());
     }
 
     if has_effect_change {
         intents.push("modify what happens when the statute applies".to_string());
     }
 
-    if has_title_change
-        && !has_effect_change
-        && !has_precondition_relaxation
-        && !has_precondition_tightening
-    {
+    if has_title_change && intents.is_empty() {
         intents.push("clarify or update the statute's name without functional changes".to_string());
     }
 

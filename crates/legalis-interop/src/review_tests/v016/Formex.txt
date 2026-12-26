@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<FORMEX>
+  <ACT>
+    <ENACTING.TERMS>
+      <ARTICLE>
+  <NO.P>1</NO.P>
+  <TITRE>Adult Rights</TITRE>
+  <ALINEA>The party may Right to sign.</ALINEA>
+</ARTICLE>
+      <ARTICLE>
+  <NO.P>2</NO.P>
+  <TITRE>Tax Duty</TITRE>
+  <ALINEA>The party shall Pay the tax.</ALINEA>
+</ARTICLE>
+      <ARTICLE>
+  <NO.P>3</NO.P>
+  <TITRE>Ban</TITRE>
+  <ALINEA>The party shall not Sell alcohol.</ALINEA>
+</ARTICLE>
+    </ENACTING.TERMS>
+  </ACT>
+</FORMEX>

@@ -1,0 +1,100 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.22;
+
+import {Test} from "forge-std/Test.sol";
+import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
+import {Register} from "../src/Register.sol";
+
+// Upgrade tests for Register, derived from its source.
+// Run with: forge test --match-contract RegisterUpgradeTest
+
+address constant OWNER = address(0xA11CE);
+address constant STRANGER = address(0xBAD);
+
+/// Stands for the next version. Replace it by yours to test that one.
+contract RegisterNext is Register {
+    uint256 public addedByNextVersion;
+
+    function setAddedByNextVersion(uint256 value) external {
+        addedByNextVersion = value;
+    }
+}
+
+contract RegisterUpgradeTest is Test {
+    Register internal target;
+    address internal implementation;
+
+    function setUp() public {
+        vm.startPrank(OWNER);
+        implementation = address(new Register());
+        target = Register(payable(address(new ERC1967Proxy(implementation, abi.encodeWithSignature("initialize(address,string)", OWNER, string("first"))))));
+        vm.stopPrank();
+    }
+
+    function _upgrade(address caller, address next) private returns (bool) {
+        vm.prank(caller);
+        (bool accepted, ) = address(target).call(
+            abi.encodeWithSignature("upgradeToAndCall(address,bytes)", next, "")
+        );
+        return accepted;
+    }
+
+    /// Calls every function that a test can give values to; some may refuse them
+    function _act() private {
+        _call(target.owner(), abi.encodeWithSignature("enter(uint256)", uint256(42)));
+        _call(target.owner(), abi.encodeWithSignature("rename(string)", string("sample 42")));
+        _call(target.owner(), abi.encodeWithSignature("set(address,uint256)", address(uint160(0xB0B00 + 42)), uint256(42)));
+    }
+
+    function _call(address caller, bytes memory data) private returns (bool accepted) {
+        vm.prank(caller);
+        (accepted, ) = address(target).call(data);
+    }
+
+    /// What the functions that only read return
+    function _state() private view returns (bytes memory state) {
+        state = abi.encode(state, _read(abi.encodeWithSignature("count()")));
+        state = abi.encode(state, _read(abi.encodeWithSignature("title()")));
+        state = abi.encode(state, _read(abi.encodeWithSignature("entries(address)", address(uint160(0xB0B00 + 42)))));
+        state = abi.encode(state, _read(abi.encodeWithSignature("list(uint256)", uint256(42))));
+        state = abi.encode(state, _read(abi.encodeWithSignature("owner()")));
+    }
+
+    function _read(bytes memory data) private view returns (bytes memory) {
+        (bool accepted, bytes memory answer) = address(target).staticcall(data);
+        return abi.encode(accepted, answer);
+    }
+
+    /// The next version finds the state of this one, and its own variable is apart
+    function test_upgrade_keepsTheState() public {
+        bytes memory empty = _state();
+        _act();
+        bytes memory state = _state();
+        assertTrue(keccak256(state) != keccak256(empty), "nothing to keep: add calls to _act");
+        assertTrue(_upgrade(target.owner(), address(new RegisterNext())), "upgrade");
+        assertEq(_state(), state, "state after the upgrade");
+        RegisterNext upgraded = RegisterNext(payable(address(target)));
+        assertEq(upgraded.addedByNextVersion(), 0, "the new variable is not empty");
+        upgraded.setAddedByNextVersion(7);
+        assertEq(_state(), state, "the new variable overwrites the state");
+        assertEq(upgraded.addedByNextVersion(), 7);
+    }
+
+    function test_strangersCannotUpgrade() public {
+        assertFalse(_upgrade(STRANGER, address(new RegisterNext())), "a stranger upgraded the contract");
+        assertTrue(_upgrade(target.owner(), address(new RegisterNext())), "upgrade");
+        assertFalse(_upgrade(STRANGER, implementation), "a stranger went back");
+    }
+
+    function test_initializerRunsOnce() public {
+        assertFalse(_call(target.owner(), abi.encodeWithSignature("initialize(address,string)", OWNER, string("first"))), "initialized twice");
+        assertTrue(_upgrade(target.owner(), address(new RegisterNext())), "upgrade");
+        assertFalse(_call(target.owner(), abi.encodeWithSignature("initialize(address,string)", OWNER, string("first"))), "initialized after the upgrade");
+    }
+
+    /// Nobody can take over the contract behind the proxy
+    function test_implementationIsClosed() public {
+        (bool accepted, ) = implementation.call(abi.encodeWithSignature("initialize(address,string)", OWNER, string("first")));
+        assertFalse(accepted, "the implementation can be initialized");
+    }
+}

@@ -1277,6 +1277,30 @@ pub enum DiffFormat {
     Markdown,
 }
 
+/// Severity from which `legalis diff --fail-on` fails.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum DiffSeverity {
+    /// Any change with an impact
+    Minor,
+    /// Adjusted thresholds and more
+    Moderate,
+    /// New requirements, other outcomes and more
+    Major,
+    /// Complete restructuring only
+    Breaking,
+}
+
+impl From<DiffSeverity> for legalis_diff::Severity {
+    fn from(severity: DiffSeverity) -> Self {
+        match severity {
+            DiffSeverity::Minor => legalis_diff::Severity::Minor,
+            DiffSeverity::Moderate => legalis_diff::Severity::Moderate,
+            DiffSeverity::Major => legalis_diff::Severity::Major,
+            DiffSeverity::Breaking => legalis_diff::Severity::Breaking,
+        }
+    }
+}
+
 /// Visualization format options.
 #[derive(Clone, Debug, Default, clap::ValueEnum)]
 pub enum VizFormat {

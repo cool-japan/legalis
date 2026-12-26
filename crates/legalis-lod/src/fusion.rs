@@ -8,7 +8,7 @@
 //! - Provenance tracking for fused data
 
 use crate::{RdfValue, Triple};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// Cross-ontology mapping between different vocabularies.
 #[derive(Debug, Clone)]
@@ -89,8 +89,13 @@ impl OntologyMapping {
 pub struct EntityResolver {
     /// Similarity threshold for matching
     threshold: f64,
-    /// Known equivalence links (entity1 -> entity2)
-    equivalences: HashMap<String, String>,
+    /// Known equivalence links, each once
+    links: BTreeSet<(String, String)>,
+    /// The class of every linked entity
+    class_of: HashMap<String, usize>,
+    /// The members of every class, the smallest is its canonical form; empty
+    /// for a class that became part of another
+    classes: Vec<BTreeSet<String>>,
 }
 
 impl EntityResolver {
@@ -98,16 +103,44 @@ impl EntityResolver {
     pub fn new(threshold: f64) -> Self {
         Self {
             threshold: threshold.clamp(0.0, 1.0),
-            equivalences: HashMap::new(),
+            links: BTreeSet::new(),
+            class_of: HashMap::new(),
+            classes: Vec::new(),
         }
     }
 
-    /// Adds a known equivalence link.
+    /// Adds a known equivalence link. Equivalence is transitive: with links
+    /// from A to B and from B to C, all three are one entity.
     pub fn add_equivalence(&mut self, entity1: impl Into<String>, entity2: impl Into<String>) {
         let e1 = entity1.into();
         let e2 = entity2.into();
-        self.equivalences.insert(e1.clone(), e2.clone());
-        self.equivalences.insert(e2, e1);
+        if e1 == e2 {
+            return;
+        }
+        let (c1, c2) = (self.class(&e1), self.class(&e2));
+        if c1 != c2 {
+            let (small, large) = if self.classes[c1].len() < self.classes[c2].len() {
+                (c1, c2)
+            } else {
+                (c2, c1)
+            };
+            for member in std::mem::take(&mut self.classes[small]) {
+                self.class_of.insert(member.clone(), large);
+                self.classes[large].insert(member);
+            }
+        }
+        self.links.insert(if e1 < e2 { (e1, e2) } else { (e2, e1) });
+    }
+
+    /// The class of an entity, a new one when it has none.
+    fn class(&mut self, entity: &str) -> usize {
+        if let Some(&class) = self.class_of.get(entity) {
+            return class;
+        }
+        let class = self.classes.len();
+        self.classes.push(BTreeSet::from([entity.to_string()]));
+        self.class_of.insert(entity.to_string(), class);
+        class
     }
 
     /// Finds potential matches based on string similarity.
@@ -125,42 +158,31 @@ impl EntityResolver {
         matches
     }
 
-    /// Resolves an entity to its canonical form.
+    /// Resolves an entity to its canonical form: the first in alphabetical
+    /// order of all entities equivalent to it.
     pub fn resolve(&self, entity: &str) -> String {
-        self.equivalences
+        self.class_of
             .get(entity)
-            .cloned()
-            .unwrap_or_else(|| entity.to_string())
+            .and_then(|&class| self.classes[class].first())
+            .map_or_else(|| entity.to_string(), String::clone)
     }
 
     /// Generates owl:sameAs triples for equivalences.
     pub fn generate_sameas_triples(&self) -> Vec<Triple> {
-        let mut triples = Vec::new();
-        let mut seen = HashSet::new();
-
-        for (e1, e2) in &self.equivalences {
-            let key = if e1 < e2 {
-                (e1.clone(), e2.clone())
-            } else {
-                (e2.clone(), e1.clone())
-            };
-
-            if seen.insert(key.clone()) {
-                triples.push(Triple {
-                    subject: key.0,
-                    predicate: "owl:sameAs".to_string(),
-                    object: RdfValue::Uri(key.1),
-                });
-            }
-        }
-
-        triples
+        self.links
+            .iter()
+            .map(|(e1, e2)| Triple {
+                subject: e1.clone(),
+                predicate: "owl:sameAs".to_string(),
+                object: RdfValue::Uri(e2.clone()),
+            })
+            .collect()
     }
 
     fn string_similarity(&self, s1: &str, s2: &str) -> f64 {
         // Simple Levenshtein distance-based similarity
         let distance = levenshtein_distance(s1, s2);
-        let max_len = s1.len().max(s2.len());
+        let max_len = s1.chars().count().max(s2.chars().count());
         if max_len == 0 {
             1.0
         } else {
@@ -170,7 +192,7 @@ impl EntityResolver {
 
     /// Returns the number of equivalences.
     pub fn num_equivalences(&self) -> usize {
-        self.equivalences.len() / 2 // Divided by 2 because we store bidirectional
+        self.links.len()
     }
 }
 
@@ -490,14 +512,33 @@ mod tests {
         let mut resolver = EntityResolver::new(0.8);
         resolver.add_equivalence("http://ex.org/Alice", "http://other.org/AliceSmith");
 
-        assert_eq!(
-            resolver.resolve("http://ex.org/Alice"),
-            "http://other.org/AliceSmith"
-        );
-        assert_eq!(
-            resolver.resolve("http://other.org/AliceSmith"),
-            "http://ex.org/Alice"
-        );
+        for name in ["http://ex.org/Alice", "http://other.org/AliceSmith"] {
+            assert_eq!(resolver.resolve(name), "http://ex.org/Alice");
+        }
+        assert_eq!(resolver.num_equivalences(), 1);
+    }
+
+    #[test]
+    fn equivalence_is_transitive() {
+        let mut resolver = EntityResolver::new(0.8);
+        for (a, b) in [
+            ("f", "e"),
+            ("c", "d"),
+            ("b", "c"),
+            ("x", "x"),
+            ("d", "e"),
+            ("c", "b"),
+        ] {
+            resolver.add_equivalence(a, b);
+        }
+        for name in ["b", "c", "d", "e", "f"] {
+            assert_eq!(resolver.resolve(name), "b");
+        }
+        assert_eq!(resolver.resolve("x"), "x");
+        assert_eq!(resolver.num_equivalences(), 4);
+        assert_eq!(resolver.generate_sameas_triples().len(), 4);
+        resolver.add_equivalence("f", "a");
+        assert_eq!(resolver.resolve("d"), "a");
     }
 
     #[test]

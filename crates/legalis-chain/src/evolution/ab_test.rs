@@ -5,6 +5,7 @@
 //! contract.
 
 use super::{AbTestConfig, VariantAssignment, cumulative_thresholds, validate_ab_variants};
+use crate::ident::{checked_address, checked_name, comment, quoted};
 use crate::tokenization::jurisdiction_compliance_tag;
 use crate::{ChainResult, ContractGenerator, GeneratedContract};
 
@@ -15,6 +16,7 @@ impl ContractGenerator {
         config: &AbTestConfig,
     ) -> ChainResult<GeneratedContract> {
         validate_ab_variants(&config.variants)?;
+        checked_name("AbTestConfig.name", &config.name)?;
         let compliance_tag = jurisdiction_compliance_tag(config.jurisdiction);
         let thresholds = cumulative_thresholds(&config.variants);
         let variant_count = config.variants.len();
@@ -32,7 +34,7 @@ impl ContractGenerator {
         source.push_str(&format!("/// @title {}\n", config.name));
         source.push_str(&format!(
             "/// @notice On-chain A/B test '{}' across {} variants ({} assignment).\n",
-            config.experiment_key,
+            comment(&config.experiment_key),
             variant_count,
             config.assignment.label()
         ));
@@ -43,7 +45,8 @@ impl ContractGenerator {
         for variant in &config.variants {
             source.push_str(&format!(
                 "/// @dev   - {}: {}\n",
-                variant.label, variant.weight_basis_points
+                comment(&variant.label),
+                variant.weight_basis_points
             ));
         }
         source.push_str("/// @dev Security Considerations:\n");
@@ -62,7 +65,7 @@ impl ContractGenerator {
         source.push_str(&format!("contract {} is Ownable2Step {{\n", config.name));
         source.push_str(&format!(
             "    bytes32 public constant EXPERIMENT_KEY = keccak256(bytes(\"{}\"));\n",
-            config.experiment_key
+            quoted(&config.experiment_key)
         ));
         source.push_str("    uint256 public constant BPS_DENOMINATOR = 10000;\n");
         source.push_str(&format!(
@@ -102,12 +105,16 @@ impl ContractGenerator {
         for (index, variant) in config.variants.iter().enumerate() {
             source.push_str(&format!(
                 "        _labels[{}] = \"{}\";\n",
-                index, variant.label
+                index,
+                quoted(&variant.label)
             ));
         }
         if has_implementations {
             for (index, variant) in config.variants.iter().enumerate() {
-                let address = variant.implementation.as_deref().unwrap_or("address(0)");
+                let address = match &variant.implementation {
+                    Some(address) => checked_address("AbVariant.implementation", address)?,
+                    None => "address(0)".to_string(),
+                };
                 source.push_str(&format!("        _implementations[{index}] = {address};\n"));
             }
         }

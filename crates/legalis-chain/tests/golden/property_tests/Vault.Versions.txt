@@ -1,0 +1,185 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+import {Test, Vm} from "forge-std/Test.sol";
+import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
+import {Vault as OldVersion} from "../src/Vault.sol";
+import {Vault as NewVersion} from "../src/v2/Vault.sol";
+
+// Both versions of Vault get the same calls and have to behave alike: accept the same
+// calls, give the same answers and reasons, write the same events, pay the same, and read the same
+// afterwards.
+// Run with: forge test --match-contract VaultVersions
+// Functions of bases whose source was not given are not called.
+
+address constant OWNER = address(0xA11CE);
+address constant STRANGER = address(0xBAD);
+
+abstract contract VaultVersions is Test {
+    OldVersion internal oldVersion;
+    NewVersion internal newVersion;
+
+    function _deploy() internal {
+        vm.startPrank(OWNER);
+        oldVersion = OldVersion(payable(address(new ERC1967Proxy(address(new OldVersion()), abi.encodeWithSignature("initialize(address)", OWNER)))));
+        newVersion = NewVersion(payable(address(new ERC1967Proxy(address(new NewVersion()), abi.encodeWithSignature("initialize(address)", OWNER)))));
+        vm.stopPrank();
+    }
+
+    function _owner() internal view returns (address) {
+        return oldVersion.owner();
+    }
+
+    /// Makes the same call to both versions and says what differs: whether they accept it,
+    /// the answer or the reason of the refusal, the events, and the money that `who` gets
+    function _call(address caller, address who, uint256 value, bytes memory data)
+        internal
+        returns (string memory)
+    {
+        (bool oldAccepts, bytes memory oldAnswer, uint256 oldChange, bytes32 oldEvents) =
+            _callOne(address(oldVersion), caller, who, value, data);
+        (bool newAccepts, bytes memory newAnswer, uint256 newChange, bytes32 newEvents) =
+            _callOne(address(newVersion), caller, who, value, data);
+        if (oldAccepts && !newAccepts) return "only the old version accepts the call";
+        if (newAccepts && !oldAccepts) return "only the new version accepts the call";
+        if (keccak256(oldAnswer) != keccak256(newAnswer)) {
+            return oldAccepts ? "the answers differ" : "the reasons of the refusal differ";
+        }
+        if (oldChange != newChange) return "the payments differ";
+        if (oldEvents != newEvents) return "the events differ";
+        if (keccak256(_state(address(oldVersion))) != keccak256(_state(address(newVersion)))) {
+            return "the states differ";
+        }
+        return "";
+    }
+
+    function _callOne(address version, address caller, address who, uint256 value, bytes memory data)
+        private
+        returns (bool accepted, bytes memory answer, uint256 change, bytes32 events)
+    {
+        vm.deal(caller, value);
+        uint256 before = _money(who);
+        vm.recordLogs();
+        vm.prank(caller);
+        (accepted, answer) = version.call{value: value}(data);
+        unchecked {
+            change = _money(who) - before;
+        }
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+        for (uint256 i = 0; i < logs.length; i++) {
+            // The versions have different addresses
+            address from = logs[i].emitter == version ? address(0) : logs[i].emitter;
+            events = keccak256(abi.encode(events, from, logs[i].topics, logs[i].data));
+        }
+    }
+
+    function _money(address who) private view returns (uint256) {
+        return who.balance;
+    }
+
+    /// What the functions without parameters say that only read
+    function _state(address version) internal view returns (bytes memory state) {
+        state = abi.encode(state, _read(version, abi.encodeWithSignature("getValue()")));
+        state = abi.encode(state, _read(version, abi.encodeWithSignature("owner()")));
+    }
+
+    function _read(address version, bytes memory data) internal view returns (bytes memory) {
+        (bool accepted, bytes memory answer) = version.staticcall(data);
+        return abi.encode(accepted, answer);
+    }
+
+    function _saySame(bytes memory data) internal view returns (bool) {
+        return keccak256(_read(address(oldVersion), data)) == keccak256(_read(address(newVersion), data));
+    }
+}
+
+contract VaultVersionsTest is VaultVersions {
+    function setUp() public {
+        _deploy();
+    }
+
+    function _assumeApart(address who) private view {
+        vm.assume(who != address(oldVersion) && who != address(newVersion));
+    }
+
+    function test_versionsStartAlike() public view {
+        assertEq(_state(address(newVersion)), _state(address(oldVersion)), "the states differ");
+    }
+
+    /// setValue(uint256)
+    function testFuzz_same_setValue(address caller, bool asOwner, uint256 a0) public {
+        if (asOwner) caller = _owner();
+        _assumeApart(caller);
+        assertEq(_call(caller, caller, 0, abi.encodeWithSignature("setValue(uint256)", a0)), "");
+    }
+
+    /// initialize(address)
+    function testFuzz_same_initialize(address caller, bool asOwner, address a0) public {
+        if (asOwner) caller = _owner();
+        _assumeApart(caller);
+        _assumeApart(a0);
+        assertEq(_call(caller, a0, 0, abi.encodeWithSignature("initialize(address)", a0)), "");
+    }
+
+    /// initializeV2(uint256)
+    function testFuzz_same_initializeV2(address caller, bool asOwner, uint256 a0) public {
+        if (asOwner) caller = _owner();
+        _assumeApart(caller);
+        assertEq(_call(caller, caller, 0, abi.encodeWithSignature("initializeV2(uint256)", a0)), "");
+    }
+
+    /// The implementations behind the proxies are alike open or closed
+    function test_same_implementation() public {
+        bytes memory data = abi.encodeWithSignature("initialize(address)", OWNER);
+        (bool oldAccepts, ) = address(new OldVersion()).call(data);
+        (bool newAccepts, ) = address(new NewVersion()).call(data);
+        assertEq(newAccepts, oldAccepts, "only one implementation can be initialized");
+    }
+}
+
+/// Calls that Foundry puts together at random, each made to both versions
+contract VaultSameCalls is VaultVersions {
+    /// The first difference that a call has shown
+    string public difference;
+
+    constructor() {
+        _deploy();
+    }
+
+    function _account(uint256 seed) private pure returns (address) {
+        return address(uint160(0xBE0000 + seed % 4));
+    }
+
+    function _note(string memory found) private {
+        if (bytes(difference).length == 0) difference = found;
+    }
+
+    function same_setValue(uint256 seed, uint256 a0) public {
+        address caller = seed % 2 == 0 ? _owner() : _account(seed / 2);
+        _note(_call(caller, caller, 0, abi.encodeWithSignature("setValue(uint256)", a0)));
+    }
+
+    function same_initialize(uint256 seed, address a0) public {
+        address caller = seed % 2 == 0 ? _owner() : _account(seed / 2);
+        _note(_call(caller, _account(uint160(a0)), 0, abi.encodeWithSignature("initialize(address)", _account(uint160(a0)))));
+    }
+
+    function same_initializeV2(uint256 seed, uint256 a0) public {
+        address caller = seed % 2 == 0 ? _owner() : _account(seed / 2);
+        _note(_call(caller, caller, 0, abi.encodeWithSignature("initializeV2(uint256)", a0)));
+    }
+}
+
+contract VaultVersionsInvariantTest is Test {
+    VaultSameCalls internal calls;
+
+    function setUp() public {
+        calls = new VaultSameCalls();
+        targetContract(address(calls));
+    }
+
+    /// No sequence of calls tells the versions apart
+    function invariant_versionsStayAlike() public view {
+        assertEq(calls.difference(), "");
+    }
+}

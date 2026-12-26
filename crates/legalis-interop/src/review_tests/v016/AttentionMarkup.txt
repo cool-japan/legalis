@@ -1,0 +1,118 @@
+{
+  "schema": "legalis.attention-markup/v1",
+  "method": "tfidf-softmax",
+  "units": [
+    {
+      "id": "adult-rights",
+      "title": "Adult Rights",
+      "spans": [
+        {
+          "span_id": "s0",
+          "role": "title",
+          "text": "Adult Rights",
+          "attention": 0.004440781023928511
+        },
+        {
+          "span_id": "s1",
+          "role": "condition",
+          "text": "age >= 18",
+          "attention": 0.0029605206826190064
+        },
+        {
+          "span_id": "s2",
+          "role": "effect",
+          "text": "grant: Right to sign",
+          "attention": 0.9925986982934525
+        }
+      ],
+      "rendered": "⟦title|a=0.004⟧ Adult Rights ⟦/⟧ ⟦condition|a=0.003⟧ age >= 18 ⟦/⟧ ⟦effect|a=0.993⟧ grant: Right to sign ⟦/⟧",
+      "provenance": {
+        "id": "adult-rights",
+        "title": "Adult Rights",
+        "version": 1,
+        "effect_type": "grant",
+        "effect_description": "Right to sign",
+        "conditions": [
+          "age >= 18"
+        ]
+      }
+    },
+    {
+      "id": "tax-duty",
+      "title": "Tax Duty",
+      "spans": [
+        {
+          "span_id": "s0",
+          "role": "title",
+          "text": "Tax Duty",
+          "attention": 0.004395238344841207
+        },
+        {
+          "span_id": "s1",
+          "role": "condition",
+          "text": "income > 50000",
+          "attention": 0.006592857517261813
+        },
+        {
+          "span_id": "s2",
+          "role": "condition",
+          "text": "has resident",
+          "attention": 0.006592857517261813
+        },
+        {
+          "span_id": "s3",
+          "role": "effect",
+          "text": "obligation: Pay the tax",
+          "attention": 0.9824190466206351
+        }
+      ],
+      "rendered": "⟦title|a=0.004⟧ Tax Duty ⟦/⟧ ⟦condition|a=0.007⟧ income > 50000 ⟦/⟧ ⟦condition|a=0.007⟧ has resident ⟦/⟧ ⟦effect|a=0.982⟧ obligation: Pay the tax ⟦/⟧",
+      "provenance": {
+        "id": "tax-duty",
+        "title": "Tax Duty",
+        "version": 1,
+        "effect_type": "obligation",
+        "effect_description": "Pay the tax",
+        "conditions": [
+          "income > 50000",
+          "has resident"
+        ]
+      }
+    },
+    {
+      "id": "ban",
+      "title": "Ban",
+      "spans": [
+        {
+          "span_id": "s0",
+          "role": "title",
+          "text": "Ban",
+          "attention": 0.004264647287010854
+        },
+        {
+          "span_id": "s1",
+          "role": "condition",
+          "text": "age < 20",
+          "attention": 0.042505881825252154
+        },
+        {
+          "span_id": "s2",
+          "role": "effect",
+          "text": "prohibition: Sell alcohol",
+          "attention": 0.953229470887737
+        }
+      ],
+      "rendered": "⟦title|a=0.004⟧ Ban ⟦/⟧ ⟦condition|a=0.043⟧ age < 20 ⟦/⟧ ⟦effect|a=0.953⟧ prohibition: Sell alcohol ⟦/⟧",
+      "provenance": {
+        "id": "ban",
+        "title": "Ban",
+        "version": 1,
+        "effect_type": "prohibition",
+        "effect_description": "Sell alcohol",
+        "conditions": [
+          "age < 20"
+        ]
+      }
+    }
+  ]
+}

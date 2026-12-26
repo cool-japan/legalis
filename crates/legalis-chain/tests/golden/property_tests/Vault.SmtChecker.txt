@@ -1,0 +1,48 @@
+# SMTChecker
+
+Contract: Vault
+
+There are no assertions for this contract. Either its constructor needs arguments, or
+the source has no rule and no owner check of its own that a derived contract could
+assert; the checker does not follow those of OpenZeppelin's upgradeable contracts. The
+compiler still looks for the targets below.
+
+## solc
+
+```bash
+solc --model-checker-engine chc --model-checker-targets assert,divByZero,popEmptyArray,outOfBounds \
+     --model-checker-contracts src/Vault.sol:Vault --model-checker-timeout 20000 \
+     --model-checker-show-proved-safe --model-checker-show-unproved src/Vault.sol
+```
+
+## Foundry
+
+```toml
+[profile.default.model_checker]
+contracts = { 'src/Vault.sol' = ['Vault'] }
+engine = 'chc'
+timeout = 20000
+targets = ['assert', 'divByZero', 'popEmptyArray', 'outOfBounds']
+show_proved_safe = true
+```
+
+## Hardhat
+
+```javascript
+module.exports = {
+  solidity: {
+    settings: {
+      modelChecker: {
+        contracts: { 'src/Vault.sol': ['Vault'] },
+        engine: 'chc',
+        timeout: 20000,
+        targets: ['assert', 'divByZero', 'popEmptyArray', 'outOfBounds'],
+        showProvedSafe: true,
+      },
+    },
+  },
+};
+```
+
+solc needs Z3 or another solver of Horn clauses on the machine; without one it warns and
+proves nothing. What it proves it reports as `check is safe`.

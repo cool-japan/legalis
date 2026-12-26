@@ -1,0 +1,41 @@
+#!/bin/bash
+# Circom ZK circuit setup script: writes a verifier contract
+# Needs circom, and snarkjs and circomlib from npm
+set -euo pipefail
+
+echo "Compiling aid circuit..."
+
+mkdir -p build
+circom aid.circom --r1cs --wasm --sym -o build/ -l . -l node_modules
+
+# The powers of tau: the circuit has to fit into 2^POWER
+size=$(snarkjs r1cs info build/aid.r1cs | awk '/# of (Constraints|Public Inputs|Outputs):/ { n += $NF } END { print n + 1 }')
+POWER=1
+while [ $((1 << POWER)) -lt "$size" ]; do POWER=$((POWER + 1)); done
+
+# Whoever knows the secrets of every contribution can prove false statements. Here one machine
+# makes them all. For real use set PTAU to a published file of a ceremony that is prepared for
+# phase 2, and let several people who do not work together contribute to the zkey.
+if [ -z "${PTAU:-}" ]; then
+  PTAU=build/pot_final.ptau
+  snarkjs powersoftau new bn128 "$POWER" build/pot_0.ptau
+  snarkjs powersoftau contribute build/pot_0.ptau build/pot_1.ptau --name="First" -e="$(openssl rand -hex 64)"
+  snarkjs powersoftau prepare phase2 build/pot_1.ptau "$PTAU"
+fi
+
+# Setup of the circuit, with a secret of its own
+snarkjs groth16 setup build/aid.r1cs "$PTAU" build/aid_0.zkey
+snarkjs zkey contribute build/aid_0.zkey aid.zkey --name="First" -e="$(openssl rand -hex 64)"
+snarkjs zkey verify build/aid.r1cs "$PTAU" aid.zkey
+
+snarkjs zkey export verificationkey aid.zkey verification_key.json
+snarkjs zkey export solidityverifier aid.zkey verifier.sol
+
+# With inputs, check the whole way: a proof that the key accepts
+if [ -f input.json ]; then
+  snarkjs groth16 fullprove input.json build/aid_js/aid.wasm aid.zkey proof.json public.json
+  snarkjs groth16 verify verification_key.json public.json proof.json
+fi
+
+echo "Circuit compiled and verifier generated: verifier.sol"
+echo "Deploy verifier.sol to your target EVM chain"

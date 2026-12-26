@@ -135,7 +135,8 @@ rayon = "1.12"
 rand = "0.10.5"
 hex = "0.4"
 tempfile = "3.27"
-# legalis-verifier (Unix): safe kill(2) of a prover's process group.
+# legalis-core, legalis-diff, legalis-verifier (Unix): safe kill(2) of the
+# process group of a program they started.
 rustix = { version = "1.1", default-features = false, features = ["std", "process"] }
 sha2 = "0.11"
 lru = "0.19"
@@ -145,12 +146,34 @@ oxiarc-deflate = "0.4.2"
 oxiarc-snappy = "0.4.2"
 oxiarc-lz4 = "0.4.2"
 oxiarc-zstd = "0.4.2"
+# legalis-diff `git`: Git repositories on disk (gitoxide, Pure Rust; no
+# network client).
+gix = { version = "0.91.0", default-features = false }
 quick-xml = { package = "oxixml-quickxml-compat", version = "0.1.3", features = ["serialize"] }
 # legalis-net `saml`: the XML pull parser under its own strict tree builder.
 oxixml-xml = { version = "0.1.3", default-features = false }
 # legalis-registry `skos`: RDF/XML parsing of SKOS thesauri (EuroVoc).
 oxixml-rdfxml = { version = "0.1.3", default-features = false }
 oxixml-model = { version = "0.1.3", default-features = false }
+# legalis-lod: Turtle / N-Triples / TriG and JSON-LD parsing, IRI handling, the
+# SPARQL 1.1 grammar and algebra, and the XSD value spaces its query
+# evaluator computes with.
+# legalis-lod: RDF dataset canonicalization (RDFC-1.0) of signed credentials.
+oxixml-canon = { version = "0.1.3", default-features = false }
+oxixml-iri = { version = "0.1.3", default-features = false }
+oxixml-jsonld = { version = "0.1.3", default-features = false }
+oxixml-sparql-syntax = { version = "0.1.3", default-features = false }
+oxixml-turtle = { version = "0.1.3", default-features = false }
+oxixml-xsd = { version = "0.1.3", default-features = false }
+# legalis-interop `schema`: XSD and RELAX NG validation, the DOM for line and
+# column of an error, and JSON Schema (without its HTTP and file resolvers).
+oxixml-dom = { version = "0.1.3", default-features = false }
+oxixml-schema = { version = "0.1.3", default-features = false }
+oxixml-relaxng = { version = "0.1.3", default-features = false }
+jsonschema = { version = "0.67.0", default-features = false }
+# legalis-lod: planar geometry (DE-9IM relations) and well-known text.
+geo = { version = "0.34.0", default-features = false }
+wkt = "0.15.0"
 
 # Pure-Rust SQLite-compatible storage (OxiSQL — COOLJAPAN, replaces rusqlite/libsqlite3-sys)
 oxisql-core = "0.4.1"
@@ -350,6 +373,8 @@ oxicuda-launch = "0.5.5"
 # Archive / image codecs (OxiArc — COOLJAPAN): ZIP for legalis-audit XLSX,
 # PNG for legalis-viz png-export
 oxiarc-archive = "0.4.2"
+# legalis-interop `office`: checksums and types of ZIP entries.
+oxiarc-core = "0.4.2"
 oxiarc-png = "0.4.2"
 
 # --- Internal crates (workspace members that other members depend on) ---
@@ -391,6 +416,9 @@ oxicrypto-aead = "0.3.1"
 oxicrypto-kdf = "0.3.1"
 # Keccak-256 (Ethereum variant; oxicrypto-hash has none).
 sha3 = { version = "0.12", default-features = false }
+# Whirlpool and Groestl, for records and contracts that name them.
+whirlpool = { version = "0.11", default-features = false }
+groestl = { version = "0.11", default-features = false }
 # Argon2id with secret / associated data (RFC 9106 inputs); oxicrypto-kdf's
 # wrapper exposes neither.
 argon2 = { version = "0.6", default-features = false, features = ["alloc", "zeroize"] }

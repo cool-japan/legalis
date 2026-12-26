@@ -1,0 +1,160 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+/// @dev Accepts EIP-712 statements of registered signers
+abstract contract AttestedStatements {
+    address public immutable signerAdmin;
+    mapping(address => bool) public isSigner;
+    /// @notice The nonce of the next statement about a subject
+    mapping(bytes32 => uint256) public nonces;
+    bytes32 private immutable _nameHash;
+
+    event SignerSet(address indexed signer, bool accepted);
+
+    constructor(string memory name, address firstSigner) {
+        require(firstSigner != address(0), "Signer required");
+        signerAdmin = msg.sender;
+        _nameHash = keccak256(bytes(name));
+        isSigner[firstSigner] = true;
+        emit SignerSet(firstSigner, true);
+    }
+
+    /// @notice Register or remove a signer
+    function setSigner(address signer, bool accepted) external {
+        require(msg.sender == signerAdmin, "Not authorized");
+        require(signer != address(0), "Signer required");
+        isSigner[signer] = accepted;
+        emit SignerSet(signer, accepted);
+    }
+
+    /// @notice The EIP-712 domain separator
+    function domainSeparator() public view returns (bytes32) {
+        return keccak256(abi.encode(
+            keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"),
+            _nameHash,
+            keccak256("1"),
+            block.chainid,
+            address(this)
+        ));
+    }
+
+    /// @dev Whether a registered signer signed the statement
+    function _isAttested(bytes32 structHash, uint256 deadline, bytes calldata signature)
+        internal view returns (bool)
+    {
+        if (block.timestamp > deadline || signature.length != 65) return false;
+        bytes32 r = bytes32(signature[0:32]);
+        bytes32 s = bytes32(signature[32:64]);
+        uint8 v = uint8(signature[64]);
+        // Of the two signatures (r, s) and (r, -s) only the lower one is accepted.
+        if (uint256(s) > 0x7fffffffffffffffffffffffffffffff5d576e7357a4501ddfe92f46681b20a0) return false;
+        bytes32 digest = keccak256(abi.encodePacked("\x19\x01", domainSeparator(), structHash));
+        address signer = ecrecover(digest, v, r, s);
+        return signer != address(0) && isSigner[signer];
+    }
+
+    /// @dev Requires the statement and uses up the nonce it was signed with
+    function _requireAttested(
+        bytes32 subject,
+        bytes32 structHash,
+        uint256 deadline,
+        bytes calldata signature
+    ) internal {
+        require(_isAttested(structHash, deadline, signature), "Statement not attested");
+        nonces[subject] += 1;
+    }
+}
+
+/// @title Sample - DNA-Based Identity Contract
+/// @notice Records matches of genetic profiles that a registered signer attests
+/// @dev Holds a hash of the profile; salt it off-chain, since genetic data can be guessed
+contract Sample is AttestedStatements {
+    /// @notice DNA profile (hashed genetic markers)
+    struct DnaProfile {
+        bytes32 geneticHash;
+        address owner;
+        uint256 createdAt;
+        bool verified;
+    }
+
+    mapping(address => DnaProfile) public profiles;
+
+    /// @notice Markers a comparison has to cover
+    uint256 public constant REQUIRED_MARKERS = 20;
+
+    /// @notice Type of the statement a signer signs
+    bytes32 public constant DNA_MATCH_TYPEHASH = keccak256(
+        "DnaMatch(address user,bytes32 geneticHash,uint256 markers,bool matches,uint256 nonce,uint256 deadline)"
+    );
+
+    event DnaProfileRegistered(address indexed owner, bytes32 geneticHash);
+    event DnaVerified(address indexed user, bool verified);
+
+    constructor() AttestedStatements("Sample", 0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed) {}
+
+    /// @notice Register the hash of a DNA profile
+    function registerDnaProfile(bytes32 geneticHash) external {
+        require(!profiles[msg.sender].verified, "Already registered");
+        require(geneticHash != bytes32(0), "Invalid genetic hash");
+        profiles[msg.sender] = DnaProfile({
+            geneticHash: geneticHash,
+            owner: msg.sender,
+            createdAt: block.timestamp,
+            verified: false
+        });
+        emit DnaProfileRegistered(msg.sender, geneticHash);
+    }
+
+    /// @notice Record the signed result of comparing a sample with the profile
+    function verifyDna(
+        address user,
+        uint256 markers,
+        bool matches,
+        uint256 deadline,
+        bytes calldata signature
+    ) external returns (bool) {
+        require(profiles[user].createdAt > 0, "Profile not found");
+        require(markers >= REQUIRED_MARKERS, "Too few markers");
+        bytes32 subject = keccak256(abi.encode(DNA_MATCH_TYPEHASH, user));
+        bytes32 statement = keccak256(abi.encode(
+            DNA_MATCH_TYPEHASH, user, profiles[user].geneticHash, markers, matches, nonces[subject], deadline
+        ));
+        _requireAttested(subject, statement, deadline, signature);
+
+        profiles[user].verified = matches;
+        emit DnaVerified(user, matches);
+        return matches;
+    }
+
+    /// @notice Type of the statement a signer signs
+    bytes32 public constant ANCESTRY_RESULT_TYPEHASH = keccak256(
+        "AncestryResult(address user1,address user2,bytes32 geneticHash1,bytes32 geneticHash2,bool related,uint256 nonce,uint256 deadline)"
+    );
+
+    /// @notice Whether two accounts were found to be related
+    mapping(address => mapping(address => bool)) public ancestryLinks;
+
+    event AncestryVerified(address indexed user1, address indexed user2, bool related);
+
+    /// @notice Record the signed result of an ancestry analysis
+    function verifyAncestry(
+        address user1,
+        address user2,
+        bool related,
+        uint256 deadline,
+        bytes calldata signature
+    ) external returns (bool) {
+        require(user1 != user2, "Same user");
+        require(profiles[user1].verified && profiles[user2].verified, "Profiles not verified");
+        bytes32 subject = keccak256(abi.encode(ANCESTRY_RESULT_TYPEHASH, user1, user2));
+        bytes32 statement = keccak256(abi.encode(
+            ANCESTRY_RESULT_TYPEHASH, user1, user2, profiles[user1].geneticHash, profiles[user2].geneticHash, related, nonces[subject], deadline
+        ));
+        _requireAttested(subject, statement, deadline, signature);
+
+        ancestryLinks[user1][user2] = related;
+        ancestryLinks[user2][user1] = related;
+        emit AncestryVerified(user1, user2, related);
+        return related;
+    }
+}

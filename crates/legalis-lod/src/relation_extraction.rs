@@ -3,8 +3,12 @@
 //! This module provides functionality for automatically extracting semantic relations
 //! from legal text and converting them into RDF triples.
 
-use crate::{RdfValue, Triple};
+use crate::sentences::sentences;
+use crate::{LodError, LodResult, RdfValue, Triple};
+use regex::{Captures, Regex, RegexBuilder};
 use std::collections::HashMap;
+
+mod defaults;
 
 /// Represents a candidate relation extracted from text.
 #[derive(Debug, Clone, PartialEq)]
@@ -56,7 +60,7 @@ impl RelationType {
             RelationType::ConflictsWith => "legalis:conflictsWith".to_string(),
             RelationType::Implements => "legalis:implements".to_string(),
             RelationType::DerivedFrom => "prov:wasDerivedFrom".to_string(),
-            RelationType::Custom(s) => format!("legalis:{}", s.replace(' ', "")),
+            RelationType::Custom(s) => crate::iri::legalis_iri(&s.replace(' ', "")),
         }
     }
 
@@ -85,29 +89,72 @@ impl RelationType {
     }
 }
 
+fn compile(pattern: &ExtractionPattern) -> LodResult<Regex> {
+    let invalid = |what: &dyn std::fmt::Display| {
+        LodError::SerializationError(format!("extraction pattern {:?}: {what}", pattern.id))
+    };
+    if !(0.0..=1.0).contains(&pattern.confidence) {
+        return Err(invalid(&"the weight is not from 0 to 1"));
+    }
+    RegexBuilder::new(&pattern.pattern)
+        .size_limit(1 << 22)
+        .build()
+        .map_err(|e| invalid(&e))
+}
+
+/// The ends of a match of a pattern of the caller.
+fn custom_ends(captures: &Captures<'_>, provision: &str) -> Vec<(String, String)> {
+    let group = |number: usize| captures.get(number).map(|m| m.as_str());
+    let named = |name: &str| captures.name(name).map(|m| m.as_str());
+    let (subject, object) = match (named("subject"), named("object"), captures.len()) {
+        (subject, Some(object), _) => (subject, Some(object)),
+        (_, None, 1) => (None, group(0)),
+        (_, None, 2) => (None, group(1)),
+        (_, None, _) => (group(1), group(2)),
+    };
+    object
+        .map(|object| (subject.unwrap_or(provision).to_string(), object.to_string()))
+        .into_iter()
+        .collect()
+}
+
 /// Pattern-based relation extractor.
 ///
-/// This extractor uses regular expressions and linguistic patterns
-/// to identify relations in legal text.
+/// Regular expressions are matched against every sentence of a text. The
+/// patterns it starts with know provisions ("Article 5", "Section 2(1) of the
+/// Companies Act 2006"), acts named by a title, and "this Act"; they read
+/// active and passive voice, and leave out what is negated. They do no
+/// grammatical analysis: a subject that is none of these, or a sentence
+/// that names more than one possible subject, gives no relation.
 pub struct PatternBasedExtractor {
     /// Minimum confidence threshold for accepting relations
     confidence_threshold: f64,
     /// Base URI for generated entities
     base_uri: String,
-    /// Custom extraction patterns
+    /// Extraction patterns, the built-in ones first
     patterns: Vec<ExtractionPattern>,
+    /// How many of the patterns are built in
+    builtin: usize,
 }
+
+/// The subject of a relation that a sentence states without naming one.
+pub const CURRENT_PROVISION: &str = "current-provision";
 
 /// A pattern for extracting relations from text.
 #[derive(Debug, Clone)]
 pub struct ExtractionPattern {
     /// Pattern identifier
     pub id: String,
-    /// Regular expression pattern
+    /// Regular expression pattern (syntax of the `regex` crate), matched
+    /// within one sentence. The groups named `subject` and `object` are the
+    /// ends of the relation. Without such names, two groups are subject and
+    /// object, one group is the object, and none makes the whole match the
+    /// object; a missing subject is [`CURRENT_PROVISION`].
     pub pattern: String,
     /// Relation type this pattern extracts
     pub relation_type: RelationType,
-    /// Confidence score for matches (0.0 to 1.0)
+    /// The weight of a match, from 0 to 1. It is what relations of this
+    /// pattern report as their confidence; it is not computed from the text.
     pub confidence: f64,
 }
 
@@ -123,9 +170,10 @@ impl PatternBasedExtractor {
         let mut extractor = Self {
             confidence_threshold: 0.5,
             base_uri: "https://example.org/legalis/".to_string(),
-            patterns: Vec::new(),
+            patterns: defaults::patterns(),
+            builtin: 0,
         };
-        extractor.add_default_patterns();
+        extractor.builtin = extractor.patterns.len();
         extractor
     }
 
@@ -141,235 +189,107 @@ impl PatternBasedExtractor {
         self
     }
 
-    /// Adds a custom extraction pattern.
+    /// Adds a custom extraction pattern. One that is not a valid regular
+    /// expression matches nothing; [`Self::try_add_pattern`] refuses it.
     pub fn add_pattern(&mut self, pattern: ExtractionPattern) {
         self.patterns.push(pattern);
     }
 
-    /// Adds default legal patterns.
-    fn add_default_patterns(&mut self) {
-        // Reference patterns
-        self.patterns.push(ExtractionPattern {
-            id: "ref1".to_string(),
-            pattern:
-                "(?i)(article|section|paragraph)\\s+(\\d+)\\s+(?:of\\s+)?(?:the\\s+)?(\\w+\\s+\\w+)"
-                    .to_string(),
-            relation_type: RelationType::References,
-            confidence: 0.8,
-        });
-
-        // Amendment patterns
-        self.patterns.push(ExtractionPattern {
-            id: "amend1".to_string(),
-            pattern: "(?i)amend(?:s|ed)?\\s+(article|section)\\s+(\\d+)".to_string(),
-            relation_type: RelationType::Amends,
-            confidence: 0.9,
-        });
-
-        // Repeal patterns
-        self.patterns.push(ExtractionPattern {
-            id: "repeal1".to_string(),
-            pattern: "(?i)repeal(?:s|ed)?\\s+(article|section)\\s+(\\d+)".to_string(),
-            relation_type: RelationType::Repeals,
-            confidence: 0.95,
-        });
-
-        // Definition patterns
-        self.patterns.push(ExtractionPattern {
-            id: "define1".to_string(),
-            pattern: "(?i)([\"']\\w+[\"'])\\s+means".to_string(),
-            relation_type: RelationType::Defines,
-            confidence: 0.85,
-        });
-
-        // Dependency patterns
-        self.patterns.push(ExtractionPattern {
-            id: "depend1".to_string(),
-            pattern: "(?i)subject\\s+to\\s+(article|section)\\s+(\\d+)".to_string(),
-            relation_type: RelationType::DependsOn,
-            confidence: 0.8,
-        });
+    /// Adds a custom extraction pattern.
+    ///
+    /// # Errors
+    ///
+    /// [`LodError::SerializationError`] when the pattern is not a regular
+    /// expression or its weight is not from 0 to 1.
+    pub fn try_add_pattern(&mut self, pattern: ExtractionPattern) -> LodResult<()> {
+        compile(&pattern)?;
+        self.patterns.push(pattern);
+        Ok(())
     }
 
-    /// Extracts relations from legal text.
+    /// Extracts relations from legal text. A sentence that names no subject
+    /// speaks of [`CURRENT_PROVISION`].
     pub fn extract(&self, text: &str) -> Vec<ExtractedRelation> {
-        let mut relations = Vec::new();
-
-        // Simple pattern matching (in a real implementation, would use regex)
-        // For demonstration, we'll use simple string matching
-
-        // Extract references
-        if let Some(rel) = self.extract_references(text) {
-            relations.extend(rel);
-        }
-
-        // Extract amendments
-        if let Some(rel) = self.extract_amendments(text) {
-            relations.extend(rel);
-        }
-
-        // Extract repeals
-        if let Some(rel) = self.extract_repeals(text) {
-            relations.extend(rel);
-        }
-
-        // Extract definitions
-        if let Some(rel) = self.extract_definitions(text) {
-            relations.extend(rel);
-        }
-
-        // Filter by confidence threshold
-        relations.retain(|r| r.confidence >= self.confidence_threshold);
-
-        relations
+        self.extract_in(text, CURRENT_PROVISION)
     }
 
-    fn extract_references(&self, text: &str) -> Option<Vec<ExtractedRelation>> {
-        let mut relations = Vec::new();
-        let text_lower = text.to_lowercase();
+    /// Extracts relations from the text of the provision `provision`, which
+    /// is the subject of what names none. Patterns that are not valid are
+    /// passed over.
+    pub fn extract_in(&self, text: &str, provision: &str) -> Vec<ExtractedRelation> {
+        let compiled: Vec<_> = self
+            .patterns
+            .iter()
+            .enumerate()
+            .filter_map(|(number, p)| Some((number < self.builtin, compile(p).ok()?, p)))
+            .collect();
+        self.matches(text, provision, &compiled)
+    }
 
-        // Simple pattern: "refers to Article X"
-        if text_lower.contains("refer") {
-            // Extract article numbers (simplified)
-            for word in text.split_whitespace() {
-                if word.to_lowercase().starts_with("article")
-                    && let Some(evidence) = self.extract_context(text, word)
-                {
-                    relations.push(ExtractedRelation {
-                        subject: "current-provision".to_string(),
-                        relation: RelationType::References,
-                        object: word.to_string(),
-                        confidence: 0.7,
-                        evidence: Some(evidence),
-                    });
+    /// As [`Self::extract_in`], but every pattern has to be valid.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::try_add_pattern`].
+    pub fn try_extract(&self, text: &str, provision: &str) -> LodResult<Vec<ExtractedRelation>> {
+        let compiled = self
+            .patterns
+            .iter()
+            .enumerate()
+            .map(|(number, p)| Ok((number < self.builtin, compile(p)?, p)))
+            .collect::<LodResult<Vec<_>>>()?;
+        Ok(self.matches(text, provision, &compiled))
+    }
+
+    fn matches(
+        &self,
+        text: &str,
+        provision: &str,
+        patterns: &[(bool, Regex, &ExtractionPattern)],
+    ) -> Vec<ExtractedRelation> {
+        let entity = defaults::Entities::new();
+        let mut relations: Vec<ExtractedRelation> = Vec::new();
+        for sentence in sentences(text) {
+            let mut of_sentence: Vec<ExtractedRelation> = Vec::new();
+            for (builtin, regex, pattern) in patterns {
+                if pattern.confidence < self.confidence_threshold {
+                    continue;
                 }
-            }
-        }
-
-        if relations.is_empty() {
-            None
-        } else {
-            Some(relations)
-        }
-    }
-
-    fn extract_amendments(&self, text: &str) -> Option<Vec<ExtractedRelation>> {
-        let mut relations = Vec::new();
-        let text_lower = text.to_lowercase();
-
-        if text_lower.contains("amend") {
-            // Look for patterns like "amends section X"
-            let words: Vec<&str> = text.split_whitespace().collect();
-            for (i, word) in words.iter().enumerate() {
-                if word.to_lowercase().contains("amend") {
-                    // Look ahead for section/article references
-                    if i + 2 < words.len() {
-                        let next = words[i + 1];
-                        if next.to_lowercase().contains("section")
-                            || next.to_lowercase().contains("article")
-                        {
-                            let target = format!("{} {}", next, words[i + 2]);
-                            if let Some(evidence) = self.extract_context(text, word) {
-                                relations.push(ExtractedRelation {
-                                    subject: "current-provision".to_string(),
-                                    relation: RelationType::Amends,
-                                    object: target,
-                                    confidence: 0.85,
-                                    evidence: Some(evidence),
-                                });
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        if relations.is_empty() {
-            None
-        } else {
-            Some(relations)
-        }
-    }
-
-    fn extract_repeals(&self, text: &str) -> Option<Vec<ExtractedRelation>> {
-        let mut relations = Vec::new();
-        let text_lower = text.to_lowercase();
-
-        if text_lower.contains("repeal") {
-            // Look for patterns like "repeals section X"
-            let words: Vec<&str> = text.split_whitespace().collect();
-            for (i, word) in words.iter().enumerate() {
-                if word.to_lowercase().contains("repeal") {
-                    // Look ahead for section/article references
-                    if i + 2 < words.len() {
-                        let next = words[i + 1];
-                        if next.to_lowercase().contains("section")
-                            || next.to_lowercase().contains("article")
-                        {
-                            let target = format!("{} {}", next, words[i + 2]);
-                            if let Some(evidence) = self.extract_context(text, word) {
-                                relations.push(ExtractedRelation {
-                                    subject: "current-provision".to_string(),
-                                    relation: RelationType::Repeals,
-                                    object: target,
-                                    confidence: 0.9,
-                                    evidence: Some(evidence),
-                                });
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        if relations.is_empty() {
-            None
-        } else {
-            Some(relations)
-        }
-    }
-
-    fn extract_definitions(&self, text: &str) -> Option<Vec<ExtractedRelation>> {
-        let mut relations = Vec::new();
-        let text_lower = text.to_lowercase();
-
-        if text_lower.contains("means") || text_lower.contains("defined as") {
-            // Look for quoted terms
-            if text.contains('"') {
-                let parts: Vec<&str> = text.split('"').collect();
-                for i in (1..parts.len()).step_by(2) {
-                    let term = parts[i];
-                    if !term.is_empty()
-                        && let Some(evidence) = self.extract_context(text, term)
-                    {
-                        relations.push(ExtractedRelation {
-                            subject: "current-provision".to_string(),
-                            relation: RelationType::Defines,
-                            object: term.to_string(),
-                            confidence: 0.8,
-                            evidence: Some(evidence),
+                for captures in regex.captures_iter(sentence) {
+                    let ends = if *builtin {
+                        defaults::ends(
+                            sentence,
+                            &captures,
+                            &pattern.relation_type,
+                            &of_sentence,
+                            provision,
+                            entity.as_ref(),
+                        )
+                    } else {
+                        custom_ends(&captures, provision)
+                    };
+                    for (subject, object) in ends {
+                        let relation = ExtractedRelation {
+                            subject,
+                            relation: pattern.relation_type.clone(),
+                            object,
+                            confidence: pattern.confidence,
+                            evidence: Some(sentence.to_string()),
+                        };
+                        let known = of_sentence.iter().any(|r| {
+                            r.subject == relation.subject
+                                && r.relation == relation.relation
+                                && r.object == relation.object
                         });
+                        if !known {
+                            of_sentence.push(relation);
+                        }
                     }
                 }
             }
+            relations.extend(of_sentence);
         }
-
-        if relations.is_empty() {
-            None
-        } else {
-            Some(relations)
-        }
-    }
-
-    fn extract_context(&self, text: &str, keyword: &str) -> Option<String> {
-        // Extract a sentence containing the keyword
-        let sentences: Vec<&str> = text.split('.').collect();
-        for sentence in sentences {
-            if sentence.contains(keyword) {
-                return Some(sentence.trim().to_string());
-            }
-        }
-        None
+        relations
     }
 
     /// Converts extracted relations to RDF triples.
@@ -411,9 +331,12 @@ impl PatternBasedExtractor {
     }
 
     fn normalize_uri(&self, text: &str) -> String {
-        text.replace(' ', "_")
-            .replace(['"', '\''], "")
-            .to_lowercase()
+        crate::iri::encode_segment(
+            &text
+                .replace(' ', "_")
+                .replace(['"', '\''], "")
+                .to_lowercase(),
+        )
     }
 }
 
@@ -562,6 +485,9 @@ mod tests {
     fn test_pattern_extractor_creation() {
         let extractor = PatternBasedExtractor::new();
         assert!(!extractor.patterns.is_empty());
+        for pattern in &extractor.patterns {
+            assert!(compile(pattern).is_ok(), "{}", pattern.id);
+        }
         assert_eq!(extractor.confidence_threshold, 0.5);
     }
 
@@ -753,6 +679,90 @@ mod tests {
     fn test_custom_relation_type() {
         let custom = RelationType::Custom("supersedes".to_string());
         assert_eq!(custom.to_predicate(), "legalis:supersedes");
+    }
+
+    fn found(text: &str) -> Vec<(String, RelationType, String)> {
+        PatternBasedExtractor::new()
+            .extract(text)
+            .into_iter()
+            .map(|r| (r.subject, r.relation, r.object))
+            .collect()
+    }
+
+    fn relation(s: &str, r: RelationType, o: &str) -> (String, RelationType, String) {
+        (s.to_string(), r, o.to_string())
+    }
+
+    #[test]
+    fn voices_lists_and_negations_are_read() {
+        use RelationType::*;
+        assert_eq!(
+            found("Article 5 amends Section 2 and repeals Section 3."),
+            [
+                relation("Article 5", Amends, "Section 2"),
+                relation("Article 5", Repeals, "Section 3")
+            ]
+        );
+        assert_eq!(
+            found("Section 4(2) of the Companies Act 2006 is hereby repealed by Art. 7."),
+            [relation(
+                "Art. 7",
+                Repeals,
+                "Section 4(2) of the Companies Act 2006"
+            )]
+        );
+        assert_eq!(
+            found("This Act amends sections 2, and Section 9 refers to Article 1."),
+            [
+                relation("This Act", Amends, "sections 2"),
+                relation("Section 9", References, "Article 1")
+            ]
+        );
+        assert_eq!(
+            found("This Act repeals Section 1, Section 2 and Section 3."),
+            [
+                relation("This Act", Repeals, "Section 1"),
+                relation("This Act", Repeals, "Section 2"),
+                relation("This Act", Repeals, "Section 3")
+            ]
+        );
+        assert_eq!(
+            found("Subject to Article 3, a person may apply."),
+            [relation(CURRENT_PROVISION, DependsOn, "Article 3")]
+        );
+        for negated in [
+            "Nothing in this Act amends Section 2.",
+            "Section 2 is not amended by Article 5.",
+            "This Act does not repeal Section 2.",
+            "The Minister repeals Section 2.",
+        ] {
+            assert_eq!(found(negated), Vec::new(), "{negated}");
+        }
+    }
+
+    #[test]
+    fn the_provision_and_patterns_of_the_caller_are_used() {
+        let mut extractor = PatternBasedExtractor::new();
+        let relations = extractor.extract_in("Hereby repeals Section 2.", "Article 9");
+        assert_eq!(relations[0].subject, "Article 9");
+        let pattern = |pattern: &str| ExtractionPattern {
+            id: "own".to_string(),
+            pattern: pattern.to_string(),
+            relation_type: RelationType::Custom("supersedes".to_string()),
+            confidence: 0.9,
+        };
+        assert!(extractor.try_add_pattern(pattern("(")).is_err());
+        extractor
+            .try_add_pattern(pattern(r"(Rule \d+) supersedes (Rule \d+)"))
+            .expect("valid");
+        let relations = extractor
+            .try_extract("Rule 2 supersedes Rule 1.", "x")
+            .expect("valid patterns");
+        assert_eq!(relations[0].subject, "Rule 2");
+        assert_eq!(relations[0].object, "Rule 1");
+        extractor.add_pattern(pattern("("));
+        assert!(extractor.try_extract("x", "x").is_err());
+        assert_eq!(extractor.extract("Rule 2 supersedes Rule 1.").len(), 1);
     }
 
     #[test]

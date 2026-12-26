@@ -36,22 +36,22 @@ All 76 crates (17 core + 23 jurisdictions + 36 examples) compile cleanly with no
 
 | Crate | Version | Status | Tests |
 |-------|---------|--------|-------|
-| legalis-core | 0.1.7 | Stable | 466 passing |
-| legalis-dsl | 0.1.7 | Stable | 495 passing |
-| legalis-registry | 0.1.7 | Stable | 827 passing |
-| legalis-llm | 0.1.7 | Stable | 593 passing |
-| legalis-verifier | 0.1.7 | Stable | 532 passing |
-| legalis-sim | 0.1.7 | Stable | 845 passing |
-| legalis-diff | 0.1.7 | Stable | 529 passing |
+| legalis-core | 0.1.7 | Stable | 2101 passing |
+| legalis-dsl | 0.1.7 | Stable | 749 passing |
+| legalis-registry | 0.1.7 | Stable | 1419 passing |
+| legalis-llm | 0.1.7 | Stable | 863 passing |
+| legalis-verifier | 0.1.7 | Stable | 1040 passing |
+| legalis-sim | 0.1.7 | Stable | 893 passing |
+| legalis-diff | 0.1.7 | Stable | 1284 passing |
 | legalis-i18n | 0.1.7 | Stable | 595 passing |
-| legalis-porting | 0.1.7 | Stable | 342 passing |
-| legalis-viz | 0.1.7 | Stable | 523 passing |
-| legalis-chain | 0.1.7 | Stable | 81 passing |
-| legalis-lod | 0.1.7 | Stable | 799 passing |
-| legalis-audit | 0.1.7 | Stable | 861 passing |
-| legalis-interop | 0.1.7 | Stable | 523 passing |
-| legalis-api | 0.1.7 | Stable | 281 passing |
-| legalis (CLI) | 0.1.7 | Stable | 167 passing |
+| legalis-porting | 0.1.7 | Stable | 486 passing |
+| legalis-viz | 0.1.7 | Stable | 718 passing |
+| legalis-chain | 0.1.7 | Stable | 677 passing |
+| legalis-lod | 0.1.7 | Stable | 1225 passing |
+| legalis-audit | 0.1.7 | Stable | 1372 passing |
+| legalis-interop | 0.1.7 | Stable | 1079 passing |
+| legalis-api | 0.1.7 | Stable | 524 passing |
+| legalis (CLI) | 0.1.7 | Stable | 433 passing |
 
 ### Jurisdiction Crates (23)
 

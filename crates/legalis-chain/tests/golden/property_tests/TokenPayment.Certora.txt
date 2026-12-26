@@ -1,0 +1,91 @@
+// Certora specification for TokenPayment, derived from its source.
+// Run with: certoraRun src/TokenPayment.sol:TokenPayment --verify TokenPayment:TokenPayment.spec
+
+methods {
+    function checkEligibility() external returns (bool);
+    function applyEffect(address) external;
+    function setPaymentToken(address) external;
+    function paymentAmount() external returns (uint256);
+    function owner() external returns (address) envfree;
+    function eligible(address) external returns (bool) envfree;
+    function paymentToken() external returns (address) envfree;
+    function paid(address) external returns (uint256) envfree;
+    function _.decimals() external => PER_CALLEE_CONSTANT;
+}
+
+// Nobody but the owner can call applyEffect(address)
+rule onlyOwner_applyEffect(address a0) {
+    env e;
+    address contractOwner = owner();
+
+    applyEffect@withrevert(e, a0);
+
+    assert !lastReverted => e.msg.sender == contractOwner;
+}
+
+// Nobody but the owner can call setPaymentToken(address)
+rule onlyOwner_setPaymentToken(address a0) {
+    env e;
+    address contractOwner = owner();
+
+    setPaymentToken@withrevert(e, a0);
+
+    assert !lastReverted => e.msg.sender == contractOwner;
+}
+
+// No call changes the owner
+rule ownerStays(method f) {
+    env e;
+    calldataarg args;
+    address before = owner();
+
+    f(e, args);
+
+    assert owner() == before;
+}
+
+// The contract has an owner from the start
+invariant ownerIsSomebody()
+    owner() != 0
+    {
+        preserved constructor() with (env e) {
+            require e.msg.sender != 0;
+        }
+    }
+
+// applyEffect does not ask checkEligibility: the owner answers for whom the effect is
+// applied to, and no rule here says that this account was eligible.
+
+// The owner applies the effect, and the contract records it
+rule applyEffectRecords(address who) {
+    env e;
+    mathint before = paid(who);
+    mathint payment = paymentAmount(e);
+
+    applyEffect(e, who);
+
+    assert paid(who) == before + payment;
+}
+
+// Nobody but the owner changes a record
+rule recordIsOfTheOwner(method f, address who) {
+    env e;
+    calldataarg args;
+    address contractOwner = owner();
+    uint256 before = paid(who);
+
+    f(e, args);
+
+    assert paid(who) != before => e.msg.sender == contractOwner;
+}
+
+// checkEligibility accepts exactly the facts that meet the rule
+rule eligibilityFollowsTheRule() {
+    env e;
+    require e.msg.value == 0;
+
+    bool result = checkEligibility@withrevert(e);
+    bool accepted = !lastReverted && result;
+
+    assert accepted <=> (true);
+}

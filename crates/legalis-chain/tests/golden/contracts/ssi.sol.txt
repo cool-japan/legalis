@@ -1,0 +1,146 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+/// @dev Written by verifiers::groth16_verifier
+interface IGroth16Verifier {
+    function verifyProof(
+        uint256[2] calldata a,
+        uint256[2][2] calldata b,
+        uint256[2] calldata c,
+        uint256[] calldata publicInputs
+    ) external view returns (bool);
+}
+
+/// @title Sample - Self-Sovereign Identity Contract
+/// @notice Registry of hashes of identities and credentials after W3C Decentralized Identifiers (DIDs)
+/// @dev Any registered identity can issue: decide yourself which issuers to trust
+contract Sample {
+    /// @notice Registry that lists this contract; not consulted here
+    address public constant REGISTRY = 0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed;
+
+    /// @notice Identity registry
+    struct Identity {
+        bytes32 didDocument;
+        address controller;
+        uint256 createdAt;
+        bool active;
+    }
+
+    mapping(address => Identity) public identities;
+
+    /// @notice Verifiable credentials
+    struct Credential {
+        bytes32 credentialHash;
+        address issuer;
+        address subject;
+        uint256 issuedAt;
+        uint256 expiresAt;
+        bool revoked;
+    }
+
+    mapping(bytes32 => Credential) public credentials;
+    mapping(address => bytes32[]) public subjectCredentials;
+
+    event IdentityRegistered(address indexed subject, bytes32 indexed didDocument);
+    event IdentityUpdated(address indexed subject, bytes32 indexed newDidDocument);
+    event CredentialIssued(bytes32 indexed credentialId, address indexed issuer, address indexed subject);
+
+    /// @notice Register a new DID
+    function registerIdentity(bytes32 didDocument) external {
+        require(!identities[msg.sender].active, "Identity already registered");
+        require(didDocument != bytes32(0), "Invalid DID document");
+        identities[msg.sender] = Identity({
+            didDocument: didDocument,
+            controller: msg.sender,
+            createdAt: block.timestamp,
+            active: true
+        });
+        emit IdentityRegistered(msg.sender, didDocument);
+    }
+
+    /// @notice Update DID document
+    function updateIdentity(bytes32 newDidDocument) external {
+        require(identities[msg.sender].active, "Identity not registered");
+        require(newDidDocument != bytes32(0), "Invalid DID document");
+        identities[msg.sender].didDocument = newDidDocument;
+        emit IdentityUpdated(msg.sender, newDidDocument);
+    }
+
+    /// @notice Issue a verifiable credential
+    function issueCredential(
+        bytes32 credentialId,
+        bytes32 credentialHash,
+        address subject,
+        uint256 validityPeriod
+    ) external {
+        require(identities[msg.sender].active, "Issuer not registered");
+        require(identities[subject].active, "Subject not registered");
+        require(credentials[credentialId].issuedAt == 0, "Credential already exists");
+        credentials[credentialId] = Credential({
+            credentialHash: credentialHash,
+            issuer: msg.sender,
+            subject: subject,
+            issuedAt: block.timestamp,
+            expiresAt: block.timestamp + validityPeriod,
+            revoked: false
+        });
+        subjectCredentials[subject].push(credentialId);
+        emit CredentialIssued(credentialId, msg.sender, subject);
+    }
+
+    /// @notice Whether a credential was issued here and is neither expired nor revoked
+    function verifyCredential(bytes32 credentialId) public view returns (bool) {
+        Credential storage cred = credentials[credentialId];
+        return cred.issuedAt > 0 && !cred.revoked && block.timestamp < cred.expiresAt;
+    }
+
+    event CredentialRevoked(bytes32 indexed credentialId, address indexed issuer);
+
+    /// @notice Revoke a credential
+    function revokeCredential(bytes32 credentialId) external {
+        require(credentials[credentialId].issuer == msg.sender, "Only issuer can revoke");
+        require(!credentials[credentialId].revoked, "Already revoked");
+        credentials[credentialId].revoked = true;
+        emit CredentialRevoked(credentialId, msg.sender);
+    }
+
+    /// @notice Verifier of the circuit that proves claims about a credential
+    IGroth16Verifier public immutable claimVerifier;
+
+    /// @notice Claims proved about a credential
+    mapping(bytes32 => mapping(uint256 => bool)) public provedClaims;
+
+    event ClaimProved(bytes32 indexed credentialId, uint256 indexed claim);
+
+    constructor(address verifierAddress) {
+        require(verifierAddress.code.length > 0, "Verifier required");
+        claimVerifier = IGroth16Verifier(verifierAddress);
+    }
+
+    /// @notice Prove a claim about a valid credential without showing the credential
+    /// @dev Public inputs: upper and lower half of the credential hash, subject, claim
+    function verifyZkProof(bytes32 credentialId, uint256 claim, bytes calldata proof)
+        external returns (bool)
+    {
+        require(verifyCredential(credentialId), "Credential not valid");
+        uint256[] memory inputs = new uint256[](4);
+        inputs[0] = uint256(credentials[credentialId].credentialHash) >> 128;
+        inputs[1] = uint256(uint128(uint256(credentials[credentialId].credentialHash)));
+        inputs[2] = uint256(uint160(credentials[credentialId].subject));
+        inputs[3] = claim;
+        require(_verify(claimVerifier, proof, inputs), "Invalid proof");
+        provedClaims[credentialId][claim] = true;
+        emit ClaimProved(credentialId, claim);
+        return true;
+    }
+
+    /// @dev The proof is abi.encode(uint256[2] a, uint256[2][2] b, uint256[2] c)
+    function _verify(IGroth16Verifier target, bytes calldata proof, uint256[] memory publicInputs)
+        internal view returns (bool)
+    {
+        if (proof.length != 256) return false;
+        (uint256[2] memory a, uint256[2][2] memory b, uint256[2] memory c) =
+            abi.decode(proof, (uint256[2], uint256[2][2], uint256[2]));
+        return target.verifyProof(a, b, c, publicInputs);
+    }
+}

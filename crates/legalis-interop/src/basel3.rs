@@ -7,6 +7,7 @@
 //! - Liquidity coverage ratio (LCR)
 //! - Net stable funding ratio (NSFR)
 
+use crate::report_fields;
 use crate::{
     ConversionReport, FormatExporter, FormatImporter, InteropError, InteropResult, LegalFormat,
 };
@@ -231,6 +232,17 @@ impl FormatImporter for Basel3Importer {
             statutes.push(statute);
         }
 
+        for statute in &mut statutes {
+            for (name, value) in [
+                ("report_id", &report.metadata.report_id),
+                ("supervisor", &report.metadata.supervisor),
+            ] {
+                statute
+                    .effect
+                    .parameters
+                    .insert(name.to_string(), value.clone());
+            }
+        }
         conv_report.statutes_converted = statutes.len();
         Ok((statutes, conv_report))
     }
@@ -266,118 +278,94 @@ impl Default for Basel3Exporter {
     }
 }
 
-impl FormatExporter for Basel3Exporter {
-    fn format(&self) -> LegalFormat {
-        LegalFormat::Basel3
+impl Basel3Exporter {
+    /// [`FormatExporter::export`] with the values of the report as a whole
+    /// given beside the statutes, which then need no `report_id`,
+    /// `bank_lei`, `reporting_date`, `supervisor` or jurisdiction of their
+    /// own.
+    pub fn export_with_metadata(
+        &self,
+        statutes: &[Statute],
+        metadata: &Basel3Metadata,
+    ) -> InteropResult<(String, ConversionReport)> {
+        let mut statutes = report_fields::with_parameters(
+            statutes,
+            &[
+                ("report_id", Some(&metadata.report_id)),
+                ("bank_lei", Some(&metadata.bank_lei)),
+                ("reporting_date", Some(&metadata.reporting_date)),
+                ("supervisor", Some(&metadata.supervisor)),
+            ],
+        )?;
+        report_fields::set_jurisdiction(&mut statutes, &metadata.jurisdiction)?;
+        self.export(&statutes)
     }
 
-    fn export(&self, statutes: &[Statute]) -> InteropResult<(String, ConversionReport)> {
+    /// Writes the document. Its report does not name every loss.
+    fn render(&self, statutes: &[Statute]) -> InteropResult<(String, ConversionReport)> {
         let mut conv_report = ConversionReport::new(LegalFormat::Legalis, LegalFormat::Basel3);
-
-        let first_statute = statutes.first();
-
-        let metadata = Basel3Metadata {
-            report_id: first_statute
-                .and_then(|s| s.effect.parameters.get("report_id"))
-                .unwrap_or(&"BASEL3-REPORT-001".to_string())
-                .clone(),
-            bank_lei: first_statute
-                .and_then(|s| s.effect.parameters.get("bank_lei"))
-                .unwrap_or(&"BANK123456789012".to_string())
-                .clone(),
-            reporting_date: first_statute
-                .and_then(|s| s.effect.parameters.get("reporting_date"))
-                .unwrap_or(&"2024-12-31".to_string())
-                .clone(),
-            jurisdiction: first_statute
-                .and_then(|s| s.jurisdiction.as_ref())
-                .unwrap_or(&"Global".to_string())
-                .clone(),
-            supervisor: first_statute
-                .and_then(|s| s.effect.parameters.get("supervisor"))
-                .unwrap_or(&"BIS".to_string())
-                .clone(),
-        };
-
         let mut capital_requirements = Vec::new();
         let mut liquidity_requirements = Vec::new();
 
         for statute in statutes {
-            let category = statute
-                .effect
-                .parameters
-                .get("requirement_category")
-                .map(|s| s.as_str())
-                .unwrap_or("capital");
-
+            let own = |name| report_fields::optional(statute, name);
+            let category = own("requirement_category").or_else(|| {
+                own("capital_type")
+                    .map(|_| "capital")
+                    .or_else(|| own("liquidity_type").map(|_| "liquidity"))
+            });
+            let ratio = |name| report_fields::optional_number(statute, name);
             match category {
-                "capital" => {
-                    if let (Some(capital_type), Some(minimum_ratio)) = (
-                        statute.effect.parameters.get("capital_type"),
-                        statute
-                            .effect
-                            .parameters
-                            .get("minimum_ratio")
-                            .and_then(|r| r.parse().ok()),
-                    ) {
-                        capital_requirements.push(CapitalRequirement {
-                            id: statute.id.clone(),
-                            name: statute.title.clone(),
-                            capital_type: capital_type.clone(),
-                            minimum_ratio,
-                            current_ratio: statute
-                                .effect
-                                .parameters
-                                .get("current_ratio")
-                                .and_then(|r| r.parse().ok()),
-                            risk_weighted_assets: statute
-                                .effect
-                                .parameters
-                                .get("risk_weighted_assets")
-                                .and_then(|r| r.parse().ok()),
-                            capital_amount: statute
-                                .effect
-                                .parameters
-                                .get("capital_amount")
-                                .and_then(|r| r.parse().ok()),
-                        });
-                    }
+                Some("capital") => capital_requirements.push(CapitalRequirement {
+                    id: statute.id.clone(),
+                    name: statute.title.clone(),
+                    capital_type: report_fields::need(statute, "capital_type")?.to_string(),
+                    minimum_ratio: report_fields::number(statute, "minimum_ratio")?,
+                    current_ratio: ratio("current_ratio")?,
+                    risk_weighted_assets: ratio("risk_weighted_assets")?,
+                    capital_amount: ratio("capital_amount")?,
+                }),
+                Some("liquidity") => liquidity_requirements.push(LiquidityRequirement {
+                    id: statute.id.clone(),
+                    name: statute.title.clone(),
+                    liquidity_type: report_fields::need(statute, "liquidity_type")?.to_string(),
+                    minimum_ratio: report_fields::number(statute, "minimum_ratio")?,
+                    current_ratio: ratio("current_ratio")?,
+                    hqla: ratio("hqla")?,
+                    net_cash_outflows: ratio("net_cash_outflows")?,
+                }),
+                Some(other) => {
+                    return Err(report_fields::invalid(
+                        statute,
+                        format!("unknown requirement_category '{other}'"),
+                    ));
                 }
-                "liquidity" => {
-                    if let (Some(liquidity_type), Some(minimum_ratio)) = (
-                        statute.effect.parameters.get("liquidity_type"),
-                        statute
-                            .effect
-                            .parameters
-                            .get("minimum_ratio")
-                            .and_then(|r| r.parse().ok()),
-                    ) {
-                        liquidity_requirements.push(LiquidityRequirement {
-                            id: statute.id.clone(),
-                            name: statute.title.clone(),
-                            liquidity_type: liquidity_type.clone(),
-                            minimum_ratio,
-                            current_ratio: statute
-                                .effect
-                                .parameters
-                                .get("current_ratio")
-                                .and_then(|r| r.parse().ok()),
-                            hqla: statute
-                                .effect
-                                .parameters
-                                .get("hqla")
-                                .and_then(|r| r.parse().ok()),
-                            net_cash_outflows: statute
-                                .effect
-                                .parameters
-                                .get("net_cash_outflows")
-                                .and_then(|r| r.parse().ok()),
-                        });
-                    }
+                None => {
+                    return Err(InteropError::missing_field(format!(
+                        "effect parameter 'capital_type' or 'liquidity_type' of statute '{}'",
+                        statute.id
+                    )));
                 }
-                _ => {}
             }
         }
+
+        let bank_lei = report_fields::of_the_report(statutes, "bank_lei")?;
+        if let Some(first) = statutes.first() {
+            report_fields::lei(first, &bank_lei)?;
+        }
+        let reporting_date = report_fields::of_the_report(statutes, "reporting_date")?;
+        if reporting_date.parse::<chrono::NaiveDate>().is_err() {
+            return Err(InteropError::ValidationError(format!(
+                "reporting_date '{reporting_date}' is not a date (YYYY-MM-DD)"
+            )));
+        }
+        let metadata = Basel3Metadata {
+            report_id: report_fields::of_the_report(statutes, "report_id")?,
+            bank_lei,
+            reporting_date,
+            jurisdiction: report_fields::jurisdiction(statutes)?,
+            supervisor: report_fields::of_the_report(statutes, "supervisor")?,
+        };
 
         let report = Basel3Report {
             metadata,
@@ -392,9 +380,19 @@ impl FormatExporter for Basel3Exporter {
         conv_report.statutes_converted = statutes.len();
         Ok((json, conv_report))
     }
+}
 
-    fn can_represent(&self, _statute: &Statute) -> Vec<String> {
-        vec![]
+impl FormatExporter for Basel3Exporter {
+    fn format(&self) -> LegalFormat {
+        LegalFormat::Basel3
+    }
+
+    fn export(&self, statutes: &[Statute]) -> InteropResult<(String, ConversionReport)> {
+        crate::loss::with_report(statutes, self.format(), |s| self.render(s))
+    }
+
+    fn can_represent(&self, statute: &Statute) -> Vec<String> {
+        crate::loss::unrepresented(statute, self.format(), |s| self.render(s))
     }
 }
 
@@ -407,7 +405,7 @@ mod tests {
         let source = r#"{
             "metadata": {
                 "report_id": "BASEL3-2024-Q4",
-                "bank_lei": "12345678901234567890",
+                "bank_lei": "5493001KJTIIGC8Y1R12",
                 "reporting_date": "2024-12-31",
                 "jurisdiction": "EU",
                 "supervisor": "ECB"
@@ -466,7 +464,7 @@ mod tests {
         capital_statute
             .effect
             .parameters
-            .insert("bank_lei".to_string(), "12345678901234567890".to_string());
+            .insert("bank_lei".to_string(), "5493001KJTIIGC8Y1R12".to_string());
         capital_statute
             .effect
             .parameters
@@ -491,7 +489,7 @@ mod tests {
         liquidity_statute
             .effect
             .parameters
-            .insert("bank_lei".to_string(), "12345678901234567890".to_string());
+            .insert("bank_lei".to_string(), "5493001KJTIIGC8Y1R12".to_string());
         liquidity_statute
             .effect
             .parameters
@@ -502,8 +500,15 @@ mod tests {
             .insert("requirement_category".to_string(), "liquidity".to_string());
 
         let exporter = Basel3Exporter::new();
+        let metadata = Basel3Metadata {
+            report_id: "R-1".to_string(),
+            bank_lei: "5493001KJTIIGC8Y1R12".to_string(),
+            reporting_date: "2024-12-31".to_string(),
+            jurisdiction: "Global".to_string(),
+            supervisor: "ECB".to_string(),
+        };
         let (output, report) = exporter
-            .export(&[capital_statute, liquidity_statute])
+            .export_with_metadata(&[capital_statute, liquidity_statute], &metadata)
             .unwrap();
 
         assert_eq!(report.statutes_converted, 2);
@@ -518,7 +523,7 @@ mod tests {
         let source = r#"{
             "metadata": {
                 "report_id": "TEST",
-                "bank_lei": "123",
+                "bank_lei": "529900T8BM49AURSDO55",
                 "reporting_date": "2024-12-31",
                 "jurisdiction": "US",
                 "supervisor": "FED"
@@ -547,6 +552,9 @@ mod tests {
 
         assert_eq!(statutes.len(), roundtrip_statutes.len());
         assert_eq!(statutes[0].id, roundtrip_statutes[0].id);
+        let original: serde_json::Value = serde_json::from_str(source).unwrap();
+        let written: serde_json::Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(original["metadata"], written["metadata"]);
     }
 
     #[test]

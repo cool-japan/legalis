@@ -1,0 +1,98 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+import "@openzeppelin/contracts/access/Ownable2Step.sol";
+import "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
+
+/// @title Breaker
+/// @notice Holds ether that operators pay out, until the circuit breaks
+/// @dev Trusts: the operators with what the limits leave to them, and the owner with all of it.
+contract Breaker is Ownable2Step, ReentrancyGuard {
+    /// @notice Seconds that the circuit stays broken at least
+    uint256 public constant COOLDOWN_PERIOD = 3600;
+    /// @notice Most wei that leave in one block
+    uint256 public constant MAX_VOLUME = 1000;
+    /// @notice Most payments in one block
+    uint256 public constant MAX_TX_PER_BLOCK = 3;
+
+    /// @notice Who may pay out and break the circuit, besides the owner
+    mapping(address => bool) public isOperator;
+    /// @notice When the circuit was broken; 0 if it was not, or was reset
+    uint256 public brokenAt;
+    uint256 public volumeThisBlock;
+    uint256 public txCountThisBlock;
+    uint256 public lastBlockNumber;
+
+    event Deposited(address indexed sender, uint256 amount);
+    event Executed(address indexed operator, address indexed to, uint256 amount);
+    event CircuitBroken(string reason, uint256 timestamp);
+    event CircuitReset(uint256 timestamp);
+    event OperatorSet(address indexed operator, bool allowed);
+
+    modifier onlyOperator() {
+        require(isOperator[msg.sender] || msg.sender == owner(), "Not an operator");
+        _;
+    }
+
+    constructor() Ownable(msg.sender) {}
+
+    receive() external payable {
+        emit Deposited(msg.sender, msg.value);
+    }
+
+    /// @notice Whether payments are stopped
+    function circuitBroken() public view returns (bool) {
+        return brokenAt != 0 && block.timestamp < brokenAt + COOLDOWN_PERIOD;
+    }
+
+    function setOperator(address operator, bool allowed) external onlyOwner {
+        isOperator[operator] = allowed;
+        emit OperatorSet(operator, allowed);
+    }
+
+    /// @notice Stop all payments
+    function breakCircuit(string calldata reason) external onlyOperator {
+        _break(reason);
+    }
+
+    /// @notice Allow payments again, after the cooldown
+    function resetCircuit() external onlyOwner {
+        require(brokenAt != 0, "Circuit not broken");
+        require(block.timestamp >= brokenAt + COOLDOWN_PERIOD, "Cooldown period not elapsed");
+        brokenAt = 0;
+        emit CircuitReset(block.timestamp);
+    }
+
+    /// @notice Pay `amount` wei to `to`
+    /// @return paid False when the payment would exceed a limit: the circuit is broken then, and
+    /// nothing is paid. The call does not fail, because that would undo the breaking.
+    function execute(address to, uint256 amount) external onlyOperator nonReentrant returns (bool paid) {
+        require(!circuitBroken(), "Circuit breaker activated");
+        require(to != address(0), "Invalid recipient");
+        require(amount <= address(this).balance, "Insufficient balance");
+        if (block.number != lastBlockNumber) {
+            lastBlockNumber = block.number;
+            volumeThisBlock = 0;
+            txCountThisBlock = 0;
+        }
+        if (txCountThisBlock >= MAX_TX_PER_BLOCK) {
+            _break("Too many transactions in block");
+            return false;
+        }
+        txCountThisBlock += 1;
+        if (amount > MAX_VOLUME - volumeThisBlock) {
+            _break("Volume threshold exceeded");
+            return false;
+        }
+        volumeThisBlock += amount;
+        emit Executed(msg.sender, to, amount);
+        (bool success, ) = to.call{value: amount}("");
+        require(success, "Transfer failed");
+        return true;
+    }
+
+    function _break(string memory reason) private {
+        brokenAt = block.timestamp;
+        emit CircuitBroken(reason, block.timestamp);
+    }
+}

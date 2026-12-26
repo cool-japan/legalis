@@ -189,7 +189,7 @@ Key DSL elements:
 | Declaration | `STATUTE <id>: "<title>" { ... }` |
 | Conditions | `WHEN`, `UNLESS`, `AND`, `OR`, `NOT`, `HAS`, `BETWEEN ... AND ...`, `IN [...]`, `LIKE`, `MATCHES` |
 | Operators | `>=`, `<=`, `>`, `<`, `==` / `=`, `!=` |
-| Effects | `THEN GRANT` / `REVOKE` / `OBLIGATION` / `PROHIBITION`, `DISCRETION "..."` |
+| Effects | `THEN GRANT` / `REVOKE` / `OBLIGATION` / `PROHIBITION` / `TRANSFER` / `STATUS_CHANGE`, parameters `WITH amount = "350.50", currency = "EUR"`, `DISCRETION "..."` |
 | Metadata | `JURISDICTION`, `VERSION`, `EFFECTIVE_DATE`, `EXPIRY_DATE` |
 | Relationships | `REQUIRES`, `EXCEPTION`, `AMENDMENT`, `SUPERSEDES` |
 | Modules | `IMPORT "path.legalis" [AS alias]` |
@@ -320,6 +320,9 @@ legalis viz --input statutes/tax-credit.legalis --output tax-credit.mmd \
 
 # Diff two versions of a statute
 legalis diff --old v1.legalis --new v2.legalis --diff-format markdown
+
+# Fail (exit code 1) when the changes are of severity "major" or higher
+legalis diff --old v1.statute.json --new v2.statute.json --fail-on major
 
 # Explain a statute in natural language
 legalis explain --input statutes/tax-credit.legalis --detail detailed

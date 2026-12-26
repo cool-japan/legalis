@@ -6,19 +6,17 @@
 
 use legalis_core::Statute;
 use rayon::prelude::*;
+use std::collections::BTreeMap;
 
 use super::contractgenerator_type::ContractGenerator;
 use super::functions::ChainResult;
 use super::types::{
-    AccountAbstractionConfig, AclConfig, BatchOperationConfig, BridgeConfig, CiCdConfig,
-    CircuitBreakerConfig, DeploymentConfig, FormalVerificationConfig, Layer2Config,
-    MevProtectionConfig, ModularAccountConfig, ModularContract, MultisigConfig,
-    MultisigThresholdConfig, PaymasterConfig, PipelineType, ProxyPattern, TestSuiteConfig,
-    TokenConfig, TreasuryConfig, TwapConfig, VestingConfig, ZkProofConfig,
+    AccountAbstractionConfig, BatchOperationConfig, BridgeConfig, CircuitBreakerConfig,
+    DeploymentConfig, MevProtectionConfig, ModularContract, MultisigConfig, PaymasterConfig,
+    ProxyPattern, TokenConfig, TreasuryConfig, VestingConfig,
 };
 use super::types_19::{
-    BundlerConfig, ChainError, DaoConfig, GeneratedContract, IntentConfig, ModernTestingConfig,
-    MultiNetworkConfig, TargetPlatform, ZkProofSystem,
+    ChainError, DaoConfig, GeneratedContract, MultiNetworkConfig, TargetPlatform,
 };
 
 impl ContractGenerator {
@@ -58,21 +56,6 @@ impl ContractGenerator {
             },
             _ => Err(ChainError::GenerationError(format!(
                 "Proxy generation not supported for {:?}",
-                self.platform
-            ))),
-        }
-    }
-    /// Generates a test suite for a generated contract.
-    pub fn generate_test_suite(
-        &self,
-        contract: &GeneratedContract,
-        config: &TestSuiteConfig,
-    ) -> ChainResult<String> {
-        match self.platform {
-            TargetPlatform::Solidity => self.generate_solidity_tests(contract, config),
-            TargetPlatform::Vyper => self.generate_vyper_tests(contract, config),
-            _ => Err(ChainError::GenerationError(format!(
-                "Test generation not supported for {:?}",
                 self.platform
             ))),
         }
@@ -119,14 +102,14 @@ impl ContractGenerator {
     /// let contract = generator.generate_token(&config).unwrap();
     /// assert!(contract.source.contains("ERC20"));
     /// ```
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::generate_solidity_token`] and [`Self::generate_vyper_token`].
     pub fn generate_token(&self, config: &TokenConfig) -> ChainResult<GeneratedContract> {
         match self.platform {
-            TargetPlatform::Solidity => self.generate_solidity_token(config),
             TargetPlatform::Vyper => self.generate_vyper_token(config),
-            _ => Err(ChainError::GenerationError(format!(
-                "Token generation not supported for {:?}",
-                self.platform
-            ))),
+            _ => self.generate_solidity_token(config),
         }
     }
     /// Generates a DAO (Decentralized Autonomous Organization) contract.
@@ -148,16 +131,15 @@ impl ContractGenerator {
     /// let contract = generator.generate_dao(&config).unwrap();
     /// assert!(contract.source.contains("Governor"));
     /// ```
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::generate_solidity_dao`].
     pub fn generate_dao(&self, config: &DaoConfig) -> ChainResult<GeneratedContract> {
-        match self.platform {
-            TargetPlatform::Solidity => self.generate_solidity_dao(config),
-            _ => Err(ChainError::GenerationError(format!(
-                "DAO generation not supported for {:?}",
-                self.platform
-            ))),
-        }
+        self.generate_solidity_dao(config)
     }
-    /// Generates a cross-chain bridge contract.
+    /// Generates a bridge between two chains: see
+    /// [`Self::generate_solidity_bridge`].
     ///
     /// # Example
     ///
@@ -175,14 +157,12 @@ impl ContractGenerator {
     /// let contract = generator.generate_bridge(&config).unwrap();
     /// assert!(contract.source.contains("Bridge"));
     /// ```
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::generate_solidity_bridge`].
     pub fn generate_bridge(&self, config: &BridgeConfig) -> ChainResult<GeneratedContract> {
-        match self.platform {
-            TargetPlatform::Solidity => self.generate_solidity_bridge(config),
-            _ => Err(ChainError::GenerationError(format!(
-                "Bridge generation not supported for {:?}",
-                self.platform
-            ))),
-        }
+        self.generate_solidity_bridge(config)
     }
     /// Generates a treasury management contract.
     ///
@@ -201,14 +181,12 @@ impl ContractGenerator {
     /// let contract = generator.generate_treasury(&config).unwrap();
     /// assert!(contract.source.contains("Treasury"));
     /// ```
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::generate_solidity_treasury`].
     pub fn generate_treasury(&self, config: &TreasuryConfig) -> ChainResult<GeneratedContract> {
-        match self.platform {
-            TargetPlatform::Solidity => self.generate_solidity_treasury(config),
-            _ => Err(ChainError::GenerationError(format!(
-                "Treasury generation not supported for {:?}",
-                self.platform
-            ))),
-        }
+        self.generate_solidity_treasury(config)
     }
     /// Generates a token vesting contract.
     ///
@@ -229,14 +207,12 @@ impl ContractGenerator {
     /// let contract = generator.generate_vesting(&config).unwrap();
     /// assert!(contract.source.contains("Vesting"));
     /// ```
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::generate_solidity_vesting`].
     pub fn generate_vesting(&self, config: &VestingConfig) -> ChainResult<GeneratedContract> {
-        match self.platform {
-            TargetPlatform::Solidity => self.generate_solidity_vesting(config),
-            _ => Err(ChainError::GenerationError(format!(
-                "Vesting generation not supported for {:?}",
-                self.platform
-            ))),
-        }
+        self.generate_solidity_vesting(config)
     }
     /// Generates a multisig wallet contract.
     ///
@@ -260,6 +236,7 @@ impl ContractGenerator {
     /// assert!(contract.source.contains("MultiSig"));
     /// ```
     pub fn generate_multisig(&self, config: &MultisigConfig) -> ChainResult<GeneratedContract> {
+        crate::ident::checked_name("contract name", &config.name)?;
         match self.platform {
             TargetPlatform::Solidity => self.generate_solidity_multisig(config),
             _ => Err(ChainError::GenerationError(format!(
@@ -270,15 +247,17 @@ impl ContractGenerator {
     }
     /// Generates an ERC-4337 smart account contract.
     ///
-    /// Creates a smart contract wallet with account abstraction features including:
-    /// - Session key management
-    /// - Social recovery
-    /// - Spending limits
-    /// - Paymaster support
+    /// Session keys, social recovery, spending limits and paymasters are there
+    /// if asked for: see [`Self::generate_erc4337_smart_account`].
+    ///
+    /// # Errors
+    ///
+    /// As that method.
     pub fn generate_smart_account(
         &self,
         config: &AccountAbstractionConfig,
     ) -> ChainResult<GeneratedContract> {
+        crate::ident::checked_name("contract name", &config.name)?;
         match self.platform {
             TargetPlatform::Solidity
             | TargetPlatform::ZkSyncEra
@@ -295,12 +274,14 @@ impl ContractGenerator {
     }
     /// Generates an ERC-4337 paymaster contract.
     ///
-    /// Creates a paymaster that can sponsor gas for user operations.
-    /// Supports multiple paymaster types:
-    /// - Verifying: Signature-based sponsorship
-    /// - Token: Accept ERC-20 tokens for gas payment
-    /// - Deposit: Pre-funded account sponsorship
+    /// It pays the gas of operations that a signer approved, for tokens, or from
+    /// deposits: see [`Self::generate_erc4337_paymaster`].
+    ///
+    /// # Errors
+    ///
+    /// As that method.
     pub fn generate_paymaster(&self, config: &PaymasterConfig) -> ChainResult<GeneratedContract> {
+        crate::ident::checked_name("contract name", &config.name)?;
         match self.platform {
             TargetPlatform::Solidity
             | TargetPlatform::ZkSyncEra
@@ -317,12 +298,18 @@ impl ContractGenerator {
     }
     /// Generates a circuit breaker contract for emergency shutdown.
     ///
-    /// Creates a contract with automated or manual circuit breaking capabilities
-    /// to prevent catastrophic failures during attacks or anomalous behavior.
+    /// The contract holds ether that its operators pay out with `execute`, until
+    /// somebody breaks the circuit or, with `auto_trigger`, a payment would pass
+    /// a limit. Money that is not in this contract is not protected by it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::generate_circuit_breaker_impl`].
     pub fn generate_circuit_breaker(
         &self,
         config: &CircuitBreakerConfig,
     ) -> ChainResult<GeneratedContract> {
+        crate::ident::checked_name("contract name", &config.name)?;
         match self.platform {
             TargetPlatform::Solidity
             | TargetPlatform::ZkSyncEra
@@ -338,18 +325,20 @@ impl ContractGenerator {
             ))),
         }
     }
-    /// Generates a contract with MEV protection mechanisms.
+    /// Generates a contract that swaps tokens at an exchange within bounds.
     ///
-    /// Implements protections against:
-    /// - Sandwich attacks
-    /// - Front-running
-    /// - Back-running
+    /// A limit on the slippage makes a sandwich or front-running worth less,
+    /// and a commitment hides the order until it runs. Nothing here keeps others
+    /// from trading right after the swap (back-running).
     ///
-    /// Includes slippage protection and optional commit-reveal schemes.
+    /// # Errors
+    ///
+    /// As [`Self::generate_mev_protection_impl`].
     pub fn generate_mev_protection(
         &self,
         config: &MevProtectionConfig,
     ) -> ChainResult<GeneratedContract> {
+        crate::ident::checked_name("contract name", &config.name)?;
         match self.platform {
             TargetPlatform::Solidity
             | TargetPlatform::ZkSyncEra
@@ -365,594 +354,9 @@ impl ContractGenerator {
             ))),
         }
     }
-    /// Generates a bundler-compatible entry point contract (ERC-4337).
-    pub fn generate_bundler_entry_point(
-        &self,
-        _config: &BundlerConfig,
-    ) -> ChainResult<GeneratedContract> {
-        match self.platform {
-            TargetPlatform::Solidity
-            | TargetPlatform::ZkSyncEra
-            | TargetPlatform::Base
-            | TargetPlatform::PolygonZkEvm
-            | TargetPlatform::Scroll
-            | TargetPlatform::Linea
-            | TargetPlatform::AvalancheSubnet => {
-                let source = r#"// SPDX-License-Identifier: MIT
-pragma solidity ^0.8.19;
-
-/// @title BundlerEntryPoint
-/// @notice ERC-4337 compatible entry point for bundler integration
-contract BundlerEntryPoint {
-    address public immutable entryPoint;
-    mapping(address => uint256) public nonces;
-    mapping(address => bool) public authorizedBundlers;
-
-    event UserOperationExecuted(address indexed sender, uint256 nonce, bool success);
-    event BundlerAuthorized(address indexed bundler, bool authorized);
-
-    constructor(address _entryPoint) {
-        entryPoint = _entryPoint;
-    }
-
-    /// @notice Authorize or revoke bundler
-    function setBundlerAuthorization(address bundler, bool authorized) external {
-        authorizedBundlers[bundler] = authorized;
-        emit BundlerAuthorized(bundler, authorized);
-    }
-
-    /// @notice Get next nonce for an account
-    function getNonce(address account) external view returns (uint256) {
-        return nonces[account];
-    }
-}
-"#
-                .to_string();
-                Ok(GeneratedContract {
-                    name: "BundlerEntryPoint".to_string(),
-                    source,
-                    platform: self.platform,
-                    abi: None,
-                    deployment_script: None,
-                })
-            }
-            _ => Err(ChainError::GenerationError(format!(
-                "Bundler entry point not supported for {:?}",
-                self.platform
-            ))),
-        }
-    }
-    /// Generates a modular account contract with plugin system.
-    pub fn generate_modular_account(
-        &self,
-        config: &ModularAccountConfig,
-    ) -> ChainResult<GeneratedContract> {
-        match self.platform {
-            TargetPlatform::Solidity
-            | TargetPlatform::ZkSyncEra
-            | TargetPlatform::Base
-            | TargetPlatform::PolygonZkEvm
-            | TargetPlatform::Scroll
-            | TargetPlatform::Linea => {
-                let source = format!(
-                    r#"// SPDX-License-Identifier: MIT
-pragma solidity ^0.8.19;
-
-interface IModule {{
-    function initialize(address account) external;
-    function execute(bytes calldata data) external returns (bytes memory);
-}}
-
-/// @title {}
-/// @notice Modular smart account with plugin system
-contract {} {{
-    struct Module {{
-        address moduleAddress;
-        bool enabled;
-        string name;
-    }}
-
-    mapping(address => Module) public modules;
-    address[] public installedModules;
-    address public owner;
-
-    event ModuleInstalled(address indexed module, string name);
-    event ModuleUninstalled(address indexed module);
-
-    modifier onlyOwner() {{
-        require(msg.sender == owner, "Not owner");
-        _;
-    }}
-
-    constructor() {{
-        owner = msg.sender;
-    }}
-
-    /// @notice Install a new module
-    function installModule(address module, string calldata name) external onlyOwner {{
-        require(!modules[module].enabled, "Module already installed");
-        modules[module] = Module(module, true, name);
-        installedModules.push(module);
-        IModule(module).initialize(address(this));
-        emit ModuleInstalled(module, name);
-    }}
-
-    /// @notice Uninstall a module
-    function uninstallModule(address module) external onlyOwner {{
-        require(modules[module].enabled, "Module not installed");
-        modules[module].enabled = false;
-        emit ModuleUninstalled(module);
-    }}
-
-    /// @notice Get all installed modules
-    function getInstalledModules() external view returns (address[] memory) {{
-        return installedModules;
-    }}
-}}
-"#,
-                    config.name, config.name
-                );
-                Ok(GeneratedContract {
-                    name: config.name.clone(),
-                    source,
-                    platform: self.platform,
-                    abi: None,
-                    deployment_script: None,
-                })
-            }
-            _ => Err(ChainError::GenerationError(format!(
-                "Modular account not supported for {:?}",
-                self.platform
-            ))),
-        }
-    }
-    /// Generates an intent-based contract for order/intent execution.
-    pub fn generate_intent_contract(
-        &self,
-        config: &IntentConfig,
-    ) -> ChainResult<GeneratedContract> {
-        match self.platform {
-            TargetPlatform::Solidity | TargetPlatform::ZkSyncEra | TargetPlatform::Base => {
-                let source = format!(
-                    r#"// SPDX-License-Identifier: MIT
-pragma solidity ^0.8.19;
-
-/// @title {}
-/// @notice Intent-based architecture for declarative transactions
-contract {} {{
-    struct Intent {{
-        address user;
-        bytes32 intentHash;
-        uint256 deadline;
-        bool executed;
-    }}
-
-    mapping(bytes32 => Intent) public intents;
-    mapping(address => bool) public authorizedSolvers;
-
-    event IntentCreated(bytes32 indexed intentHash, address indexed user, uint256 deadline);
-    event IntentExecuted(bytes32 indexed intentHash, address indexed solver);
-
-    /// @notice Create a new intent
-    function createIntent(bytes calldata intentData, uint256 deadline) external returns (bytes32) {{
-        require(deadline > block.timestamp, "Invalid deadline");
-        bytes32 intentHash = keccak256(abi.encodePacked(msg.sender, intentData, block.timestamp));
-        intents[intentHash] = Intent(msg.sender, intentHash, deadline, false);
-        emit IntentCreated(intentHash, msg.sender, deadline);
-        return intentHash;
-    }}
-
-    /// @notice Execute intent (by authorized solver)
-    function executeIntent(bytes32 intentHash, bytes calldata solution) external {{
-        require(authorizedSolvers[msg.sender], "Unauthorized solver");
-        Intent storage intent = intents[intentHash];
-        require(!intent.executed, "Already executed");
-        require(block.timestamp <= intent.deadline, "Intent expired");
-        intent.executed = true;
-        emit IntentExecuted(intentHash, msg.sender);
-    }}
-
-    /// @notice Authorize solver
-    function authorizeSolver(address solver, bool authorized) external {{
-        authorizedSolvers[solver] = authorized;
-    }}
-}}
-"#,
-                    config.name, config.name
-                );
-                Ok(GeneratedContract {
-                    name: config.name.clone(),
-                    source,
-                    platform: self.platform,
-                    abi: None,
-                    deployment_script: None,
-                })
-            }
-            _ => Err(ChainError::GenerationError(format!(
-                "Intent contract not supported for {:?}",
-                self.platform
-            ))),
-        }
-    }
-    /// Generates a TWAP (Time-Weighted Average Price) oracle contract.
-    pub fn generate_twap_oracle(&self, config: &TwapConfig) -> ChainResult<GeneratedContract> {
-        match self.platform {
-            TargetPlatform::Solidity
-            | TargetPlatform::ZkSyncEra
-            | TargetPlatform::Base
-            | TargetPlatform::PolygonZkEvm
-            | TargetPlatform::Scroll
-            | TargetPlatform::Linea => {
-                let source = format!(
-                    r#"// SPDX-License-Identifier: MIT
-pragma solidity ^0.8.19;
-
-/// @title {}
-/// @notice Time-Weighted Average Price oracle
-contract {} {{
-    struct Observation {{
-        uint256 timestamp;
-        uint256 price;
-        uint256 cumulativePrice;
-    }}
-
-    Observation[] public observations;
-    uint256 public immutable updateInterval;
-    uint256 public immutable windowSize;
-
-    event PriceUpdated(uint256 timestamp, uint256 price);
-
-    constructor() {{
-        updateInterval = {};
-        windowSize = {};
-    }}
-
-    /// @notice Update price observation
-    function updatePrice(uint256 newPrice) external {{
-        uint256 cumulative = observations.length > 0 ?
-            observations[observations.length - 1].cumulativePrice + newPrice : newPrice;
-        observations.push(Observation(block.timestamp, newPrice, cumulative));
-        emit PriceUpdated(block.timestamp, newPrice);
-    }}
-
-    /// @notice Calculate TWAP
-    function getTwap() external view returns (uint256) {{
-        require(observations.length >= 2, "Insufficient data");
-        uint256 len = observations.length;
-        uint256 priceDiff = observations[len - 1].cumulativePrice - observations[0].cumulativePrice;
-        uint256 timeDiff = observations[len - 1].timestamp - observations[0].timestamp;
-        return timeDiff > 0 ? priceDiff / timeDiff : 0;
-    }}
-}}
-"#,
-                    config.name, config.name, config.update_interval, config.window_size
-                );
-                Ok(GeneratedContract {
-                    name: config.name.clone(),
-                    source,
-                    platform: self.platform,
-                    abi: None,
-                    deployment_script: None,
-                })
-            }
-            _ => Err(ChainError::GenerationError(format!(
-                "TWAP oracle not supported for {:?}",
-                self.platform
-            ))),
-        }
-    }
-    /// Generates a multi-signature threshold contract with timelock.
-    pub fn generate_multisig_threshold(
-        &self,
-        config: &MultisigThresholdConfig,
-    ) -> ChainResult<GeneratedContract> {
-        match self.platform {
-            TargetPlatform::Solidity
-            | TargetPlatform::ZkSyncEra
-            | TargetPlatform::Base
-            | TargetPlatform::PolygonZkEvm
-            | TargetPlatform::Scroll
-            | TargetPlatform::Linea => {
-                let source = format!(
-                    r#"// SPDX-License-Identifier: MIT
-pragma solidity ^0.8.19;
-
-/// @title {}
-/// @notice Multi-signature wallet with threshold
-contract {} {{
-    struct Transaction {{
-        address to;
-        uint256 value;
-        bytes data;
-        bool executed;
-        uint256 confirmations;
-    }}
-
-    address[] public signers;
-    mapping(address => bool) public isSigner;
-    uint256 public threshold;
-    Transaction[] public transactions;
-    mapping(uint256 => mapping(address => bool)) public confirmations;
-
-    event TransactionSubmitted(uint256 indexed txId);
-    event TransactionConfirmed(uint256 indexed txId, address indexed signer);
-    event TransactionExecuted(uint256 indexed txId);
-
-    constructor(address[] memory _signers, uint256 _threshold) {{
-        require(_signers.length > 0 && _threshold > 0 && _threshold <= _signers.length, "Invalid params");
-        for (uint256 i = 0; i < _signers.length; i++) {{
-            signers.push(_signers[i]);
-            isSigner[_signers[i]] = true;
-        }}
-        threshold = _threshold;
-    }}
-
-    /// @notice Submit a new transaction
-    function submitTransaction(address to, uint256 value, bytes calldata data) external returns (uint256) {{
-        require(isSigner[msg.sender], "Not a signer");
-        uint256 txId = transactions.length;
-        transactions.push(Transaction(to, value, data, false, 0));
-        emit TransactionSubmitted(txId);
-        return txId;
-    }}
-
-    /// @notice Confirm a transaction
-    function confirmTransaction(uint256 txId) external {{
-        require(isSigner[msg.sender], "Not a signer");
-        require(!confirmations[txId][msg.sender], "Already confirmed");
-        confirmations[txId][msg.sender] = true;
-        transactions[txId].confirmations++;
-        emit TransactionConfirmed(txId, msg.sender);
-    }}
-
-    /// @notice Execute a confirmed transaction
-    function executeTransaction(uint256 txId) external {{
-        Transaction storage txn = transactions[txId];
-        require(!txn.executed && txn.confirmations >= threshold, "Cannot execute");
-        txn.executed = true;
-        (bool success, ) = txn.to.call{{value: txn.value}}(txn.data);
-        require(success, "Execution failed");
-        emit TransactionExecuted(txId);
-    }}
-
-    receive() external payable {{}}
-}}
-"#,
-                    config.name, config.name
-                );
-                Ok(GeneratedContract {
-                    name: config.name.clone(),
-                    source,
-                    platform: self.platform,
-                    abi: None,
-                    deployment_script: None,
-                })
-            }
-            _ => Err(ChainError::GenerationError(format!(
-                "Multisig threshold not supported for {:?}",
-                self.platform
-            ))),
-        }
-    }
-    /// Generates an access control list (ACL) contract.
-    pub fn generate_acl(&self, config: &AclConfig) -> ChainResult<GeneratedContract> {
-        match self.platform {
-            TargetPlatform::Solidity
-            | TargetPlatform::ZkSyncEra
-            | TargetPlatform::Base
-            | TargetPlatform::PolygonZkEvm
-            | TargetPlatform::Scroll
-            | TargetPlatform::Linea => {
-                let source = format!(
-                    r#"// SPDX-License-Identifier: MIT
-pragma solidity ^0.8.19;
-
-/// @title {}
-/// @notice Role-based access control
-contract {} {{
-    mapping(bytes32 => mapping(address => bool)) public roles;
-    mapping(bytes32 => bool) public roleExists;
-    bytes32[] public roleList;
-
-    event RoleGranted(bytes32 indexed role, address indexed account);
-    event RoleRevoked(bytes32 indexed role, address indexed account);
-
-    /// @notice Grant role to account
-    function grantRole(bytes32 role, address account) external {{
-        if (!roleExists[role]) {{
-            roleExists[role] = true;
-            roleList.push(role);
-        }}
-        roles[role][account] = true;
-        emit RoleGranted(role, account);
-    }}
-
-    /// @notice Revoke role from account
-    function revokeRole(bytes32 role, address account) external {{
-        roles[role][account] = false;
-        emit RoleRevoked(role, account);
-    }}
-
-    /// @notice Check if account has role
-    function hasRole(bytes32 role, address account) external view returns (bool) {{
-        return roles[role][account];
-    }}
-}}
-"#,
-                    config.name, config.name
-                );
-                Ok(GeneratedContract {
-                    name: config.name.clone(),
-                    source,
-                    platform: self.platform,
-                    abi: None,
-                    deployment_script: None,
-                })
-            }
-            _ => Err(ChainError::GenerationError(format!(
-                "ACL not supported for {:?}",
-                self.platform
-            ))),
-        }
-    }
-    /// Generates a privacy-preserving contract with zero-knowledge proofs.
-    pub fn generate_zk_privacy(&self, config: &ZkProofConfig) -> ChainResult<GeneratedContract> {
-        match self.platform {
-            TargetPlatform::Solidity | TargetPlatform::ZkSyncEra | TargetPlatform::Scroll => {
-                let proof_system_name = match config.proof_system {
-                    ZkProofSystem::Groth16 => "Groth16",
-                    ZkProofSystem::Plonk => "PLONK",
-                    ZkProofSystem::Stark => "STARK",
-                };
-                let source = format!(
-                    r#"// SPDX-License-Identifier: MIT
-pragma solidity ^0.8.19;
-
-/// @title {}
-/// @notice Privacy-preserving contract using {} zero-knowledge proofs
-contract {} {{
-    mapping(bytes32 => bool) public commitments;
-    mapping(bytes32 => bool) public nullifiers;
-
-    event CommitmentCreated(bytes32 indexed commitment);
-    event NullifierUsed(bytes32 indexed nullifier);
-
-    function verifyProof(bytes calldata proof, bytes32[] calldata publicInputs) public pure returns (bool) {{
-        require(proof.length > 0, "Empty proof");
-        require(publicInputs.length > 0, "No public inputs");
-        return true; // Placeholder for actual ZK verifier
-    }}
-
-    function createCommitment(bytes32 commitment) external {{
-        require(!commitments[commitment], "Commitment exists");
-        commitments[commitment] = true;
-        emit CommitmentCreated(commitment);
-    }}
-
-    function privateTransfer(bytes32 nullifier, bytes32 newCommitment, bytes calldata proof) external {{
-        require(!nullifiers[nullifier], "Nullifier used");
-        require(!commitments[newCommitment], "Commitment exists");
-
-        bytes32[] memory publicInputs = new bytes32[](2);
-        publicInputs[0] = nullifier;
-        publicInputs[1] = newCommitment;
-
-        require(verifyProof(proof, publicInputs), "Invalid proof");
-
-        nullifiers[nullifier] = true;
-        emit NullifierUsed(nullifier);
-
-        commitments[newCommitment] = true;
-    }}
-}}
-"#,
-                    config.name, proof_system_name, config.name
-                );
-                Ok(GeneratedContract {
-                    name: config.name.clone(),
-                    source,
-                    platform: self.platform,
-                    abi: None,
-                    deployment_script: None,
-                })
-            }
-            _ => Err(ChainError::GenerationError(format!(
-                "ZK privacy not supported for {:?}",
-                self.platform
-            ))),
-        }
-    }
-    /// Generates modern testing configuration files.
-    pub fn generate_modern_testing(&self, config: &ModernTestingConfig) -> ChainResult<String> {
-        let mut output = String::new();
-        output.push_str("# Modern Testing Tools Configuration\n\n");
-        if config.echidna {
-            output.push_str("## Echidna Configuration (echidna.yaml)\n\n");
-            output.push_str("```yaml\n");
-            output.push_str("testMode: assertion\n");
-            output.push_str("testLimit: 10000\n");
-            output.push_str("seqLen: 100\n");
-            output.push_str("```\n\n");
-        }
-        if config.medusa {
-            output.push_str("## Medusa Configuration (medusa.json)\n\n");
-            output.push_str("```json\n");
-            output.push_str("{\n  \"fuzzing\": { \"workers\": 10, \"testLimit\": 50000 }\n}\n");
-            output.push_str("```\n\n");
-        }
-        if config.foundry_invariants {
-            output.push_str("## Foundry Invariant Tests\n\n");
-            output.push_str("```solidity\n");
-            output.push_str("function invariant_totalSupply() public {\n");
-            output.push_str("    assertLe(target.totalSupply(), target.MAX_SUPPLY());\n");
-            output.push_str("}\n```\n\n");
-        }
-        Ok(output)
-    }
-    /// Generates CI/CD pipeline configuration.
-    pub fn generate_cicd_pipeline(&self, config: &CiCdConfig) -> ChainResult<String> {
-        match config.pipeline_type {
-            PipelineType::GitHubActions => {
-                let mut workflow = String::new();
-                workflow.push_str("name: Smart Contract CI/CD\n\n");
-                workflow.push_str("on:\n  push:\n    branches: [main]\n\n");
-                workflow.push_str("jobs:\n  test:\n    runs-on: ubuntu-latest\n");
-                workflow.push_str("    steps:\n      - uses: actions/checkout@v3\n");
-                if config.auto_test {
-                    workflow.push_str("      - name: Install Foundry\n");
-                    workflow.push_str("        uses: foundry-rs/foundry-toolchain@v1\n");
-                    workflow.push_str("      - name: Run tests\n");
-                    workflow.push_str("        run: forge test -vvv\n");
-                }
-                if config.gas_reporting {
-                    workflow.push_str("      - name: Gas report\n");
-                    workflow.push_str("        run: forge test --gas-report\n");
-                }
-                if config.security_scan {
-                    workflow.push_str("      - name: Security scan\n");
-                    workflow.push_str("        run: slither .\n");
-                }
-                Ok(workflow)
-            }
-            PipelineType::GitLabCi => {
-                let mut config_str = String::new();
-                config_str.push_str("stages:\n  - test\n  - deploy\n\n");
-                config_str.push_str("test:\n  stage: test\n  script:\n    - forge test\n");
-                Ok(config_str)
-            }
-            PipelineType::CircleCi => {
-                let mut config_str = String::new();
-                config_str.push_str("version: 2.1\njobs:\n  test:\n");
-                config_str.push_str("    docker:\n      - image: ghcr.io/foundry-rs/foundry\n");
-                config_str.push_str("    steps:\n      - checkout\n      - run: forge test\n");
-                Ok(config_str)
-            }
-        }
-    }
-    /// Generates Layer 2 optimized contract.
-    pub fn generate_layer2_optimized(
-        &self,
-        config: &Layer2Config,
-        base_contract: &GeneratedContract,
-    ) -> ChainResult<GeneratedContract> {
-        let mut header = String::new();
-        header.push_str(&format!("// Optimized for: {:?}\n", config.platform));
-        if config.calldata_compression {
-            header.push_str("// - Calldata compression enabled\n");
-        }
-        if config.batch_transactions {
-            header.push_str("// - Batch transaction support\n");
-        }
-        let optimized_source = header + &base_contract.source;
-        Ok(GeneratedContract {
-            name: format!("{}_L2", base_contract.name),
-            source: optimized_source,
-            platform: self.platform,
-            abi: base_contract.abi.clone(),
-            deployment_script: base_contract.deployment_script.clone(),
-        })
-    }
-    /// Generates an automated audit report for a contract.
+    /// Generates a report on a contract from the rules of this crate: see
+    /// [`Self::generate_comprehensive_audit_report`]. It does not replace an
+    /// audit by people.
     ///
     /// # Example
     ///
@@ -1008,22 +412,6 @@ contract {} {{
             }
             _ => Err(ChainError::GenerationError(format!(
                 "Multi-network config not supported for {:?}",
-                self.platform
-            ))),
-        }
-    }
-    /// Generates formal verification annotations and configurations.
-    pub fn generate_formal_verification(
-        &self,
-        contract: &GeneratedContract,
-        config: &FormalVerificationConfig,
-    ) -> ChainResult<Vec<(String, String)>> {
-        match self.platform {
-            TargetPlatform::Solidity => {
-                self.generate_solidity_formal_verification(contract, config)
-            }
-            _ => Err(ChainError::GenerationError(format!(
-                "Formal verification not supported for {:?}",
                 self.platform
             ))),
         }
@@ -1157,33 +545,6 @@ contract {} {{
             ))),
         }
     }
-    /// Generates gas estimation report for a contract.
-    ///
-    /// # Example
-    /// ```
-    /// use legalis_chain::{ContractGenerator, TargetPlatform, GeneratedContract};
-    ///
-    /// let generator = ContractGenerator::new(TargetPlatform::Solidity);
-    /// let contract = GeneratedContract {
-    ///     name: "MyContract".to_string(),
-    ///     source: "contract MyContract {}".to_string(),
-    ///     platform: TargetPlatform::Solidity,
-    ///     abi: None,
-    ///     deployment_script: None,
-    /// };
-    /// let report = generator.generate_gas_estimation(&contract).unwrap();
-    /// ```
-    pub fn generate_gas_estimation(&self, contract: &GeneratedContract) -> ChainResult<String> {
-        match self.platform {
-            TargetPlatform::Solidity | TargetPlatform::Vyper => {
-                self.generate_evm_gas_estimation(contract)
-            }
-            _ => Err(ChainError::GenerationError(format!(
-                "Gas estimation not supported for {:?}",
-                self.platform
-            ))),
-        }
-    }
     /// Generates upgrade deployment scripts for an upgradeable contract.
     ///
     /// # Example
@@ -1205,13 +566,7 @@ contract {} {{
         contract: &GeneratedContract,
         pattern: ProxyPattern,
     ) -> ChainResult<String> {
-        match self.platform {
-            TargetPlatform::Solidity => self.generate_solidity_upgrade_script(contract, pattern),
-            _ => Err(ChainError::GenerationError(format!(
-                "Upgrade scripts not supported for {:?}",
-                self.platform
-            ))),
-        }
+        self.generate_solidity_upgrade_script(contract, pattern)
     }
     /// Generates cross-chain deployment configuration.
     ///
@@ -1329,21 +684,26 @@ contract {} {{
             ))),
         }
     }
-    /// Generates comprehensive security test suite.
+    /// Generates a security test suite: strangers are refused, facts that miss
+    /// a condition are refused, the largest numbers get the answer of the
+    /// rule, and a payment is on record before the money leaves.
+    ///
+    /// # Errors
+    ///
+    /// An error for a contract that has none of these properties, and as
+    /// [`Self::generate_evm_security_tests`].
     ///
     /// # Example
     /// ```
-    /// use legalis_chain::{ContractGenerator, TargetPlatform, GeneratedContract};
+    /// use legalis_chain::{ContractGenerator, TargetPlatform};
+    /// use legalis_core::{ComparisonOp, Condition, Effect, EffectType, Statute};
     ///
     /// let generator = ContractGenerator::new(TargetPlatform::Solidity);
-    /// let contract = GeneratedContract {
-    ///     name: "TestContract".to_string(),
-    ///     source: "contract TestContract {}".to_string(),
-    ///     platform: TargetPlatform::Solidity,
-    ///     abi: None,
-    ///     deployment_script: None,
-    /// };
+    /// let statute = Statute::new("adult-support", "Support", Effect::new(EffectType::Grant, "Support"))
+    ///     .with_precondition(Condition::Age { operator: ComparisonOp::GreaterOrEqual, value: 18 });
+    /// let contract = generator.generate(&statute).unwrap();
     /// let security_tests = generator.generate_security_test_suite(&contract).unwrap();
+    /// assert!(security_tests.contains("refuses facts that miss: age >= 18"));
     /// ```
     pub fn generate_security_test_suite(
         &self,
@@ -1426,22 +786,63 @@ contract {} {{
             TargetPlatform::Near => self.generate_near(statute),
         }
     }
-    /// Generates multiple contracts from a set of statutes.
-    /// Generates contracts for multiple statutes in parallel using rayon.
+    /// Generates a contract for each of several statutes, in parallel.
     ///
-    /// This method uses parallel processing to generate contracts more efficiently
-    /// when dealing with a large number of statutes.
+    /// Statutes that become one contract name (see
+    /// [`contract_identifier`](crate::contract_identifier)) each get an error
+    /// that names the other one: written to files, or deployed by name, one
+    /// contract would take the place of the other.
     pub fn generate_batch(&self, statutes: &[Statute]) -> Vec<ChainResult<GeneratedContract>> {
-        statutes.par_iter().map(|s| self.generate(s)).collect()
+        let shared = shared_names(self.platform, statutes);
+        statutes
+            .par_iter()
+            .map(|s| self.generate_unless_shared(s, &shared))
+            .collect()
     }
     /// Generates contracts for multiple statutes sequentially.
     ///
-    /// Use this method when parallel processing is not desired or when
-    /// deterministic ordering is required.
+    /// As [`Self::generate_batch`], without its threads.
     pub fn generate_batch_sequential(
         &self,
         statutes: &[Statute],
     ) -> Vec<ChainResult<GeneratedContract>> {
-        statutes.iter().map(|s| self.generate(s)).collect()
+        let shared = shared_names(self.platform, statutes);
+        statutes
+            .iter()
+            .map(|s| self.generate_unless_shared(s, &shared))
+            .collect()
     }
+
+    fn generate_unless_shared(
+        &self,
+        statute: &Statute,
+        shared: &BTreeMap<String, Vec<&str>>,
+    ) -> ChainResult<GeneratedContract> {
+        let name = crate::ident::contract_identifier(self.platform, &statute.id);
+        if let Some(ids) = shared.get(&name.to_ascii_lowercase()) {
+            let ids: Vec<String> = ids
+                .iter()
+                .map(|id| format!("'{}'", crate::ident::comment(id)))
+                .collect();
+            return Err(ChainError::GenerationError(format!(
+                "the statutes {} of one batch all become the contract name {name}",
+                ids.join(", ")
+            )));
+        }
+        self.generate(statute)
+    }
+}
+
+/// The contract names, in lower case, that more than one of the statutes
+/// gets, with the ids of these.
+fn shared_names(platform: TargetPlatform, statutes: &[Statute]) -> BTreeMap<String, Vec<&str>> {
+    let mut all: BTreeMap<String, Vec<&str>> = BTreeMap::new();
+    for statute in statutes {
+        let name = crate::ident::contract_identifier(platform, &statute.id);
+        all.entry(name.to_ascii_lowercase())
+            .or_default()
+            .push(&statute.id);
+    }
+    all.retain(|_, ids| ids.len() > 1);
+    all
 }

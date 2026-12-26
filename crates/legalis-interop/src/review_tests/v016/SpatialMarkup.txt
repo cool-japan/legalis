@@ -1,0 +1,27 @@
+#SLM/v1
+!scene layout=grid spacing=2.5 units=meters
+@node adult-rights anchor=world
+  pos=(-1.25,0,-1.25)
+  rot=(0,0,0,1)
+  scale=(1,1,1)
+  title: Adult Rights
+  version: 1
+  effect: grant -- Right to sign
+  cond: age >= 18
+@node tax-duty anchor=world
+  pos=(1.25,0,-1.25)
+  rot=(0,0,0,1)
+  scale=(1,1,1)
+  title: Tax Duty
+  version: 1
+  effect: obligation -- Pay the tax
+  cond: income > 50000
+  cond: has resident
+@node ban anchor=world
+  pos=(-1.25,0,1.25)
+  rot=(0,0,0,1)
+  scale=(1,1,1)
+  title: Ban
+  version: 1
+  effect: prohibition -- Sell alcohol
+  cond: age < 20

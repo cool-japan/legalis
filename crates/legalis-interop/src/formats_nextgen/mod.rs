@@ -32,7 +32,10 @@ pub mod llm_native;
 pub mod neural;
 pub mod semantic_chunk;
 
-use legalis_core::{ComparisonOp, Condition, DurationUnit, Effect, EffectType, Statute};
+use legalis_core::{
+    ComparisonOp, Condition, DurationUnit, Effect, EffectType, Statute, StatuteException,
+    TemporalValidity,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -43,12 +46,13 @@ pub const EMBEDDER_MODEL_ID: &str = "legalis-hash-embedder/v1";
 /// Default embedding dimension used when none is specified.
 pub const DEFAULT_EMBEDDING_DIM: usize = 256;
 
-/// A machine-readable, lossless projection of a [`Statute`].
+/// A machine-readable projection of a [`Statute`].
 ///
 /// This is the shared provenance backbone of every AI-native format: each
 /// format renders its own view (markdown, embeddings, attention, chunks, ...)
 /// but also carries the structured record so the original statute can be
-/// reconstructed during import.
+/// reconstructed during import. Exceptions, discretion, validity dates and
+/// compound conditions are whole only in a record with [`Self::exact`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StructuredStatute {
     /// Stable statute identifier.
@@ -76,9 +80,70 @@ pub struct StructuredStatute {
     /// Statute identifiers this statute derives from.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub derives_from: Vec<String>,
+    /// What the other members cannot hold, as data. Only preservation
+    /// archives write it; [`Self::conditions`] is empty then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exact: Option<ExactParts>,
+}
+
+/// The parts of a [`Statute`] that a [`StructuredStatute`] otherwise renders
+/// as text or leaves out.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExactParts {
+    /// The preconditions.
+    pub preconditions: Vec<Condition>,
+    /// The exceptions.
+    pub exceptions: Vec<StatuteException>,
+    /// The discretion.
+    pub discretion_logic: Option<String>,
+    /// The validity dates.
+    pub temporal_validity: TemporalValidity,
 }
 
 impl StructuredStatute {
+    /// A record that holds the whole of `statute`: [`Self::to_statute`]
+    /// gives it back.
+    pub fn from_statute_exactly(statute: &Statute) -> Self {
+        // Without `..`, so that a new member of a statute is not forgotten.
+        let Statute {
+            id,
+            title,
+            preconditions,
+            effect,
+            discretion_logic,
+            temporal_validity,
+            version,
+            jurisdiction,
+            derives_from,
+            applies_to,
+            exceptions,
+        } = statute;
+        let Effect {
+            effect_type,
+            description,
+            parameters,
+        } = effect;
+        Self {
+            id: id.clone(),
+            title: title.clone(),
+            jurisdiction: jurisdiction.clone(),
+            version: *version,
+            effect_type: effect_type_to_str(effect_type).to_string(),
+            effect_description: description.clone(),
+            parameters: parameters.clone().into_iter().collect(),
+            conditions: Vec::new(),
+            applies_to: applies_to.clone(),
+            derives_from: derives_from.clone(),
+            exact: Some(ExactParts {
+                preconditions: preconditions.clone(),
+                exceptions: exceptions.clone(),
+                discretion_logic: discretion_logic.clone(),
+                temporal_validity: temporal_validity.clone(),
+            }),
+        }
+    }
+
     /// Projects a [`Statute`] into its structured, deterministic form.
     pub fn from_statute(statute: &Statute) -> Self {
         let parameters: BTreeMap<String, String> = statute
@@ -99,6 +164,7 @@ impl StructuredStatute {
             conditions,
             applies_to: statute.applies_to.clone(),
             derives_from: statute.derives_from.clone(),
+            exact: None,
         }
     }
 
@@ -114,6 +180,12 @@ impl StructuredStatute {
         let mut statute = Statute::new(&self.id, &self.title, effect).with_version(self.version);
         if let Some(jurisdiction) = &self.jurisdiction {
             statute = statute.with_jurisdiction(jurisdiction);
+        }
+        if let Some(exact) = &self.exact {
+            statute.preconditions.clone_from(&exact.preconditions);
+            statute.exceptions.clone_from(&exact.exceptions);
+            statute.discretion_logic.clone_from(&exact.discretion_logic);
+            statute.temporal_validity = exact.temporal_validity.clone();
         }
         for condition in &self.conditions {
             statute = statute.with_precondition(parse_condition(condition));
@@ -397,7 +469,9 @@ pub fn parse_unit(token: &str) -> DurationUnit {
 /// Renders a [`Condition`] as a canonical, parseable string.
 ///
 /// Simple conditions (age, income, duration, residency, percentage, attributes,
-/// custom) round-trip exactly through [`parse_condition`]; compound and exotic
+/// custom) round-trip exactly through [`parse_condition`]; names and values
+/// that begin or end with white space, are empty or have line breaks are
+/// written as a JSON list (`attr-json ["note"," two "]`); compound and exotic
 /// conditions degrade gracefully to a descriptive `expr ...` form that is
 /// re-imported as a [`Condition::Custom`].
 pub fn render_condition(condition: &Condition) -> String {
@@ -424,11 +498,34 @@ pub fn render_condition(condition: &Condition) -> String {
             value,
             context,
         } => format!("percentage[{}] {} {}", context, op_to_str(operator), value),
-        Condition::HasAttribute { key } => format!("has {}", key),
-        Condition::AttributeEquals { key, value } => format!("attr {} == {}", key, value),
-        Condition::Custom { description } => format!("custom {}", description),
+        Condition::HasAttribute { key } if is_exact(key) && !key.contains("  ") => {
+            format!("has {}", key)
+        }
+        Condition::HasAttribute { key } => format!("has-json {}", json_texts(&[key])),
+        Condition::AttributeEquals { key, value }
+            if is_exact(key) && is_exact(value) && !key.contains(" == ") =>
+        {
+            format!("attr {} == {}", key, value)
+        }
+        Condition::AttributeEquals { key, value } => {
+            format!("attr-json {}", json_texts(&[key, value]))
+        }
+        Condition::Custom { description } if is_exact(description) || description.is_empty() => {
+            format!("custom {}", description)
+        }
+        Condition::Custom { description } => format!("custom-json {}", json_texts(&[description])),
         other => format!("expr {}", describe_condition(other)),
     }
+}
+
+/// Whether `text` comes back as it is from an unquoted canonical string.
+fn is_exact(text: &str) -> bool {
+    !text.is_empty() && text.trim() == text && !text.chars().any(char::is_control)
+}
+
+/// `texts` as a JSON list, the quoted form of the canonical strings.
+fn json_texts(texts: &[&String]) -> String {
+    serde_json::Value::from(texts.iter().map(|t| t.as_str()).collect::<Vec<_>>()).to_string()
 }
 
 fn describe_condition(condition: &Condition) -> String {
@@ -481,7 +578,15 @@ fn describe_condition(condition: &Condition) -> String {
     }
 }
 
+/// Whether `token` is one that [`op_to_str`] writes, or `<>`.
+fn is_op(token: &str) -> bool {
+    matches!(token, "==" | "!=" | "<>" | ">" | ">=" | "<" | "<=")
+}
+
 /// Parses a canonical condition string produced by [`render_condition`].
+///
+/// Text that does not have this form exactly, an unknown operator or unit
+/// included, becomes a [`Condition::Custom`] with the whole text.
 pub fn parse_condition(text: &str) -> Condition {
     let trimmed = text.trim();
     let tokens: Vec<&str> = trimmed.split_whitespace().collect();
@@ -491,8 +596,28 @@ pub fn parse_condition(text: &str) -> Condition {
         };
     };
 
+    if let Some(rest) = trimmed.strip_prefix(head)
+        && let Ok(texts) = serde_json::from_str::<Vec<String>>(rest.trim_start())
+    {
+        match (head, texts.as_slice()) {
+            ("has-json", [key]) => return Condition::HasAttribute { key: key.clone() },
+            ("custom-json", [description]) => {
+                return Condition::Custom {
+                    description: description.clone(),
+                };
+            }
+            ("attr-json", [key, value]) => {
+                return Condition::AttributeEquals {
+                    key: key.clone(),
+                    value: value.clone(),
+                };
+            }
+            _ => {}
+        }
+    }
+
     match head {
-        "age" if tokens.len() >= 3 => {
+        "age" if tokens.len() == 3 && is_op(tokens[1]) => {
             if let Ok(value) = tokens[2].parse::<u32>() {
                 return Condition::Age {
                     operator: parse_op(tokens[1]),
@@ -500,7 +625,7 @@ pub fn parse_condition(text: &str) -> Condition {
                 };
             }
         }
-        "income" if tokens.len() >= 3 => {
+        "income" if tokens.len() == 3 && is_op(tokens[1]) => {
             if let Ok(value) = tokens[2].parse::<u64>() {
                 return Condition::Income {
                     operator: parse_op(tokens[1]),
@@ -508,7 +633,7 @@ pub fn parse_condition(text: &str) -> Condition {
                 };
             }
         }
-        "residency" if tokens.len() >= 3 => {
+        "residency" if tokens.len() == 4 && is_op(tokens[1]) && tokens[3] == "months" => {
             if let Ok(months) = tokens[2].parse::<u32>() {
                 return Condition::ResidencyDuration {
                     operator: parse_op(tokens[1]),
@@ -516,7 +641,11 @@ pub fn parse_condition(text: &str) -> Condition {
                 };
             }
         }
-        "duration" if tokens.len() >= 4 => {
+        "duration"
+            if tokens.len() == 4
+                && is_op(tokens[1])
+                && unit_to_str(&parse_unit(tokens[3])) == tokens[3] =>
+        {
             if let Ok(value) = tokens[2].parse::<u32>() {
                 return Condition::Duration {
                     operator: parse_op(tokens[1]),
@@ -549,11 +678,12 @@ pub fn parse_condition(text: &str) -> Condition {
     }
 
     if let Some(rest) = trimmed.strip_prefix("percentage[")
-        && let Some(close) = rest.find(']')
+        && let Some(close) = rest.rfind(']')
     {
         let context = rest[..close].to_string();
         let after: Vec<&str> = rest[close + 1..].split_whitespace().collect();
-        if let (Some(op), Some(raw)) = (after.first(), after.get(1))
+        if let [op, raw] = after.as_slice()
+            && is_op(op)
             && let Ok(value) = raw.parse::<u32>()
         {
             return Condition::Percentage {
@@ -633,6 +763,20 @@ mod tests {
             let rendered = render_condition(&condition);
             let parsed = parse_condition(&rendered);
             assert_eq!(condition, parsed, "roundtrip failed for {rendered}");
+        }
+    }
+
+    #[test]
+    fn a_text_that_is_not_canonical_stays_a_text() {
+        for text in [
+            "age ~ 18",
+            "age >= 18 or disabled",
+            "income about 5",
+            "residency >= 5 years",
+            "duration >= 5 fortnights",
+            "percentage[shares] of 5",
+        ] {
+            assert_eq!(parse_condition(text), Condition::custom(text));
         }
     }
 

@@ -1,0 +1,67 @@
+// Security test suite for AdultGrant, derived from its source.
+// Needs: npm install --save-dev hardhat@2 @nomicfoundation/hardhat-toolbox@hh2
+// Run with: npx hardhat test
+const { expect } = require("chai");
+const { ethers } = require("hardhat");
+const { loadFixture } = require("@nomicfoundation/hardhat-network-helpers");
+
+describe("AdultGrant Security Tests", function () {
+  async function deploy() {
+    const [owner, stranger, beneficiary] = await ethers.getSigners();
+    const ContractFactory = await ethers.getContractFactory("AdultGrant");
+    const contract = await ContractFactory.deploy();
+    await contract.waitForDeployment();
+    return { ContractFactory, contract, owner, stranger, beneficiary };
+  }
+
+  // A call that reverts is a refusal; other errors are not.
+  function refusal(error) {
+    if (!error.message.includes("reverted")) throw error;
+    return false;
+  }
+
+  it("access control: refuses strangers in applyEffect(address)", async function () {
+    const { contract, stranger } = await loadFixture(deploy);
+    const call = contract.connect(stranger)["applyEffect(address)"](stranger.address);
+    await expect(call).to.be.revertedWith("Only owner can apply effects");
+  });
+
+  it("access control: lets the owner apply the effect, for the beneficiary only", async function () {
+    const { contract, stranger, beneficiary } = await loadFixture(deploy);
+    await contract["applyEffect(address)"](beneficiary);
+    expect(await contract.eligible(beneficiary)).to.equal(true);
+    expect(await contract.eligible(stranger)).to.equal(false);
+  });
+
+  it("input validation: refuses the zero address as the beneficiary", async function () {
+    const { contract } = await loadFixture(deploy);
+    const call = contract["applyEffect(address)"](ethers.ZeroAddress);
+    await expect(call).to.be.revertedWith("Invalid beneficiary");
+  });
+
+  // Not tested: reentrancy. The contract sends no ether.
+
+  it("input validation: accepts facts that meet every condition", async function () {
+    const { contract } = await loadFixture(deploy);
+    const answer = contract["checkEligibility(uint256,bool)"].staticCall(18n, true);
+    expect(await answer).to.equal(true);
+  });
+
+  it("input validation: refuses facts that miss: age >= 18", async function () {
+    const { contract } = await loadFixture(deploy);
+    const answer = contract["checkEligibility(uint256,bool)"].staticCall(17n, true);
+    expect(await answer.catch(refusal)).to.equal(false);
+  });
+
+  it("input validation: refuses facts that miss: has_resident", async function () {
+    const { contract } = await loadFixture(deploy);
+    const answer = contract["checkEligibility(uint256,bool)"].staticCall(18n, false);
+    expect(await answer.catch(refusal)).to.equal(false);
+  });
+
+  it("overflow: accepts the largest number as age", async function () {
+    const { contract } = await loadFixture(deploy);
+    const answer = contract["checkEligibility(uint256,bool)"].staticCall(115792089237316195423570985008687907853269984665640564039457584007913129639935n, true);
+    expect(await answer).to.equal(true);
+  });
+});

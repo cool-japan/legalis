@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<legalDoc xmlns="http://docs.oasis-open.org/legaldocml/ns/akn/3.0" xml:lang="en">
+  <meta>
+    <identification source="#legalis-rs">
+      <FRBRWork>
+        <FRBRthis value="/legalis/document"/>
+        <FRBRdate name="generation" date="2026-12-25"/>
+      </FRBRWork>
+    </identification>
+  </meta>
+  <body>
+    <section eId="adult-rights">
+      <heading>Adult Rights</heading>
+      <content>
+        <p>Where age at least 18 years, then Right to sign</p>
+      </content>
+    </section>
+    <section eId="tax-duty">
+      <heading>Tax Duty</heading>
+      <content>
+        <p>Where income more than $50000 and condition met, then Pay the tax</p>
+      </content>
+    </section>
+    <section eId="ban">
+      <heading>Ban</heading>
+      <content>
+        <p>Where age less than 20 years, then Sell alcohol</p>
+      </content>
+    </section>
+  </body>
+</legalDoc>

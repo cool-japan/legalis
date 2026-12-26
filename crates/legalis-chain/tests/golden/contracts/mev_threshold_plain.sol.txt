@@ -1,0 +1,209 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+/// @dev Carries out intents
+interface IIntentSolver {
+    /// @notice Bring about the outcome of an intent, with the ether that comes along
+    /// @param intentId The name of the intent at the contract that calls
+    /// @param instructions What the owner of the intent and the solver agreed on
+    function solve(bytes32 intentId, bytes calldata instructions) external payable;
+}
+
+/// @title MevProtectedIntentPlain
+/// @notice The deposit is returned
+/// @dev An intent: a solver brings the outcome about, and is paid when it is there.
+/// The execution is encrypted until its place in the chain is fixed
+/// Wishes for the solver, not checked here: network default, protection against reordering, other chains allowed
+contract MevProtectedIntentPlain {
+    enum IntentStatus { Pending, Completed, Cancelled }
+
+    struct Intent {
+        string id;
+        string outcome;
+        uint256 deadline;
+        IntentStatus status;
+        address solver;
+        uint256 solverFee;
+    }
+
+    Intent public intent;
+    address public immutable owner;
+    /// @notice The name of the intent for solvers
+    bytes32 public immutable intentId;
+    /// @notice Most that a solver is paid, in basis points of the ether it is given
+    uint256 public constant MAX_FEE_BPS = 1000;
+    bool private entered;
+
+    event IntentCreated(string id, string outcome, uint256 deadline);
+    event IntentCompleted(string id, address indexed solver, uint256 fee, uint256 timestamp);
+    event IntentCancelled(string id);
+
+    modifier onlyOwner() {
+        require(msg.sender == owner, "Not authorized");
+        _;
+    }
+
+    modifier nonReentrant() {
+        require(!entered, "Reentrant call");
+        entered = true;
+        _;
+        entered = false;
+    }
+
+    /// @notice State the intent. The ether for it comes along or later
+    constructor(address[] memory keyHolders, uint256 keyThreshold) payable {
+        owner = msg.sender;
+        intentId = keccak256(abi.encode(block.chainid, address(this), "plain"));
+        intent = Intent({
+            id: "plain",
+            outcome: "The deposit is returned",
+            deadline: 4000000000,
+            status: IntentStatus.Pending,
+            solver: address(0),
+            solverFee: 0
+        });
+        require(keyHolders.length <= 64, "Too many key holders");
+        require(keyThreshold > 0 && keyThreshold <= keyHolders.length, "Invalid threshold");
+        for (uint256 i = 0; i < keyHolders.length; i++) {
+            require(keyHolders[i] != address(0) && !isKeyHolder[keyHolders[i]], "Invalid key holder");
+            isKeyHolder[keyHolders[i]] = true;
+        }
+        KEY_THRESHOLD = keyThreshold;
+        emit IntentCreated(intent.id, intent.outcome, intent.deadline);
+    }
+
+    receive() external payable {}
+
+    /// @notice Whether all preconditions hold now
+    function checkPreconditions() public view returns (bool) {
+        return true;
+    }
+
+    /// @notice Whether all postconditions hold now
+    function checkPostconditions() public view returns (bool) {
+        if (!(0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed.balance >= 1000)) return false;
+        return true;
+    }
+
+    /// @notice Key holders that have to release their share before the execution
+    uint256 public immutable KEY_THRESHOLD;
+    mapping(address => bool) public isKeyHolder;
+    /// @notice Number of the current ciphertext
+    uint256 public round;
+    bytes public ciphertext;
+    /// @notice What `commitmentOf` gives for the plaintext
+    bytes32 public commitment;
+    uint256 public encryptedAt;
+    uint256 public releasedShares;
+    mapping(uint256 => mapping(address => bool)) public hasReleased;
+
+    event IntentEncrypted(uint256 indexed round, bytes ciphertext, bytes32 commitment);
+    event ShareReleased(uint256 indexed round, address indexed keyHolder, bytes share);
+
+    /// @notice Submit an execution that nobody can read yet; replaces an earlier one
+    /// @param encrypted The execution, encrypted off-chain for the key holders
+    /// @param newCommitment What `commitmentOf` gives for it, calculated off-chain
+    function submitEncryptedIntent(bytes calldata encrypted, bytes32 newCommitment) external onlyOwner {
+        require(intent.status == IntentStatus.Pending, "Intent not pending");
+        require(encrypted.length > 0 && encrypted.length <= 8192, "Invalid ciphertext");
+        require(newCommitment != bytes32(0), "Empty commitment");
+        round++;
+        ciphertext = encrypted;
+        commitment = newCommitment;
+        encryptedAt = block.number;
+        releasedShares = 0;
+        emit IntentEncrypted(round, encrypted, newCommitment);
+    }
+
+    /// @notice Publish a share of the decryption, now that the ciphertext is in the chain
+    /// @dev The share is used off-chain. A wrong one shows when it does not decrypt
+    function releaseShare(uint256 ofRound, bytes calldata share) external {
+        require(isKeyHolder[msg.sender], "Not a key holder");
+        require(ofRound == round && commitment != bytes32(0), "Not the current round");
+        require(block.number > encryptedAt, "Too early");
+        require(!hasReleased[ofRound][msg.sender], "Already released");
+        hasReleased[ofRound][msg.sender] = true;
+        releasedShares++;
+        emit ShareReleased(ofRound, msg.sender, share);
+    }
+
+    /// @notice Execute what was decrypted. Anybody may: only the plaintext fits the commitment
+    function executeDecrypted(
+        address solver,
+        uint256 value,
+        uint256 fee,
+        bytes calldata instructions,
+        bytes32 salt
+    ) external nonReentrant {
+        require(commitment != bytes32(0), "Nothing submitted");
+        require(releasedShares >= KEY_THRESHOLD, "Too few shares");
+        require(
+            commitmentOf(owner, solver, value, fee, instructions, salt) == commitment,
+            "Not what was encrypted"
+        );
+        commitment = bytes32(0);
+        _execute(solver, value, fee, instructions);
+    }
+
+    /// @notice The commitment of an execution
+    /// @dev Calculate it off-chain: a node that is asked learns what it hides
+    function commitmentOf(
+        address sender,
+        address solver,
+        uint256 value,
+        uint256 fee,
+        bytes calldata instructions,
+        bytes32 salt
+    ) public view returns (bytes32) {
+        return keccak256(
+            abi.encode(block.chainid, address(this), sender, solver, value, fee, instructions, salt)
+        );
+    }
+
+    /// @notice Give up the intent, and take back the ether
+    function cancelIntent() external onlyOwner nonReentrant {
+        require(intent.status == IntentStatus.Pending, "Cannot cancel");
+        intent.status = IntentStatus.Cancelled;
+        emit IntentCancelled(intent.id);
+        _send(owner, _available());
+    }
+
+    /// @notice Take the ether that is left when the intent is completed or cancelled
+    function withdraw() external onlyOwner nonReentrant {
+        require(intent.status != IntentStatus.Pending, "Intent pending");
+        _send(owner, _available());
+    }
+
+    function _available() private view returns (uint256) {
+        return address(this).balance;
+    }
+
+    function _requireReady(uint256 value, uint256 fee) private view {
+        require(intent.status == IntentStatus.Pending, "Intent not pending");
+        require(block.timestamp <= intent.deadline, "Intent expired");
+        require(fee <= value * MAX_FEE_BPS / 10_000, "Fee too high");
+        require(_available() >= value + fee, "Not enough ether");
+        require(checkPreconditions(), "Preconditions not met");
+        // Nobody is paid for what is there already.
+        require(!checkPostconditions(), "Outcome already there");
+    }
+
+    function _execute(address solver, uint256 value, uint256 fee, bytes memory instructions) private {
+        _requireReady(value, fee);
+        require(solver.code.length > 0, "Solver has no code");
+        intent.status = IntentStatus.Completed;
+        intent.solver = solver;
+        intent.solverFee = fee;
+        IIntentSolver(solver).solve{value: value}(intentId, instructions);
+        _send(solver, fee);
+        require(checkPostconditions(), "Postconditions not met");
+        emit IntentCompleted(intent.id, solver, fee, block.timestamp);
+    }
+
+    function _send(address to, uint256 amount) private {
+        if (amount > 0) {
+            (bool sent, ) = to.call{value: amount}("");
+            require(sent, "Transfer failed");
+        }
+    }
+}

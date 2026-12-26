@@ -50,6 +50,8 @@
 //!   Google Cloud Storage (features `blob-s3`, `blob-azure`, `blob-gcs`);
 //! - [`ethereum`]: typed Ethereum JSON-RPC calls, RLP, EIP-1559 transaction
 //!   signing and a data-anchoring helper;
+//! - `llm` (feature `llm`): chat requests to language-model services (OpenAI
+//!   and compatible, Anthropic, Cohere) and their answers;
 //! - `redis` (feature `redis`): a Redis client (RESP2 / RESP3, AUTH,
 //!   SELECT, TLS, pipelining, typed commands, pub/sub, reconnection that
 //!   never re-sends a non-idempotent command);
@@ -146,6 +148,7 @@
 //!   clock). Enable it for dev-dependencies only.
 //! - `blob-s3`, `blob-azure`, `blob-gcs`: the object-storage backends of
 //!   [`blob::BlobClient`]. Off by default.
+//! - `llm`: the `llm` module (no extra dependency). Off by default.
 //! - `redis`, `nats`, `mqtt`: the messaging clients of the same names,
 //!   implemented in this crate without extra dependencies. Off by default.
 //! - `kafka`: the `kafka` module (adds the Pure Rust oxiarc-deflate /
@@ -192,6 +195,8 @@ pub mod blob;
 pub mod ethereum;
 pub mod k8s;
 pub mod ldap;
+#[cfg(feature = "llm")]
+pub mod llm;
 pub mod memcached;
 pub mod neo4j;
 pub mod oidc;

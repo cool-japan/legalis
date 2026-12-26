@@ -1,0 +1,43 @@
+{
+  "metadata": {
+    "document_id": "xbrl-instance",
+    "entity_id": "ENTITY",
+    "period": "2024",
+    "schema_ref": "http://www.xbrl.org/2003/xbrl-instance-2003-12-31.xsd",
+    "currency": null
+  },
+  "contexts": [
+    {
+      "id": "ctx-default",
+      "entity": "ENTITY",
+      "period": {
+        "type": "Instant",
+        "date": "2024-12-31"
+      },
+      "dimensions": {}
+    }
+  ],
+  "facts": [
+    {
+      "concept": "adult-rights",
+      "context_ref": "ctx-default",
+      "value": "0",
+      "unit": null,
+      "decimals": null
+    },
+    {
+      "concept": "tax-duty",
+      "context_ref": "ctx-default",
+      "value": "0",
+      "unit": null,
+      "decimals": null
+    },
+    {
+      "concept": "ban",
+      "context_ref": "ctx-default",
+      "value": "0",
+      "unit": null,
+      "decimals": null
+    }
+  ]
+}

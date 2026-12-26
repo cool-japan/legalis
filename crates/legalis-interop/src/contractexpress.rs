@@ -12,11 +12,15 @@
 //!
 //! Reference: <https://www.contractexpress.com/>
 
-use crate::{ConversionReport, FormatExporter, FormatImporter, InteropResult, LegalFormat};
+use crate::{
+    ConversionReport, FormatExporter, FormatImporter, InteropResult, LegalFormat, condition_expr,
+    loss, prose,
+};
+use legalis_core::text::comment_text;
 use legalis_core::{Condition, Effect, EffectType, Statute};
-use regex_lite::Regex;
 
-/// ContractExpress template structure (simplified XML representation).
+/// What of a template is modelled: its merge fields, sections and conditions.
+/// Repeats, spans and the questionnaire are not.
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
 struct ContractExpressTemplate {
@@ -60,47 +64,34 @@ impl ContractExpressImporter {
         Self
     }
 
-    fn parse_merge_fields(&self, text: &str) -> Vec<String> {
-        // Merge fields in ContractExpress are typically «Field_Name»
-        let re = Regex::new(r"«([^»]+)»").expect("regex pattern is valid");
-        re.captures_iter(text)
-            .filter_map(|cap| cap.get(1).map(|m| m.as_str().to_string()))
-            .collect()
-    }
-
-    fn parse_conditionals(&self, text: &str) -> Vec<Condition> {
+    /// The conditions of the `IF condition:` lines, and the text without
+    /// them.
+    fn conditionals(text: &str, report: &mut ConversionReport) -> (Vec<Condition>, String) {
         let mut conditions = Vec::new();
-
-        // Look for IF statements
-        let re = Regex::new(r"IF\s+([^:]+):").expect("regex pattern is valid");
-        for cap in re.captures_iter(text) {
-            if let Some(condition_text) = cap.get(1) {
-                let cond_str = condition_text.as_str().trim();
-
-                // Parse age conditions
-                if cond_str.to_lowercase().contains("age") {
-                    let age_re = Regex::new(r"age\s*>=\s*(\d+)").expect("regex pattern is valid");
-                    if let Some(age_cap) = age_re.captures(cond_str)
-                        && let Some(age_str) = age_cap.get(1)
-                        && let Ok(age_val) = age_str.as_str().parse::<u32>()
-                    {
-                        conditions.push(Condition::Age {
-                            operator: legalis_core::ComparisonOp::GreaterOrEqual,
-                            value: age_val,
-                        });
-                    }
-                }
+        let mut rest = String::new();
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if let Some(condition) = trimmed.strip_prefix("IF ") {
+                let colon = condition_expr::masked(condition, false).find(':');
+                let (condition, after) = colon
+                    .and_then(|at| Some((condition.get(..at)?, condition.get(at + 1..)?)))
+                    .unwrap_or((condition, ""));
+                conditions.extend(prose::expression(condition, report));
+                rest.push_str(after);
+            } else if trimmed.starts_with("ELSE") {
+                report.add_unsupported("ContractExpress ELSE branch");
+            } else {
+                rest.push_str(line);
             }
+            rest.push('\n');
         }
-
-        conditions
+        (conditions, rest)
     }
 
     fn extract_template_sections(&self, text: &str) -> Vec<(String, String)> {
         let mut sections = Vec::new();
 
-        // Split by section markers manually (regex_lite doesn't support look-ahead)
-        let parts: Vec<&str> = text.split("SECTION:").collect();
+        let parts = split_at_lines(text, "SECTION:");
 
         for part in parts.iter().skip(1) {
             // Skip first empty part
@@ -119,9 +110,20 @@ impl ContractExpressImporter {
         sections
     }
 
-    fn extract_statute_from_template(&self, text: &str, index: usize) -> Statute {
-        let fields = self.parse_merge_fields(text);
-        let conditions = self.parse_conditionals(text);
+    fn extract_statute_from_template(
+        &self,
+        text: &str,
+        index: usize,
+        report: &mut ConversionReport,
+    ) -> Statute {
+        // Merge fields in ContractExpress are typically «Field_Name»
+        let fields = prose::between(text, "«", "»");
+        let (mut conditions, provisions) = Self::conditionals(text, report);
+        for condition in prose::conditions(&provisions, report) {
+            if !conditions.contains(&condition) {
+                conditions.push(condition);
+            }
+        }
         let sections = self.extract_template_sections(text);
 
         // Extract title from TEMPLATE: line if present, otherwise from first section
@@ -148,43 +150,23 @@ impl ContractExpressImporter {
             })
         };
 
-        let id = title
-            .to_lowercase()
-            .replace(|c: char| !c.is_alphanumeric(), "-")
-            .trim_matches('-')
-            .to_string();
+        let id = prose::id_of(&title);
 
         // Determine effect type from content
         let all_content: String = sections
             .iter()
             .map(|(_, c)| c.clone())
             .collect::<Vec<_>>()
-            .join(" ");
-
-        let effect_type = if all_content.to_lowercase().contains("shall")
-            || all_content.to_lowercase().contains("must")
-            || all_content.to_lowercase().contains("required")
-        {
-            EffectType::Obligation
-        } else if all_content.to_lowercase().contains("may")
-            || all_content.to_lowercase().contains("permitted")
-        {
-            EffectType::Grant
-        } else if all_content.to_lowercase().contains("prohibited")
-            || all_content.to_lowercase().contains("shall not")
-        {
-            EffectType::Prohibition
-        } else {
-            EffectType::Grant
-        };
-
-        let mut effect = Effect::new(effect_type, "contract provision");
+            .join("\n\n");
+        let effect_type = prose::modality(&all_content, &format!("'{title}'"), report);
+        let mut effect =
+            Effect::new(effect_type, "contract provision").with_parameter("text", text.trim());
 
         // Store merge fields as parameters
         for (i, field) in fields.iter().enumerate() {
             effect
                 .parameters
-                .insert(format!("field_{}", i), field.clone());
+                .insert(format!("field_{}", i), field.to_string());
         }
 
         let mut statute = Statute::new(&id, &title, effect);
@@ -195,6 +177,24 @@ impl ContractExpressImporter {
 
         statute
     }
+}
+
+/// `text` cut before each line that starts with `mark`, which is left out.
+/// The mark within a line is a part of the text.
+fn split_at_lines<'t>(text: &'t str, mark: &str) -> Vec<&'t str> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut at = 0;
+    for line in text.split_inclusive('\n') {
+        let content = line.trim_start();
+        if content.starts_with(mark) {
+            parts.push(text.get(start..at).unwrap_or_default());
+            start = at + (line.len() - content.len()) + mark.len();
+        }
+        at += line.len();
+    }
+    parts.push(text.get(start..).unwrap_or_default());
+    parts
 }
 
 impl Default for ContractExpressImporter {
@@ -209,12 +209,14 @@ impl FormatImporter for ContractExpressImporter {
     }
 
     fn import(&self, source: &str) -> InteropResult<(Vec<Statute>, ConversionReport)> {
+        crate::check_marks(self, source)?;
         let mut report = ConversionReport::new(LegalFormat::ContractExpress, LegalFormat::Legalis);
 
         // Split by template separators if present
-        let templates: Vec<String> = if source.contains("TEMPLATE:") {
-            source
-                .split("TEMPLATE:")
+        let parts = split_at_lines(source, "TEMPLATE:");
+        let templates: Vec<String> = if parts.len() > 1 {
+            parts
+                .iter()
                 .skip(1)
                 .map(|s| format!("TEMPLATE:{}", s.trim())) // Re-add the TEMPLATE: prefix
                 .filter(|s| s.len() > "TEMPLATE:".len())
@@ -226,7 +228,7 @@ impl FormatImporter for ContractExpressImporter {
         let mut statutes = Vec::new();
 
         for (i, template) in templates.iter().enumerate() {
-            let statute = self.extract_statute_from_template(template.as_str(), i);
+            let statute = self.extract_statute_from_template(template.as_str(), i, &mut report);
             statutes.push(statute);
         }
 
@@ -256,11 +258,11 @@ impl ContractExpressExporter {
         Self
     }
 
-    fn statute_to_template(&self, statute: &Statute) -> String {
+    fn statute_to_template(&self, statute: &Statute) -> InteropResult<String> {
         let mut template = String::new();
 
         // Add template header
-        template.push_str(&format!("TEMPLATE: {}\n\n", statute.title));
+        template.push_str(&format!("TEMPLATE: {}\n\n", comment_text(&statute.title)));
 
         // Note: Statute description not available in current structure
 
@@ -276,7 +278,7 @@ impl ContractExpressExporter {
         if !fields.is_empty() {
             template.push_str("MERGE FIELDS:\n");
             for field in &fields {
-                template.push_str(&format!("- «{}»\n", field));
+                template.push_str(&format!("- «{}»\n", comment_text(field)));
             }
             template.push('\n');
         }
@@ -286,28 +288,8 @@ impl ContractExpressExporter {
             template.push_str("CONDITIONS:\n");
 
             for condition in &statute.preconditions {
-                match condition {
-                    Condition::Age { operator, value } => {
-                        let op_str = match operator {
-                            legalis_core::ComparisonOp::GreaterOrEqual => ">=",
-                            legalis_core::ComparisonOp::LessThan => "<",
-                            legalis_core::ComparisonOp::Equal => "=",
-                            legalis_core::ComparisonOp::GreaterThan => ">",
-                            legalis_core::ComparisonOp::LessOrEqual => "<=",
-                            legalis_core::ComparisonOp::NotEqual => "<>",
-                        };
-                        template.push_str(&format!("IF age {} {}:\n", op_str, value));
-                        template.push_str("  Age requirement is satisfied.\n");
-                    }
-                    Condition::AttributeEquals { key, value } if key == "citizenship" => {
-                        template.push_str(&format!("IF citizenship = \"{}\":\n", value));
-                        template.push_str("  Citizenship requirement is satisfied.\n");
-                    }
-                    _ => {
-                        template.push_str("IF custom_condition:\n");
-                        template.push_str("  Custom condition is satisfied.\n");
-                    }
-                }
+                let written = condition_expr::write(condition)?.text;
+                template.push_str(&format!("IF {written}:\n  The provision applies.\n"));
             }
             template.push('\n');
         }
@@ -327,10 +309,11 @@ impl ContractExpressExporter {
 
         template.push_str(&format!(
             "The party {} {}.\n",
-            effect_verb, statute.effect.description
+            effect_verb,
+            comment_text(&statute.effect.description)
         ));
 
-        template
+        Ok(template)
     }
 }
 
@@ -340,12 +323,9 @@ impl Default for ContractExpressExporter {
     }
 }
 
-impl FormatExporter for ContractExpressExporter {
-    fn format(&self) -> LegalFormat {
-        LegalFormat::ContractExpress
-    }
-
-    fn export(&self, statutes: &[Statute]) -> InteropResult<(String, ConversionReport)> {
+impl ContractExpressExporter {
+    /// Writes the document. Its report does not name every loss.
+    fn render(&self, statutes: &[Statute]) -> InteropResult<(String, ConversionReport)> {
         let mut report = ConversionReport::new(LegalFormat::Legalis, LegalFormat::ContractExpress);
         let mut output = String::new();
 
@@ -353,16 +333,27 @@ impl FormatExporter for ContractExpressExporter {
             if i > 0 {
                 output.push_str("\n\n");
             }
-            output.push_str(&self.statute_to_template(statute));
+            prose::report_effect(statute, &mut report);
+            loss::text_conditions(statute, &mut report)?;
+            output.push_str(&self.statute_to_template(statute)?);
         }
 
         report.statutes_converted = statutes.len();
         Ok((output, report))
     }
+}
 
-    fn can_represent(&self, _statute: &Statute) -> Vec<String> {
-        // ContractExpress can represent most features
-        Vec::new()
+impl FormatExporter for ContractExpressExporter {
+    fn format(&self) -> LegalFormat {
+        LegalFormat::ContractExpress
+    }
+
+    fn export(&self, statutes: &[Statute]) -> InteropResult<(String, ConversionReport)> {
+        crate::loss::with_report(statutes, self.format(), |s| self.render(s))
+    }
+
+    fn can_represent(&self, statute: &Statute) -> Vec<String> {
+        crate::loss::unrepresented(statute, self.format(), |s| self.render(s))
     }
 }
 

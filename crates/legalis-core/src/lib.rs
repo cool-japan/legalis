@@ -314,7 +314,7 @@ pub mod formats;
 
 // Groundwork shared by every module (0.1.7): absent back ends, injected time
 // and randomness, tolerant float comparison, canonical content digests,
-// builder errors.
+// builder errors, programs the user configured as back ends.
 pub mod applicability;
 pub mod backend;
 pub mod build_error;
@@ -322,6 +322,7 @@ pub mod clock;
 pub mod digest;
 pub mod numeric;
 pub mod sim_rng;
+pub mod subprocess;
 
 // Shared legal utilities (0.1.7): statutory periods and ages, effective-dated
 // parameter tables, exact money arithmetic, legal text similarity, message

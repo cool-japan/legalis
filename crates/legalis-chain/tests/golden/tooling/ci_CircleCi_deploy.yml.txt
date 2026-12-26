@@ -1,0 +1,27 @@
+version: 2.1
+
+jobs:
+  # Needs script/Deploy.s.sol with a contract Deploy, and RPC_URL and PRIVATE_KEY in the
+  # context production
+  deploy:
+    docker:
+      - image: ghcr.io/foundry-rs/foundry:stable
+    steps:
+      - checkout
+      - run: git submodule update --init --recursive
+      - run: forge script script/Deploy.s.sol:Deploy --rpc-url "$RPC_URL" --private-key "$PRIVATE_KEY" --broadcast
+
+workflows:
+  contracts:
+    jobs:
+      - approve-deployment:
+          type: approval
+          filters:
+            branches:
+              only: main
+      - deploy:
+          context: production
+          requires: [approve-deployment]
+          filters:
+            branches:
+              only: main

@@ -1,0 +1,79 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+/// @dev Written by verifiers::groth16_verifier
+interface IGroth16Verifier {
+    function verifyProof(
+        uint256[2] calldata a,
+        uint256[2][2] calldata b,
+        uint256[2] calldata c,
+        uint256[] calldata publicInputs
+    ) external view returns (bool);
+}
+
+/// @title AiModelPayments
+/// @notice Accepts outputs of an AI model (RiskAssessment) that runs off-chain
+/// @dev Inference mode: OnChain
+contract AiModelPayments {
+    address public owner;
+    string public modelId;
+    /// @notice Hash of the model; outputs are accepted for this one only
+    bytes32 public modelHash;
+    bool public active;
+
+    event ModelUpdated(string modelId, uint256 timestamp);
+
+    modifier onlyActive() {
+        require(active && modelHash != bytes32(0), "Model not active");
+        _;
+    }
+
+    constructor(address verifierAddress) {
+        owner = msg.sender;
+        modelId = "payments";
+        active = true;
+        require(verifierAddress.code.length > 0, "Verifier required");
+        verifier = IGroth16Verifier(verifierAddress);
+    }
+
+    /// @notice Set the hash of the model
+    function updateModel(bytes32 newModelHash) external {
+        require(msg.sender == owner, "Not authorized");
+        modelHash = newModelHash;
+        emit ModelUpdated(modelId, block.timestamp);
+    }
+
+    /// @notice Deactivate the model
+    function deactivate() external {
+        require(msg.sender == owner, "Not authorized");
+        active = false;
+    }
+
+    /// @notice Verifier of the circuit of the model
+    IGroth16Verifier public immutable verifier;
+
+    /// @notice Whether the proof shows that the current model gives the output for the inputs
+    /// @dev Public inputs: upper and lower half of modelHash, the model's inputs, the output
+    function verifyInference(bytes calldata proof, uint256[] calldata modelInputs, uint256 output)
+        public view onlyActive returns (bool)
+    {
+        uint256[] memory inputs = new uint256[](modelInputs.length + 3);
+        inputs[0] = uint256(modelHash) >> 128;
+        inputs[1] = uint256(uint128(uint256(modelHash)));
+        for (uint256 i = 0; i < modelInputs.length; i++) {
+            inputs[i + 2] = modelInputs[i];
+        }
+        inputs[modelInputs.length + 2] = output;
+        return _verify(verifier, proof, inputs);
+    }
+
+    /// @dev The proof is abi.encode(uint256[2] a, uint256[2][2] b, uint256[2] c)
+    function _verify(IGroth16Verifier target, bytes calldata proof, uint256[] memory publicInputs)
+        internal view returns (bool)
+    {
+        if (proof.length != 256) return false;
+        (uint256[2] memory a, uint256[2][2] memory b, uint256[2] memory c) =
+            abi.decode(proof, (uint256[2], uint256[2][2], uint256[2]));
+        return target.verifyProof(a, b, c, publicInputs);
+    }
+}

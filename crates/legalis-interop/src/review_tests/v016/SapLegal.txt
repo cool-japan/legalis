@@ -1,0 +1,86 @@
+{
+  "metadata": {
+    "document_id": "SAP-DOC-001",
+    "title": "Exported Legal Document",
+    "document_type": "contract",
+    "legal_entity": "Default Entity",
+    "jurisdiction": "US",
+    "created_date": "2026-12-25T07:12:06.920533+00:00",
+    "modified_date": "2026-12-25T07:12:06.920539+00:00",
+    "status": "active",
+    "owner": null
+  },
+  "obligations": [
+    {
+      "obligation_id": "adult-rights",
+      "title": "Adult Rights",
+      "obligation_type": "delivery",
+      "description": "Adult Rights",
+      "trigger_conditions": [
+        {
+          "description": "Age must be greater than or equal to 18",
+          "field": "age",
+          "operator": "greater_or_equal",
+          "value": "18",
+          "data_type": "number"
+        }
+      ],
+      "responsible_party": "DefaultParty",
+      "counterparty": null,
+      "due_date_rule": null,
+      "deadline_days": null,
+      "penalty": null,
+      "custom_attributes": {}
+    },
+    {
+      "obligation_id": "tax-duty",
+      "title": "Tax Duty",
+      "obligation_type": "payment",
+      "description": "Tax Duty",
+      "trigger_conditions": [
+        {
+          "description": "Income { operator: GreaterThan, value: 50000 }",
+          "field": "custom",
+          "operator": "equals",
+          "value": "true",
+          "data_type": "boolean"
+        },
+        {
+          "description": "HasAttribute { key: \"resident\" }",
+          "field": "custom",
+          "operator": "equals",
+          "value": "true",
+          "data_type": "boolean"
+        }
+      ],
+      "responsible_party": "DefaultParty",
+      "counterparty": null,
+      "due_date_rule": null,
+      "deadline_days": null,
+      "penalty": null,
+      "custom_attributes": {}
+    },
+    {
+      "obligation_id": "ban",
+      "title": "Ban",
+      "obligation_type": "prohibition",
+      "description": "Ban",
+      "trigger_conditions": [
+        {
+          "description": "Age must be less than 20",
+          "field": "age",
+          "operator": "less_than",
+          "value": "20",
+          "data_type": "number"
+        }
+      ],
+      "responsible_party": "DefaultParty",
+      "counterparty": null,
+      "due_date_rule": null,
+      "deadline_days": null,
+      "penalty": null,
+      "custom_attributes": {}
+    }
+  ],
+  "clauses": []
+}

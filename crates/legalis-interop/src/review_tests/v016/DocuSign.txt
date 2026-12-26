@@ -1,0 +1,39 @@
+{
+  "envelopeId": "ENV-001",
+  "status": "created",
+  "emailSubject": "Please sign this document",
+  "documents": [
+    {
+      "documentId": "1",
+      "name": "Legal Document",
+      "fileExtension": "pdf",
+      "order": "1",
+      "pages": null
+    }
+  ],
+  "recipients": {
+    "signers": [
+      {
+        "recipientId": "adult-rights",
+        "email": "signer1@example.com",
+        "name": "Adult Rights",
+        "routingOrder": "1",
+        "status": null
+      },
+      {
+        "recipientId": "tax-duty",
+        "email": "signer2@example.com",
+        "name": "Tax Duty",
+        "routingOrder": "2",
+        "status": null
+      },
+      {
+        "recipientId": "ban",
+        "email": "signer3@example.com",
+        "name": "Ban",
+        "routingOrder": "3",
+        "status": null
+      }
+    ]
+  }
+}

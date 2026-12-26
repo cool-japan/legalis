@@ -7,6 +7,7 @@
 //! - Akoma Ntoso
 //! - Custom Legalis Extensions (condition/effect relationships, discretion zones, simulation results)
 
+use crate::iri::encode_segment;
 use crate::{RdfValue, Triple};
 use legalis_core::{Condition, EffectType, Statute};
 
@@ -150,7 +151,7 @@ pub mod lkif {
 
         // Norm type
         if let Some(norm_type) = NormType::from_effect_type(&statute.effect.effect_type) {
-            let norm_uri = format!("{}norm/{}", base_uri, &statute.id);
+            let norm_uri = format!("{}norm/{}", base_uri, encode_segment(&statute.id));
             triples.push(Triple {
                 subject: norm_uri.clone(),
                 predicate: "rdf:type".to_string(),
@@ -209,6 +210,11 @@ pub mod legalruleml {
     pub const NAMESPACE: &str = "http://docs.oasis-open.org/legalruleml/ns/v1.0/";
 
     /// Generates LegalRuleML triples for a statute.
+    ///
+    /// Each exception becomes a rule of its own that an `Override` puts
+    /// above the rule of the statute, which is then defeasible. The
+    /// conditions are referred to by the IRIs under which
+    /// [`crate::LodExporter`] describes them.
     pub fn statute_to_legalruleml_triples(
         subject_uri: &str,
         statute: &Statute,
@@ -217,7 +223,7 @@ pub mod legalruleml {
         let mut triples = Vec::new();
 
         // Type as legal rule
-        let rule_uri = format!("{}rule/{}", base_uri, &statute.id);
+        let rule_uri = format!("{}rule/{}", base_uri, encode_segment(&statute.id));
         triples.push(Triple {
             subject: rule_uri.clone(),
             predicate: "rdf:type".to_string(),
@@ -233,7 +239,7 @@ pub mod legalruleml {
 
         // Rule has conditions (preconditions)
         if !statute.preconditions.is_empty() {
-            let conditions_uri = format!("{}conditions/{}", base_uri, &statute.id);
+            let conditions_uri = format!("{}conditions/{}", base_uri, encode_segment(&statute.id));
             triples.push(Triple {
                 subject: rule_uri.clone(),
                 predicate: format!("{}hasPrecondition", NAMESPACE),
@@ -242,14 +248,75 @@ pub mod legalruleml {
 
             // Condition set
             triples.push(Triple {
-                subject: conditions_uri,
+                subject: conditions_uri.clone(),
                 predicate: "rdf:type".to_string(),
                 object: RdfValue::Uri(format!("{}ConditionSet", NAMESPACE)),
             });
+            for i in 0..statute.preconditions.len() {
+                triples.push(Triple {
+                    subject: conditions_uri.clone(),
+                    predicate: format!("{}hasMember", NAMESPACE),
+                    object: RdfValue::Uri(format!(
+                        "{base_uri}condition/{}/{i}",
+                        encode_segment(&statute.id)
+                    )),
+                });
+            }
+        }
+
+        // Exceptions override the rule
+        for (i, exception) in statute.exceptions.iter().enumerate() {
+            let id = encode_segment(&statute.id);
+            let exception_rule = format!("{base_uri}rule/{id}/exception/{i}");
+            let override_uri = format!("{base_uri}override/{id}/{i}");
+            let exception_uri = format!("{base_uri}exception/{id}/{i}");
+            let mut add = |subject: &str, predicate: String, object: RdfValue| {
+                triples.push(Triple {
+                    subject: subject.to_string(),
+                    predicate,
+                    object,
+                });
+            };
+            let term = |name: &str| format!("{NAMESPACE}{name}");
+            add(
+                &exception_rule,
+                "rdf:type".to_string(),
+                RdfValue::Uri(term("LegalRule")),
+            );
+            add(
+                &exception_rule,
+                "dcterms:identifier".to_string(),
+                RdfValue::string(&exception.id),
+            );
+            add(
+                &exception_rule,
+                "rdfs:label".to_string(),
+                RdfValue::string(&exception.description),
+            );
+            add(
+                &exception_rule,
+                term("hasPrecondition"),
+                RdfValue::Uri(format!("{exception_uri}/condition")),
+            );
+            add(
+                &override_uri,
+                "rdf:type".to_string(),
+                RdfValue::Uri(term("Override")),
+            );
+            add(
+                &override_uri,
+                term("over"),
+                RdfValue::Uri(exception_rule.clone()),
+            );
+            add(
+                &override_uri,
+                term("under"),
+                RdfValue::Uri(rule_uri.clone()),
+            );
         }
 
         // Rule has conclusion (effect)
-        let conclusion_uri = format!("{}conclusion/{}", base_uri, &statute.id);
+        let conclusion_uri = format!("{}conclusion/{}", base_uri, encode_segment(&statute.id));
         triples.push(Triple {
             subject: rule_uri.clone(),
             predicate: format!("{}hasConclusion", NAMESPACE),
@@ -269,7 +336,7 @@ pub mod legalruleml {
         });
 
         // Rule strength (normative vs defeasible)
-        let strength = if statute.discretion_logic.is_some() {
+        let strength = if statute.discretion_logic.is_some() || !statute.exceptions.is_empty() {
             "defeasible"
         } else {
             "strict"
@@ -284,7 +351,11 @@ pub mod legalruleml {
     }
 
     /// Maps condition to LegalRuleML atom.
-    #[allow(dead_code)]
+    ///
+    /// Age and income have predicate, operator and value in LegalRuleML
+    /// terms; every other condition is described with the vocabulary of
+    /// [`crate::statute_rdf`]. One nested too deeply for that carries an
+    /// `rdfs:comment` saying so.
     pub fn condition_to_atom(atom_uri: &str, condition: &Condition) -> Vec<Triple> {
         let mut triples = Vec::new();
 
@@ -309,7 +380,7 @@ pub mod legalruleml {
                 triples.push(Triple {
                     subject: atom_uri.to_string(),
                     predicate: format!("{}hasValue", NAMESPACE),
-                    object: RdfValue::integer(*value as i64),
+                    object: RdfValue::integer(i64::from(*value)),
                 });
             }
             Condition::Income { operator, value } => {
@@ -326,10 +397,17 @@ pub mod legalruleml {
                 triples.push(Triple {
                     subject: atom_uri.to_string(),
                     predicate: format!("{}hasValue", NAMESPACE),
-                    object: RdfValue::integer(*value as i64),
+                    object: RdfValue::TypedLiteral(value.to_string(), "xsd:integer".to_string()),
                 });
             }
-            _ => {}
+            other => match crate::statute_rdf::condition_triples(atom_uri, other) {
+                Ok(described) => triples.extend(described),
+                Err(e) => triples.push(Triple {
+                    subject: atom_uri.to_string(),
+                    predicate: "rdfs:comment".to_string(),
+                    object: RdfValue::string(format!("not described: {e}")),
+                }),
+            },
         }
 
         triples
@@ -398,7 +476,7 @@ pub mod akoma_ntoso {
         });
 
         // FRBRWork level (abstract work)
-        let work_uri = format!("{}work/{}", base_uri, &statute.id);
+        let work_uri = format!("{}work/{}", base_uri, encode_segment(&statute.id));
         triples.push(Triple {
             subject: work_uri.clone(),
             predicate: "rdf:type".to_string(),
@@ -412,7 +490,7 @@ pub mod akoma_ntoso {
         });
 
         // FRBRExpression level (specific language version)
-        let expression_uri = format!("{}expression/{}", base_uri, &statute.id);
+        let expression_uri = format!("{}expression/{}", base_uri, encode_segment(&statute.id));
         triples.push(Triple {
             subject: expression_uri.clone(),
             predicate: "rdf:type".to_string(),
@@ -744,7 +822,11 @@ pub mod custom {
         let mut triples = Vec::new();
 
         if statute.discretion_logic.is_some() {
-            let zone_uri = format!("{}discretion-zone/{}", base_uri, &statute.id);
+            let zone_uri = format!(
+                "{}discretion-zone/{}",
+                base_uri,
+                encode_segment(&statute.id)
+            );
 
             // Create a presumptive zone (default for discretion logic)
             triples.extend(create_discretion_zone(
@@ -1015,5 +1097,48 @@ mod tests {
                 .uri()
                 .contains("modulates")
         );
+    }
+
+    #[test]
+    fn exceptions_override_the_rule() {
+        let mut statute = Statute::new(
+            "a b",
+            "Law",
+            legalis_core::Effect::new(EffectType::Grant, "right"),
+        );
+        let strength = |statute: &Statute| {
+            legalruleml::statute_to_legalruleml_triples("s", statute, "https://example.org/")
+                .into_iter()
+                .find(|t| t.predicate.ends_with("hasStrength"))
+                .map(|t| t.object)
+        };
+        let term = |name: &str| RdfValue::Uri(format!("{}{name}", legalruleml::NAMESPACE));
+        assert_eq!(strength(&statute), Some(term("Strength/strict")));
+        statute.exceptions = vec![legalis_core::StatuteException::new(
+            "e",
+            "minors",
+            Condition::has_attribute("minor"),
+        )];
+        assert_eq!(strength(&statute), Some(term("Strength/defeasible")));
+        let triples =
+            legalruleml::statute_to_legalruleml_triples("s", &statute, "https://example.org/");
+        let over = Triple {
+            subject: "https://example.org/override/a%20b/0".to_string(),
+            predicate: format!("{}over", legalruleml::NAMESPACE),
+            object: RdfValue::Uri("https://example.org/rule/a%20b/exception/0".to_string()),
+        };
+        assert!(triples.contains(&over));
+    }
+
+    #[test]
+    fn an_atom_says_what_the_condition_is() {
+        let atom = legalruleml::condition_to_atom(
+            "https://example.org/atom",
+            &Condition::AttributeEquals {
+                key: "status".to_string(),
+                value: "active".to_string(),
+            },
+        );
+        assert!(atom.iter().any(|t| t.object == RdfValue::string("active")));
     }
 }

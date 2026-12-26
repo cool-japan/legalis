@@ -1,0 +1,100 @@
+# @version ^0.3.0
+# @title AdaptivePayments
+# @notice A parameter that adapts itself: by at most an eighth, up when it is used more than the target
+# @dev Between two adaptations pass at least UPDATE_FREQUENCY blocks
+
+struct ParameterHistory:
+    value: uint256
+    block_number: uint256
+    timestamp: uint256
+
+parameter_name: public(String[64])
+INITIAL_VALUE: public(constant(uint256)) = 500
+MIN_VALUE: public(constant(uint256)) = 100
+MAX_VALUE: public(constant(uint256)) = 900
+UPDATE_FREQUENCY: public(constant(uint256)) = 10
+
+current_value: public(uint256)
+last_update_block: public(uint256)
+history: public(HashMap[uint256, ParameterHistory])
+history_length: public(uint256)
+
+# Who reports the usage
+meter: public(immutable(address))
+# Usage in UPDATE_FREQUENCY blocks at which the value stays as it is
+target_usage: public(immutable(uint256))
+# Usage since the last adaptation
+usage: public(uint256)
+
+event ParameterUpdated:
+    old_value: uint256
+    new_value: uint256
+    block_number: uint256
+
+@external
+def __init__(usage_meter: address, target: uint256):
+    assert usage_meter != empty(address), "Meter required"
+    assert target > 0 and target <= convert(max_value(uint64), uint256), "Invalid target"
+    meter = usage_meter
+    target_usage = target
+    self.parameter_name = "payments"
+    self.current_value = INITIAL_VALUE
+    self.last_update_block = block.number
+    self.history[0] = ParameterHistory({
+        value: INITIAL_VALUE, block_number: block.number, timestamp: block.timestamp
+    })
+    self.history_length = 1
+
+@external
+def record_usage(units: uint256):
+    """Report usage"""
+    assert msg.sender == meter, "Not authorized"
+    self.usage += units
+
+@internal
+@view
+def _usage_value() -> uint256:
+    """
+    The rule for the base fee in EIP-1559: the value changes by an eighth of its relative
+    distance to the target, and usage above twice the target counts as twice the target
+    """
+    blocks: uint256 = max(block.number - self.last_update_block, UPDATE_FREQUENCY)
+    target: uint256 = target_usage * blocks / UPDATE_FREQUENCY
+    used: uint256 = min(self.usage, 2 * target)
+    if used > target:
+        return self.current_value + max(self.current_value * (used - target) / target / 8, 1)
+    return self.current_value - self.current_value * (target - used) / target / 8
+
+@internal
+@view
+def _calculate_adaptation() -> uint256:
+    value: uint256 = 0
+    value = self._usage_value()
+    return min(max(value, MIN_VALUE), MAX_VALUE)
+
+@external
+@view
+def calculate_adaptation() -> uint256:
+    """The value that an adaptation would give now, within the limits"""
+    return self._calculate_adaptation()
+
+@external
+@view
+def can_update() -> bool:
+    """Whether an adaptation is due"""
+    return block.number >= self.last_update_block + UPDATE_FREQUENCY
+
+@external
+def adapt_parameter():
+    """Adapt the parameter; anyone can call this when it is due"""
+    assert block.number >= self.last_update_block + UPDATE_FREQUENCY, "Too soon"
+    adapted: uint256 = self._calculate_adaptation()
+    self.last_update_block = block.number
+    self.usage = 0
+    if adapted != self.current_value:
+        log ParameterUpdated(self.current_value, adapted, block.number)
+        self.current_value = adapted
+        self.history[self.history_length] = ParameterHistory({
+            value: adapted, block_number: block.number, timestamp: block.timestamp
+        })
+        self.history_length += 1

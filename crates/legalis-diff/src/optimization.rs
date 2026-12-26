@@ -24,37 +24,16 @@
 //! assert!(diff.is_some());
 //! ```
 
+use crate::digests::pair_digest;
+use crate::hashing::sha256_words;
 use crate::{DiffResult, StatuteDiff};
-use legalis_core::Statute;
-use std::collections::HashMap;
-use std::hash::{Hash, Hasher};
+use legalis_core::digest::{condition_digest, effect_digest};
+use legalis_core::{Condition, Effect, Statute, StatuteException};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 
-/// A cache key for statute diffs.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct DiffCacheKey {
-    old_hash: u64,
-    new_hash: u64,
-}
-
-impl DiffCacheKey {
-    fn new(old: &Statute, new: &Statute) -> Self {
-        Self {
-            old_hash: hash_statute(old),
-            new_hash: hash_statute(new),
-        }
-    }
-}
-
-/// Computes a hash for a statute.
-fn hash_statute(statute: &Statute) -> u64 {
-    use std::collections::hash_map::DefaultHasher;
-    let mut hasher = DefaultHasher::new();
-    statute.id.hash(&mut hasher);
-    statute.title.hash(&mut hasher);
-    hasher.finish()
-}
-
-/// A cache for diff results.
+/// A cache for diff results, keyed by the whole content of both statutes
+/// ([`crate::digests::pair_digest`]). The oldest entry is evicted first; a
+/// pair without a canonical form (a NaN in it) is computed every time.
 ///
 /// # Examples
 ///
@@ -73,7 +52,9 @@ fn hash_statute(statute: &Statute) -> u64 {
 /// assert_eq!(stats.misses, 1);
 /// ```
 pub struct DiffCache {
-    cache: HashMap<DiffCacheKey, StatuteDiff>,
+    cache: HashMap<String, StatuteDiff>,
+    /// The keys of `cache` in the order they were added.
+    order: VecDeque<String>,
     max_size: usize,
     hits: usize,
     misses: usize,
@@ -84,6 +65,7 @@ impl DiffCache {
     pub fn new(max_size: usize) -> Self {
         Self {
             cache: HashMap::new(),
+            order: VecDeque::new(),
             max_size,
             hits: 0,
             misses: 0,
@@ -100,9 +82,9 @@ impl DiffCache {
     where
         F: FnOnce(&Statute, &Statute) -> DiffResult<StatuteDiff>,
     {
-        let key = DiffCacheKey::new(old, new);
+        let key = pair_digest(old, new).ok();
 
-        if let Some(cached) = self.cache.get(&key) {
+        if let Some(cached) = key.as_ref().and_then(|key| self.cache.get(key)) {
             self.hits += 1;
             return Ok(cached.clone());
         }
@@ -110,14 +92,18 @@ impl DiffCache {
         self.misses += 1;
         let result = compute(old, new)?;
 
-        // Evict oldest entry if cache is full
-        if self.cache.len() >= self.max_size
-            && let Some(first_key) = self.cache.keys().next().cloned()
+        if let Some(key) = key
+            && self.max_size > 0
         {
-            self.cache.remove(&first_key);
+            while self.cache.len() >= self.max_size {
+                let Some(oldest) = self.order.pop_front() else {
+                    break;
+                };
+                self.cache.remove(&oldest);
+            }
+            self.order.push_back(key.clone());
+            self.cache.insert(key, result.clone());
         }
-
-        self.cache.insert(key, result.clone());
         Ok(result)
     }
 
@@ -139,6 +125,7 @@ impl DiffCache {
     /// Clears the cache.
     pub fn clear(&mut self) {
         self.cache.clear();
+        self.order.clear();
         self.hits = 0;
         self.misses = 0;
     }
@@ -281,12 +268,17 @@ impl Default for BatchDiffer {
 }
 
 /// Precompiled diff metadata for fast incremental updates.
+///
+/// The hashes are the first eight bytes of content digests of the title, each
+/// precondition, each exception, the effect, and the remaining fields of the
+/// statute together (dates, jurisdiction, entity types, derivation, discretion,
+/// version). [`crate::diff`] tells which of those changed.
 #[derive(Debug, Clone)]
 pub struct PrecompiledDiffMetadata {
     /// Statute ID
     pub statute_id: String,
     /// Precomputed hashes of the preconditions, followed by those of the
-    /// exceptions
+    /// exceptions and by one of all remaining fields
     pub precondition_hashes: Vec<u64>,
     /// Precomputed effect hash
     pub effect_hash: u64,
@@ -296,62 +288,115 @@ pub struct PrecompiledDiffMetadata {
     pub compiled_at: std::time::Instant,
 }
 
+/// The first eight bytes of a digest.
+fn leading_word(digest: &[u8]) -> u64 {
+    digest
+        .iter()
+        .take(8)
+        .fold(0, |word, byte| (word << 8) | u64::from(*byte))
+}
+
+fn condition_hash(condition: &Condition) -> u64 {
+    match condition_digest(condition) {
+        Ok(digest) => leading_word(digest.as_ref()),
+        // No canonical form (a NaN): the Debug text of a condition is
+        // determined by its content.
+        Err(_) => sha256_words(&[b"condition", format!("{condition:?}").as_bytes()])[0],
+    }
+}
+
+fn exception_hash(exception: &StatuteException) -> u64 {
+    sha256_words(&[
+        b"exception",
+        exception.id.as_bytes(),
+        exception.description.as_bytes(),
+        &condition_hash(&exception.condition).to_be_bytes(),
+    ])[0]
+}
+
+fn effect_hash(effect: &Effect) -> u64 {
+    match effect_digest(effect) {
+        Ok(digest) => leading_word(digest.as_ref()),
+        Err(_) => {
+            let parameters: BTreeMap<_, _> = effect.parameters.iter().collect();
+            let text = format!(
+                "{:?} {:?} {parameters:?}",
+                effect.effect_type, effect.description
+            );
+            sha256_words(&[b"effect", text.as_bytes()])[0]
+        }
+    }
+}
+
+/// A hash of the fields that have none of their own.
+fn remaining_hash(statute: &Statute) -> u64 {
+    // Without `..`: a field added to `Statute` must be hashed somewhere.
+    let Statute {
+        id: _,
+        title: _,
+        preconditions: _,
+        effect: _,
+        discretion_logic,
+        temporal_validity,
+        version,
+        jurisdiction,
+        derives_from,
+        applies_to,
+        exceptions: _,
+    } = statute;
+    let text = format!(
+        "{discretion_logic:?} {temporal_validity:?} {version:?} {jurisdiction:?} \
+         {derives_from:?} {applies_to:?}"
+    );
+    sha256_words(&[b"remaining", text.as_bytes()])[0]
+}
+
 impl PrecompiledDiffMetadata {
     /// Compiles metadata for a statute.
     pub fn compile(statute: &Statute) -> Self {
-        use std::collections::hash_map::DefaultHasher;
-
-        let mut precondition_hashes = Vec::new();
-        for precondition in &statute.preconditions {
-            let mut hasher = DefaultHasher::new();
-            format!("{:?}", precondition).hash(&mut hasher);
-            precondition_hashes.push(hasher.finish());
-        }
-        for exception in &statute.exceptions {
-            let mut hasher = DefaultHasher::new();
-            format!("{:?}", exception).hash(&mut hasher);
-            precondition_hashes.push(hasher.finish());
-        }
-
-        let mut effect_hasher = DefaultHasher::new();
-        format!("{:?}", statute.effect).hash(&mut effect_hasher);
-        let effect_hash = effect_hasher.finish();
-
-        let mut title_hasher = DefaultHasher::new();
-        statute.title.hash(&mut title_hasher);
-        let title_hash = title_hasher.finish();
-
         Self {
             statute_id: statute.id.clone(),
-            precondition_hashes,
-            effect_hash,
-            title_hash,
+            precondition_hashes: statute
+                .preconditions
+                .iter()
+                .map(condition_hash)
+                .chain(statute.exceptions.iter().map(exception_hash))
+                .chain([remaining_hash(statute)])
+                .collect(),
+            effect_hash: effect_hash(&statute.effect),
+            title_hash: sha256_words(&[b"title", statute.title.as_bytes()])[0],
             compiled_at: std::time::Instant::now(),
         }
     }
 
-    /// Checks if the metadata is still valid for the given statute.
+    /// Whether the statute has the id and the content that were compiled: all
+    /// its fields are hashed again.
     pub fn is_valid_for(&self, statute: &Statute) -> bool {
-        self.statute_id == statute.id
-            && self.precondition_hashes.len()
-                == statute.preconditions.len() + statute.exceptions.len()
+        let current = Self::compile(statute);
+        self.statute_id == current.statute_id
+            && self.title_hash == current.title_hash
+            && self.effect_hash == current.effect_hash
+            && self.precondition_hashes == current.precondition_hashes
     }
 
     /// Computes a quick diff against another precompiled metadata.
     pub fn quick_diff(&self, other: &Self) -> QuickDiffResult {
         let mut changed_preconditions = Vec::new();
-        let max_len = self
-            .precondition_hashes
-            .len()
-            .max(other.precondition_hashes.len());
+        let split = |hashes: &[u64]| match hashes.split_last() {
+            Some((remaining, items)) => (Some(*remaining), items.to_vec()),
+            None => (None, Vec::new()),
+        };
+        let (old_remaining, old_items) = split(&self.precondition_hashes);
+        let (new_remaining, new_items) = split(&other.precondition_hashes);
+        let max_len = old_items.len().max(new_items.len());
 
         for i in 0..max_len {
-            let old_hash = self.precondition_hashes.get(i).copied();
-            let new_hash = other.precondition_hashes.get(i).copied();
-
-            if old_hash != new_hash {
+            if old_items.get(i) != new_items.get(i) {
                 changed_preconditions.push(i);
             }
+        }
+        if old_remaining != new_remaining {
+            changed_preconditions.push(max_len);
         }
 
         QuickDiffResult {
@@ -369,8 +414,9 @@ pub struct QuickDiffResult {
     pub title_changed: bool,
     /// Whether the effect changed
     pub effect_changed: bool,
-    /// Indices of preconditions that changed; an index at or past the number of
-    /// preconditions is that of an exception
+    /// Indices of preconditions that changed. An index at or past the number of
+    /// preconditions is that of an exception, and the one past all of those in
+    /// both versions stands for the remaining fields of the statute
     pub changed_precondition_indices: Vec<usize>,
 }
 
@@ -403,7 +449,7 @@ impl IncrementalCompilationCache {
     pub fn get_or_compile(&mut self, statute: &Statute) -> &PrecompiledDiffMetadata {
         if !self.cache.contains_key(&statute.id) || !self.cache[&statute.id].is_valid_for(statute) {
             if self.cache.len() >= self.max_size {
-                // Simple eviction: remove first entry
+                // Which entry goes is not specified.
                 if let Some(key) = self.cache.keys().next().cloned() {
                     self.cache.remove(&key);
                 }
@@ -414,8 +460,8 @@ impl IncrementalCompilationCache {
         }
 
         self.cache
-            .get(&statute.id)
-            .expect("invariant: statute.id was just inserted into cache")
+            .entry(statute.id.clone())
+            .or_insert_with(|| PrecompiledDiffMetadata::compile(statute))
     }
 
     /// Performs a quick diff using precompiled metadata.
@@ -593,7 +639,8 @@ mod tests {
         let metadata = PrecompiledDiffMetadata::compile(&statute);
 
         assert_eq!(metadata.statute_id, "test");
-        assert_eq!(metadata.precondition_hashes.len(), 1);
+        // The precondition, and one for the fields without a hash of their own.
+        assert_eq!(metadata.precondition_hashes.len(), 2);
         assert!(metadata.effect_hash > 0);
         assert!(metadata.title_hash > 0);
     }

@@ -1,13 +1,16 @@
-//! Temporal RDF with RDF-star support for time-aware legal knowledge graphs.
+//! Temporal RDF for time-aware legal knowledge graphs.
 //!
-//! This module provides temporal extensions to RDF using RDF-star (RDF 1.2) for
-//! representing time-varying facts and legal provisions.
+//! A `temporal:TemporalAssertion` carries the times of one statement. It names
+//! the statement with `temporal:assertedTriple`, a node of the standard
+//! reification vocabulary (`rdf:subject`, `rdf:predicate`, `rdf:object`), so
+//! that every RDF 1.1 store can hold and query it. The queries of
+//! [`crate::time_aware_queries`] read this form.
 //!
 //! ## Features
 //! - Valid time (when a fact is true in the real world)
 //! - Transaction time (when a fact was recorded in the database)
 //! - Bitemporal modeling (both valid and transaction time)
-//! - Temporal annotations using RDF-star
+//! - Temporal annotations by reification
 //! - Time intervals and instants
 
 use crate::{RdfValue, Triple};
@@ -53,66 +56,64 @@ impl TemporalTriple {
         self
     }
 
-    /// Converts to RDF-star quoted triples
+    /// Converts to the statement itself and, when it has a time, a
+    /// `temporal:TemporalAssertion` about it.
+    ///
+    /// The IRI of the assertion is a digest of its content: the same
+    /// assertion has the same IRI in every export.
     pub fn to_rdfstar_triples(&self, base_uri: &str) -> Vec<Triple> {
-        let mut triples = Vec::new();
-
-        // Add the base triple
-        triples.push(self.triple.clone());
-
-        // Create a unique identifier for this temporal assertion
-        let assertion_id = format!("{}temporal/{}", base_uri, generate_id());
-
-        // Valid time annotations
-        if let Some(ref vt) = self.valid_time {
+        let mut triples = vec![self.triple.clone()];
+        if self.valid_time.is_none() && self.transaction_time.is_none() {
+            return triples;
+        }
+        let assertion = format!("{base_uri}temporal/{}", self.digest());
+        let statement = format!("{assertion}/statement");
+        let mut add = |subject: &str, predicate: &str, object: RdfValue| {
             triples.push(Triple {
-                subject: assertion_id.clone(),
-                predicate: "rdf:type".to_string(),
-                object: RdfValue::Uri("temporal:TemporalAssertion".to_string()),
+                subject: subject.to_string(),
+                predicate: predicate.to_string(),
+                object,
             });
+        };
+        let uri = |text: &str| RdfValue::Uri(text.to_string());
 
-            triples.push(Triple {
-                subject: assertion_id.clone(),
-                predicate: "temporal:assertedTriple".to_string(),
-                object: RdfValue::Uri(format!(
-                    "<<{} {} {}>>",
-                    self.triple.subject, self.triple.predicate, self.triple.object
-                )),
-            });
+        add(&assertion, "rdf:type", uri("temporal:TemporalAssertion"));
+        add(&assertion, "temporal:assertedTriple", uri(&statement));
+        add(&statement, "rdf:type", uri("rdf:Statement"));
+        let subject = match self.triple.subject.strip_prefix("_:") {
+            Some(label) => RdfValue::BlankNode(label.to_string()),
+            None => uri(&self.triple.subject),
+        };
+        add(&statement, "rdf:subject", subject);
+        add(&statement, "rdf:predicate", uri(&self.triple.predicate));
+        add(&statement, "rdf:object", self.triple.object.clone());
 
-            triples.push(Triple {
-                subject: assertion_id.clone(),
-                predicate: "temporal:validFrom".to_string(),
-                object: RdfValue::datetime(vt.start),
-            });
-
-            if let Some(end) = vt.end {
-                triples.push(Triple {
-                    subject: assertion_id.clone(),
-                    predicate: "temporal:validTo".to_string(),
-                    object: RdfValue::datetime(end),
-                });
+        for (period, from, to) in [
+            (self.valid_time, "temporal:validFrom", "temporal:validTo"),
+            (
+                self.transaction_time,
+                "temporal:transactionFrom",
+                "temporal:transactionTo",
+            ),
+        ] {
+            if let Some(period) = period {
+                add(&assertion, from, RdfValue::datetime(period.start));
+                if let Some(end) = period.end {
+                    add(&assertion, to, RdfValue::datetime(end));
+                }
             }
         }
-
-        // Transaction time annotations
-        if let Some(ref tt) = self.transaction_time {
-            triples.push(Triple {
-                subject: assertion_id.clone(),
-                predicate: "temporal:transactionFrom".to_string(),
-                object: RdfValue::datetime(tt.start),
-            });
-
-            if let Some(end) = tt.end {
-                triples.push(Triple {
-                    subject: assertion_id.clone(),
-                    predicate: "temporal:transactionTo".to_string(),
-                    object: RdfValue::datetime(end),
-                });
-            }
-        }
-
         triples
+    }
+
+    /// A digest of the statement and its times.
+    fn digest(&self) -> String {
+        // The debug form quotes and escapes text, so no two contents agree.
+        let content = format!(
+            "{:?}",
+            (&self.triple, self.valid_time, self.transaction_time)
+        );
+        legalis_crypto::hash::sha256(content.as_bytes()).to_hex()
     }
 
     /// Checks if this triple is valid at a given time
@@ -179,25 +180,21 @@ impl TimePeriod {
         }
     }
 
-    /// Checks if this period overlaps with another
+    /// Whether this is a single point in time, see [`Self::instant`]
+    fn is_instant(&self) -> bool {
+        self.end == Some(self.start)
+    }
+
+    /// Checks if this period overlaps with another: whether there is a time
+    /// that both contain
     pub fn overlaps(&self, other: &TimePeriod) -> bool {
-        if let (Some(self_end), Some(other_end)) = (self.end, other.end) {
-            // Both have end times
-            self.start < other_end && other.start < self_end
-        } else if self.end.is_none() && other.end.is_none() {
-            // Both ongoing
-            true
-        } else if let Some(self_end) = self.end {
-            // Self has end, other ongoing
-            other.start < self_end
-        } else {
-            // Self ongoing, other has end
-            if let Some(other_end) = other.end {
-                self.start < other_end
-            } else {
-                true
-            }
+        if self.is_instant() {
+            return other.contains(self.start);
         }
+        if other.is_instant() {
+            return self.contains(other.start);
+        }
+        self.end.is_none_or(|end| other.start < end) && other.end.is_none_or(|end| self.start < end)
     }
 
     /// Returns the duration in seconds (if period has an end)
@@ -278,7 +275,7 @@ impl TemporalGraph {
             .collect()
     }
 
-    /// Converts the entire graph to RDF-star triples
+    /// Converts the entire graph, see [`TemporalTriple::to_rdfstar_triples`]
     pub fn to_rdfstar_triples(&self) -> Vec<Triple> {
         let mut result = Vec::new();
         for temporal_triple in &self.triples {
@@ -316,14 +313,6 @@ impl TemporalSnapshot {
 
         Self { time, triples }
     }
-}
-
-/// Generates a unique ID for temporal assertions
-fn generate_id() -> String {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let id = COUNTER.fetch_add(1, Ordering::SeqCst);
-    format!("{}", id)
 }
 
 #[cfg(test)]

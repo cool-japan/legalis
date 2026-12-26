@@ -14,20 +14,59 @@ documentation = "https://docs.rs/legalis-interop"
 [dependencies]
 legalis-core.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+# `float_roundtrip`: the numbers of an archive come back as they were written.
+# `unbounded_depth`: conditions nested as deep as legalis-core allows (100) are
+# more than the 127 levels serde_json reads by default.
+serde_json = { workspace = true, features = ["float_roundtrip", "unbounded_depth"] }
 thiserror.workspace = true
 chrono.workspace = true
-sha2.workspace = true
+# Conversion ids of the REST handler.
+uuid.workspace = true
+# Every digest of this crate (preservation archives, region fingerprints).
+legalis-crypto.workspace = true
+# Webhook delivery over HTTPS (feature `net`).
+legalis-net = { workspace = true, optional = true }
+# Language models (feature `llm`).
+legalis-llm = { workspace = true, optional = true }
 regex-lite.workspace = true
+# The streams of PDF files.
+oxiarc-deflate.workspace = true
+# The ZIP files of Word documents (feature `office`).
+oxiarc-archive = { workspace = true, optional = true }
+oxiarc-core = { workspace = true, optional = true }
 quick-xml.workspace = true
 rayon = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
 walkdir = { workspace = true, optional = true }
 notify = { workspace = true, optional = true }
 serde_yaml = { workspace = true, optional = true }
+# Schema validation and comparison (feature `schema`).
+oxixml-dom = { workspace = true, optional = true }
+oxixml-schema = { workspace = true, optional = true }
+oxixml-relaxng = { workspace = true, optional = true }
+jsonschema = { workspace = true, optional = true }
 
 [features]
-default = []
+# On by default because the public modules `webhooks`, `schema` and
+# `msword_legal` need them.
+default = ["net", "schema", "office"]
+# `.docx` files in the module `msword_legal`. Without it they are a typed
+# "unsupported" error; the JSON and XML text forms work.
+office = ["dep:oxiarc-archive", "dep:oxiarc-core"]
+# XSD, RELAX NG and JSON Schema in the module `schema`. Without it validation
+# and comparison are a typed "unsupported" error; migration works.
+schema = [
+    "dep:oxixml-dom",
+    "dep:oxixml-schema",
+    "dep:oxixml-relaxng",
+    "dep:jsonschema",
+]
+# Network access through legalis-net: `webhooks::HttpWebhook`. Without it a
+# delivery is a typed "unsupported" error.
+net = ["dep:legalis-net", "tokio"]
+# `ai_converter::ProviderModel`: the providers of legalis-llm as the model of
+# the `*_with_model` methods.
+llm = ["dep:legalis-llm"]
 parallel = ["rayon"]
 async = ["tokio"]
 batch = ["walkdir", "notify", "serde_yaml", "rayon"]
@@ -36,6 +75,9 @@ batch = ["walkdir", "notify", "serde_yaml", "rayon"]
 criterion.workspace = true
 tokio.workspace = true
 tempfile.workspace = true
+proptest.workspace = true
+# In-process mock HTTP servers and a test PKI for the webhook tests.
+legalis-net = { workspace = true, features = ["test-util"] }
 
 [[bench]]
 name = "conversion"

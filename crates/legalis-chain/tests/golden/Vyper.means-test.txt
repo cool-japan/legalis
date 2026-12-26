@@ -1,0 +1,50 @@
+# @version ^0.3.0
+# @title Means Test
+# @notice Auto-generated from Legalis-RS
+
+owner: public(address)
+eligible: public(HashMap[address, bool])
+
+event EligibilityChecked:
+    entity: indexed(address)
+    result: bool
+
+event EffectApplied:
+    beneficiary: indexed(address)
+    effect_type: String[100]
+
+@external
+def __init__():
+    self.owner = msg.sender
+
+# Inputs:
+#   age: age in completed years
+#   attr_class: value of the attribute "class"
+#   duration_years: duration in completed years
+#   has_class: whether the entity has the attribute "class"
+#   has_disability_card_1ae62388: whether the entity has the attribute "disability card"
+#   income: income in whole units of currency
+#   num_assets: attribute "assets" as a whole number
+#   num_debts: attribute "debts" as a whole number
+@external
+def check_eligibility(age: uint256, attr_class: String[1024], duration_years: uint256, has_class: bool, has_disability_card_1ae62388: bool, income: uint256, num_assets: uint256, num_debts: uint256) -> bool:
+    """Check if an entity meets the preconditions; reverts if it does not"""
+    assert convert(age >= 65, uint256) * 5 + convert(has_disability_card_1ae62388, uint256) * 3 + convert(income <= 10000, uint256) * 2 >= 5, "Score requirement not met"
+    assert 2 * num_assets < num_debts + 3000, "Numeric requirement not met"
+    assert income != 2000, "Income requirement not met"
+    assert duration_years == 3, "Numeric requirement not met"
+    assert num_assets <= 1525, "Numeric requirement not met"
+    assert block.timestamp <= 1962255844, "Not in the required period"
+    assert block.timestamp >= 1704067200, "Not in the required period"
+    assert (not has_class) or (keccak256(attr_class) != 0xf73fdb35152ce6e1f5faa0cb05256df9b576f1f2bdb022521bf224a1bcb3a991), "OR condition not met"
+    log EligibilityChecked(msg.sender, True)
+    return True
+
+@external
+def apply_effect(beneficiary: address):
+    """Apply the legal effect"""
+    # Grant: Relief
+    assert msg.sender == self.owner, "Only owner can apply effects"
+    assert beneficiary != empty(address), "Invalid beneficiary"
+    self.eligible[beneficiary] = True
+    log EffectApplied(beneficiary, "Grant")

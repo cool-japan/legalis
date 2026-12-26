@@ -20,6 +20,8 @@
 //!   [`cross_reality`])
 
 pub mod ai_converter;
+mod ai_inference;
+mod ai_model;
 #[cfg(test)]
 mod ai_native_tests;
 pub mod akoma_ntoso;
@@ -38,11 +40,16 @@ pub mod clauseio;
 pub mod cli;
 pub mod cmmn;
 pub mod commonform;
+mod comparison;
 pub mod compatibility;
+mod condition_expr;
+mod contract_source;
 pub mod contractexpress;
 pub mod coverage;
 pub mod creative_commons;
 pub mod cross_reality;
+#[cfg(test)]
+mod defect_tests;
 pub mod dmn;
 pub mod dms;
 pub mod docusign;
@@ -50,7 +57,9 @@ pub mod docusign;
 mod edge_cases_tests;
 pub mod enhanced;
 pub mod error_handling;
+mod error_kinds;
 pub mod errors;
+mod fallback;
 pub mod fidelity;
 pub mod finreg;
 pub mod format_detection;
@@ -58,43 +67,70 @@ pub mod format_validation;
 pub mod formats_nextgen;
 pub mod formex;
 pub mod future_proof;
+#[cfg(test)]
+mod hardening_tests;
 pub mod incremental;
 pub mod l4;
+mod labels;
 pub mod legalcite;
 pub mod legaldocml;
 pub mod legalruleml;
 pub mod lkif;
+mod loss;
+mod measured;
 pub mod metalex;
 pub mod metrics;
 pub mod mifid2;
 pub mod move_lang;
 pub mod mpeg21_rel;
 pub mod msword_legal;
+mod new_file;
 pub mod niem;
 pub mod openlaw;
 pub mod optimizations;
+mod output_names;
+mod pdf_file;
 pub mod pdf_legal;
 pub mod performance;
+mod probe;
+mod prose;
 pub mod quality;
 pub mod realtime;
+mod record_stream;
+mod records;
 pub mod regml;
+#[cfg(test)]
+mod rejection_tests;
+mod report_fields;
 pub mod rest_api;
+#[cfg(test)]
+mod review_tests;
 pub mod ruleml;
 pub mod salesforce_contract;
 pub mod sap_legal;
 pub mod sbvr;
 pub mod schema;
+#[cfg(test)]
+mod slice04_tests;
+#[cfg(test)]
+mod slice05_tests;
 pub mod solidity;
 pub mod spdx;
 pub mod stipula;
 pub mod streaming;
 pub mod streaming_v2;
 pub mod transformation;
+mod ulf_mapping;
 pub mod universal_format;
 pub mod validation;
+#[cfg(test)]
+mod verification_tests;
 pub mod vyper;
 pub mod webhooks;
 pub mod xbrl;
+mod xml_tree;
+mod xml_write;
+mod zip_file;
 
 use legalis_core::Statute;
 use serde::{Deserialize, Serialize};
@@ -414,6 +450,18 @@ pub trait FormatImporter: Send + Sync {
     fn validate(&self, source: &str) -> bool;
 }
 
+/// An error when `source` has no mark of the format of `importer`: a text that
+/// says nothing in the format is no document without statutes.
+pub(crate) fn check_marks(importer: &dyn FormatImporter, source: &str) -> InteropResult<()> {
+    if importer.validate(source) {
+        return Ok(());
+    }
+    Err(InteropError::ParseError(format!(
+        "the document has none of the marks of {:?}",
+        importer.format()
+    )))
+}
+
 /// Trait for exporting to external formats.
 pub trait FormatExporter: Send + Sync {
     /// Returns the format this exporter produces.
@@ -431,6 +479,45 @@ pub struct LegalConverter {
     importers: Vec<Box<dyn FormatImporter>>,
     exporters: Vec<Box<dyn FormatExporter>>,
     cache: Option<cache::ConversionCache>,
+}
+
+/// What every import goes through after the importer.
+fn checked(
+    source: &str,
+    format: LegalFormat,
+    mut result: (Vec<Statute>, ConversionReport),
+) -> InteropResult<(Vec<Statute>, ConversionReport)> {
+    loss::report_import(source, format, &result.0, &mut result.1);
+    for statute in &result.0 {
+        check_conditions(statute)?;
+    }
+    Ok(result)
+}
+
+/// No import hands out a condition that the evaluators, exporters and
+/// serializers downstream would refuse or overflow on.
+fn check_conditions(statute: &Statute) -> InteropResult<()> {
+    let exceptions = statute.exceptions.iter().map(|e| &e.condition);
+    for condition in statute.preconditions.iter().chain(exceptions) {
+        condition
+            .check_nesting()
+            .map_err(|e| InteropError::ParseError(format!("statute '{}': {e}", statute.id)))?;
+    }
+    Ok(())
+}
+
+/// Adds the report on an export to the one on the import before it.
+pub(crate) fn join_reports(
+    mut import: ConversionReport,
+    export: ConversionReport,
+) -> ConversionReport {
+    import.target_format = export.target_format;
+    import
+        .unsupported_features
+        .extend(export.unsupported_features);
+    import.warnings.extend(export.warnings);
+    import.confidence = (import.confidence * export.confidence).max(0.0);
+    import
 }
 
 impl Default for LegalConverter {
@@ -591,13 +678,7 @@ impl LegalConverter {
             return Ok(cached);
         }
 
-        let importer = self
-            .importers
-            .iter()
-            .find(|i| i.format() == format)
-            .ok_or_else(|| InteropError::UnsupportedFormat(format!("{:?}", format)))?;
-
-        let result = importer.import(source)?;
+        let result = self.import_uncached(source, format)?;
 
         // Store in cache
         if let Some(cache) = &mut self.cache {
@@ -607,11 +688,66 @@ impl LegalConverter {
         Ok(result)
     }
 
+    /// [`Self::import`] without a look at the cache.
+    pub(crate) fn import_uncached(
+        &self,
+        source: &str,
+        format: LegalFormat,
+    ) -> InteropResult<(Vec<Statute>, ConversionReport)> {
+        let importer = self
+            .importers
+            .iter()
+            .find(|i| i.format() == format)
+            .ok_or_else(|| InteropError::UnsupportedFormat(format!("{:?}", format)))?;
+
+        checked(source, format, importer.import(source)?)
+    }
+
+    /// Whether the importer of `format` takes `source` for a document of its
+    /// format; `None` when there is no importer.
+    pub(crate) fn recognizes(&self, source: &str, format: LegalFormat) -> Option<bool> {
+        let importer = self.importers.iter().find(|i| i.format() == format)?;
+        Some(importer.validate(source))
+    }
+
+    /// Imports a part of a document, after what `position` says. A part
+    /// without a statute is no error.
+    pub(crate) fn import_part(
+        &self,
+        source: &str,
+        format: LegalFormat,
+        position: &mut record_stream::Position,
+    ) -> InteropResult<(Vec<Statute>, ConversionReport)> {
+        let (records, statutes) = (position.records, position.statutes);
+        let result = match format {
+            LegalFormat::AkomaNtoso => {
+                akoma_ntoso::AkomaNtosoImporter::new().import_from(source, statutes)
+            }
+            LegalFormat::LegalDocML => {
+                legaldocml::LegalDocMLImporter::new().import_from(source, statutes)
+            }
+            LegalFormat::LegalRuleML => {
+                legalruleml::LegalRuleMLImporter::new().import_from(source, statutes)
+            }
+            LegalFormat::LKIF => lkif::LkifImporter::new().import_from(source, records),
+            LegalFormat::Mpeg21Rel => {
+                mpeg21_rel::Mpeg21RelImporter::new().import_from(source, records)
+            }
+            LegalFormat::Formex => formex::FormexImporter::new().import_from(source, records),
+            LegalFormat::Niem => niem::NiemImporter::new().import_from(source, records),
+            LegalFormat::L4 => l4::L4Importer::new().import_from(source, position),
+            // The others give a statute no number.
+            _ => return self.import_uncached(source, format),
+        }?;
+        checked(source, format, result)
+    }
+
     /// Exports to a specific format.
     ///
-    /// No export format writes [`Statute::exceptions`]; the report names
-    /// every statute whose exceptions are missing from the output, and is
-    /// then not [`ConversionReport::is_lossless`].
+    /// The report names every statute whose effect type, effect description
+    /// or parameters, exceptions, discretion or validity dates, or one of
+    /// whose conditions, are missing from the output, and is then not [`ConversionReport::is_lossless`]. (Only L4
+    /// and DMN write [`Statute::exceptions`].)
     pub fn export(
         &mut self,
         statutes: &[Statute],
@@ -623,17 +759,7 @@ impl LegalConverter {
             .find(|e| e.format() == format)
             .ok_or_else(|| InteropError::UnsupportedFormat(format!("{:?}", format)))?;
 
-        let (output, mut report) = exporter.export(statutes)?;
-        // None of the export formats writes the exceptions of a statute.
-        // Without them the exported rule reaches further than the law.
-        for statute in statutes.iter().filter(|s| !s.exceptions.is_empty()) {
-            report.add_unsupported(format!(
-                "{} exception(s) of statute '{}' are not in the output",
-                statute.exceptions.len(),
-                statute.id
-            ));
-        }
-        Ok((output, report))
+        exporter.export(statutes)
     }
 
     /// Converts between formats.
@@ -650,16 +776,10 @@ impl LegalConverter {
             return Ok(cached);
         }
 
-        let (statutes, mut import_report) = self.import(source, from)?;
+        let (statutes, import_report) = self.import(source, from)?;
         let (output, export_report) = self.export(&statutes, to)?;
 
-        // Merge reports
-        import_report.target_format = Some(to);
-        import_report
-            .unsupported_features
-            .extend(export_report.unsupported_features);
-        import_report.warnings.extend(export_report.warnings);
-        import_report.confidence = (import_report.confidence * export_report.confidence).max(0.0);
+        let import_report = join_reports(import_report, export_report);
 
         // Store in cache
         if let Some(cache) = &mut self.cache {
@@ -669,17 +789,86 @@ impl LegalConverter {
         Ok((output, import_report))
     }
 
+    /// [`Self::convert`] without reading or filling the cache.
+    pub(crate) fn convert_uncached(
+        &mut self,
+        source: &str,
+        from: LegalFormat,
+        to: LegalFormat,
+    ) -> InteropResult<(String, ConversionReport)> {
+        let (statutes, import_report) = self.import_uncached(source, from)?;
+        let (output, export_report) = self.export(&statutes, to)?;
+        Ok((output, join_reports(import_report, export_report)))
+    }
+
+    /// Whether a cache is enabled.
+    pub(crate) fn has_cache(&self) -> bool {
+        self.cache.is_some()
+    }
+
     /// Auto-detects format and imports.
     pub fn auto_import(&mut self, source: &str) -> InteropResult<(Vec<Statute>, ConversionReport)> {
-        for importer in &self.importers {
-            if importer.validate(source) {
-                let format = importer.format();
-                return self.import(source, format);
-            }
-        }
-        Err(InteropError::UnsupportedFormat(
-            "Could not auto-detect format".to_string(),
-        ))
+        let format = self.detect(source)?;
+        self.import(source, format)
+    }
+
+    /// The format of `source`. A document that names its format is of that
+    /// one; only after that count the words that hint at a format, since the
+    /// text of any statute can hold them.
+    fn detect(&self, source: &str) -> InteropResult<LegalFormat> {
+        let names_itself = |format| {
+            matches!(
+                format,
+                LegalFormat::LlmNative
+                    | LegalFormat::Embedding
+                    | LegalFormat::NeuralDocument
+                    | LegalFormat::AttentionMarkup
+                    | LegalFormat::SemanticChunk
+                    | LegalFormat::PreservationArchive
+                    | LegalFormat::VrArAnnotation
+                    | LegalFormat::SpatialDocument3D
+                    | LegalFormat::Holographic
+                    | LegalFormat::SpatialMarkup
+                    | LegalFormat::MetaverseLegal
+            )
+        };
+        let (first, then): (Vec<_>, Vec<_>) = self
+            .importers
+            .iter()
+            .partition(|importer| names_itself(importer.format()));
+        first
+            .into_iter()
+            .chain(then)
+            .find(|importer| importer.validate(source))
+            .map(|importer| importer.format())
+            .ok_or_else(|| {
+                InteropError::UnsupportedFormat("Could not auto-detect format".to_string())
+            })
+    }
+
+    /// Converts a document whose format is detected. The report covers both
+    /// halves, like that of [`Self::convert`].
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::auto_import`] and [`Self::export`].
+    pub fn auto_convert(
+        &mut self,
+        source: &str,
+        to: LegalFormat,
+    ) -> InteropResult<(String, ConversionReport)> {
+        let (statutes, import_report) = self.auto_import(source)?;
+        let (output, export_report) = self.export(&statutes, to)?;
+        Ok((output, join_reports(import_report, export_report)))
+    }
+
+    /// [`Self::auto_import`] without reading or filling the cache.
+    pub(crate) fn auto_import_uncached(
+        &self,
+        source: &str,
+    ) -> InteropResult<(Vec<Statute>, ConversionReport)> {
+        let format = self.detect(source)?;
+        self.import_uncached(source, format)
     }
 
     /// Returns supported import formats.
@@ -893,7 +1082,8 @@ impl LegalConverter {
 
     /// Validates semantic preservation through roundtrip conversion.
     ///
-    /// Converts to target format and back, then compares statute counts and structure.
+    /// Converts to target format and back, matches the statutes by id and
+    /// compares every field. Each difference is an issue.
     ///
     /// # Arguments
     /// * `source` - Source text
@@ -920,7 +1110,6 @@ impl LegalConverter {
         // Compare
         let mut validation = SemanticValidation::new(source_format, target_format);
 
-        // Check statute count preservation
         if original_statutes.len() != roundtrip_statutes.len() {
             validation.add_issue(format!(
                 "Statute count changed: {} -> {}",
@@ -928,36 +1117,38 @@ impl LegalConverter {
                 roundtrip_statutes.len()
             ));
         }
-
-        // Check individual statutes
-        for (i, (original, roundtrip)) in original_statutes
-            .iter()
-            .zip(roundtrip_statutes.iter())
-            .enumerate()
-        {
-            // Compare precondition counts
-            if original.preconditions.len() != roundtrip.preconditions.len() {
-                validation.add_issue(format!(
-                    "Statute {}: Precondition count changed: {} -> {}",
-                    i,
-                    original.preconditions.len(),
-                    roundtrip.preconditions.len()
-                ));
-            }
-
-            // Compare effect types
-            if original.effect.effect_type != roundtrip.effect.effect_type {
-                validation.add_issue(format!(
-                    "Statute {}: Effect type changed: {:?} -> {:?}",
-                    i, original.effect.effect_type, roundtrip.effect.effect_type
-                ));
+        let alignment = comparison::align(&original_statutes, &roundtrip_statutes);
+        for &(n, m) in &alignment.pairs {
+            let (Some(original), Some(roundtrip)) =
+                (original_statutes.get(n), roundtrip_statutes.get(m))
+            else {
+                continue;
+            };
+            for difference in comparison::compare(original, roundtrip).differences {
+                validation.add_issue(format!("Statute '{}': {difference}", original.id));
             }
         }
+        for statute in alignment
+            .removed
+            .iter()
+            .filter_map(|&n| original_statutes.get(n))
+        {
+            validation.add_issue(format!("Statute '{}' is lost", statute.id));
+        }
+        for statute in alignment
+            .added
+            .iter()
+            .filter_map(|&n| roundtrip_statutes.get(n))
+        {
+            validation.add_issue(format!("Statute '{}' was not there before", statute.id));
+        }
 
-        // Aggregate confidence from all reports
-        validation.confidence =
-            (import_report.confidence * convert_report.confidence * reimport_report.confidence)
-                .max(0.0);
+        // What the reports admit lowers the confidence as well as the issues.
+        validation.confidence = (validation.confidence
+            * import_report.confidence
+            * convert_report.confidence
+            * reimport_report.confidence)
+            .max(0.0);
 
         validation.import_report = import_report;
         validation.convert_report = convert_report;

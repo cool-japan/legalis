@@ -11,8 +11,10 @@
 //! }
 //! ```
 
-use crate::rdfstar::{RdfStarNode, RdfStarTriple};
-use crate::{LodResult, RdfValue};
+use crate::iri::checked_variable;
+use crate::rdf_io::{PrefixMap, standard_iri};
+use crate::rdfstar::{QuotedTriple, RdfStarNode, RdfStarTriple};
+use crate::{LodResult, Namespaces, RdfValue};
 use std::collections::HashMap;
 
 /// SPARQL-star query builder.
@@ -112,8 +114,21 @@ impl SparqlStarQuery {
         self
     }
 
-    /// Builds the SPARQL-star query string.
+    /// Builds the SPARQL-star query string. Every term of the patterns is
+    /// checked and written so that it stays one term; the text given to
+    /// [`Self::filter`], [`Self::select`] and [`Self::order_by`] is SPARQL
+    /// and is taken over as it is.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::LodError::InvalidUri`] for a prefix, variable or term that
+    /// is not valid.
     pub fn build(&self) -> LodResult<String> {
+        let mut namespaces = Namespaces::default();
+        for (prefix, uri) in &self.prefixes {
+            namespaces.add(prefix.clone(), uri.clone());
+        }
+        let prefixes = PrefixMap::new(&namespaces)?;
         let mut query = String::new();
 
         // Prefixes
@@ -136,7 +151,7 @@ impl SparqlStarQuery {
         // Triple patterns
         for pattern in &self.patterns {
             query.push_str("  ");
-            query.push_str(&Self::serialize_pattern(pattern)?);
+            query.push_str(&Self::serialize_pattern(pattern, &prefixes)?);
             query.push_str(" .\n");
         }
 
@@ -165,36 +180,24 @@ impl SparqlStarQuery {
         Ok(query)
     }
 
-    fn serialize_pattern(pattern: &TriplePattern) -> LodResult<String> {
-        let subject = Self::serialize_node(&pattern.subject)?;
-        let predicate = Self::serialize_node(&pattern.predicate)?;
-        let object = Self::serialize_node(&pattern.object)?;
-
-        Ok(format!("{} {} {}", subject, predicate, object))
+    fn serialize_pattern(pattern: &TriplePattern, prefixes: &PrefixMap) -> LodResult<String> {
+        Ok(format!(
+            "{} {} {}",
+            Self::serialize_node(&pattern.subject, prefixes)?,
+            Self::serialize_node(&pattern.predicate, prefixes)?,
+            Self::serialize_node(&pattern.object, prefixes)?
+        ))
     }
 
-    fn serialize_node(node: &PatternNode) -> LodResult<String> {
+    fn serialize_node(node: &PatternNode, prefixes: &PrefixMap) -> LodResult<String> {
         match node {
-            PatternNode::Variable(v) => Ok(format!("?{}", v)),
-            PatternNode::Uri(uri) => Ok(format!("<{}>", uri)),
-            PatternNode::Value(value) => Ok(Self::serialize_value(value)),
-            PatternNode::Quoted(pattern) => {
-                Ok(format!("<< {} >>", Self::serialize_pattern(pattern)?))
-            }
-        }
-    }
-
-    fn serialize_value(value: &RdfValue) -> String {
-        match value {
-            RdfValue::Uri(uri) => format!("<{}>", uri),
-            RdfValue::Literal(s, None) => format!("\"{}\"", escape_sparql_string(s)),
-            RdfValue::Literal(s, Some(lang)) => {
-                format!("\"{}\"@{}", escape_sparql_string(s), lang)
-            }
-            RdfValue::TypedLiteral(s, dtype) => {
-                format!("\"{}\"^^{}", escape_sparql_string(s), dtype)
-            }
-            RdfValue::BlankNode(id) => format!("_:{}", id),
+            PatternNode::Variable(v) => checked_variable(v),
+            PatternNode::Uri(uri) => Ok(prefixes.expand(uri)?.to_string()),
+            PatternNode::Value(value) => Ok(prefixes.term(value)?.to_string()),
+            PatternNode::Quoted(pattern) => Ok(format!(
+                "<< {} >>",
+                Self::serialize_pattern(pattern, prefixes)?
+            )),
         }
     }
 }
@@ -327,7 +330,12 @@ impl SparqlStarTemplates {
     }
 }
 
-/// Executes SPARQL-star queries against RDF-star triples in memory.
+/// Matches triple patterns against RDF-star triples in memory. It evaluates
+/// neither the filters nor the other clauses of a [`SparqlStarQuery`].
+///
+/// Terms are compared as RDF does: a standard prefix stands for its
+/// namespace (`prov:value` and the full IRI are the same), a literal of the
+/// datatype `xsd:string` is a plain one, and language tags have no case.
 pub struct SparqlStarExecutor {
     triples: Vec<RdfStarTriple>,
 }
@@ -338,105 +346,133 @@ impl SparqlStarExecutor {
         Self { triples }
     }
 
-    /// Executes a simple pattern match (basic implementation).
-    /// Returns variable bindings for each match.
+    /// Matches one pattern. Returns variable bindings for each match.
     pub fn execute_pattern(&self, pattern: &TriplePattern) -> Vec<HashMap<String, RdfStarNode>> {
-        let mut results = Vec::new();
-
-        for triple in &self.triples {
-            if let Some(bindings) = self.match_pattern(pattern, triple) {
-                results.push(bindings);
-            }
-        }
-
-        results
+        self.execute_patterns(std::slice::from_ref(pattern))
     }
 
-    fn match_pattern(
+    /// Matches several patterns together: a variable has one value in all of
+    /// them. Without a pattern there is one solution, with no bindings.
+    pub fn execute_patterns(
         &self,
-        pattern: &TriplePattern,
-        triple: &RdfStarTriple,
-    ) -> Option<HashMap<String, RdfStarNode>> {
-        let mut bindings = HashMap::new();
-
-        // Match subject
-        if !self.match_node(&pattern.subject, &triple.subject, &mut bindings) {
-            return None;
+        patterns: &[TriplePattern],
+    ) -> Vec<HashMap<String, RdfStarNode>> {
+        let mut solutions = vec![HashMap::new()];
+        for pattern in patterns {
+            solutions = solutions
+                .iter()
+                .flat_map(|known| {
+                    self.triples.iter().filter_map(|triple| {
+                        let mut bindings = known.clone();
+                        matches_pattern(
+                            pattern,
+                            [
+                                &triple.subject,
+                                &RdfStarNode::uri(&triple.predicate),
+                                &triple.object,
+                            ],
+                            &mut bindings,
+                        )
+                        .then_some(bindings)
+                    })
+                })
+                .collect();
         }
-
-        // Match predicate (must be URI in practice)
-        if let PatternNode::Variable(v) = &pattern.predicate {
-            bindings.insert(v.clone(), RdfStarNode::uri(&triple.predicate));
-        } else if let PatternNode::Uri(uri) = &pattern.predicate
-            && uri != &triple.predicate
-        {
-            return None;
-        }
-
-        // Match object
-        if !self.match_node(&pattern.object, &triple.object, &mut bindings) {
-            return None;
-        }
-
-        Some(bindings)
-    }
-
-    fn match_node(
-        &self,
-        pattern: &PatternNode,
-        node: &RdfStarNode,
-        bindings: &mut HashMap<String, RdfStarNode>,
-    ) -> bool {
-        match pattern {
-            PatternNode::Variable(v) => {
-                // Bind variable
-                if let Some(existing) = bindings.get(v) {
-                    // Check consistency
-                    self.nodes_equal(existing, node)
-                } else {
-                    bindings.insert(v.clone(), node.clone());
-                    true
-                }
-            }
-            PatternNode::Uri(uri) => {
-                // Check if node is a URI with the same value
-                matches!(node, RdfStarNode::Value(RdfValue::Uri(u)) if u == uri)
-            }
-            PatternNode::Value(val) => {
-                // Check if node has the same value
-                matches!(node, RdfStarNode::Value(v) if v == val)
-            }
-            PatternNode::Quoted(_) => {
-                // For simplicity, we just check if it's quoted
-                // Full implementation would recursively match the quoted pattern
-                matches!(node, RdfStarNode::Quoted(_))
-            }
-        }
-    }
-
-    fn nodes_equal(&self, a: &RdfStarNode, b: &RdfStarNode) -> bool {
-        match (a, b) {
-            (RdfStarNode::Value(v1), RdfStarNode::Value(v2)) => v1 == v2,
-            (RdfStarNode::Quoted(q1), RdfStarNode::Quoted(q2)) => {
-                q1.subject == q2.subject && q1.predicate == q2.predicate && q1.object == q2.object
-            }
-            _ => false,
-        }
+        solutions
     }
 }
 
-/// Escapes special characters in SPARQL strings.
-fn escape_sparql_string(s: &str) -> String {
-    s.replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('\n', "\\n")
-        .replace('\r', "\\r")
-        .replace('\t', "\\t")
+/// Compares the nodes of a triple with those of a pattern and binds its
+/// variables. After `false`, the bindings are not to be used.
+fn matches_pattern(
+    pattern: &TriplePattern,
+    [subject, predicate, object]: [&RdfStarNode; 3],
+    bindings: &mut HashMap<String, RdfStarNode>,
+) -> bool {
+    matches_node(&pattern.subject, subject, bindings)
+        && matches_node(&pattern.predicate, predicate, bindings)
+        && matches_node(&pattern.object, object, bindings)
+}
+
+fn matches_node(
+    pattern: &PatternNode,
+    node: &RdfStarNode,
+    bindings: &mut HashMap<String, RdfStarNode>,
+) -> bool {
+    match (pattern, node) {
+        (PatternNode::Variable(name), _) => match bindings.get(name) {
+            Some(known) => same_node(known, node),
+            None => {
+                bindings.insert(name.clone(), node.clone());
+                true
+            }
+        },
+        (PatternNode::Uri(uri), RdfStarNode::Value(value)) => {
+            normal(&RdfValue::Uri(uri.clone())) == normal(value)
+        }
+        (PatternNode::Value(expected), RdfStarNode::Value(value)) => {
+            normal(expected) == normal(value)
+        }
+        // The triples that a `QuotedTriple` can hold are not nested further,
+        // so the recursion ends after one step.
+        (PatternNode::Quoted(pattern), RdfStarNode::Quoted(quoted)) => {
+            matches_pattern(pattern, nodes(quoted).each_ref(), bindings)
+        }
+        (PatternNode::Uri(_) | PatternNode::Value(_), RdfStarNode::Quoted(_))
+        | (PatternNode::Quoted(_), RdfStarNode::Value(_)) => false,
+    }
+}
+
+fn nodes(quoted: &QuotedTriple) -> [RdfStarNode; 3] {
+    let subject = match quoted.subject.strip_prefix("_:") {
+        Some(label) => RdfValue::BlankNode(label.to_string()),
+        None => RdfValue::Uri(quoted.subject.clone()),
+    };
+    [
+        RdfStarNode::Value(subject),
+        RdfStarNode::uri(&quoted.predicate),
+        RdfStarNode::Value(quoted.object.clone()),
+    ]
+}
+
+fn same_node(a: &RdfStarNode, b: &RdfStarNode) -> bool {
+    match (a, b) {
+        (RdfStarNode::Value(a), RdfStarNode::Value(b)) => normal(a) == normal(b),
+        (RdfStarNode::Quoted(a), RdfStarNode::Quoted(b)) => {
+            nodes(a).iter().zip(&nodes(b)).all(|(a, b)| same_node(a, b))
+        }
+        _ => false,
+    }
+}
+
+/// One form for all spellings of a term.
+fn normal(value: &RdfValue) -> RdfValue {
+    let full = |iri: &str| standard_iri(iri).unwrap_or_else(|| iri.to_string());
+    match value {
+        RdfValue::Uri(iri) => match iri.strip_prefix("_:") {
+            Some(label) => RdfValue::BlankNode(label.to_string()),
+            None => RdfValue::Uri(full(iri)),
+        },
+        RdfValue::BlankNode(label) => {
+            RdfValue::BlankNode(label.strip_prefix("_:").unwrap_or(label).to_string())
+        }
+        RdfValue::Literal(text, language) => RdfValue::Literal(
+            text.clone(),
+            language.as_deref().map(str::to_ascii_lowercase),
+        ),
+        RdfValue::TypedLiteral(text, datatype) => match full(datatype) {
+            datatype if datatype == oxixml_model::vocab::xsd::STRING.as_str() => {
+                RdfValue::string(text)
+            }
+            datatype => RdfValue::TypedLiteral(text.clone(), datatype),
+        },
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::iri::escape_string;
 
     #[test]
     fn test_simple_query_build() {
@@ -615,10 +651,135 @@ mod tests {
         assert_eq!(results.len(), 0);
     }
 
+    fn uri(iri: &str) -> PatternNode {
+        PatternNode::Uri(iri.to_string())
+    }
+
+    fn var(name: &str) -> PatternNode {
+        PatternNode::Variable(name.to_string())
+    }
+
+    fn pattern(subject: PatternNode, predicate: PatternNode, object: PatternNode) -> TriplePattern {
+        TriplePattern {
+            subject,
+            predicate,
+            object,
+        }
+    }
+
+    fn quoted(subject: PatternNode, predicate: PatternNode, object: PatternNode) -> PatternNode {
+        PatternNode::Quoted(Box::new(pattern(subject, predicate, object)))
+    }
+
+    fn triple(subject: &str, predicate: &str, object: RdfValue) -> crate::Triple {
+        crate::Triple {
+            subject: subject.to_string(),
+            predicate: predicate.to_string(),
+            object,
+        }
+    }
+
+    /// Two statements with two annotations each.
+    fn annotated() -> SparqlStarExecutor {
+        let paris = triple("urn:paris", "urn:in", RdfValue::Uri("urn:france".into()));
+        let blank = triple("_:x", "urn:in", RdfValue::lang_string("France", "EN"));
+        let mut triples = Vec::new();
+        for (statement, source, confidence) in [(paris, "urn:john", 0.9), (blank, "urn:mary", 0.5)]
+        {
+            triples.extend(
+                crate::rdfstar::ReificationBuilder::new(statement)
+                    .with_source(source)
+                    .with_confidence(confidence)
+                    .build(),
+            );
+        }
+        assert_eq!(triples.len(), 4);
+        SparqlStarExecutor::new(triples)
+    }
+
+    #[test]
+    fn a_quoted_pattern_is_matched_term_by_term() {
+        let executor = annotated();
+        let count = |subject| {
+            executor
+                .execute_pattern(&pattern(subject, var("a"), var("v")))
+                .len()
+        };
+        for (subject, expected) in [
+            (quoted(var("s"), var("p"), var("o")), 4),
+            (quoted(uri("urn:paris"), var("p"), var("o")), 2),
+            (quoted(uri("urn:rome"), var("p"), var("o")), 0),
+            (quoted(var("s"), uri("urn:near"), var("o")), 0),
+            (quoted(var("s"), var("p"), uri("urn:france")), 2),
+            (quoted(var("s"), var("p"), uri("urn:italy")), 0),
+            (quoted(uri("_:x"), var("p"), var("o")), 2),
+            (
+                quoted(
+                    PatternNode::Value(RdfValue::BlankNode("x".to_string())),
+                    var("p"),
+                    PatternNode::Value(RdfValue::lang_string("France", "en")),
+                ),
+                2,
+            ),
+            // One variable, two values.
+            (quoted(var("s"), var("p"), var("s")), 0),
+            (quoted(var("v"), var("p"), var("o")), 0),
+            (
+                quoted(quoted(var("x"), var("y"), var("z")), var("p"), var("o")),
+                0,
+            ),
+            (uri("urn:paris"), 0),
+        ] {
+            assert_eq!(count(subject.clone()), expected, "{subject:?}");
+        }
+    }
+
+    #[test]
+    fn a_predicate_is_a_term_like_the_others() {
+        let executor = annotated();
+        let count = |predicate| {
+            let pattern = pattern(var("s"), predicate, var("o"));
+            executor.execute_pattern(&pattern).len()
+        };
+        let full = "http://www.w3.org/ns/prov#wasAttributedTo";
+        assert_eq!(count(uri(full)), 2);
+        assert_eq!(count(uri("prov:wasAttributedTo")), 2);
+        assert_eq!(
+            count(PatternNode::Value(RdfValue::Uri(full.to_string()))),
+            2
+        );
+        assert_eq!(count(PatternNode::Value(RdfValue::string(full))), 0);
+        assert_eq!(count(quoted(var("a"), var("b"), var("c"))), 0);
+        assert_eq!(count(var("s")), 0);
+    }
+
+    #[test]
+    fn patterns_share_their_variables() {
+        let executor = annotated();
+        let statement = || quoted(var("s"), var("p"), var("o"));
+        let author = uri("http://www.w3.org/ns/prov#wasAttributedTo");
+        let confidence = uri("https://legalis.dev/ontology#confidence");
+        let found = executor.execute_patterns(&[
+            pattern(statement(), author.clone(), var("who")),
+            pattern(statement(), confidence, var("confidence")),
+        ]);
+        let mut rows: Vec<_> = found
+            .iter()
+            .map(|row| match (&row["who"], &row["confidence"]) {
+                (RdfStarNode::Value(who), RdfStarNode::Value(value)) => format!("{who} {value}"),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        rows.sort();
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert!(rows[0].starts_with("urn:john 0.9") && rows[1].starts_with("urn:mary 0.5"));
+        assert_eq!(executor.execute_patterns(&[]).len(), 1);
+    }
+
     #[test]
     fn test_escape_sparql_string() {
-        assert_eq!(escape_sparql_string("hello\nworld"), "hello\\nworld");
-        assert_eq!(escape_sparql_string("say \"hi\""), "say \\\"hi\\\"");
+        assert_eq!(escape_string("hello\nworld"), "hello\\nworld");
+        assert_eq!(escape_string("say \"hi\""), "say \\\"hi\\\"");
     }
 
     #[test]

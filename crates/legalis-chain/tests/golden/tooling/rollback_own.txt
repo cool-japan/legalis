@@ -1,0 +1,48 @@
+# Rollback Runbook for HousingProxy
+
+The contract keeps the address of its implementation (`upgradeTo`): the way back is an upgrade
+to the previous one.
+
+Only the code goes back. The storage stays as the new version left it: whatever it wrote, sent or
+emitted remains, and the previous version reads it with its own layout. Before the upgrade, run
+the tests of `generate_rollback_safety_verification` and `generate_storage_upgrade_check`.
+
+## Before the deployment
+
+- Write down the implementation that is in use: `cast call "$CONTRACT" "implementation()(address)"`
+- Know who may call the functions below, and that this account can be reached
+- Go through the script on a fork: `anvil --fork-url "$RPC_URL"`
+
+## Script
+
+```bash
+#!/bin/bash
+# Needs cast from Foundry, and an account in its keystore
+set -euo pipefail
+: "${RPC_URL:?}" "${ACCOUNT:?}" "${CONTRACT:?the address that the users call}"
+: "${PREVIOUS:?the address of the previous implementation}"
+export ETH_RPC_URL="$RPC_URL"
+send() { cast send --account "$ACCOUNT" "$@"; }
+
+if [ "$(cast code "$PREVIOUS")" = "0x" ]; then
+  echo "There is no code at $PREVIOUS" >&2
+  exit 1
+fi
+
+# The contract has no pause(): users can call it while this runs
+
+# Go back to the previous implementation
+send "$CONTRACT" "upgradeTo(address)" "$PREVIOUS"
+now=$(cast call "$CONTRACT" "implementation()(address)")
+if [ "$(cast to-check-sum-address "$now")" != "$(cast to-check-sum-address "$PREVIOUS")" ]; then
+  echo "The implementation is $now, not $PREVIOUS" >&2
+  exit 1
+fi
+echo "Back at $PREVIOUS"
+```
+
+## What to look at afterwards
+
+- `cast call "$CONTRACT" "implementation()"`
+- `cast call "$CONTRACT" "admin()"`
+

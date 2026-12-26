@@ -1,0 +1,212 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.24;
+
+import "@openzeppelin/contracts/access/Ownable2Step.sol";
+import "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
+import "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
+
+/// @title Transfer of tokens through a bridge
+/// @dev The parts that do not depend on the bridge. A call takes the exact amount from the
+/// caller and passes it to the bridge, or changes nothing: an amount that the bridge would
+/// round, a fee of the bridge in tokens and a token that keeps a part of a transfer are
+/// refused.
+/// Trusts: the owner, who names the bridge of a token and the number that the bridge gives
+/// to a chain, and the bridge, from there to the recipient.
+abstract contract TokenBridgeAdapter is Ownable2Step, ReentrancyGuard {
+    using SafeERC20 for IERC20;
+
+    /// The contract that takes a token, zero for a token that is not supported
+    mapping(address token => address) public bridgeOf;
+    /// The number that the bridge gives to the chain with an EIP-155 identifier, zero for a
+    /// chain that is not supported. The two numbers differ for nearly every chain.
+    mapping(uint256 destChain => uint64) public bridgeChainOf;
+
+    event TokenBridged(
+        address indexed token,
+        address indexed sender,
+        uint256 amount,
+        uint256 destChain,
+        address recipient,
+        bytes32 messageId
+    );
+    event ChainSet(uint256 indexed destChain, uint64 bridgeChain);
+    event BridgeSet(address indexed token, address bridge);
+
+    /// Supports a chain, or no longer when `bridgeChain` is zero
+    /// @param destChain EIP-155 identifier of the chain
+    /// @param bridgeChain The number that the bridge gives to it: see its documentation
+    function setChain(uint256 destChain, uint64 bridgeChain) external onlyOwner {
+        require(destChain != block.chainid, "Not another chain");
+        require(bridgeChain <= _largestChainNumber(), "The bridge has no such chain");
+        bridgeChainOf[destChain] = bridgeChain;
+        emit ChainSet(destChain, bridgeChain);
+    }
+
+    /// Ends the support of a token
+    function removeToken(address token) external onlyOwner {
+        _setBridge(token, address(0));
+    }
+
+    /// The fee in the coin of this chain that `bridgeToken` needs now
+    function quote(address token, uint256 amount, uint256 destChain, address recipient)
+        external
+        view
+        returns (uint256)
+    {
+        (address bridge, uint64 chain) = _route(token, destChain);
+        return _fee(bridge, token, amount, chain, recipient);
+    }
+
+    /// Takes `amount` of the token from the caller, who has approved it, and passes it to the
+    /// bridge for `recipient`. What the call carries beyond the fee goes back to the caller.
+    /// @return messageId The identifier that the bridge gives to the transfer
+    function bridgeToken(address token, uint256 amount, uint256 destChain, address recipient)
+        external
+        payable
+        nonReentrant
+        returns (bytes32 messageId)
+    {
+        require(amount > 0, "Invalid amount");
+        require(recipient != address(0), "Invalid recipient");
+        (address bridge, uint64 chain) = _route(token, destChain);
+        uint256 fee = _fee(bridge, token, amount, chain, recipient);
+        require(msg.value >= fee, "Fee of the bridge not covered");
+
+        IERC20 asset = IERC20(token);
+        uint256 held = asset.balanceOf(address(this));
+        asset.safeTransferFrom(msg.sender, address(this), amount);
+        require(asset.balanceOf(address(this)) == held + amount, "The token kept a part");
+
+        asset.forceApprove(bridge, amount);
+        messageId = _send(bridge, token, amount, chain, recipient, fee);
+        asset.forceApprove(bridge, 0);
+        require(asset.balanceOf(address(this)) == held, "The bridge did not take the amount");
+
+        emit TokenBridged(token, msg.sender, amount, destChain, recipient, messageId);
+        if (msg.value > fee) {
+            (bool returned, ) = msg.sender.call{value: msg.value - fee}("");
+            require(returned, "Refund failed");
+        }
+    }
+
+    function _setBridge(address token, address bridge) internal {
+        bridgeOf[token] = bridge;
+        emit BridgeSet(token, bridge);
+    }
+
+    function _route(address token, uint256 destChain) private view returns (address bridge, uint64 chain) {
+        bridge = bridgeOf[token];
+        chain = bridgeChainOf[destChain];
+        require(bridge != address(0), "Token not supported");
+        require(chain != 0, "Chain not supported");
+    }
+
+    function _toBytes32(address account) internal pure returns (bytes32) {
+        return bytes32(uint256(uint160(account)));
+    }
+
+    /// The largest number that the bridge can give to a chain
+    function _largestChainNumber() internal pure virtual returns (uint64);
+
+    function _fee(address bridge, address token, uint256 amount, uint64 chain, address recipient)
+        internal
+        view
+        virtual
+        returns (uint256);
+
+    function _send(
+        address bridge,
+        address token,
+        uint256 amount,
+        uint64 chain,
+        address recipient,
+        uint256 fee
+    ) internal virtual returns (bytes32 messageId);
+}
+
+/// The part of the router of Chainlink CCIP that is needed here
+interface ICcipRouter {
+    struct EVMTokenAmount {
+        address token;
+        uint256 amount;
+    }
+
+    struct EVM2AnyMessage {
+        bytes receiver;
+        bytes data;
+        EVMTokenAmount[] tokenAmounts;
+        address feeToken;
+        bytes extraArgs;
+    }
+
+    function getFee(uint64 destinationChainSelector, EVM2AnyMessage memory message)
+        external
+        view
+        returns (uint256 fee);
+
+    function ccipSend(uint64 destinationChainSelector, EVM2AnyMessage calldata message)
+        external
+        payable
+        returns (bytes32);
+}
+
+/// @title CCIPBridgeAdapter
+/// @notice Sends tokens to other chains through Chainlink CCIP
+/// @dev Chains have the selectors of CCIP. The fee is paid in the coin of this chain. The
+/// message has no data and no gas for the recipient: a contract that receives the tokens is
+/// not called. The router keeps an overpayment, so it gets the exact fee.
+contract CCIPBridgeAdapter is TokenBridgeAdapter {
+    /// The tag of `GenericExtraArgsV2` (formerly `EVMExtraArgsV2`)
+    bytes4 private constant EXTRA_ARGS_V2_TAG = 0x181dcf10;
+
+    ICcipRouter public immutable router;
+
+    constructor(ICcipRouter ccipRouter) Ownable(msg.sender) {
+        require(address(ccipRouter).code.length > 0, "Not a contract");
+        router = ccipRouter;
+    }
+
+    function addToken(address token) external onlyOwner {
+        require(token.code.length > 0, "Not a contract");
+        _setBridge(token, address(router));
+    }
+
+    function _largestChainNumber() internal pure override returns (uint64) {
+        return type(uint64).max;
+    }
+
+    function _message(address token, uint256 amount, address recipient)
+        private
+        pure
+        returns (ICcipRouter.EVM2AnyMessage memory)
+    {
+        ICcipRouter.EVMTokenAmount[] memory amounts = new ICcipRouter.EVMTokenAmount[](1);
+        amounts[0] = ICcipRouter.EVMTokenAmount({token: token, amount: amount});
+        return ICcipRouter.EVM2AnyMessage({
+            receiver: abi.encode(recipient),
+            data: "",
+            tokenAmounts: amounts,
+            feeToken: address(0),
+            // No gas for a call of the recipient, and execution in any order
+            extraArgs: abi.encodeWithSelector(EXTRA_ARGS_V2_TAG, uint256(0), true)
+        });
+    }
+
+    function _fee(address, address token, uint256 amount, uint64 chain, address recipient)
+        internal
+        view
+        override
+        returns (uint256)
+    {
+        return router.getFee(chain, _message(token, amount, recipient));
+    }
+
+    function _send(address, address token, uint256 amount, uint64 chain, address recipient, uint256 fee)
+        internal
+        override
+        returns (bytes32)
+    {
+        return router.ccipSend{value: fee}(chain, _message(token, amount, recipient));
+    }
+}

@@ -1,0 +1,42 @@
+// Housing Allowance Act
+// Contract: coin_payment
+//
+// Inputs (a text is the first 31 bytes of the Keccak-256 digest of its UTF-8 bytes, big-endian;
+// current_time is Unix seconds, UTC, and has to be checked by the verifier):
+//   age: age in completed years
+//   income: income in whole units of currency
+
+import credits.aleo;
+
+// What one application of the effect pays, in microcredits
+const PAYMENT: u64 = 1500000u64;
+
+program statute.aleo {
+    // Total paid to each beneficiary, in microcredits
+    mapping paid: address => u64;
+
+    // The program cannot be changed after its deployment
+    @noupgrade
+    constructor() {}
+
+    // Check eligibility transition
+    fn check_eligibility(
+        public age: u64,
+        public income: u64
+    ) -> bool {
+        return true;
+    }
+
+    // Apply effect transition (only owner). MonetaryTransfer: Housing allowance (amount = 1.50, currency = ALEO)
+    fn apply_effect(public applicant: address) -> Final {
+        let caller: address = std::ctx::caller();
+        // The payment comes from the account that signs
+        assert_eq(caller, std::ctx::signer());
+        let payment: Final = credits.aleo::transfer_public_as_signer(applicant, PAYMENT);
+        return final {
+            assert_eq(caller, std::ctx::program_owner());
+            payment.run();
+            paid.set(applicant, paid.get_or_use(applicant, 0u64) + PAYMENT);
+        };
+    }
+}

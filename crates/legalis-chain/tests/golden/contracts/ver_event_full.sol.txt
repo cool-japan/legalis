@@ -1,0 +1,151 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+/// @dev Accounts whose confirmations count, each once. They are fixed when the contract is made
+abstract contract Committee {
+    address[] public members;
+    /// @dev Position in `members` plus 1
+    mapping(address => uint256) private seats;
+
+    constructor(address[] memory initialMembers) {
+        require(initialMembers.length > 0 && initialMembers.length <= 256, "Invalid number of members");
+        for (uint256 i = 0; i < initialMembers.length; i++) {
+            address member = initialMembers[i];
+            require(member != address(0) && seats[member] == 0, "Invalid member");
+            seats[member] = i + 1;
+        }
+        members = initialMembers;
+    }
+
+    modifier onlyMember() {
+        require(seats[msg.sender] != 0, "Not a member");
+        _;
+    }
+
+    function isMember(address account) public view returns (bool) {
+        return seats[account] != 0;
+    }
+
+    function memberCount() public view returns (uint256) {
+        return members.length;
+    }
+
+    /// @dev `confirmed` with the bit of a member, which must not be set yet
+    function _confirmedBy(uint256 confirmed, address member) internal view returns (uint256) {
+        uint256 bit = uint256(1) << (seats[member] - 1);
+        require(confirmed & bit == 0, "Already confirmed");
+        return confirmed | bit;
+    }
+}
+
+/// @title DelayTolerantVerificationDeep
+/// @notice Verification of data by verifiers whose answers take long
+/// @dev Method: answers count whenever they arrive
+contract DelayTolerantVerificationDeep is Committee {
+    /// @notice Seconds that an answer may take
+    uint256 public constant MAX_DELAY = 1000;
+    /// @notice For the order in which verifiers work; the contract does not use it
+    string public constant PRIORITY = "high";
+    /// @notice Equal answers that decide, more than half of the verifiers
+    uint256 public immutable threshold;
+
+    enum Status { Pending, Verified, Failed, Expired }
+
+    struct Request {
+        /// @dev What is verified
+        bytes32 dataHash;
+        address requester;
+        uint256 deadline;
+        /// @dev What the verifiers decided
+        Status status;
+        uint256 approvals;
+        uint256 rejections;
+    }
+
+    mapping(uint256 => Request) public requests;
+    uint256 public requestCount;
+    /// @dev Bit i is set when member i has answered
+    mapping(uint256 => uint256) private answered;
+    mapping(uint256 => bytes32[]) private intermediate;
+
+    event VerificationRequested(uint256 indexed requestId, bytes32 dataHash, uint256 deadline);
+    event VerificationAnswered(uint256 indexed requestId, address indexed verifier, bool success);
+    event VerificationCompleted(uint256 indexed requestId, Status status);
+    event IntermediateResult(uint256 indexed requestId, address indexed verifier, bytes32 resultHash);
+
+    /// @param verifiers Who verifies
+    /// @param needed Equal answers that decide
+    constructor(address[] memory verifiers, uint256 needed) Committee(verifiers) {
+        require(needed <= verifiers.length && needed * 2 > verifiers.length, "Invalid threshold");
+        threshold = needed;
+    }
+
+    /// @notice Ask for the verification of data with a hash
+    function submitVerification(bytes32 dataHash) external returns (uint256) {
+        require(dataHash != bytes32(0), "Empty hash");
+        return _submit(dataHash);
+    }
+
+    function _submit(bytes32 dataHash) private returns (uint256 id) {
+        id = requestCount++;
+        requests[id] = Request(dataHash, msg.sender, block.timestamp + MAX_DELAY, Status.Pending, 0, 0);
+        emit VerificationRequested(id, dataHash, block.timestamp + MAX_DELAY);
+    }
+
+    /// @notice Answer whether the data of a request are right
+    function completeVerification(uint256 requestId, bool success) external onlyMember {
+        _answer(requestId, success);
+    }
+
+    /// @notice Answer several requests at once
+    function completeVerifications(uint256[] calldata requestIds, bool[] calldata successes) external onlyMember {
+        require(requestIds.length == successes.length, "Invalid lengths");
+        for (uint256 i = 0; i < requestIds.length; i++) {
+            _answer(requestIds[i], successes[i]);
+        }
+    }
+
+    function _answer(uint256 requestId, bool success) private {
+        require(getStatus(requestId) == Status.Pending, "Not pending");
+        answered[requestId] = _confirmedBy(answered[requestId], msg.sender);
+        Request storage request = requests[requestId];
+        emit VerificationAnswered(requestId, msg.sender, success);
+        if (success) {
+            request.approvals++;
+        } else {
+            request.rejections++;
+        }
+        if (request.approvals >= threshold) {
+            request.status = Status.Verified;
+            emit VerificationCompleted(requestId, Status.Verified);
+        } else if (request.rejections >= threshold) {
+            request.status = Status.Failed;
+            emit VerificationCompleted(requestId, Status.Failed);
+        }
+    }
+
+    /// @notice Store a result on the way
+    function recordIntermediate(uint256 requestId, bytes32 resultHash) external onlyMember {
+        require(getStatus(requestId) == Status.Pending, "Not pending");
+        intermediate[requestId].push(resultHash);
+        emit IntermediateResult(requestId, msg.sender, resultHash);
+    }
+
+    function getIntermediate(uint256 requestId) external view returns (bytes32[] memory) {
+        return intermediate[requestId];
+    }
+
+    /// @notice What is known about a request now
+    /// @dev A request stays open until enough answers are there; `isOverdue` tells that they
+    /// take longer than expected
+    function getStatus(uint256 requestId) public view returns (Status) {
+        require(requestId < requestCount, "Unknown request");
+        Request storage request = requests[requestId];
+        if (request.status != Status.Pending) return request.status;
+        return Status.Pending;
+    }
+
+    function isOverdue(uint256 requestId) external view returns (bool) {
+        return getStatus(requestId) == Status.Pending && block.timestamp > requests[requestId].deadline;
+    }
+}

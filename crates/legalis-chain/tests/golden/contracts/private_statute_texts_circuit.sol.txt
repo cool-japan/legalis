@@ -1,0 +1,113 @@
+pragma circom 2.0.0;
+
+include "circomlib/circuits/bitify.circom";
+include "circomlib/circuits/comparators.circom";
+include "circomlib/circuits/poseidon.circom";
+
+// payments
+// Circuit: PaymentsPrivateCircuit
+//
+// Facts, in the order of the commitment (a text is the first 31 bytes of the
+// Keccak-256 digest of its UTF-8 bytes, big-endian):
+//   age: age in completed years
+//   income: income in whole units of currency
+//   rel_employment: whether the entity has any relationship employment
+//   residency_months: completed months of residence
+//   in_country_JP: whether the entity is in the country "JP"
+//   has_status: whether the entity has the attribute "status"
+//   attr_status: value of the attribute "status"
+
+template PaymentsPrivateCircuit() {
+    signal input factsCommitment;
+    signal input publicStatuteId;
+    signal input publicTimestamp;
+    signal input beneficiary;
+    signal input salt;
+    signal input age;
+    signal input income;
+    signal input rel_employment;
+    signal input residency_months;
+    signal input in_country_JP;
+    signal input has_status;
+    signal input attr_status;
+    signal eligible;
+    signal output nullifier;
+
+    component age_bits = Num2Bits(64);
+    age_bits.in <== age;
+    component income_bits = Num2Bits(64);
+    income_bits.in <== income;
+    rel_employment * (rel_employment - 1) === 0;
+    component residency_months_bits = Num2Bits(64);
+    residency_months_bits.in <== residency_months;
+    in_country_JP * (in_country_JP - 1) === 0;
+    has_status * (has_status - 1) === 0;
+    component s_1 = GreaterEqThan(64);
+    s_1.in[0] <== age;
+    s_1.in[1] <== 18;
+    signal condition_1;
+    condition_1 <== s_1.out;
+    component s_2 = LessThan(64);
+    s_2.in[0] <== income;
+    s_2.in[1] <== 30000;
+    component s_3 = LessThan(64);
+    s_3.in[0] <== income;
+    s_3.in[1] <== 45000;
+    signal s_4;
+    s_4 <== s_3.out * (1 - rel_employment);
+    signal s_5;
+    s_5 <== (1 - s_2.out) * (1 - s_4);
+    signal condition_2;
+    condition_2 <== (1 - s_5);
+    component s_6 = GreaterEqThan(64);
+    s_6.in[0] <== residency_months;
+    s_6.in[1] <== 24;
+    signal condition_3;
+    condition_3 <== s_6.out;
+    signal condition_4;
+    condition_4 <== in_country_JP;
+    signal condition_5;
+    condition_5 <== has_status;
+    component s_7 = IsEqual();
+    s_7.in[0] <== attr_status;
+    s_7.in[1] <== 326990385851183136422327464586750518257561456837744505499889716576518002599;
+    component s_8 = IsEqual();
+    s_8.in[0] <== attr_status;
+    s_8.in[1] <== 405088730762669318877863787745649701902652548218268360807691828288055073509;
+    signal condition_6;
+    condition_6 <== (s_7.out + s_8.out);
+    signal s_9;
+    s_9 <== condition_1 * condition_2;
+    signal s_10;
+    s_10 <== s_9 * condition_3;
+    signal s_11;
+    s_11 <== s_10 * condition_4;
+    signal s_12;
+    s_12 <== s_11 * condition_5;
+    signal s_13;
+    s_13 <== s_12 * condition_6;
+    eligible <== s_13;
+    eligible === 1;
+    publicStatuteId === 336417449392846086119963948559096234198650125111378941656211867645898543362;
+    component timestamp_bits = Num2Bits(64);
+    timestamp_bits.in <== publicTimestamp;
+    component beneficiary_bits = Num2Bits(160);
+    beneficiary_bits.in <== beneficiary;
+    component commitment = Poseidon(9);
+    commitment.inputs[0] <== age;
+    commitment.inputs[1] <== income;
+    commitment.inputs[2] <== rel_employment;
+    commitment.inputs[3] <== residency_months;
+    commitment.inputs[4] <== in_country_JP;
+    commitment.inputs[5] <== has_status;
+    commitment.inputs[6] <== attr_status;
+    commitment.inputs[7] <== beneficiary;
+    commitment.inputs[8] <== salt;
+    commitment.out === factsCommitment;
+    component spent = Poseidon(2);
+    spent.inputs[0] <== salt;
+    spent.inputs[1] <== publicStatuteId;
+    nullifier <== spent.out;
+}
+
+component main {public [factsCommitment, publicStatuteId, publicTimestamp, beneficiary]} = PaymentsPrivateCircuit();

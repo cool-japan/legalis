@@ -30,8 +30,14 @@
 //! ```
 
 use crate::{DiffError, DiffResult};
-use legalis_core::{Effect, Statute};
+use legalis_core::Statute;
+use legalis_core::clock::{Clock, SystemClock};
 use serde::{Deserialize, Serialize};
+
+mod fields;
+mod lists;
+
+use fields::{Choose, Merger, Versions, by_strategy, merge_statutes};
 
 /// Merge strategy for resolving conflicts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -73,15 +79,19 @@ pub struct MergeConflict {
 pub enum ConflictType {
     /// Title changed in both branches.
     TitleConflict,
-    /// Precondition modified in both branches.
+    /// Precondition modified in both branches, or removed in one and modified
+    /// in the other. The index is its position in the base.
     PreconditionConflict { index: usize },
     /// Effect changed in both branches.
     EffectConflict,
     /// Discretion logic changed in both branches.
     DiscretionConflict,
-    /// Precondition added in one branch, modified in another.
+    /// Different versions of one precondition added in both branches, or,
+    /// without a base, a precondition that only one branch has.
     PreconditionAddModifyConflict,
-    /// Cannot merge - incompatible changes.
+    /// Any other field (exceptions, dates of validity, version, jurisdiction,
+    /// derivation sources, entity types) or the order of the preconditions
+    /// changed differently in both branches. The description names it.
     IncompatibleChanges,
 }
 
@@ -120,7 +130,7 @@ pub struct MergePreview {
     pub impact: MergeImpact,
     /// Suggestions for conflict resolution.
     pub suggestions: Vec<(usize, Vec<ResolutionSuggestion>)>,
-    /// Whether the merge is safe to proceed.
+    /// Whether the merge can proceed without a decision: there is no conflict.
     pub safe_to_merge: bool,
 }
 
@@ -171,8 +181,18 @@ impl MergeHistory {
 
     /// Adds a merge result to the history.
     pub fn add_entry(&mut self, result: &MergeResult, strategy: MergeStrategy) {
+        self.add_entry_at(result, strategy, &SystemClock);
+    }
+
+    /// Adds a merge result to the history, at the time of a clock.
+    pub fn add_entry_at(
+        &mut self,
+        result: &MergeResult,
+        strategy: MergeStrategy,
+        clock: &dyn Clock,
+    ) {
         self.entries.push(MergeHistoryEntry {
-            timestamp: chrono::Utc::now(),
+            timestamp: clock.now(),
             strategy,
             conflict_count: result.conflicts.len(),
             was_clean: result.clean,
@@ -204,6 +224,18 @@ impl Default for MergeHistory {
 
 /// Performs a three-way merge of statutes.
 ///
+/// Every field is merged. A field, or a precondition, that only one side
+/// changed follows that side under every strategy, deletions included; what
+/// both sides changed differently is a conflict, which the strategy resolves.
+/// Under [`MergeStrategy::Union`] a field that has no combination (title,
+/// effect, dates, version, jurisdiction, two versions of one exception) keeps
+/// ours, and the conflict says so. [`MergeStrategy::Strict`] leaves every
+/// conflict unresolved with ours in place.
+///
+/// Preconditions all have to hold, so two different ones added on either side
+/// are both kept without a conflict, unless they are versions of one another
+/// (two lower age bounds).
+///
 /// # Arguments
 /// * `base` - The common ancestor statute
 /// * `ours` - Our version of the statute
@@ -225,308 +257,44 @@ pub fn three_way_merge(
         ));
     }
 
-    let mut conflicts = Vec::new();
-    let mut merged = base.clone();
+    merge_with(Some(base), ours, theirs, &mut by_strategy(strategy))
+}
 
-    // Merge title
-    merge_title(base, ours, theirs, &mut merged, &mut conflicts, strategy);
-
-    // Merge preconditions
-    merge_preconditions(base, ours, theirs, &mut merged, &mut conflicts, strategy)?;
-
-    // Merge exceptions
-    merge_exceptions(base, ours, theirs, &mut merged, &mut conflicts, strategy);
-
-    // Merge effect
-    merge_effect(base, ours, theirs, &mut merged, &mut conflicts, strategy);
-
-    // Merge discretion logic
-    merge_discretion(base, ours, theirs, &mut merged, &mut conflicts, strategy);
-
-    let clean = conflicts.is_empty();
-
+fn merge_with<'a>(
+    base: Option<&Statute>,
+    ours: &Statute,
+    theirs: &Statute,
+    choose: &'a mut Choose<'a>,
+) -> DiffResult<MergeResult> {
+    let mut merger = Merger::new(choose);
+    let statute = merge_statutes(base, ours, theirs, &mut merger)?;
     Ok(MergeResult {
-        statute: merged,
-        conflicts,
-        clean,
+        statute,
+        clean: merger.conflicts.is_empty(),
+        conflicts: merger.conflicts,
     })
 }
 
-fn merge_title(
-    base: &Statute,
-    ours: &Statute,
-    theirs: &Statute,
-    merged: &mut Statute,
-    conflicts: &mut Vec<MergeConflict>,
-    strategy: MergeStrategy,
-) {
-    let base_title = &base.title;
-    let our_title = &ours.title;
-    let their_title = &theirs.title;
-
-    if our_title == their_title {
-        // Both changed to the same value, or both unchanged
-        merged.title = our_title.clone();
-    } else if our_title == base_title {
-        // Only theirs changed
-        merged.title = their_title.clone();
-    } else if their_title == base_title {
-        // Only ours changed
-        merged.title = our_title.clone();
-    } else {
-        // Conflict: both changed to different values
-        let conflict = MergeConflict {
-            conflict_type: ConflictType::TitleConflict,
-            description: format!(
-                "Title conflict: ours='{}', theirs='{}'",
-                our_title, their_title
-            ),
-            resolution: match strategy {
-                MergeStrategy::Ours => {
-                    merged.title = our_title.clone();
-                    Some(ConflictResolution::UsedOurs)
-                }
-                MergeStrategy::Theirs => {
-                    merged.title = their_title.clone();
-                    Some(ConflictResolution::UsedTheirs)
-                }
-                MergeStrategy::Union => {
-                    // For titles, union doesn't make sense, default to ours
-                    merged.title = our_title.clone();
-                    Some(ConflictResolution::UsedOurs)
-                }
-                MergeStrategy::Strict => {
-                    merged.title = our_title.clone();
-                    Some(ConflictResolution::Unresolved)
-                }
-            },
-        };
-        conflicts.push(conflict);
-    }
-}
-
-fn merge_preconditions(
-    base: &Statute,
-    ours: &Statute,
-    theirs: &Statute,
-    merged: &mut Statute,
-    conflicts: &mut Vec<MergeConflict>,
-    strategy: MergeStrategy,
-) -> DiffResult<()> {
-    // For simplicity, we'll use a set-based approach:
-    // - Include all preconditions from ours
-    // - Add preconditions from theirs that aren't in ours and weren't removed
-    // - Detect conflicts when the same precondition is modified differently
-
-    let base_preconds = &base.preconditions;
-    let our_preconds = &ours.preconditions;
-    let their_preconds = &theirs.preconditions;
-
-    if our_preconds == their_preconds {
-        merged.preconditions = our_preconds.clone();
-        return Ok(());
-    }
-
-    // Start with our preconditions
-    let mut result_preconds = our_preconds.clone();
-
-    // Check for additions in theirs that aren't in ours
-    for (idx, their_cond) in their_preconds.iter().enumerate() {
-        if !base_preconds.contains(their_cond) && !our_preconds.contains(their_cond) {
-            // This is a new condition added in theirs
-            match strategy {
-                MergeStrategy::Theirs | MergeStrategy::Union => {
-                    result_preconds.push(their_cond.clone());
-                }
-                MergeStrategy::Ours => {
-                    // Don't add their new conditions
-                    conflicts.push(MergeConflict {
-                        conflict_type: ConflictType::PreconditionAddModifyConflict,
-                        description: format!(
-                            "Precondition added in theirs (index {}), ignored due to Ours strategy",
-                            idx
-                        ),
-                        resolution: Some(ConflictResolution::UsedOurs),
-                    });
-                }
-                MergeStrategy::Strict => {
-                    conflicts.push(MergeConflict {
-                        conflict_type: ConflictType::PreconditionAddModifyConflict,
-                        description: format!("Precondition added in theirs (index {})", idx),
-                        resolution: Some(ConflictResolution::Unresolved),
-                    });
-                }
-            }
-        }
-    }
-
-    merged.preconditions = result_preconds;
-    Ok(())
-}
-
-/// Merges the exceptions as a whole: the side that changed them wins, and a
-/// change on both sides is a conflict. An exception is never dropped silently.
-fn merge_exceptions(
-    base: &Statute,
-    ours: &Statute,
-    theirs: &Statute,
-    merged: &mut Statute,
-    conflicts: &mut Vec<MergeConflict>,
-    strategy: MergeStrategy,
-) {
-    if ours.exceptions == theirs.exceptions || theirs.exceptions == base.exceptions {
-        merged.exceptions = ours.exceptions.clone();
-        return;
-    }
-    if ours.exceptions == base.exceptions {
-        merged.exceptions = theirs.exceptions.clone();
-        return;
-    }
-    let (exceptions, resolution) = match strategy {
-        MergeStrategy::Ours => (ours.exceptions.clone(), ConflictResolution::UsedOurs),
-        MergeStrategy::Theirs => (theirs.exceptions.clone(), ConflictResolution::UsedTheirs),
-        MergeStrategy::Union => {
-            let mut all = ours.exceptions.clone();
-            for exception in &theirs.exceptions {
-                if !all.contains(exception) {
-                    all.push(exception.clone());
-                }
-            }
-            (all, ConflictResolution::Combined)
-        }
-        MergeStrategy::Strict => (ours.exceptions.clone(), ConflictResolution::Unresolved),
-    };
-    merged.exceptions = exceptions;
-    conflicts.push(MergeConflict {
-        conflict_type: ConflictType::IncompatibleChanges,
-        description: "Exceptions changed in both branches".to_string(),
-        resolution: Some(resolution),
-    });
-}
-
-fn merge_effect(
-    base: &Statute,
-    ours: &Statute,
-    theirs: &Statute,
-    merged: &mut Statute,
-    conflicts: &mut Vec<MergeConflict>,
-    strategy: MergeStrategy,
-) {
-    let base_effect = &base.effect;
-    let our_effect = &ours.effect;
-    let their_effect = &theirs.effect;
-
-    if our_effect == their_effect {
-        merged.effect = our_effect.clone();
-    } else if our_effect == base_effect {
-        // Only theirs changed
-        merged.effect = their_effect.clone();
-    } else if their_effect == base_effect {
-        // Only ours changed
-        merged.effect = our_effect.clone();
-    } else {
-        // Conflict: both changed
-        let conflict = MergeConflict {
-            conflict_type: ConflictType::EffectConflict,
-            description: "Effect changed in both branches".to_string(),
-            resolution: match strategy {
-                MergeStrategy::Ours => {
-                    merged.effect = our_effect.clone();
-                    Some(ConflictResolution::UsedOurs)
-                }
-                MergeStrategy::Theirs => {
-                    merged.effect = their_effect.clone();
-                    Some(ConflictResolution::UsedTheirs)
-                }
-                MergeStrategy::Union => {
-                    // For effects, union doesn't make sense, default to ours
-                    merged.effect = our_effect.clone();
-                    Some(ConflictResolution::UsedOurs)
-                }
-                MergeStrategy::Strict => {
-                    merged.effect = our_effect.clone();
-                    Some(ConflictResolution::Unresolved)
-                }
-            },
-        };
-        conflicts.push(conflict);
-    }
-}
-
-fn merge_discretion(
-    base: &Statute,
-    ours: &Statute,
-    theirs: &Statute,
-    merged: &mut Statute,
-    conflicts: &mut Vec<MergeConflict>,
-    strategy: MergeStrategy,
-) {
-    let base_disc = &base.discretion_logic;
-    let our_disc = &ours.discretion_logic;
-    let their_disc = &theirs.discretion_logic;
-
-    if our_disc == their_disc {
-        merged.discretion_logic = our_disc.clone();
-    } else if our_disc == base_disc {
-        // Only theirs changed
-        merged.discretion_logic = their_disc.clone();
-    } else if their_disc == base_disc {
-        // Only ours changed
-        merged.discretion_logic = our_disc.clone();
-    } else {
-        // Conflict: both changed
-        let conflict = MergeConflict {
-            conflict_type: ConflictType::DiscretionConflict,
-            description: "Discretion logic changed in both branches".to_string(),
-            resolution: match strategy {
-                MergeStrategy::Ours => {
-                    merged.discretion_logic = our_disc.clone();
-                    Some(ConflictResolution::UsedOurs)
-                }
-                MergeStrategy::Theirs => {
-                    merged.discretion_logic = their_disc.clone();
-                    Some(ConflictResolution::UsedTheirs)
-                }
-                MergeStrategy::Union => {
-                    // Combine both discretion logics
-                    let combined = match (our_disc, their_disc) {
-                        (Some(ours_text), Some(theirs_text)) => {
-                            Some(format!("{} AND {}", ours_text, theirs_text))
-                        }
-                        (Some(text), None) | (None, Some(text)) => Some(text.clone()),
-                        (None, None) => None,
-                    };
-                    merged.discretion_logic = combined;
-                    Some(ConflictResolution::Combined)
-                }
-                MergeStrategy::Strict => {
-                    merged.discretion_logic = our_disc.clone();
-                    Some(ConflictResolution::Unresolved)
-                }
-            },
-        };
-        conflicts.push(conflict);
-    }
-}
-
-/// Auto-merge two statutes without a common base (simple merge).
-/// This is useful when you don't have the base version available.
+/// Merges two statutes without a common base.
+///
+/// Without a base it is unknown which side made a change, so every difference
+/// is reported as a conflict and resolved by the strategy. Where the base is
+/// known, use [`three_way_merge`].
+///
+/// # Errors
+///
+/// [`DiffError::InvalidComparison`] when the ids differ.
 pub fn auto_merge(
     ours: &Statute,
     theirs: &Statute,
     strategy: MergeStrategy,
 ) -> DiffResult<MergeResult> {
-    // Use an empty base (or the simpler of the two)
-    let base = Statute::new(
-        &ours.id,
-        "",
-        Effect::new(
-            legalis_core::EffectType::Custom,
-            "Placeholder for auto-merge",
-        ),
-    );
-
-    three_way_merge(&base, ours, theirs, strategy)
+    if ours.id != theirs.id {
+        return Err(DiffError::InvalidComparison(
+            "Cannot merge statutes with different IDs".to_string(),
+        ));
+    }
+    merge_with(None, ours, theirs, &mut by_strategy(strategy))
 }
 
 /// Generates a preview of a merge operation with impact assessment.
@@ -586,11 +354,7 @@ pub fn preview_merge(base: &Statute, ours: &Statute, theirs: &Statute) -> DiffRe
         suggestions.push((idx, generate_resolution_suggestions(conflict)));
     }
 
-    let safe_to_merge = conflict_count == 0
-        || trial_result
-            .conflicts
-            .iter()
-            .all(|c| !matches!(c.conflict_type, ConflictType::IncompatibleChanges));
+    let safe_to_merge = conflict_count == 0;
 
     Ok(MergePreview {
         predicted_conflicts: trial_result.conflicts,
@@ -665,9 +429,9 @@ fn generate_resolution_suggestions(conflict: &MergeConflict) -> Vec<ResolutionSu
         }
         ConflictType::PreconditionAddModifyConflict => {
             suggestions.push(ResolutionSuggestion {
-                resolution_type: ConflictResolution::UsedTheirs,
+                resolution_type: ConflictResolution::Combined,
                 confidence: 0.7,
-                rationale: "Include the newly added precondition".to_string(),
+                rationale: "Require every precondition that either branch has".to_string(),
                 risks: vec!["May tighten eligibility unexpectedly".to_string()],
             });
         }
@@ -809,7 +573,16 @@ impl InteractiveMerge {
         self.current_index >= self.conflicts.len()
     }
 
-    /// Completes the merge with the chosen resolutions.
+    /// Completes the merge with the chosen resolutions. What did not conflict
+    /// is merged as by [`three_way_merge`]; a conflict that was left
+    /// [`ConflictResolution::Unresolved`] keeps ours.
+    ///
+    /// # Errors
+    ///
+    /// [`DiffError::InvalidComparison`] when a conflict has no resolution yet,
+    /// when [`ConflictResolution::Combined`] was chosen for versions that have
+    /// no combination, or when the conflicts of the session (it may have been
+    /// stored by an older version) are not those of its statutes.
     pub fn finalize(&self) -> DiffResult<MergeResult> {
         if !self.is_complete() {
             return Err(DiffError::InvalidComparison(
@@ -817,63 +590,35 @@ impl InteractiveMerge {
             ));
         }
 
-        // Apply resolutions manually based on user choices
-        let mut merged = self.base.clone();
-        let mut final_conflicts = Vec::new();
-
-        for (conflict, resolution) in self.conflicts.iter().zip(self.resolutions.iter()) {
-            let mut resolved_conflict = conflict.clone();
-            resolved_conflict.resolution = Some(resolution.clone());
-            final_conflicts.push(resolved_conflict);
-
-            // Apply the resolution to the merged statute
-            apply_resolution(&mut merged, &self.ours, &self.theirs, conflict, resolution);
+        let mut resolutions = self.resolutions.iter();
+        let mut choose = |kind: &ConflictType, can_combine: bool| {
+            let resolution = resolutions.next().ok_or_else(changed_session)?;
+            if matches!(resolution, ConflictResolution::Combined) && !can_combine {
+                return Err(DiffError::InvalidComparison(format!(
+                    "{kind:?}: the two versions cannot be combined, choose one of them"
+                )));
+            }
+            Ok(resolution.clone())
+        };
+        let result = merge_with(Some(&self.base), &self.ours, &self.theirs, &mut choose)?;
+        let same_conflicts = result.conflicts.len() == self.conflicts.len()
+            && result
+                .conflicts
+                .iter()
+                .zip(&self.conflicts)
+                .all(|(a, b)| a.conflict_type == b.conflict_type);
+        if !same_conflicts {
+            return Err(changed_session());
         }
-
-        Ok(MergeResult {
-            statute: merged,
-            conflicts: final_conflicts,
-            clean: false, // Interactive merges are never "clean" since they had conflicts
-        })
+        Ok(result)
     }
 }
 
-/// Applies a conflict resolution to a statute.
-#[allow(dead_code)]
-fn apply_resolution(
-    merged: &mut Statute,
-    ours: &Statute,
-    theirs: &Statute,
-    conflict: &MergeConflict,
-    resolution: &ConflictResolution,
-) {
-    match &conflict.conflict_type {
-        ConflictType::TitleConflict => match resolution {
-            ConflictResolution::UsedOurs => merged.title = ours.title.clone(),
-            ConflictResolution::UsedTheirs => merged.title = theirs.title.clone(),
-            _ => {}
-        },
-        ConflictType::EffectConflict => match resolution {
-            ConflictResolution::UsedOurs => merged.effect = ours.effect.clone(),
-            ConflictResolution::UsedTheirs => merged.effect = theirs.effect.clone(),
-            _ => {}
-        },
-        ConflictType::DiscretionConflict => match resolution {
-            ConflictResolution::UsedOurs => merged.discretion_logic = ours.discretion_logic.clone(),
-            ConflictResolution::UsedTheirs => {
-                merged.discretion_logic = theirs.discretion_logic.clone()
-            }
-            ConflictResolution::Combined => {
-                if let (Some(o), Some(t)) = (&ours.discretion_logic, &theirs.discretion_logic) {
-                    merged.discretion_logic = Some(format!("{} AND {}", o, t));
-                }
-            }
-            _ => {}
-        },
-        _ => {
-            // For other conflict types, basic handling
-        }
-    }
+fn changed_session() -> DiffError {
+    DiffError::InvalidComparison(
+        "The conflicts of this session are not those of its statutes; start the merge again"
+            .to_string(),
+    )
 }
 
 #[cfg(test)]

@@ -1,0 +1,46 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+
+/// @title Housing Allowance Act
+/// @notice Auto-generated for zkSync Era (zkEVM L2)
+/// @dev Plain Solidity; compile with zksolc for zkSync Era
+contract CoinPayment {
+    event EligibilityChecked(address indexed entity, bool result);
+    event EffectApplied(address indexed beneficiary, string effectType);
+
+    address public immutable owner;
+    mapping(address => bool) public eligible;
+
+    constructor() {
+        owner = msg.sender;
+    }
+
+    function checkEligibility(uint256 age, uint256 income) public returns (bool) {
+        emit EligibilityChecked(msg.sender, true);
+        return true;
+    }
+
+    /// @dev Only owner can call; the state changes before any external call.
+    /// Effect: MonetaryTransfer: Housing allowance (amount = 1.50, currency = ETH)
+    function applyEffect(address beneficiary) public payable returns (bool) {
+        require(msg.sender == owner, "Only owner can apply effects");
+        require(beneficiary != address(0), "Invalid beneficiary");
+
+        require(msg.value == PAYMENT, "Send exactly PAYMENT");
+        _pay(beneficiary);
+        emit EffectApplied(beneficiary, "MonetaryTransfer");
+        return true;
+    }
+
+    /// @notice What one application of the effect pays, in wei; the owner sends it with the call
+    uint256 public constant PAYMENT = 1500000000000000000;
+
+    /// @notice Total paid to each beneficiary, in wei
+    mapping(address => uint256) public paid;
+
+    function _pay(address beneficiary) private {
+        paid[beneficiary] += PAYMENT;
+        (bool success, ) = payable(beneficiary).call{value: PAYMENT}("");
+        require(success, "Payment failed");
+    }
+}

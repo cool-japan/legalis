@@ -1,0 +1,43 @@
+// Test suite for TokenPayment, derived from its source.
+// Needs: npm install --save-dev hardhat@2 @nomicfoundation/hardhat-toolbox@hh2
+// Run with: npx hardhat test
+const { expect } = require("chai");
+const { ethers } = require("hardhat");
+const { loadFixture, time } = require("@nomicfoundation/hardhat-network-helpers");
+
+describe("TokenPayment", function () {
+  async function deploy() {
+    const [owner, stranger, beneficiary] = await ethers.getSigners();
+    const contract = await ethers.deployContract("TokenPayment");
+    return { contract, owner, stranger, beneficiary };
+  }
+
+  // A call that reverts is a refusal; other errors are not.
+  function refusal(error) {
+    if (!error.message.includes("reverted")) throw error;
+    return false;
+  }
+
+  it("belongs to who deployed it", async function () {
+    const { contract, owner } = await loadFixture(deploy);
+    expect(await contract.owner()).to.equal(owner.address);
+  });
+
+  it("accepts facts that meet every condition", async function () {
+    const { contract } = await loadFixture(deploy);
+    const answer = contract["checkEligibility()"].staticCall();
+    expect(await answer).to.equal(true);
+  });
+
+  it("lets only the owner apply the effect", async function () {
+    const { contract, stranger, beneficiary } = await loadFixture(deploy);
+    await expect(contract.connect(stranger).applyEffect(beneficiary)).to.be.reverted;
+  });
+
+  // The payment itself needs a token contract: the suite for foundry has one.
+  it("pays nothing before the owner has set the token", async function () {
+    const { contract, beneficiary } = await loadFixture(deploy);
+    await expect(contract.applyEffect(beneficiary)).to.be.reverted;
+    expect(await contract.paid(beneficiary)).to.equal(0n);
+  });
+});

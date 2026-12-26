@@ -1,0 +1,132 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.22;
+
+import {Test} from "forge-std/Test.sol";
+import {ProxyAdmin} from "@openzeppelin/contracts/proxy/transparent/ProxyAdmin.sol";
+import {
+    ITransparentUpgradeableProxy,
+    TransparentUpgradeableProxy
+} from "@openzeppelin/contracts/proxy/transparent/TransparentUpgradeableProxy.sol";
+import {Vault} from "../src/Vault.sol";
+
+// Rollback tests for Vault, derived from its source.
+// Run with: forge test --match-contract VaultRollbackTest
+
+address constant OWNER = address(0xA11CE);
+address constant STRANGER = address(0xBAD);
+
+/// Stands for the next version. Replace it by yours to test that one.
+contract VaultNext is Vault {
+    uint256 public addedByNextVersion;
+
+    function setAddedByNextVersion(uint256 value) external {
+        addedByNextVersion = value;
+    }
+}
+
+contract VaultRollbackTest is Test {
+    Vault internal target;
+    address internal implementation;
+
+    function setUp() public {
+        vm.startPrank(OWNER);
+        implementation = address(new Vault());
+        target = Vault(payable(address(new TransparentUpgradeableProxy(implementation, OWNER, abi.encodeWithSignature("initialize(address)", OWNER)))));
+        vm.stopPrank();
+    }
+
+    function _upgrade(address caller, address next) private returns (bool) {
+        // The slot of the admin in ERC-1967
+        bytes32 slot = bytes32(uint256(keccak256("eip1967.proxy.admin")) - 1);
+        ProxyAdmin admin = ProxyAdmin(address(uint160(uint256(vm.load(address(target), slot)))));
+        vm.prank(caller);
+        try admin.upgradeAndCall(
+            ITransparentUpgradeableProxy(address(target)), next, ""
+        ) {
+            return true;
+        } catch {
+            return false;
+        }
+    }
+
+    /// Calls every function that a test can give values to; some may refuse them
+    function _act() private {
+        _call(target.owner(), abi.encodeWithSignature("setValue(uint256)", uint256(42)));
+    }
+
+    function _call(address caller, bytes memory data) private returns (bool accepted) {
+        vm.prank(caller);
+        (accepted, ) = address(target).call(data);
+    }
+
+    /// What the functions that only read return
+    function _state() private view returns (bytes memory state) {
+        state = abi.encode(state, _read(abi.encodeWithSignature("getValue()")));
+        state = abi.encode(state, _read(abi.encodeWithSignature("owner()")));
+    }
+
+    function _read(bytes memory data) private view returns (bytes memory) {
+        (bool accepted, bytes memory answer) = address(target).staticcall(data);
+        return abi.encode(accepted, answer);
+    }
+
+    /// The old version finds its state after an upgrade and the way back
+    function test_rollback_keepsTheState() public {
+        bytes memory empty = _state();
+        _act();
+        bytes memory state = _state();
+        assertTrue(keccak256(state) != keccak256(empty), "nothing to keep: add calls to _act");
+        assertTrue(_upgrade(OWNER, address(new VaultNext())), "upgrade");
+        VaultNext(payable(address(target))).setAddedByNextVersion(7);
+        assertTrue(_upgrade(OWNER, implementation), "rollback");
+        assertEq(_state(), state, "state after the rollback");
+    }
+
+    /// What the next version wrote is there after the way back
+    function test_rollback_keepsLaterChanges() public {
+        bytes memory empty = _state();
+        assertTrue(_upgrade(OWNER, address(new VaultNext())), "upgrade");
+        _act();
+        bytes memory state = _state();
+        assertTrue(keccak256(state) != keccak256(empty), "nothing to keep: add calls to _act");
+        assertTrue(_upgrade(OWNER, implementation), "rollback");
+        assertEq(_state(), state, "state after the rollback");
+    }
+
+    /// The old version still works: it takes other values
+    function test_rollback_leavesAWorkingContract() public {
+        bytes memory empty = _state();
+        _act();
+        bytes memory state = _state();
+        assertTrue(keccak256(state) != keccak256(empty), "nothing to keep: add calls to _act");
+        assertTrue(_upgrade(OWNER, address(new VaultNext())), "upgrade");
+        assertTrue(_upgrade(OWNER, implementation), "rollback");
+        _call(target.owner(), abi.encodeWithSignature("setValue(uint256)", uint256(43)));
+        assertTrue(keccak256(_state()) != keccak256(state), "no call has an effect");
+    }
+
+    function test_strangersCannotUpgrade() public {
+        assertFalse(_upgrade(STRANGER, address(new VaultNext())), "a stranger upgraded the contract");
+        assertTrue(_upgrade(OWNER, address(new VaultNext())), "upgrade");
+        assertFalse(_upgrade(STRANGER, implementation), "a stranger went back");
+    }
+
+    function test_initializerRunsOnce() public {
+        assertFalse(_call(target.owner(), abi.encodeWithSignature("initialize(address)", OWNER)), "initialized twice");
+        assertTrue(_upgrade(OWNER, address(new VaultNext())), "upgrade");
+        assertFalse(_call(target.owner(), abi.encodeWithSignature("initialize(address)", OWNER)), "initialized after the upgrade");
+    }
+
+    /// Nobody can take over the contract behind the proxy
+    function test_implementationIsClosed() public {
+        (bool accepted, ) = implementation.call(abi.encodeWithSignature("initialize(address)", OWNER));
+        assertFalse(accepted, "the implementation can be initialized");
+    }
+
+    /// initializeV2(uint256) runs once
+    function test_initializeV2_runsOnce() public {
+        assertFalse(_call(STRANGER, abi.encodeWithSignature("initializeV2(uint256)", uint256(42))), "a stranger ran it");
+        assertTrue(_call(target.owner(), abi.encodeWithSignature("initializeV2(uint256)", uint256(42))), "refused");
+        assertFalse(_call(target.owner(), abi.encodeWithSignature("initializeV2(uint256)", uint256(42))), "ran twice");
+    }
+}

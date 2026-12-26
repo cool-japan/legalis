@@ -1,17 +1,15 @@
-//! Single sign-on (SSO) integration: SAML 2.0 and OpenID-Connect.
+//! Single sign-on (SSO): OpenID Connect and SAML 2.0.
 //!
-//! This module models the two tokens an identity provider (IdP) issues — a SAML
-//! [`SamlAssertion`] and an OIDC [`OidcIdToken`] — and validates them on the
-//! service-provider (SP) side. Validation is real, not a stub: tokens are signed
-//! and verified with **HMAC-SHA256** (the HS256 JOSE algorithm) over a canonical
-//! serialization, and the issuer, audience and validity window are all checked.
+//! [`OidcSignIn`] and `SamlSignIn` (feature `saml`) sign users in with a real
+//! identity provider (IdP). Both begin with a URL to send the browser to and
+//! complete with what the IdP sends back; the result is an [`SsoSession`] with
+//! the [`Principal`] that the IdP vouches for.
 //!
-//! The [`SsoProvider`] trait abstracts the IdP. [`InMemoryIdentityProvider`]
-//! plays both roles for testing — it can *issue* tokens for registered users and
-//! *validate* tokens as an SP — while a production deployment can implement
-//! `SsoProvider` against a live IdP (SAML redirect/POST binding, OIDC discovery
-//! with JWKS, RSA verification) without changing callers. That networked binding
-//! is intentionally deferred.
+//! [`SsoProvider`] is something else: it validates the tokens of this module,
+//! [`SamlAssertion`] and [`OidcIdToken`], which carry an HMAC-SHA256 over every
+//! field. [`InMemoryIdentityProvider`] *issues* them for registered users and
+//! *validates* them, for one application that shares a secret with itself. They
+//! are not the JWT or XML of the protocols, and no real IdP issues them.
 //!
 //! # Example
 //!
@@ -29,12 +27,20 @@
 //! assert!(session.principal.is_in_group("legal-editors"));
 //! ```
 
+use crate::crypto_contexts::{SSO_SESSION, SSO_TOKEN};
 use crate::governance::{Principal, sha256_hex};
 use crate::{DiffError, DiffResult};
 use chrono::{DateTime, Duration, Utc};
+use legalis_crypto::encoding::{hex_decode, hex_encode};
+use legalis_crypto::mac::{hmac_sha256, verify_hmac_sha256};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+
+mod login;
+
+#[cfg(feature = "saml")]
+pub use login::SamlSignIn;
+pub use login::{AttributeNames, OidcSignIn};
 
 /// The SSO protocol a token was issued under.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,59 +60,58 @@ impl std::fmt::Display for SsoProtocol {
     }
 }
 
-/// HMAC-SHA256 (RFC 2104) over `message` with `key`, returned as raw bytes.
-///
-/// Implemented directly on top of the workspace `sha2` dependency so no extra
-/// crate is required; this is the same construction JOSE calls `HS256`.
-fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
-    const BLOCK: usize = 64;
-    let mut k = [0u8; BLOCK];
-    if key.len() > BLOCK {
-        let digest = Sha256::digest(key);
-        k[..32].copy_from_slice(&digest);
-    } else {
-        k[..key.len()].copy_from_slice(key);
-    }
-    let mut ipad = [0x36u8; BLOCK];
-    let mut opad = [0x5cu8; BLOCK];
-    for ((kb, ib), ob) in k.iter().zip(ipad.iter_mut()).zip(opad.iter_mut()) {
-        *ib ^= *kb;
-        *ob ^= *kb;
-    }
-    let mut inner = Sha256::new();
-    inner.update(ipad);
-    inner.update(message);
-    let inner_digest = inner.finalize();
+/// Start of a signature of this version. A signature of 0.1.6 has no prefix:
+/// it covered a text that did not separate its fields, so a token could be
+/// read as another one, and it is refused.
+const SIGNATURE_PREFIX: &str = "v2:";
 
-    let mut outer = Sha256::new();
-    outer.update(opad);
-    outer.update(inner_digest);
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&outer.finalize());
-    out
+/// What a MAC covers: the purpose, the protocol and every field of the token
+/// with an empty signature, as canonical JSON (RFC 8785).
+fn mac_message<T: Serialize>(
+    context: &str,
+    protocol: SsoProtocol,
+    unsigned: &T,
+) -> DiffResult<Vec<u8>> {
+    Ok(legalis_crypto::canonical::to_canonical_bytes(&(
+        context, protocol, unsigned,
+    ))?)
 }
 
-/// HMAC-SHA256 hex digest helper.
-fn sign_hex(secret: &[u8], canonical: &str) -> String {
-    hex::encode(hmac_sha256(secret, canonical.as_bytes()))
+fn sign_token<T: Serialize>(
+    secret: &[u8],
+    protocol: SsoProtocol,
+    unsigned: &T,
+) -> DiffResult<String> {
+    let message = mac_message(SSO_TOKEN, protocol, unsigned)?;
+    let tag = hmac_sha256(secret, &message)?;
+    Ok(format!("{SIGNATURE_PREFIX}{}", hex_encode(tag.as_ref())))
 }
 
-/// Serializes an ordered attribute map into a canonical, unambiguous string.
-fn canonical_attrs(attrs: &BTreeMap<String, Vec<String>>) -> String {
-    let mut out = String::new();
-    for (key, values) in attrs {
-        out.push_str(key);
-        out.push('=');
-        // Values are already in insertion order; sort a copy for stability.
-        let mut sorted = values.clone();
-        sorted.sort();
-        out.push_str(&sorted.join("\u{1f}"));
-        out.push('\u{1e}');
-    }
-    out
+/// Checks a token and returns the identifier of its session.
+fn verify_token<T: Serialize>(
+    secret: &[u8],
+    protocol: SsoProtocol,
+    unsigned: &T,
+    signature: &str,
+) -> DiffResult<String> {
+    let failed = |reason: &str| {
+        DiffError::AuthenticationFailed(format!(
+            "{protocol} signature verification failed: {reason}"
+        ))
+    };
+    let tag = signature.strip_prefix(SIGNATURE_PREFIX).ok_or_else(|| {
+        failed("not a token of this version; tokens issued by 0.1.6 have to be issued again")
+    })?;
+    let tag = hex_decode(tag).map_err(|_| failed("malformed signature"))?;
+    let message = mac_message(SSO_TOKEN, protocol, unsigned)?;
+    // Compares in constant time and refuses an empty secret.
+    verify_hmac_sha256(secret, &message, &tag).map_err(|err| failed(&err.to_string()))?;
+    let session = mac_message(SSO_SESSION, protocol, unsigned)?;
+    Ok(hex_encode(hmac_sha256(secret, &session)?.as_ref()))
 }
 
-/// A SAML 2.0 assertion (the relevant subset for authentication + attributes).
+/// An assertion of [`InMemoryIdentityProvider`], with the fields of a SAML 2.0
+/// one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SamlAssertion {
     /// The asserting IdP (`Issuer`).
@@ -123,26 +128,21 @@ pub struct SamlAssertion {
     pub session_index: String,
     /// Multi-valued attribute statements (e.g. `groups`, `mail`, `displayName`).
     pub attributes: BTreeMap<String, Vec<String>>,
-    /// HMAC-SHA256 signature (hex) over the canonical content.
+    /// HMAC-SHA256 over every other field: `v2:` and the hex digits.
     pub signature: String,
 }
 
 impl SamlAssertion {
-    fn canonical(&self) -> String {
-        format!(
-            "saml2|{}|{}|{}|{}|{}|{}|{}",
-            self.issuer,
-            self.subject,
-            self.audience,
-            self.not_before.timestamp(),
-            self.not_on_or_after.timestamp(),
-            self.session_index,
-            canonical_attrs(&self.attributes),
-        )
+    fn unsigned(&self) -> Self {
+        Self {
+            signature: String::new(),
+            ..self.clone()
+        }
     }
 }
 
-/// An OpenID-Connect ID token (the standard claim subset).
+/// An ID token of [`InMemoryIdentityProvider`], with the claims of an OpenID
+/// Connect one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OidcIdToken {
     /// `iss` — issuer identifier.
@@ -165,38 +165,20 @@ pub struct OidcIdToken {
     pub groups: Vec<String>,
     /// Additional string claims.
     pub extra: BTreeMap<String, String>,
-    /// HMAC-SHA256 signature (hex) over the canonical content.
+    /// HMAC-SHA256 over every other field: `v2:` and the hex digits.
     pub signature: String,
 }
 
 impl OidcIdToken {
-    fn canonical(&self) -> String {
-        let mut extra = String::new();
-        for (k, v) in &self.extra {
-            extra.push_str(k);
-            extra.push('=');
-            extra.push_str(v);
-            extra.push('\u{1e}');
+    fn unsigned(&self) -> Self {
+        Self {
+            signature: String::new(),
+            ..self.clone()
         }
-        let mut groups = self.groups.clone();
-        groups.sort();
-        format!(
-            "oidc|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
-            self.iss,
-            self.sub,
-            self.aud,
-            self.exp.timestamp(),
-            self.iat.timestamp(),
-            self.nbf.map(|d| d.timestamp()).unwrap_or(0),
-            self.name.clone().unwrap_or_default(),
-            self.email.clone().unwrap_or_default(),
-            groups.join("\u{1f}"),
-            extra,
-        )
     }
 }
 
-/// A token presented by a relying party for validation.
+/// A token for [`SsoProvider::validate`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SsoToken {
     /// A SAML 2.0 assertion.
@@ -218,7 +200,10 @@ impl SsoToken {
 /// An authenticated SSO session created after successful token validation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SsoSession {
-    /// Deterministic session identifier (hash of the validated token).
+    /// Session identifier, a secret of the user: random after a sign-in with
+    /// [`OidcSignIn`] or `SamlSignIn`; from [`InMemoryIdentityProvider`] a MAC
+    /// of the validated token, so nobody without the shared secret can compute
+    /// it from the token.
     pub session_id: String,
     /// The protocol the originating token used.
     pub protocol: SsoProtocol,
@@ -226,7 +211,8 @@ pub struct SsoSession {
     pub principal: Principal,
     /// When the session was established.
     pub established_at: DateTime<Utc>,
-    /// When the session expires (the token's expiry).
+    /// When the session expires: with the ID token or the assertion, or when
+    /// the SAML identity provider ends its own session.
     pub expires_at: DateTime<Utc>,
 }
 
@@ -237,11 +223,9 @@ impl SsoSession {
     }
 }
 
-/// Abstraction over an identity provider that validates SSO tokens.
+/// Validates the tokens of this module.
 ///
-/// The pure-Rust [`InMemoryIdentityProvider`] implements this with HMAC-SHA256;
-/// a production binding (live SAML/OIDC IdP) can implement it without changing
-/// callers.
+/// [`InMemoryIdentityProvider`] implements it with a shared secret.
 pub trait SsoProvider {
     /// Validates `token` at time `now`, returning the established session.
     ///
@@ -269,14 +253,27 @@ struct IdpUser {
 /// Acts as both IdP (it can [`issue_saml`](Self::issue_saml) /
 /// [`issue_oidc`](Self::issue_oidc) tokens for registered users) and SP (it
 /// implements [`SsoProvider::validate`]). Tokens are signed/verified with a
-/// shared secret using HMAC-SHA256.
-#[derive(Debug, Clone)]
+/// shared secret using HMAC-SHA256. A provider with an empty secret neither
+/// issues nor accepts a token.
+#[derive(Clone)]
 pub struct InMemoryIdentityProvider {
     issuer: String,
     audience: String,
     secret: Vec<u8>,
     clock_skew_seconds: i64,
     users: BTreeMap<String, IdpUser>,
+}
+
+impl std::fmt::Debug for InMemoryIdentityProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InMemoryIdentityProvider")
+            .field("issuer", &self.issuer)
+            .field("audience", &self.audience)
+            .field("secret", &legalis_net::redact::REDACTED)
+            .field("clock_skew_seconds", &self.clock_skew_seconds)
+            .field("users", &self.users.len())
+            .finish()
+    }
 }
 
 impl InMemoryIdentityProvider {
@@ -336,7 +333,9 @@ impl InMemoryIdentityProvider {
     ///
     /// # Errors
     ///
-    /// Returns [`DiffError::AuthenticationFailed`] if the subject is unknown.
+    /// Returns [`DiffError::AuthenticationFailed`] if the subject is unknown,
+    /// and an error if the shared secret is empty or the validity ends outside
+    /// the range of dates.
     pub fn issue_saml(
         &self,
         subject: &str,
@@ -360,12 +359,12 @@ impl InMemoryIdentityProvider {
             subject: subject.to_string(),
             audience: self.audience.clone(),
             not_before: now,
-            not_on_or_after: now + validity,
+            not_on_or_after: end_of(now, validity)?,
             session_index: sha256_hex(format!("{subject}:{}", now.timestamp()).as_bytes()),
             attributes,
             signature: String::new(),
         };
-        assertion.signature = sign_hex(&self.secret, &assertion.canonical());
+        assertion.signature = sign_token(&self.secret, SsoProtocol::Saml2, &assertion)?;
         Ok(assertion)
     }
 
@@ -373,7 +372,9 @@ impl InMemoryIdentityProvider {
     ///
     /// # Errors
     ///
-    /// Returns [`DiffError::AuthenticationFailed`] if the subject is unknown.
+    /// Returns [`DiffError::AuthenticationFailed`] if the subject is unknown,
+    /// and an error if the shared secret is empty or the validity ends outside
+    /// the range of dates.
     pub fn issue_oidc(
         &self,
         subject: &str,
@@ -385,7 +386,7 @@ impl InMemoryIdentityProvider {
             iss: self.issuer.clone(),
             sub: subject.to_string(),
             aud: self.audience.clone(),
-            exp: now + validity,
+            exp: end_of(now, validity)?,
             iat: now,
             nbf: Some(now),
             name: Some(user.display_name.clone()),
@@ -394,7 +395,7 @@ impl InMemoryIdentityProvider {
             extra: user.attributes.clone(),
             signature: String::new(),
         };
-        token.signature = sign_hex(&self.secret, &token.canonical());
+        token.signature = sign_token(&self.secret, SsoProtocol::Oidc, &token)?;
         Ok(token)
     }
 
@@ -404,23 +405,26 @@ impl InMemoryIdentityProvider {
             .ok_or_else(|| DiffError::AuthenticationFailed(format!("unknown subject '{subject}'")))
     }
 
-    fn skew(&self) -> Duration {
-        Duration::seconds(self.clock_skew_seconds)
-    }
-
     fn check_window(
         &self,
         not_before: DateTime<Utc>,
         not_after: DateTime<Utc>,
         now: DateTime<Utc>,
     ) -> DiffResult<()> {
-        let skew = self.skew();
-        if now + skew < not_before {
+        // A skew beyond the range of dates tolerates every date.
+        let skew = Duration::try_seconds(self.clock_skew_seconds).unwrap_or(Duration::MAX);
+        let latest = now
+            .checked_add_signed(skew)
+            .unwrap_or(DateTime::<Utc>::MAX_UTC);
+        let earliest = now
+            .checked_sub_signed(skew)
+            .unwrap_or(DateTime::<Utc>::MIN_UTC);
+        if latest < not_before {
             return Err(DiffError::AuthenticationFailed(
                 "token is not yet valid (not_before in the future)".to_string(),
             ));
         }
-        if now - skew >= not_after {
+        if earliest >= not_after {
             return Err(DiffError::AuthenticationFailed(
                 "token has expired".to_string(),
             ));
@@ -441,12 +445,12 @@ impl InMemoryIdentityProvider {
                 a.audience, self.audience
             )));
         }
-        let expected = sign_hex(&self.secret, &a.canonical());
-        if expected != a.signature {
-            return Err(DiffError::AuthenticationFailed(
-                "SAML signature verification failed".to_string(),
-            ));
-        }
+        let session_id = verify_token(
+            &self.secret,
+            SsoProtocol::Saml2,
+            &a.unsigned(),
+            &a.signature,
+        )?;
         self.check_window(a.not_before, a.not_on_or_after, now)?;
 
         let mut principal = Principal::new(&a.subject);
@@ -468,7 +472,7 @@ impl InMemoryIdentityProvider {
             }
         }
         Ok(SsoSession {
-            session_id: sha256_hex(format!("saml:{}", a.canonical()).as_bytes()),
+            session_id,
             protocol: SsoProtocol::Saml2,
             principal,
             established_at: now,
@@ -489,12 +493,8 @@ impl InMemoryIdentityProvider {
                 t.aud, self.audience
             )));
         }
-        let expected = sign_hex(&self.secret, &t.canonical());
-        if expected != t.signature {
-            return Err(DiffError::AuthenticationFailed(
-                "OIDC signature verification failed".to_string(),
-            ));
-        }
+        let session_id =
+            verify_token(&self.secret, SsoProtocol::Oidc, &t.unsigned(), &t.signature)?;
         let not_before = t.nbf.unwrap_or(t.iat);
         self.check_window(not_before, t.exp, now)?;
 
@@ -506,13 +506,19 @@ impl InMemoryIdentityProvider {
         principal.groups = t.groups.clone();
         principal.attributes = t.extra.clone();
         Ok(SsoSession {
-            session_id: sha256_hex(format!("oidc:{}", t.canonical()).as_bytes()),
+            session_id,
             protocol: SsoProtocol::Oidc,
             principal,
             established_at: now,
             expires_at: t.exp,
         })
     }
+}
+
+fn end_of(now: DateTime<Utc>, validity: Duration) -> DiffResult<DateTime<Utc>> {
+    now.checked_add_signed(validity).ok_or_else(|| {
+        DiffError::InvalidComparison("the validity ends outside the range of dates".to_string())
+    })
 }
 
 impl SsoProvider for InMemoryIdentityProvider {
@@ -546,14 +552,38 @@ mod tests {
     }
 
     #[test]
-    fn test_hmac_sha256_known_vector() {
-        // RFC 4231 test case 1: key = 0x0b*20, data = "Hi There".
-        let key = [0x0bu8; 20];
-        let mac = hmac_sha256(&key, b"Hi There");
-        assert_eq!(
-            hex::encode(mac),
-            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
-        );
+    fn an_empty_secret_issues_and_accepts_nothing() {
+        let mut idp = InMemoryIdentityProvider::new("i", "a", b"");
+        idp.register_user("alice", "Alice", None, ["all"]);
+        let now = DateTime::UNIX_EPOCH;
+        assert!(idp.issue_oidc("alice", Duration::hours(1), now).is_err());
+        assert!(idp.issue_saml("alice", Duration::hours(1), now).is_err());
+        let mut token = provider()
+            .issue_oidc("alice", Duration::hours(1), now)
+            .unwrap();
+        (token.iss, token.aud) = ("i".into(), "a".into());
+        assert!(idp.validate(&SsoToken::Oidc(token), now).is_err());
+    }
+
+    #[test]
+    fn dates_at_the_end_of_the_range_do_not_panic() {
+        let idp = provider().with_clock_skew_seconds(i64::MAX);
+        let now = DateTime::<Utc>::MAX_UTC;
+        assert!(idp.issue_oidc("alice", Duration::hours(1), now).is_err());
+        let token = idp
+            .issue_oidc("alice", Duration::hours(1), DateTime::UNIX_EPOCH)
+            .unwrap();
+        assert!(idp.validate(&SsoToken::Oidc(token), now).is_ok());
+    }
+
+    #[test]
+    fn a_saml_signature_is_none_for_oidc() {
+        let idp = provider();
+        let now = DateTime::UNIX_EPOCH;
+        let saml = idp.issue_saml("alice", Duration::hours(1), now).unwrap();
+        let mut oidc = idp.issue_oidc("alice", Duration::hours(1), now).unwrap();
+        oidc.signature = saml.signature;
+        assert!(idp.validate(&SsoToken::Oidc(oidc), now).is_err());
     }
 
     #[test]

@@ -1,0 +1,87 @@
+;; FunC contract for TON
+;; Means Test
+
+#include "imports/stdlib.fc";
+
+;; Initial data: the owner (MsgAddress) and an empty dictionary (a 0 bit)
+global slice owner;
+global cell record;  ;; one entry per beneficiary
+
+int same_address(slice a, slice b) asm "SDEQ";
+(slice, int) find(cell dict, int key_len, slice key) asm(key dict key_len) "DICTGET" "NULLSWAPIFNOT";
+
+() load_data() impure {
+    var ds = get_data().begin_parse();
+    owner = ds~load_msg_addr();
+    record = ds~load_dict();
+}
+
+() save_data() impure {
+    set_data(begin_cell()
+        .store_slice(owner)
+        .store_dict(record)
+        .end_cell());
+}
+
+;; Whether the statute applies to the stated facts. Inputs (a yes/no fact is
+;; 0 for no, a text is a slice of its UTF-8 bytes):
+;;   age: age in completed years
+;;   attr_class: value of the attribute "class"
+;;   duration_years: duration in completed years
+;;   has_class: whether the entity has the attribute "class"
+;;   has_disability_card_1ae62388: whether the entity has the attribute "disability card"
+;;   income: income in whole units of currency
+;;   num_assets: attribute "assets" as a whole number
+;;   num_debts: attribute "debts" as a whole number
+int check_eligibility(int age, slice attr_class, int duration_years, int has_class, int has_disability_card_1ae62388, int income, int num_assets, int num_debts) method_id {
+    int current_time = now();
+    throw_if(104, age < 0);
+    throw_if(104, duration_years < 0);
+    throw_if(104, income < 0);
+    throw_if(104, num_assets < 0);
+    throw_if(104, num_debts < 0);
+    throw_unless(103, ((age >= 65) ? 5 : 0) + ((has_disability_card_1ae62388 != 0) ? 3 : 0) + ((income <= 10000) ? 2 : 0) >= 5);  ;; Score requirement not met
+    throw_unless(103, 2 * num_assets < num_debts + 3000);  ;; Numeric requirement not met
+    throw_unless(102, income != 2000);  ;; Income requirement not met
+    throw_unless(103, duration_years == 3);  ;; Numeric requirement not met
+    throw_unless(103, num_assets <= 1525);  ;; Numeric requirement not met
+    throw_unless(103, current_time <= 1962255844);  ;; Not in the required period
+    throw_unless(103, current_time >= 1704067200);  ;; Not in the required period
+    throw_unless(103, (has_class == 0) | (string_hash(attr_class) != 0xcfa5ad96f5be4fc290f591b8afd957551315abbb0a68cdf7660849d8829d644f));  ;; OR condition not met
+    return -1;  ;; true in FunC
+}
+
+;; Only the owner. Grant: Relief
+() apply_effect(slice sender, int balance, int msg_value, slice beneficiary) impure {
+    load_data();
+    throw_unless(100, same_address(sender, owner));  ;; Only owner
+    throw_unless(106, beneficiary.slice_bits() == 267);  ;; an account, addr_std without anycast
+    record~dict_set_builder(267, beneficiary, begin_cell());
+    save_data();
+}
+
+() recv_internal(int my_balance, int msg_value, cell in_msg_full, slice in_msg_body) impure {
+    slice cs = in_msg_full.begin_parse();
+    int flags = cs~load_uint(4);
+    if (flags & 1) {  ;; a bounced message
+        return ();
+    }
+    if (in_msg_body.slice_bits() < 32) {  ;; a plain transfer, for the storage fees
+        return ();
+    }
+    int op = in_msg_body~load_uint(32);
+    if (op == 0) {  ;; a transfer with a comment
+        return ();
+    }
+    throw_unless(0xffff, op == 1);
+    slice beneficiary = in_msg_body~load_msg_addr();
+    in_msg_body.end_parse();
+    apply_effect(cs~load_msg_addr(), my_balance, msg_value, beneficiary);
+}
+
+;; Whether the owner has applied the effect to the beneficiary
+int is_eligible(slice beneficiary) method_id {
+    load_data();
+    (_, int found) = find(record, 267, beneficiary);
+    return found;
+}

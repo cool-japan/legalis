@@ -19,15 +19,12 @@
 //! - [`plugin`] — a [`plugin::VisualizationPlugin`] trait + registry for custom
 //!   renderers (two built-ins are provided).
 //!
-//! # Deferred external binding
+//! # What is drawn where
 //!
-//! Actually *rasterising* a scene on a GPU (WebGL / WebGPU) or driving a live
-//! WebXR head-set requires a browser/graphics runtime this offline workspace
-//! does not have. That binding is abstracted behind the [`SceneRenderer`] trait;
-//! two pure-Rust backends are provided ([`JsonSceneRenderer`] producing a
-//! verifiable draw-call manifest, and [`NullSceneRenderer`] for headless stats)
-//! so the whole pipeline is exercisable, and a real GPU/WebXR backend can be
-//! added later as another implementation without touching callers.
+//! This crate draws no pixels: *rasterising* a scene (WebGL / WebGPU) or driving
+//! a WebXR head-set is done by a browser or graphics runtime, from the documents
+//! of [`xr`] or from the draw calls of a [`SceneRenderer`]. [`JsonSceneRenderer`]
+//! produces those draw calls and [`NullSceneRenderer`] only counts.
 //!
 //! # Example
 //!
@@ -446,8 +443,7 @@ pub struct DrawCall {
 
 /// The output of a [`SceneRenderer`]: an ordered list of draw calls plus
 /// summary statistics. This is the "draw list" a GPU/WebXR backend would
-/// consume; producing it is the pure-Rust part of rendering, while rasterising
-/// it is the deferred external binding.
+/// consume; rasterising it is left to that backend.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RenderManifest {
     /// Name of the backend that produced the manifest.
@@ -478,10 +474,8 @@ impl RenderManifest {
 /// Abstraction over a backend that turns a [`Scene3d`] into a [`RenderManifest`]
 /// for a given [`Camera`]/[`Viewport`].
 ///
-/// Pure-Rust backends ([`JsonSceneRenderer`], [`NullSceneRenderer`]) build the
-/// manifest locally. A production deployment can add a `WebGlSceneRenderer`
-/// that rasterises the same manifest on the GPU without changing callers — that
-/// networked/graphics binding is intentionally deferred.
+/// [`JsonSceneRenderer`] and [`NullSceneRenderer`] build the manifest and draw
+/// nothing. An application can implement the trait over a graphics runtime.
 pub trait SceneRenderer {
     /// Produces a render manifest for `scene`.
     ///

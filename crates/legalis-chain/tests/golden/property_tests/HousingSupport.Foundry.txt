@@ -1,0 +1,109 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+import {Test} from "forge-std/Test.sol";
+import {HousingSupport} from "../src/HousingSupport.sol";
+
+// Fuzz and invariant tests for HousingSupport, derived from its source.
+// Run with: forge test --match-contract HousingSupport
+
+address constant OWNER = address(0xA11CE);
+address constant STRANGER = address(0xBAD);
+
+// Not tested: checkEligibility. The source has only hashes of the texts for attr_status, which
+// random facts never meet. Pass the statute to generate_property_tests.
+
+contract HousingSupportTest is Test {
+    HousingSupport internal target;
+    address internal owner;
+
+    function setUp() public {
+        vm.startPrank(OWNER);
+        target = new HousingSupport();
+        vm.stopPrank();
+        owner = target.owner();
+    }
+
+    /// Nobody but the owner can call applyEffect(address)
+    function testFuzz_onlyOwner_applyEffect(address caller, address a0) public {
+        vm.assume(caller != owner);
+        vm.prank(caller);
+        (bool accepted, bytes memory answer) = address(target).call(
+            abi.encodeWithSignature("applyEffect(address)", a0)
+        );
+        assertFalse(accepted, "only the owner may call applyEffect(address)");
+        assertTrue(_isRefusal(answer, "Only owner can apply effects"), "refused for another reason");
+    }
+
+    /// The owner applies the effect, and the contract records it
+    function testFuzz_applyEffect_records(address who) public {
+        vm.assume(who.code.length == 0 && uint160(who) > 0xffff);
+        vm.assume(who != owner);
+        vm.prank(owner);
+        target.applyEffect(who);
+        assertTrue(target.eligible(who), "not recorded");
+    }
+
+    function _isRefusal(bytes memory answer, string memory text) private pure returns (bool) {
+        return keccak256(answer) == keccak256(abi.encodeWithSignature("Error(string)", text));
+    }
+}
+
+/// Calls that Foundry puts together at random
+contract HousingSupportHandler is Test {
+    HousingSupport internal immutable target;
+    /// How often the owner applied the effect to each beneficiary
+    mapping(address => uint256) public applied;
+
+    constructor(HousingSupport contractUnderTest) {
+        target = contractUnderTest;
+    }
+
+    function beneficiary(uint256 seed) public pure returns (address) {
+        return address(uint160(0xBE0000 + seed % 4));
+    }
+
+    function stranger_applyEffect(address a0) public {
+        vm.prank(STRANGER);
+        (bool accepted, ) = address(target).call(
+            abi.encodeWithSignature("applyEffect(address)", beneficiary(uint160(a0)))
+        );
+        accepted;
+    }
+
+    function owner_applyEffect(uint256 seed) public {
+        address who = beneficiary(seed);
+        address owner = target.owner();
+        vm.prank(owner);
+        target.applyEffect(who);
+        applied[who]++;
+    }
+}
+
+contract HousingSupportInvariantTest is Test {
+    HousingSupportHandler internal handler;
+    HousingSupport internal target;
+    address internal owner;
+
+    function setUp() public {
+        vm.startPrank(OWNER);
+        target = new HousingSupport();
+        vm.stopPrank();
+        owner = target.owner();
+        handler = new HousingSupportHandler(target);
+        targetContract(address(handler));
+    }
+
+    /// No call changes the owner
+    function invariant_ownerStays() public view {
+        assertEq(target.owner(), owner);
+    }
+
+    /// The record holds what the owner applied, and nothing else
+    function invariant_recordIsOfTheOwner() public view {
+        for (uint256 i = 0; i < 4; i++) {
+            address who = handler.beneficiary(i);
+            assertEq(target.eligible(who), handler.applied(who) > 0);
+        }
+    }
+}

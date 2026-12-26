@@ -1,0 +1,55 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+/// @title Account
+/// @notice A smart account that acts for its owner
+contract Account {
+    address public owner;
+
+    event Executed(address indexed caller, address indexed target, uint256 value, bytes4 selector);
+    event OwnershipTransferred(address indexed previousOwner, address indexed newOwner);
+
+    modifier onlyOwner() {
+        require(msg.sender == owner, "Not owner");
+        _;
+    }
+
+    constructor() payable {
+        owner = msg.sender;
+        emit OwnershipTransferred(address(0), msg.sender);
+    }
+
+    receive() external payable {}
+
+    /// @notice Have the account call `target`
+    function execute(address target, uint256 value, bytes calldata data)
+        external
+        onlyOwner
+        returns (bytes memory)
+    {
+        return _call(target, value, data);
+    }
+
+    function transferOwnership(address newOwner) external onlyOwner {
+        require(newOwner != address(0) && newOwner != address(this), "Invalid owner");
+        emit OwnershipTransferred(owner, newOwner);
+        owner = newOwner;
+    }
+
+    function _selector(bytes calldata data) private pure returns (bytes4) {
+        require(data.length == 0 || data.length >= 4, "Incomplete selector");
+        return data.length == 0 ? bytes4(0) : bytes4(data[:4]);
+    }
+
+    function _call(address target, uint256 value, bytes calldata data) private returns (bytes memory result) {
+        require(data.length == 0 || target.code.length > 0, "Target has no code");
+        bytes4 selector = _selector(data);
+        bool success;
+        (success, result) = target.call{value: value}(data);
+        if (!success) {
+            require(result.length > 0, "Call failed");
+            assembly { revert(add(result, 32), mload(result)) }
+        }
+        emit Executed(msg.sender, target, value, selector);
+    }
+}

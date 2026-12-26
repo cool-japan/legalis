@@ -1,0 +1,16 @@
+#!/bin/bash
+# TON FunC deployment script: builds the code of the contract
+# Needs func and fift, and imports/stdlib.fc beside the contract
+set -euo pipefail
+
+echo "Building aid for TON..."
+
+# Compile the FunC contract, with the Fift code that writes aid.boc
+func -o aid.fif -W aid.boc -SPA aid.fc
+
+# Assemble it
+fift aid.fif
+
+echo "Built aid.boc. It is not deployed yet:"
+echo "send it with a wallet, as the code of a new contract. Its initial data are the address of"
+echo "the owner and an empty dictionary (one 0 bit)."

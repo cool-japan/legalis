@@ -12,10 +12,11 @@
 
 use crate::{
     ConversionReport, FormatExporter, FormatImporter, InteropError, InteropResult, LegalFormat,
+    condition_expr::excerpt, prose, xml_tree,
 };
-use legalis_core::{Condition, Effect, EffectType, Statute};
+use legalis_core::{Condition, Effect, Statute};
+use quick_xml::Writer;
 use quick_xml::events::{BytesEnd, BytesStart, BytesText, Event};
-use quick_xml::{Reader, Writer};
 use std::io::Cursor;
 
 /// Akoma Ntoso format importer.
@@ -38,157 +39,15 @@ impl AkomaNtosoImporter {
         self
     }
 
-    /// Parses an Akoma Ntoso document and extracts statutes.
-    fn parse_document(&self, source: &str, report: &mut ConversionReport) -> Vec<Statute> {
-        let mut statutes = Vec::new();
-        let mut reader = Reader::from_str(source);
-        reader.config_mut().trim_text(true);
-
-        let mut current_id = String::new();
-        let mut current_title = String::new();
-        let mut current_content = String::new();
-        let mut in_article = false;
-        let mut in_heading = false;
-        let mut in_content = false;
-        let mut in_num = false;
-        let mut depth = 0;
-
-        loop {
-            match reader.read_event() {
-                Ok(Event::Start(ref e)) => {
-                    let name = String::from_utf8_lossy(e.name().as_ref()).to_string();
-                    match name.as_str() {
-                        "article" | "section" | "rule" | "paragraph" => {
-                            in_article = true;
-                            depth += 1;
-                            // Extract eId attribute if present
-                            for attr in e.attributes().flatten() {
-                                if attr.key.as_ref() == b"eId" || attr.key.as_ref() == b"GUID" {
-                                    current_id = String::from_utf8_lossy(&attr.value).to_string();
-                                }
-                            }
-                        }
-                        "heading" | "title" => {
-                            in_heading = true;
-                        }
-                        "content" | "p" | "block" => {
-                            in_content = true;
-                        }
-                        "num" => {
-                            in_num = true;
-                        }
-                        _ => {}
-                    }
-                }
-                Ok(Event::End(ref e)) => {
-                    let name = String::from_utf8_lossy(e.name().as_ref()).to_string();
-                    match name.as_str() {
-                        "article" | "section" | "rule" | "paragraph" => {
-                            depth -= 1;
-                            if depth == 0 && in_article {
-                                // Create statute from collected data
-                                if !current_title.is_empty() || !current_content.is_empty() {
-                                    let id = if current_id.is_empty() {
-                                        format!("akn-{}", statutes.len() + 1)
-                                    } else {
-                                        current_id.to_lowercase().replace(['_', ' '], "-")
-                                    };
-
-                                    let title = if current_title.is_empty() {
-                                        format!("Article {}", statutes.len() + 1)
-                                    } else {
-                                        current_title.clone()
-                                    };
-
-                                    let effect_desc = if current_content.is_empty() {
-                                        title.clone()
-                                    } else {
-                                        current_content.clone()
-                                    };
-
-                                    let statute = Statute::new(
-                                        &id,
-                                        &title,
-                                        Effect::new(EffectType::Grant, &effect_desc),
-                                    );
-
-                                    statutes.push(statute);
-                                }
-
-                                // Reset state
-                                current_id.clear();
-                                current_title.clear();
-                                current_content.clear();
-                                in_article = false;
-                            }
-                        }
-                        "heading" | "title" => {
-                            in_heading = false;
-                        }
-                        "content" | "p" | "block" => {
-                            in_content = false;
-                        }
-                        "num" => {
-                            in_num = false;
-                        }
-                        _ => {}
-                    }
-                }
-                Ok(Event::Text(e)) => {
-                    let text = std::str::from_utf8(e.as_ref())
-                        .unwrap_or_default()
-                        .trim()
-                        .to_string();
-                    if !text.is_empty() {
-                        if in_heading {
-                            if !current_title.is_empty() {
-                                current_title.push(' ');
-                            }
-                            current_title.push_str(&text);
-                        } else if in_content {
-                            if !current_content.is_empty() {
-                                current_content.push(' ');
-                            }
-                            current_content.push_str(&text);
-                        } else if in_num && current_id.is_empty() {
-                            current_id = text.to_lowercase().replace(['.', ' '], "-");
-                        }
-                    }
-                }
-                Ok(Event::Eof) => break,
-                Err(e) => {
-                    report.add_warning(format!("XML parse error: {}", e));
-                    break;
-                }
-                _ => {}
-            }
-        }
-
-        statutes
-    }
-}
-
-impl Default for AkomaNtosoImporter {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl FormatImporter for AkomaNtosoImporter {
-    fn format(&self) -> LegalFormat {
-        LegalFormat::AkomaNtoso
-    }
-
-    fn import(&self, source: &str) -> InteropResult<(Vec<Statute>, ConversionReport)> {
+    /// Reads a part of a document, after a number of statutes.
+    pub(crate) fn import_from(
+        &self,
+        source: &str,
+        before: usize,
+    ) -> InteropResult<(Vec<Statute>, ConversionReport)> {
         let mut report = ConversionReport::new(LegalFormat::AkomaNtoso, LegalFormat::Legalis);
 
-        let statutes = self.parse_document(source, &mut report);
-
-        if statutes.is_empty() {
-            return Err(InteropError::ParseError(
-                "No valid Akoma Ntoso articles/sections found".to_string(),
-            ));
-        }
+        let statutes = provisions(source, "akn", before, &mut report)?;
 
         // Note unsupported features
         if source.contains("<condition") {
@@ -202,6 +61,96 @@ impl FormatImporter for AkomaNtosoImporter {
         }
 
         report.statutes_converted = statutes.len();
+        Ok((statutes, report))
+    }
+}
+
+/// The provisions of a document in the Akoma Ntoso vocabulary, which
+/// LegalDocML shares: each article or section, or other numbered unit
+/// outside of one, with all its text. `before` is the number of provisions
+/// in the parts of the document that were read earlier.
+pub(crate) fn provisions(
+    source: &str,
+    id_prefix: &str,
+    before: usize,
+    report: &mut ConversionReport,
+) -> InteropResult<Vec<Statute>> {
+    let document = xml_tree::read(source)?;
+    let mut statutes = Vec::new();
+    // A section made of articles is a chapter of them.
+    let mut units = Vec::new();
+    let mut open = document.find_all(&UNITS);
+    open.reverse();
+    while let Some(unit) = open.pop() {
+        let mut inner = unit.find_all(&["article", "section"]);
+        if inner.is_empty() {
+            units.push(unit);
+        } else {
+            let own = unit.text_without(&["article", "section", "heading", "title", "num"]);
+            if !own.is_empty() {
+                report.add_unsupported(format!("text beside the provisions: {}", excerpt(&own)));
+            }
+            inner.reverse();
+            open.extend(inner);
+        }
+    }
+    for unit in units {
+        let heading = unit
+            .text_of("heading")
+            .or_else(|| unit.text_of("title"))
+            .unwrap_or_default();
+        let content = unit.text_without(&["heading", "title", "num"]);
+        if heading.is_empty() && content.is_empty() {
+            continue;
+        }
+        let n = before + statutes.len() + 1;
+        let id = match ["eId", "GUID", "id"].iter().find_map(|a| unit.attribute(a)) {
+            Some(id) => id.to_lowercase().replace(['_', ' '], "-"),
+            None => match unit.text_of("num") {
+                Some(num) => num.to_lowercase().replace(['.', ' '], "-"),
+                None => format!("{id_prefix}-{n}"),
+            },
+        };
+        let title = if heading.is_empty() {
+            format!("Article {n}")
+        } else {
+            heading
+        };
+        // The exporter states the effect in a paragraph of its own.
+        let stated = unit.find_all(&["p"]).into_iter().rev();
+        let effect_type = stated
+            .filter_map(|p| prose::stated_effect(&p.text()))
+            .next()
+            .unwrap_or_else(|| prose::modality(&content, &format!("provision '{id}'"), report));
+        let conditions = prose::conditions(&content, report);
+        let description = if content.is_empty() { &title } else { &content };
+        let mut statute = Statute::new(&id, &title, Effect::new(effect_type, description));
+        statute.preconditions = conditions;
+        statutes.push(statute);
+    }
+    Ok(statutes)
+}
+
+const UNITS: [&str; 4] = ["article", "section", "rule", "paragraph"];
+
+impl Default for AkomaNtosoImporter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FormatImporter for AkomaNtosoImporter {
+    fn format(&self) -> LegalFormat {
+        LegalFormat::AkomaNtoso
+    }
+
+    fn import(&self, source: &str) -> InteropResult<(Vec<Statute>, ConversionReport)> {
+        let (statutes, report) = self.import_from(source, 0)?;
+        if statutes.is_empty() {
+            return Err(InteropError::ParseError(
+                "No valid Akoma Ntoso articles/sections found".to_string(),
+            ));
+        }
         Ok((statutes, report))
     }
 
@@ -279,12 +228,9 @@ impl Default for AkomaNtosoExporter {
     }
 }
 
-impl FormatExporter for AkomaNtosoExporter {
-    fn format(&self) -> LegalFormat {
-        LegalFormat::AkomaNtoso
-    }
-
-    fn export(&self, statutes: &[Statute]) -> InteropResult<(String, ConversionReport)> {
+impl AkomaNtosoExporter {
+    /// Writes the document. Its report does not name every loss.
+    fn render(&self, statutes: &[Statute]) -> InteropResult<(String, ConversionReport)> {
         let mut report = ConversionReport::new(LegalFormat::Legalis, LegalFormat::AkomaNtoso);
         let mut writer = Writer::new(Cursor::new(Vec::new()));
 
@@ -511,23 +457,19 @@ impl FormatExporter for AkomaNtosoExporter {
 
         Ok((output, report))
     }
+}
+
+impl FormatExporter for AkomaNtosoExporter {
+    fn format(&self) -> LegalFormat {
+        LegalFormat::AkomaNtoso
+    }
+
+    fn export(&self, statutes: &[Statute]) -> InteropResult<(String, ConversionReport)> {
+        crate::loss::with_report(statutes, self.format(), |s| self.render(s))
+    }
 
     fn can_represent(&self, statute: &Statute) -> Vec<String> {
-        let mut issues = Vec::new();
-
-        if statute.discretion_logic.is_some() {
-            issues.push("Discretionary logic will be added as remark element".to_string());
-        }
-
-        // Complex conditions may lose semantic meaning
-        for condition in &statute.preconditions {
-            if matches!(condition, Condition::Custom { .. }) {
-                issues.push("Custom conditions may lose semantic meaning in XML".to_string());
-                break;
-            }
-        }
-
-        issues
+        crate::loss::unrepresented(statute, self.format(), |s| self.render(s))
     }
 }
 
@@ -535,6 +477,7 @@ impl FormatExporter for AkomaNtosoExporter {
 mod tests {
     use super::*;
     use legalis_core::ComparisonOp;
+    use legalis_core::EffectType;
 
     #[test]
     fn test_akoma_ntoso_importer_validate() {

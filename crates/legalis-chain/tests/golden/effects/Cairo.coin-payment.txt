@@ -1,0 +1,92 @@
+#[starknet::interface]
+trait IPaymentToken<TContractState> {
+    fn decimals(self: @TContractState) -> u8;
+    fn balance_of(self: @TContractState, account: starknet::ContractAddress) -> u256;
+    fn transfer_from(
+        ref self: TContractState,
+        sender: starknet::ContractAddress,
+        recipient: starknet::ContractAddress,
+        amount: u256,
+    ) -> bool;
+}
+
+#[starknet::contract]
+mod coin_payment {
+    use starknet::ContractAddress;
+    use starknet::get_caller_address;
+    use starknet::storage::{
+        Map, StorageMapReadAccess, StorageMapWriteAccess, StoragePointerReadAccess,
+        StoragePointerWriteAccess,
+    };
+    use core::num::traits::Zero;
+    use super::{IPaymentTokenDispatcher, IPaymentTokenDispatcherTrait};
+
+    #[storage]
+    struct Storage {
+        owner: ContractAddress,
+        payment_token: ContractAddress,
+        record: Map<ContractAddress, u256>,
+    }
+
+    #[event]
+    #[derive(Drop, starknet::Event)]
+    enum Event {
+        EffectApplied: EffectApplied,
+    }
+
+    #[derive(Drop, starknet::Event)]
+    struct EffectApplied {
+        beneficiary: ContractAddress,
+    }
+
+    #[constructor]
+    fn constructor(ref self: ContractState, owner: ContractAddress, payment_token: ContractAddress) {
+        assert(owner.is_non_zero(), 'No owner');
+        self.owner.write(owner);
+        assert(payment_token.is_non_zero(), 'No payment token');
+        self.payment_token.write(payment_token);
+    }
+
+    /// Housing Allowance Act
+    ///
+    /// Inputs:
+    #[external(v0)]
+    fn check_eligibility(self: @ContractState) -> bool {
+        true
+    }
+
+    /// Only the owner. MonetaryTransfer: Housing allowance (amount = 1.50, currency = STRK)
+    #[external(v0)]
+    fn apply_effect(ref self: ContractState, beneficiary: ContractAddress) {
+        assert(get_caller_address() == self.owner.read(), 'Only owner');
+        assert(beneficiary.is_non_zero(), 'No beneficiary');
+        let token = IPaymentTokenDispatcher { contract_address: self.payment_token.read() };
+        let amount = payment_amount(@self);
+        let balance = token.balance_of(beneficiary);
+        self.record.write(beneficiary, self.record.read(beneficiary) + amount);
+        assert(token.transfer_from(self.owner.read(), beneficiary, amount), 'Payment failed');
+        assert(token.balance_of(beneficiary) == balance + amount, 'Payment not received in full');
+        self.emit(EffectApplied { beneficiary });
+    }
+
+    /// What one application of the effect pays, in base units of the token.
+    /// The owner has to approve this contract for it.
+    #[external(v0)]
+    fn payment_amount(self: @ContractState) -> u256 {
+        let token = IPaymentTokenDispatcher { contract_address: self.payment_token.read() };
+        let mut units: u256 = 15;
+        let mut places = token.decimals();
+        while places != 0 {
+            units *= 10;
+            places -= 1;
+        }
+        assert(units % 10 == 0, 'Token has too few decimals');
+        units / 10
+    }
+
+    /// Total paid to a beneficiary, in base units of the token
+    #[external(v0)]
+    fn paid(self: @ContractState, beneficiary: ContractAddress) -> u256 {
+        self.record.read(beneficiary)
+    }
+}

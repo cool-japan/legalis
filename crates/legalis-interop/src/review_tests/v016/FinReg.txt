@@ -1,0 +1,69 @@
+{
+  "metadata": {
+    "id": "finreg-doc",
+    "title": "Adult Rights",
+    "framework": "General",
+    "jurisdiction": "Global",
+    "version": "1.0",
+    "effective_date": null
+  },
+  "requirements": [
+    {
+      "id": "adult-rights",
+      "title": "Adult Rights",
+      "requirement_type": "compliance",
+      "conditions": [
+        {
+          "description": "age >= 18",
+          "parameter": "age",
+          "operator": ">=",
+          "value": "18"
+        }
+      ],
+      "obligation": "Right to sign",
+      "thresholds": {},
+      "formula": null,
+      "penalties": []
+    },
+    {
+      "id": "tax-duty",
+      "title": "Tax Duty",
+      "requirement_type": "reporting",
+      "conditions": [
+        {
+          "description": "income > 50000",
+          "parameter": "income",
+          "operator": ">",
+          "value": "50000"
+        },
+        {
+          "description": "condition == true",
+          "parameter": "condition",
+          "operator": "==",
+          "value": "true"
+        }
+      ],
+      "obligation": "Pay the tax",
+      "thresholds": {},
+      "formula": null,
+      "penalties": []
+    },
+    {
+      "id": "ban",
+      "title": "Ban",
+      "requirement_type": "prohibition",
+      "conditions": [
+        {
+          "description": "age < 20",
+          "parameter": "age",
+          "operator": "<",
+          "value": "20"
+        }
+      ],
+      "obligation": "Sell alcohol",
+      "thresholds": {},
+      "formula": null,
+      "penalties": []
+    }
+  ]
+}

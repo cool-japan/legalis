@@ -1,0 +1,115 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+/// @dev Written by verifiers::plonk_verifier, or by snarkjs, for 3 public inputs
+interface IPlonkVerifier3 {
+    function verifyProof(
+        uint256[24] calldata proof,
+        uint256[3] calldata publicInputs
+    ) external view returns (bool);
+}
+
+/// @dev Written by verifiers::plonk_verifier, or by snarkjs, for 2 public inputs
+interface IPlonkVerifier2 {
+    function verifyProof(
+        uint256[24] calldata proof,
+        uint256[2] calldata publicInputs
+    ) external view returns (bool);
+}
+
+/// @title Sample - Privacy-Preserving Contract
+/// @notice Keeps commitments and checks Plonk proofs about them
+/// @dev Both circuits have to range-check the values they commit to
+contract Sample {
+    IPlonkVerifier3 public immutable transferVerifier;
+    IPlonkVerifier2 public immutable balanceVerifier;
+
+    address public immutable issuer;
+
+    /// @notice Commitments that can be spent
+    mapping(bytes32 => bool) public commitments;
+    /// @notice Commitments that exist or existed
+    mapping(bytes32 => bool) public known;
+    mapping(bytes32 => bool) public nullifiers;
+
+    event CommitmentCreated(bytes32 indexed commitment);
+    event NullifierUsed(bytes32 indexed nullifier);
+
+    constructor(address transferVerifierAddress, address balanceVerifierAddress) {
+        require(transferVerifierAddress.code.length > 0, "Verifier required");
+        transferVerifier = IPlonkVerifier3(transferVerifierAddress);
+        require(balanceVerifierAddress.code.length > 0, "Verifier required");
+        balanceVerifier = IPlonkVerifier2(balanceVerifierAddress);
+        issuer = msg.sender;
+    }
+
+    /// @notice Issue a commitment
+    function createCommitment(bytes32 commitment) external {
+        require(msg.sender == issuer, "Not authorized");
+        require(!known[commitment], "Commitment exists");
+        known[commitment] = true;
+        commitments[commitment] = true;
+        emit CommitmentCreated(commitment);
+    }
+
+    /// @notice Replace a commitment by a new one of the same value
+    /// @dev Public inputs: spent, nullifier, newCommitment
+    function privateTransfer(
+        bytes32 spent,
+        bytes32 nullifier,
+        bytes32 newCommitment,
+        bytes calldata proof
+    ) external {
+        require(commitments[spent], "Unknown commitment");
+        require(!nullifiers[nullifier], "Nullifier used");
+        require(!known[newCommitment], "Commitment exists");
+        uint256[] memory inputs = new uint256[](3);
+        inputs[0] = uint256(spent);
+        inputs[1] = uint256(nullifier);
+        inputs[2] = uint256(newCommitment);
+        require(_verify(transferVerifier, proof, inputs), "Invalid proof");
+
+        nullifiers[nullifier] = true;
+        commitments[spent] = false;
+        known[newCommitment] = true;
+        commitments[newCommitment] = true;
+        emit NullifierUsed(nullifier);
+        emit CommitmentCreated(newCommitment);
+    }
+
+    /// @notice Whether the proof shows that a commitment holds at least `minimum`
+    /// @dev Public inputs: commitment, minimum
+    function holdsAtLeast(bytes32 commitment, uint256 minimum, bytes calldata proof)
+        external view returns (bool)
+    {
+        if (!commitments[commitment]) return false;
+        uint256[] memory inputs = new uint256[](2);
+        inputs[0] = uint256(commitment);
+        inputs[1] = minimum;
+        return _verify(balanceVerifier, proof, inputs);
+    }
+
+    /// @dev The proof is abi.encode(uint256[24])
+    function _verify(IPlonkVerifier3 target, bytes calldata proof, uint256[] memory publicInputs)
+        internal view returns (bool)
+    {
+        if (proof.length != 768) return false;
+        uint256[3] memory signals;
+        for (uint256 i = 0; i < 3; i++) {
+            signals[i] = publicInputs[i];
+        }
+        return target.verifyProof(abi.decode(proof, (uint256[24])), signals);
+    }
+
+    /// @dev The proof is abi.encode(uint256[24])
+    function _verify(IPlonkVerifier2 target, bytes calldata proof, uint256[] memory publicInputs)
+        internal view returns (bool)
+    {
+        if (proof.length != 768) return false;
+        uint256[2] memory signals;
+        for (uint256 i = 0; i < 2; i++) {
+            signals[i] = publicInputs[i];
+        }
+        return target.verifyProof(abi.decode(proof, (uint256[24])), signals);
+    }
+}

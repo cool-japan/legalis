@@ -32,7 +32,6 @@
 use crate::LegalFormat;
 use legalis_core::Statute;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 pub mod collab;
@@ -54,26 +53,22 @@ pub type RegionFingerprint = [u8; 32];
 
 /// Computes a deterministic, content-addressed fingerprint of a statute.
 ///
-/// The fingerprint is derived from the statute's canonical JSON serialization,
-/// so two statutes with identical semantic content (regardless of in-memory
-/// allocation) produce the same fingerprint, and any change to a field changes
-/// the fingerprint. This is the change-detection primitive shared by all
-/// real-time engines.
+/// The fingerprint is [`legalis_core::digest::statute_digest`]: it covers
+/// every field of the statute and does not depend on the order in which the
+/// parameters of the effect are stored, so two statutes with identical
+/// content have the same fingerprint and any change to a field changes it.
+/// This is the change-detection primitive shared by all real-time engines.
+///
+/// (0.1.6 hashed the serde JSON text, whose order of effect parameters is
+/// arbitrary: the same statute could have several fingerprints.)
 ///
 /// # Errors
-/// Returns [`crate::InteropError::SerializationError`] if the statute cannot be
-/// serialized to JSON.
+/// Returns [`crate::InteropError::SerializationError`] if the digest cannot
+/// be computed.
 pub fn region_fingerprint(statute: &Statute) -> crate::InteropResult<RegionFingerprint> {
-    let json = serde_json::to_vec(statute)
-        .map_err(|e| crate::InteropError::SerializationError(e.to_string()))?;
-    let mut hasher = Sha256::new();
-    hasher.update(b"legalis.realtime.region.v1");
-    hasher.update((json.len() as u64).to_le_bytes());
-    hasher.update(&json);
-    let digest = hasher.finalize();
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&digest);
-    Ok(out)
+    legalis_core::digest::statute_digest(statute)
+        .map(|digest| *digest.as_bytes())
+        .map_err(|e| crate::InteropError::SerializationError(e.to_string()))
 }
 
 /// Lower-hex encoding of a [`RegionFingerprint`].

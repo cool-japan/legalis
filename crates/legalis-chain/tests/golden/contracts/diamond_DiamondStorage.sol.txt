@@ -1,0 +1,24 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+
+/// @title DiamondStorage
+/// @notice Central storage for diamond pattern
+library DiamondStorage {
+    bytes32 constant DIAMOND_STORAGE_POSITION = keccak256("diamond.storage");
+
+    struct Storage {
+        mapping(address => bool) eligible;
+        mapping(bytes4 => address) facets;
+        /// @dev Set by the diamond's constructor; the facets only read it
+        address owner;
+        /// @dev Every selector in `facets`, for the loupe
+        bytes4[] selectors;
+    }
+
+    function diamondStorage() internal pure returns (Storage storage ds) {
+        bytes32 position = DIAMOND_STORAGE_POSITION;
+        assembly {
+            ds.slot := position
+        }
+    }
+}

@@ -1,0 +1,86 @@
+# @version ^0.3.0
+# @title AdaptivePayments
+# @notice A parameter that adapts itself: to the value that the governor decided
+# @dev Between two adaptations pass at least UPDATE_FREQUENCY blocks
+
+struct ParameterHistory:
+    value: uint256
+    block_number: uint256
+    timestamp: uint256
+
+parameter_name: public(String[64])
+INITIAL_VALUE: public(constant(uint256)) = 500
+MIN_VALUE: public(constant(uint256)) = 100
+MAX_VALUE: public(constant(uint256)) = 900
+UPDATE_FREQUENCY: public(constant(uint256)) = 10
+
+current_value: public(uint256)
+last_update_block: public(uint256)
+history: public(HashMap[uint256, ParameterHistory])
+history_length: public(uint256)
+
+# Decides about the value: the contract in which votes are counted, or its timelock
+governor: public(immutable(address))
+decided_value: public(uint256)
+
+event ValueDecided:
+    decision: uint256
+
+event ParameterUpdated:
+    old_value: uint256
+    new_value: uint256
+    block_number: uint256
+
+@external
+def __init__(decider: address):
+    assert decider != empty(address), "Governor required"
+    governor = decider
+    self.decided_value = INITIAL_VALUE
+    self.parameter_name = "payments"
+    self.current_value = INITIAL_VALUE
+    self.last_update_block = block.number
+    self.history[0] = ParameterHistory({
+        value: INITIAL_VALUE, block_number: block.number, timestamp: block.timestamp
+    })
+    self.history_length = 1
+
+@external
+def decide_value(decision: uint256):
+    """Decide about the value; the next adaptation takes it over"""
+    assert msg.sender == governor, "Not authorized"
+    assert decision >= MIN_VALUE and decision <= MAX_VALUE, "Out of range"
+    self.decided_value = decision
+    log ValueDecided(decision)
+
+@internal
+@view
+def _calculate_adaptation() -> uint256:
+    value: uint256 = 0
+    value = self.decided_value
+    return min(max(value, MIN_VALUE), MAX_VALUE)
+
+@external
+@view
+def calculate_adaptation() -> uint256:
+    """The value that an adaptation would give now, within the limits"""
+    return self._calculate_adaptation()
+
+@external
+@view
+def can_update() -> bool:
+    """Whether an adaptation is due"""
+    return block.number >= self.last_update_block + UPDATE_FREQUENCY
+
+@external
+def adapt_parameter():
+    """Adapt the parameter; anyone can call this when it is due"""
+    assert block.number >= self.last_update_block + UPDATE_FREQUENCY, "Too soon"
+    adapted: uint256 = self._calculate_adaptation()
+    self.last_update_block = block.number
+    if adapted != self.current_value:
+        log ParameterUpdated(self.current_value, adapted, block.number)
+        self.current_value = adapted
+        self.history[self.history_length] = ParameterHistory({
+            value: adapted, block_number: block.number, timestamp: block.timestamp
+        })
+        self.history_length += 1

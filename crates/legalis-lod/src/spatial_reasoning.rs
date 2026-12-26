@@ -6,10 +6,14 @@
 //! - Regulatory applicability based on location
 //! - Spatial conflict detection
 //! - Zone hierarchy inference
+//!
+//! Relations are computed from the geometries, see [`crate::geometry`].
 
-use crate::geosparql::{LegalZone, SpatialRelation};
-use crate::{RdfValue, Triple};
-use std::collections::HashMap;
+use crate::geometry::Shape;
+use crate::geosparql::{Geometry, LegalZone, SpatialRelation};
+use crate::iri::iri_ref;
+use crate::{LodError, LodResult, RdfValue, Triple};
+use std::collections::{HashMap, HashSet};
 
 /// Spatial reasoning engine for legal zones
 #[derive(Debug, Clone)]
@@ -50,36 +54,96 @@ impl SpatialReasoner {
         self.zones.insert(zone.uri.clone(), zone);
     }
 
-    /// Finds all zones applicable at a specific location
-    pub fn zones_at_location(&self, _lon: f64, _lat: f64) -> Vec<&LegalZone> {
-        // In a real implementation, this would use actual geometric calculations
-        // For now, we return zones that might contain the point based on simple checks
-        self.zones.values().collect()
+    /// The zones in the order of their IRIs.
+    fn sorted(&self) -> Vec<&LegalZone> {
+        let mut zones: Vec<_> = self.zones.values().collect();
+        zones.sort_by(|a, b| a.uri.cmp(&b.uri));
+        zones
     }
 
-    /// Infers spatial relationships between zones
-    pub fn infer_relationships(&mut self) {
-        let zone_list: Vec<_> = self.zones.values().collect();
+    /// Finds all zones whose extent contains a location or has it on its
+    /// border, ordered by IRI.
+    ///
+    /// A zone whose extent cannot be evaluated is left out.
+    /// [`Self::try_zones_at_location`] reports it instead: use that where a
+    /// missing zone would matter.
+    pub fn zones_at_location(&self, lon: f64, lat: f64) -> Vec<&LegalZone> {
+        let Ok(point) = Geometry::point(lon, lat).shape() else {
+            return Vec::new();
+        };
+        self.sorted()
+            .into_iter()
+            .filter(|zone| covers(zone, &point).unwrap_or(false))
+            .collect()
+    }
 
-        for (i, zone_a) in zone_list.iter().enumerate() {
-            for zone_b in zone_list.iter().skip(i + 1) {
-                // In a real implementation, we would calculate actual spatial relationships
-                // For now, we create placeholder relationships
-
-                // Check if zone_a might be within zone_b based on jurisdiction
-                if zone_a.jurisdiction == zone_b.uri {
-                    self.relationships.push(SpatialRelationship {
-                        subject: zone_a.uri.clone(),
-                        relation: SpatialRelation::Within,
-                        object: zone_b.uri.clone(),
-                        confidence: 0.9,
-                    });
-                }
+    /// Finds all zones whose extent contains a location or has it on its
+    /// border, ordered by IRI.
+    ///
+    /// # Errors
+    ///
+    /// The error names the zone whose extent is not a valid geometry or is
+    /// in a reference system other than WGS 84.
+    pub fn try_zones_at_location(&self, lon: f64, lat: f64) -> LodResult<Vec<&LegalZone>> {
+        let point = Geometry::point(lon, lat).shape()?;
+        let mut found = Vec::new();
+        for zone in self.sorted() {
+            if covers(zone, &point).map_err(|e| in_zone(zone, &e))? {
+                found.push(zone);
             }
         }
+        Ok(found)
     }
 
-    /// Finds zones that overlap with a given zone
+    /// Computes the spatial relationships between all zones, in place of
+    /// those computed before.
+    ///
+    /// Pairs with an extent that cannot be evaluated get no relationship;
+    /// [`Self::try_infer_relationships`] reports them instead.
+    pub fn infer_relationships(&mut self) {
+        let shapes: Vec<_> = self
+            .sorted()
+            .into_iter()
+            .filter_map(|zone| Some((zone.uri.clone(), zone.extent.shape().ok()?)))
+            .collect();
+        self.relationships = pairs(&shapes)
+            .filter_map(|(a, b)| relationship(a, b).ok().flatten())
+            .collect();
+    }
+
+    /// Computes the spatial relationships between all zones, in place of
+    /// those computed before.
+    ///
+    /// Zones that do not meet get no relationship, and one zone inside of
+    /// another is always written as the inner one `Within` the outer one.
+    /// The confidence is 1: the relation follows from the geometries.
+    ///
+    /// # Errors
+    ///
+    /// The error names the zone whose extent is not a valid geometry, or
+    /// tells that two extents are in different reference systems. The
+    /// relationships are not changed then.
+    pub fn try_infer_relationships(&mut self) -> LodResult<()> {
+        let mut shapes = Vec::with_capacity(self.zones.len());
+        for zone in self.sorted() {
+            let shape = zone.extent.shape().map_err(|e| in_zone(zone, &e))?;
+            shapes.push((zone.uri.clone(), shape));
+        }
+        let mut found = Vec::new();
+        for (a, b) in pairs(&shapes) {
+            found.extend(relationship(a, b)?);
+        }
+        self.relationships = found;
+        Ok(())
+    }
+
+    /// The relationships computed last.
+    pub fn relationships(&self) -> &[SpatialRelationship] {
+        &self.relationships
+    }
+
+    /// Finds zones that overlap with a given zone, after
+    /// [`Self::infer_relationships`]
     pub fn find_overlapping_zones(&self, zone_uri: &str) -> Vec<&LegalZone> {
         self.relationships
             .iter()
@@ -98,7 +162,8 @@ impl SpatialReasoner {
             .collect()
     }
 
-    /// Finds zones contained within a given zone
+    /// Finds zones contained within a given zone, after
+    /// [`Self::infer_relationships`]
     pub fn find_contained_zones(&self, zone_uri: &str) -> Vec<&LegalZone> {
         self.relationships
             .iter()
@@ -107,7 +172,13 @@ impl SpatialReasoner {
             .collect()
     }
 
-    /// Detects spatial conflicts (overlapping zones with conflicting regulations)
+    /// Detects spatial conflicts: zones of different types that overlap and
+    /// have no regulation in common. A zone inside of another one is not
+    /// reported, since a special rule for a part of an area is usual.
+    ///
+    /// These are candidates to look at; whether two regulations contradict
+    /// each other is not decided from their IRIs. Needs
+    /// [`Self::infer_relationships`] first.
     pub fn detect_conflicts(&self) -> Vec<ZoneConflict> {
         let mut conflicts = Vec::new();
 
@@ -115,27 +186,25 @@ impl SpatialReasoner {
             if rel.relation == SpatialRelation::Overlaps
                 && let (Some(zone_a), Some(zone_b)) =
                     (self.zones.get(&rel.subject), self.zones.get(&rel.object))
+                && !zone_a.regulations.is_empty()
+                && !zone_b.regulations.is_empty()
             {
-                // Check if zones have potentially conflicting regulations
-                if !zone_a.regulations.is_empty() && !zone_b.regulations.is_empty() {
-                    // Simple conflict detection: if zones overlap and have different regulations
-                    let common_regs: Vec<_> = zone_a
-                        .regulations
-                        .iter()
-                        .filter(|r| zone_b.regulations.contains(r))
-                        .collect();
+                let common_regs: Vec<_> = zone_a
+                    .regulations
+                    .iter()
+                    .filter(|r| zone_b.regulations.contains(r))
+                    .collect();
 
-                    if common_regs.is_empty() && zone_a.zone_type != zone_b.zone_type {
-                        conflicts.push(ZoneConflict {
-                            zone_a: zone_a.uri.clone(),
-                            zone_b: zone_b.uri.clone(),
-                            conflict_type: ConflictType::OverlappingRegulations,
-                            description: format!(
-                                "Zones '{}' and '{}' overlap with different regulations",
-                                zone_a.name, zone_b.name
-                            ),
-                        });
-                    }
+                if common_regs.is_empty() && zone_a.zone_type != zone_b.zone_type {
+                    conflicts.push(ZoneConflict {
+                        zone_a: zone_a.uri.clone(),
+                        zone_b: zone_b.uri.clone(),
+                        conflict_type: ConflictType::OverlappingRegulations,
+                        description: format!(
+                            "Zones '{}' and '{}' overlap with different regulations",
+                            zone_a.name, zone_b.name
+                        ),
+                    });
                 }
             }
         }
@@ -192,6 +261,44 @@ impl SpatialReasoner {
     }
 }
 
+type Placed = (String, Shape);
+
+fn pairs(shapes: &[Placed]) -> impl Iterator<Item = (&Placed, &Placed)> {
+    shapes
+        .iter()
+        .enumerate()
+        .flat_map(|(i, a)| shapes[i + 1..].iter().map(move |b| (a, b)))
+}
+
+fn relationship(a: &Placed, b: &Placed) -> LodResult<Option<SpatialRelationship>> {
+    let (inner, relation, outer) = match a.1.relation(&b.1)? {
+        SpatialRelation::Disjoint => return Ok(None),
+        SpatialRelation::Contains => (b, SpatialRelation::Within, a),
+        relation => (a, relation, b),
+    };
+    Ok(Some(SpatialRelationship {
+        subject: inner.0.clone(),
+        relation,
+        object: outer.0.clone(),
+        confidence: 1.0,
+    }))
+}
+
+fn covers(zone: &LegalZone, point: &Shape) -> LodResult<bool> {
+    zone.extent
+        .shape()?
+        .relates(SpatialRelation::Intersects, point)
+}
+
+fn in_zone(zone: &LegalZone, error: &LodError) -> LodError {
+    let text = format!("zone {}: {error}", zone.uri);
+    if error.is_unsupported() {
+        LodError::unsupported(text)
+    } else {
+        LodError::SerializationError(text)
+    }
+}
+
 /// A spatial conflict between legal zones
 #[derive(Debug, Clone, PartialEq)]
 pub struct ZoneConflict {
@@ -239,6 +346,7 @@ impl RegulationApplicability {
 PREFIX geof: <http://www.opengis.net/def/function/geosparql/>
 PREFIX legalis: <https://legalis.dev/ontology#>
 PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX dcterms: <http://purl.org/dc/terms/>
 
 SELECT ?zone ?zoneName ?regulation ?regulationTitle
 WHERE {{
@@ -248,7 +356,9 @@ WHERE {{
   ?geom geo:asWKT ?wkt .
   ?zone legalis:regulatedBy ?regulation .
   ?regulation dcterms:title ?regulationTitle .
-  FILTER (geof:sfContains(?wkt, "POINT ({} {})"^^geo:wktLiteral))
+  BIND ("POINT ({} {})"^^geo:wktLiteral AS ?point)
+  # On the border counts, and a border is not contained.
+  FILTER (geof:sfContains(?wkt, ?point) || geof:sfTouches(?wkt, ?point))
 }}
 "#,
             lon, lat
@@ -266,34 +376,35 @@ PREFIX dcterms: <http://purl.org/dc/terms/>
 SELECT DISTINCT ?regulation ?title
 WHERE {{
   ?zone a legalis:LegalZone .
-  ?zone eli:jurisdiction <{}> .
+  ?zone eli:jurisdiction {} .
   ?zone legalis:regulatedBy ?regulation .
   ?regulation dcterms:title ?title .
 }}
 "#,
-            jurisdiction_uri
+            iri_ref(jurisdiction_uri)
         )
     }
 
-    /// Generates a query to find zones where multiple regulations apply
+    /// Generates a query to find pairs of zones that share a part where
+    /// different regulations apply. Every pair is returned once.
     pub fn overlapping_regulations() -> String {
         r#"PREFIX geo: <http://www.opengis.net/ont/geosparql#>
+PREFIX geof: <http://www.opengis.net/def/function/geosparql/>
 PREFIX legalis: <https://legalis.dev/ontology#>
-PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
 
-SELECT ?point ?zone1 ?zone2 ?reg1 ?reg2
+SELECT ?zone1 ?zone2 ?reg1 ?reg2
 WHERE {
   ?zone1 a legalis:LegalZone .
-  ?zone1 geo:hasGeometry ?geom1 .
+  ?zone1 geo:hasGeometry/geo:asWKT ?wkt1 .
   ?zone1 legalis:regulatedBy ?reg1 .
 
   ?zone2 a legalis:LegalZone .
-  ?zone2 geo:hasGeometry ?geom2 .
+  ?zone2 geo:hasGeometry/geo:asWKT ?wkt2 .
   ?zone2 legalis:regulatedBy ?reg2 .
 
-  FILTER (?zone1 != ?zone2)
+  FILTER (str(?zone1) < str(?zone2))
   FILTER (?reg1 != ?reg2)
-  FILTER (geof:sfIntersects(?geom1, ?geom2))
+  FILTER (geof:sfIntersects(?wkt1, ?wkt2) && !geof:sfTouches(?wkt1, ?wkt2))
 }
 "#
         .to_string()
@@ -331,14 +442,16 @@ impl ZoneHierarchy {
             .unwrap_or_default()
     }
 
-    /// Gets all descendants of a zone (recursive)
+    /// Gets all descendants of a zone, each once; a cycle in the hierarchy
+    /// ends the walk
     pub fn descendants(&self, parent: &str) -> Vec<String> {
         let mut result = Vec::new();
         let mut to_visit = vec![parent.to_string()];
+        let mut seen = HashSet::from([parent.to_string()]);
 
         while let Some(current) = to_visit.pop() {
-            if let Some(children) = self.containment.get(&current) {
-                for child in children {
+            for child in self.containment.get(&current).into_iter().flatten() {
+                if seen.insert(child.clone()) {
                     result.push(child.clone());
                     to_visit.push(child.clone());
                 }
@@ -352,7 +465,9 @@ impl ZoneHierarchy {
     pub fn to_triples(&self) -> Vec<Triple> {
         let mut triples = Vec::new();
 
-        for (parent, children) in &self.containment {
+        let mut containment: Vec<_> = self.containment.iter().collect();
+        containment.sort();
+        for (parent, children) in containment {
             for child in children {
                 triples.push(Triple {
                     subject: child.clone(),

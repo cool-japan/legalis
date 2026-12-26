@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<ExchangeContent xmlns:niem="http://niem.gov/niem/niem-core/2.0">
+  <Statute>
+    <StatuteCodeIdentification>ADULT-RIGHTS</StatuteCodeIdentification>
+    <StatuteDescriptionText>Right to sign</StatuteDescriptionText>
+  </Statute>
+  <Statute>
+    <StatuteCodeIdentification>TAX-DUTY</StatuteCodeIdentification>
+    <StatuteDescriptionText>Pay the tax</StatuteDescriptionText>
+  </Statute>
+  <Statute>
+    <StatuteCodeIdentification>BAN</StatuteCodeIdentification>
+    <StatuteDescriptionText>Sell alcohol</StatuteDescriptionText>
+  </Statute>
+</ExchangeContent>

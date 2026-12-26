@@ -1,0 +1,1 @@
+<LegalCiteDocument><legalCite><citations><id>adult-rights</id><title>Adult Rights</title><citation_type>statute</citation_type></citations><citations><id>tax-duty</id><title>Tax Duty</title><citation_type>statute</citation_type></citations><citations><id>ban</id><title>Ban</title><citation_type>statute</citation_type></citations></legalCite></LegalCiteDocument>

@@ -3,8 +3,12 @@
 //! This module provides interfaces for integrating neural models with RDF knowledge graphs
 //! for enhanced legal reasoning capabilities.
 
-use crate::{RdfValue, Triple};
-use std::collections::HashMap;
+use crate::{LodResult, RdfValue, Triple};
+use std::collections::{HashMap, HashSet};
+
+mod predict;
+
+type Binding = HashMap<String, RdfValue>;
 
 /// Neural-symbolic reasoner that combines embeddings with logical rules.
 pub struct NeuralSymbolicReasoner {
@@ -85,137 +89,95 @@ impl NeuralSymbolicReasoner {
             .collect()
     }
 
-    fn match_patterns(
-        &self,
-        patterns: &[TriplePattern],
-        triples: &[Triple],
-    ) -> Vec<HashMap<String, String>> {
-        if patterns.is_empty() {
-            return vec![HashMap::new()];
+    fn match_patterns(&self, patterns: &[TriplePattern], triples: &[Triple]) -> Vec<Binding> {
+        let mut bindings = vec![Binding::new()];
+        for pattern in patterns {
+            bindings = bindings
+                .iter()
+                .flat_map(|binding| {
+                    triples
+                        .iter()
+                        .filter_map(move |triple| match_pattern(pattern, triple, binding))
+                })
+                .collect();
         }
-
-        // Simple implementation: match first pattern, then recursively match rest
-        let mut all_bindings = Vec::new();
-        for triple in triples {
-            if let Some(binding) = self.match_pattern(&patterns[0], triple, &HashMap::new()) {
-                if patterns.len() == 1 {
-                    all_bindings.push(binding);
-                } else {
-                    // Recursively match remaining patterns
-                    for mut sub_binding in self.match_patterns(&patterns[1..], triples) {
-                        // Merge bindings
-                        let mut merged = binding.clone();
-                        if self.compatible_bindings(&merged, &sub_binding) {
-                            merged.extend(sub_binding.drain());
-                            all_bindings.push(merged);
-                        }
-                    }
-                }
-            }
-        }
-
-        all_bindings
+        bindings
     }
 
-    fn match_pattern(
-        &self,
-        pattern: &TriplePattern,
-        triple: &Triple,
-        binding: &HashMap<String, String>,
-    ) -> Option<HashMap<String, String>> {
-        let mut new_binding = binding.clone();
-
-        // Match subject
-        if !self.match_element(&pattern.subject, &triple.subject, &mut new_binding) {
-            return None;
-        }
-
-        // Match predicate
-        if !self.match_element(&pattern.predicate, &triple.predicate, &mut new_binding) {
-            return None;
-        }
-
-        // Match object (extract URI from RdfValue)
-        let obj_str = match &triple.object {
-            RdfValue::Uri(uri) => uri.clone(),
-            RdfValue::Literal(lit, _) => lit.clone(),
-            RdfValue::TypedLiteral(lit, _) => lit.clone(),
-            RdfValue::BlankNode(id) => format!("_:{}", id),
-        };
-
-        if !self.match_element(&pattern.object, &obj_str, &mut new_binding) {
-            return None;
-        }
-
-        Some(new_binding)
-    }
-
-    fn match_element(
-        &self,
-        element: &PatternElement,
-        value: &str,
-        binding: &mut HashMap<String, String>,
-    ) -> bool {
-        match element {
-            PatternElement::Variable(var) => {
-                if let Some(bound_value) = binding.get(var) {
-                    bound_value == value
-                } else {
-                    binding.insert(var.clone(), value.to_string());
-                    true
-                }
-            }
-            PatternElement::Constant(constant) => constant == value,
-        }
-    }
-
-    fn compatible_bindings(
-        &self,
-        binding1: &HashMap<String, String>,
-        binding2: &HashMap<String, String>,
-    ) -> bool {
-        for (var, val1) in binding1 {
-            if let Some(val2) = binding2.get(var)
-                && val1 != val2
-            {
-                return false;
-            }
-        }
-        true
-    }
-
-    fn instantiate_pattern(
-        &self,
-        pattern: &TriplePattern,
-        binding: &HashMap<String, String>,
-    ) -> Option<Triple> {
-        let subject = self.instantiate_element(&pattern.subject, binding)?;
-        let predicate = self.instantiate_element(&pattern.predicate, binding)?;
-        let object_str = self.instantiate_element(&pattern.object, binding)?;
-
-        Some(Triple {
-            subject,
-            predicate,
-            object: RdfValue::Uri(object_str),
-        })
-    }
-
-    fn instantiate_element(
-        &self,
-        element: &PatternElement,
-        binding: &HashMap<String, String>,
-    ) -> Option<String> {
-        match element {
-            PatternElement::Variable(var) => binding.get(var).cloned(),
+    fn instantiate_pattern(&self, pattern: &TriplePattern, binding: &Binding) -> Option<Triple> {
+        // Literals are neither subjects nor predicates.
+        let name = |element: &PatternElement| match element {
             PatternElement::Constant(constant) => Some(constant.clone()),
-        }
+            PatternElement::Variable(var) => match binding.get(var)? {
+                RdfValue::Uri(uri) => Some(uri.clone()),
+                RdfValue::BlankNode(label) => Some(format!("_:{label}")),
+                RdfValue::Literal(..) | RdfValue::TypedLiteral(..) => None,
+            },
+        };
+        let object = match &pattern.object {
+            PatternElement::Constant(constant) => RdfValue::Uri(constant.clone()),
+            PatternElement::Variable(var) => binding.get(var)?.clone(),
+        };
+        Some(Triple {
+            subject: name(&pattern.subject)?,
+            predicate: name(&pattern.predicate)?,
+            object,
+        })
     }
 }
 
+/// The binding extended by what matching `pattern` against `triple` binds.
+fn match_pattern(pattern: &TriplePattern, triple: &Triple, binding: &Binding) -> Option<Binding> {
+    let resource = |name: &str| match name.strip_prefix("_:") {
+        Some(label) => RdfValue::BlankNode(label.to_string()),
+        None => RdfValue::Uri(name.to_string()),
+    };
+    let mut binding = binding.clone();
+    let parts = [
+        (&pattern.subject, resource(&triple.subject)),
+        (&pattern.predicate, resource(&triple.predicate)),
+        (&pattern.object, triple.object.clone()),
+    ];
+    for (element, value) in parts {
+        match element {
+            PatternElement::Constant(constant) => {
+                let text = match &value {
+                    RdfValue::Uri(text)
+                    | RdfValue::Literal(text, _)
+                    | RdfValue::TypedLiteral(text, _) => text.clone(),
+                    RdfValue::BlankNode(label) => format!("_:{label}"),
+                };
+                if *constant != text {
+                    return None;
+                }
+            }
+            PatternElement::Variable(var) => {
+                if *binding.entry(var.clone()).or_insert_with(|| value.clone()) != value {
+                    return None;
+                }
+            }
+        }
+    }
+    Some(binding)
+}
+
 /// Neural link predictor for predicting missing links in knowledge graphs.
+///
+/// [`Self::predict`] trains TransE embeddings (Bordes et al., 2013) on the
+/// links of the graph and ranks links that are not in it. For a relation, the
+/// subjects considered are those that share a predicate with a subject of the
+/// relation, and the objects those the relation already points to.
+///
+/// The confidence of a prediction is a logistic function of its score, fitted
+/// to tell the triples trained on from corrupted ones (Platt scaling). Being
+/// fitted on the training data it is optimistic: it ranks candidates and is
+/// not a measured probability.
 pub struct NeuralLinkPredictor {
-    /// Predicted links with confidence scores
+    /// Predicted and added links with confidence scores
     predictions: Vec<(Triple, f64)>,
+    /// Those that [`Self::add_prediction`] added
+    added: Vec<(Triple, f64)>,
+    seed: u64,
 }
 
 impl NeuralLinkPredictor {
@@ -223,110 +185,53 @@ impl NeuralLinkPredictor {
     pub fn new() -> Self {
         Self {
             predictions: Vec::new(),
+            added: Vec::new(),
+            seed: 0,
         }
     }
 
-    /// Predicts missing links based on pattern analysis and co-occurrence.
-    /// Uses heuristic-based prediction to find likely missing connections.
-    /// In a production system, this would use trained neural embeddings.
+    /// Sets the seed of the training. It is 0 when not set.
+    #[must_use]
+    pub fn with_seed(mut self, seed: u64) -> Self {
+        self.seed = seed;
+        self
+    }
+
+    /// Predicts missing links: those with a confidence above 0.5, at most
+    /// three objects for a subject and relation and 1000 in all, the most
+    /// confident first, together with those added by hand.
+    ///
+    /// A graph with too many candidates to score gives none of its own;
+    /// [`Self::try_predict`] reports it.
     pub fn predict(&mut self, triples: &[Triple]) -> &[(Triple, f64)] {
-        // Keep manually added predictions, only clear if empty or analyzing new data
-        let manual_predictions = self.predictions.clone();
-        self.predictions.clear();
-
-        // Build co-occurrence statistics
-        let mut subject_predicate_stats: HashMap<(String, String), Vec<String>> = HashMap::new();
-        let mut predicate_object_stats: HashMap<(String, String), Vec<String>> = HashMap::new();
-
-        for triple in triples {
-            // Track subject-predicate pairs and their objects
-            subject_predicate_stats
-                .entry((triple.subject.clone(), triple.predicate.clone()))
-                .or_default()
-                .push(object_to_string(&triple.object));
-
-            // Track predicate-object pairs and their subjects
-            predicate_object_stats
-                .entry((triple.predicate.clone(), object_to_string(&triple.object)))
-                .or_default()
-                .push(triple.subject.clone());
+        if self.try_predict(triples).is_err() {
+            self.predictions = self.added.clone();
         }
-
-        // Predict missing links based on similar patterns
-        for triple in triples {
-            // Look for symmetric patterns (e.g., if A relates-to B, predict B relates-to A)
-            if let RdfValue::Uri(ref obj_uri) = triple.object {
-                // Check if reverse relationship exists
-                let reverse_exists = triples.iter().any(|t| {
-                    t.subject == *obj_uri
-                        && t.predicate == triple.predicate
-                        && object_to_string(&t.object) == triple.subject
-                });
-
-                if !reverse_exists && is_symmetric_predicate(&triple.predicate) {
-                    self.predictions.push((
-                        Triple {
-                            subject: obj_uri.clone(),
-                            predicate: triple.predicate.clone(),
-                            object: RdfValue::Uri(triple.subject.clone()),
-                        },
-                        0.75, // High confidence for symmetric predicates
-                    ));
-                }
-            }
-
-            // Predict based on common co-occurrence patterns
-            if let Some(common_objects) =
-                subject_predicate_stats.get(&(triple.subject.clone(), triple.predicate.clone()))
-            {
-                // If a subject-predicate pair commonly has multiple objects,
-                // predict similar objects for similar subjects
-                if common_objects.len() > 1 {
-                    for obj in common_objects.iter().take(3) {
-                        if obj != &object_to_string(&triple.object) {
-                            // Check if this prediction already exists
-                            let exists = triples.iter().any(|t| {
-                                t.subject == triple.subject
-                                    && t.predicate == triple.predicate
-                                    && object_to_string(&t.object) == *obj
-                            });
-
-                            if !exists {
-                                self.predictions.push((
-                                    Triple {
-                                        subject: triple.subject.clone(),
-                                        predicate: triple.predicate.clone(),
-                                        object: RdfValue::Uri(obj.clone()),
-                                    },
-                                    0.6, // Medium confidence for co-occurrence
-                                ));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Add back manual predictions
-        self.predictions.extend(manual_predictions);
-
-        // Deduplicate and sort by confidence
-        self.predictions
-            .sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-        self.predictions.dedup_by(|a, b| {
-            a.0.subject == b.0.subject
-                && a.0.predicate == b.0.predicate
-                && object_to_string(&a.0.object) == object_to_string(&b.0.object)
-        });
-
-        // Limit to top 100 predictions
-        self.predictions.truncate(100);
-
         &self.predictions
+    }
+
+    /// As [`Self::predict`].
+    ///
+    /// # Errors
+    ///
+    /// [`crate::LodError::is_unsupported`] when the graph has more than a
+    /// million candidates, and [`crate::LodError::SerializationError`] when
+    /// the training gives no finite scores. The predictions are not changed
+    /// then.
+    pub fn try_predict(&mut self, triples: &[Triple]) -> LodResult<&[(Triple, f64)]> {
+        let mut predictions = predict::links(triples, self.seed)?;
+        for (triple, confidence) in &self.added {
+            predictions.retain(|(t, _)| t != triple);
+            predictions.push((triple.clone(), *confidence));
+        }
+        predictions.sort_by(|a, b| b.1.total_cmp(&a.1));
+        self.predictions = predictions;
+        Ok(&self.predictions)
     }
 
     /// Adds a predicted link.
     pub fn add_prediction(&mut self, triple: Triple, confidence: f64) {
+        self.added.push((triple.clone(), confidence));
         self.predictions.push((triple, confidence));
     }
 
@@ -366,12 +271,22 @@ impl KnowledgeGraphCompletion {
     }
 
     /// Completes a knowledge graph by inferring missing triples.
+    ///
+    /// Symbolic completions are those of the rules, and the reverse of every
+    /// link of a symmetric predicate (`owl:sameAs`, `skos:related`,
+    /// `skos:exactMatch`, `skos:closeMatch`, or one the graph declares an
+    /// `owl:SymmetricProperty`), which follows with certainty. Neural ones are
+    /// those of [`NeuralLinkPredictor::predict`].
     pub fn complete(&mut self, triples: &[Triple]) -> Vec<(Triple, f64, CompletionMethod)> {
         let mut completions = Vec::new();
 
         // Symbolic reasoning
         for (triple, conf) in self.reasoner.infer(triples) {
             completions.push((triple, conf, CompletionMethod::SymbolicReasoning));
+        }
+
+        for triple in symmetric_reverses(triples) {
+            completions.push((triple, 1.0, CompletionMethod::SymbolicReasoning));
         }
 
         // Neural prediction
@@ -402,31 +317,45 @@ pub enum CompletionMethod {
     NeuralPrediction,
 }
 
-/// Helper function to convert RdfValue to string for comparison
-fn object_to_string(value: &RdfValue) -> String {
-    match value {
-        RdfValue::Uri(uri) => uri.clone(),
-        RdfValue::Literal(lit, None) => lit.clone(),
-        RdfValue::Literal(lit, Some(lang)) => format!("{}@{}", lit, lang),
-        RdfValue::TypedLiteral(lit, dtype) => format!("{}^^{}", lit, dtype),
-        RdfValue::BlankNode(id) => format!("_:{}", id),
-    }
-}
-
-/// Checks if a predicate is likely to be symmetric
-fn is_symmetric_predicate(predicate: &str) -> bool {
-    let symmetric_predicates = [
+/// The reverses of the links of symmetric predicates that the graph lacks.
+fn symmetric_reverses(triples: &[Triple]) -> Vec<Triple> {
+    let full = |name: &str| crate::rdf_io::standard_iri(name).unwrap_or_else(|| name.to_string());
+    let (kind, symmetric_class) = (full("rdf:type"), full("owl:SymmetricProperty"));
+    let mut symmetric: HashSet<String> = [
         "owl:sameAs",
         "skos:related",
-        "legalis:relatedTo",
-        "foaf:knows",
-        "sibling",
-        "colleague",
-        "spouse",
-        "partner",
-    ];
-
-    symmetric_predicates.iter().any(|&p| predicate.contains(p))
+        "skos:exactMatch",
+        "skos:closeMatch",
+    ]
+    .iter()
+    .map(|p| full(p))
+    .collect();
+    symmetric.extend(triples.iter().filter_map(|t| {
+        let declares = full(&t.predicate) == kind
+            && matches!(&t.object, RdfValue::Uri(o) if full(o) == symmetric_class);
+        declares.then(|| full(&t.subject))
+    }));
+    let mut known: HashSet<(&str, &str, String)> = triples
+        .iter()
+        .filter_map(|t| match &t.object {
+            RdfValue::Uri(o) => Some((t.subject.as_str(), t.predicate.as_str(), o.clone())),
+            _ => None,
+        })
+        .collect();
+    let mut reverses = Vec::new();
+    for triple in triples {
+        if let RdfValue::Uri(object) = &triple.object
+            && symmetric.contains(&full(&triple.predicate))
+            && known.insert((object, &triple.predicate, triple.subject.clone()))
+        {
+            reverses.push(Triple {
+                subject: object.clone(),
+                predicate: triple.predicate.clone(),
+                object: RdfValue::Uri(triple.subject.clone()),
+            });
+        }
+    }
+    reverses
 }
 
 #[cfg(test)]
@@ -580,6 +509,53 @@ mod tests {
         let inferred = reasoner.infer(&triples);
 
         assert!(!inferred.is_empty());
+    }
+
+    #[test]
+    fn symmetric_links_are_reversed_and_literals_stay_literals() {
+        let mut completion = KnowledgeGraphCompletion::new(0.5);
+        let variable = |name: &str| PatternElement::Variable(name.to_string());
+        completion.add_rule(RuleTemplate {
+            head: TriplePattern {
+                subject: variable("x"),
+                predicate: PatternElement::Constant("ex:name".to_string()),
+                object: variable("n"),
+            },
+            body: vec![TriplePattern {
+                subject: variable("x"),
+                predicate: PatternElement::Constant("rdfs:label".to_string()),
+                object: variable("n"),
+            }],
+            confidence: 0.9,
+        });
+        let triples = vec![
+            sample_triple("ex:a", "owl:sameAs", "ex:b"),
+            Triple {
+                subject: "ex:a".to_string(),
+                predicate: "rdfs:label".to_string(),
+                object: RdfValue::string("A"),
+            },
+        ];
+        let completions = completion.complete(&triples);
+        let symbolic: Vec<_> = completions
+            .iter()
+            .filter(|c| c.2 == CompletionMethod::SymbolicReasoning)
+            .map(|c| c.0.clone())
+            .collect();
+        assert!(symbolic.contains(&sample_triple("ex:b", "owl:sameAs", "ex:a")));
+        assert!(symbolic.iter().any(|t| t.object == RdfValue::string("A")));
+    }
+
+    #[test]
+    fn a_second_prediction_keeps_only_what_was_added() {
+        let mut predictor = NeuralLinkPredictor::new();
+        predictor.add_prediction(sample_triple("A", "knows", "B"), 0.9);
+        let chain: Vec<_> = (0..6)
+            .map(|i| sample_triple(&format!("n{i}"), "next", &format!("n{}", i + 1)))
+            .collect();
+        let first = predictor.predict(&chain).to_vec();
+        assert_eq!(predictor.predict(&chain), first);
+        assert_eq!(predictor.predict(&[]).len(), 1);
     }
 
     #[test]

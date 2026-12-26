@@ -1,0 +1,89 @@
+# Incident Response Playbook
+
+**Contract:** Bank
+**Platform:** Solidity
+**Date:** 2026-04-01
+
+## Contacts
+
+- Chair, by telephone
+
+## The Contract
+
+| Function | Line | Who can call it | Writes | Calls outside | Takes ether |
+|----------|------|-----------------|--------|---------------|-------------|
+| receive | 20 | **anyone** | none | none | yes |
+| pay | 21 | **anyone** | accounts, total, Owned.spent | IERC20.transferFrom | no |
+| sweep | 33 | the caller is checked | accounts | address.call | no |
+
+- [ ] Decide which of these calls would be an emergency, and how fast somebody has to act.
+
+## Detection
+
+To watch:
+
+- [ ] Events of the contract: Paid
+- [ ] Calls that leave no event, so watch the transactions: sweep
+- [ ] Calls that change who has a role: none
+- [ ] Calls that run the code of others: pay, sweep
+- [ ] The balance of the contract, which these can raise: receive
+
+- [ ] Decide which numbers are unusual for this contract, and who is told.
+
+## Containment
+
+Stop the contract:
+
+- The source has no function whose name says that it stops the contract. Decide beforehand what to
+  do instead.
+
+Bring ether and tokens to safety:
+
+- [ ] `function sweep(address payable to) external onlyOwner` (line 33); the caller is checked
+
+Close the way in:
+
+- [ ] These stay open to anyone until the contract is stopped: receive, pay
+- [ ] Change the keys of the roles if one may be known: Owned.owner
+
+Tell those concerned:
+
+- [ ] The people listed above
+- [ ] The users, without the details of a fault that is still open
+
+## Recovery
+
+- [ ] Find the cause, and write a test that shows it
+- [ ] Repair the source, and have others review it
+
+Put the repaired contract in place:
+
+- The source has no function whose name says that it replaces the code: deploy a new contract, and move
+  the state and the users to it.
+
+Open the contract again:
+
+- The source has no function whose name says that it opens the contract again.
+
+- [ ] Compare the state with that before the incident, and settle what users lost
+
+## Post-Mortem
+
+To fill in afterwards:
+
+| Question | Answer |
+|----------|--------|
+| First sign, with its time and block | |
+| Who noticed it, and how | |
+| First and last transaction of the incident | |
+| When the contract was stopped | |
+| Functions and variables concerned | |
+| Cause | |
+| Users and amounts concerned | |
+| What worked, what did not | |
+| What changes, who does it, and by when | |
+
+## Limits
+
+Written from the source alone; functions are recognised by their names. Try each step on a test
+network before it is needed.

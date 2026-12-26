@@ -1,0 +1,28 @@
+# Test suite for coin_payment, derived from its source.
+# Needs: pip install eth-ape ape-vyper
+# Run with: ape test
+import pytest
+import ape
+from ape import accounts, project
+
+
+@pytest.fixture
+def contract(accounts):
+    return accounts[0].deploy(project.coin_payment)
+
+
+def test_deployment(contract, accounts):
+    assert contract.owner() == accounts[0]
+
+
+def test_eligibility_valid(contract, accounts, chain):
+    assert contract.check_eligibility.call(sender=accounts[0]) is True
+
+
+def test_only_the_owner_applies_the_effect(contract, accounts):
+    with ape.reverts():
+        contract.apply_effect(accounts[1], sender=accounts[2])
+
+
+# Not tested: what apply_effect does when the owner calls it. The effect is not a
+# flag in the variable `eligible`.

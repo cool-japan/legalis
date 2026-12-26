@@ -1,0 +1,145 @@
+# Threat Model
+
+**Contract:** Bank
+**Platform:** Solidity
+**Kind of model:** Pasta
+**Date:** 2026-04-01
+
+## Entry Points
+
+| Function | Line | Who can call it | Writes | Calls outside | Takes ether |
+|----------|------|-----------------|--------|---------------|-------------|
+| receive | 20 | **anyone** | none | none | yes |
+| pay | 21 | **anyone** | accounts, total, Owned.spent | IERC20.transferFrom | no |
+| sweep | 33 | the caller is checked | accounts | address.call | no |
+
+## Assets
+
+- Ether comes in through: receive
+- Ether or tokens move in: pay, sweep
+- Roles, the variables that decide who may call: Owned.owner
+- Other state that calls can change: accounts, total, Owned.spent
+- Code of others that the contract relies on: IERC20.transferFrom, address.call
+
+What they are worth, and to whom, is not in the source.
+
+## PASTA
+
+### Stage 1: Objectives
+
+- [ ] State what the contract is for and what a failure costs; the source does not say.
+
+### Stage 2: Technical Scope
+
+- Functions that change something: 3
+- State variables: 5
+- Calls of other contracts: 2
+- Bases without a source: none
+
+### Stage 3: Decomposition
+
+See the entry points above. Roles: Owned.owner
+
+### Stage 4: Threats
+
+#### Spoofing
+
+Somebody acts as another.
+
+- whoever holds the key of a role can use it: Owned.owner
+- [ ] Who holds the keys of the roles, and what happens when one is lost?
+
+#### Tampering
+
+Somebody changes what is not theirs to change.
+
+- anyone can call these, and they change the state: pay
+- [ ] May everybody change these variables for every key, or only for themselves?
+
+#### Repudiation
+
+Nobody can show afterwards what happened.
+
+- these change the state without an event: sweep
+- [ ] Which steps have to be shown later, and does an event name who took them?
+
+#### Information Disclosure
+
+Somebody reads what should stay secret.
+
+- these have no getter, but everybody can read them in the storage: accounts, Owned.owner, Owned.spent
+- [ ] Is any argument or variable personal or secret? It is public for ever.
+
+#### Denial of Service
+
+Somebody makes the contract useless.
+
+- these fail when the contract they call fails, unless the result is handled: pay, sweep
+- [ ] Can a caller make a list so long, or a receiver so hostile, that others are stuck?
+
+#### Elevation of Privilege
+
+Somebody gains a power that was not given.
+
+- The source shows no place for it that the rules know.
+- [ ] How is a role handed on, and can that be undone?
+
+### Stage 5: Weaknesses
+
+- **High** pay writes total after an external call (line 30)
+- **High** sweep writes accounts after an external call (line 36)
+
+### Stage 6: Attacks
+
+Each branch under a goal is one way to it (OR); the steps on a branch are all needed (AND).
+
+```
+Goal: Take a role
+`- no function of the source leads there
+Goal: Take ether or tokens
+|- pay (line 21): call it from any account; it can be entered again during its calls
+`- sweep (line 33): pass the check of the caller, or steal its key; it can be entered again during its calls
+Goal: Stop others from using the contract
+|- pay (line 21): call it from any account; it can be entered again during its calls
+`- sweep (line 33): pass the check of the caller, or steal its key; it can be entered again during its calls
+```
+
+
+### Stage 7: Risk
+
+- [ ] Rate the likelihood and the damage of each point of stages 4 to 6; the severities above
+  are those of the rules, not of this contract's use.
+
+## Scenarios
+
+### pay writes total after an external call (line 30)
+
+- Kind: Runtime Exploit (High)
+- Why: the transferFrom in line 25 can call back while total still has its old value
+- Remedy: write the state before the call, or use a reentrancy guard
+
+### sweep writes accounts after an external call (line 36)
+
+- Kind: Runtime Exploit (High)
+- Why: the call in line 34 can call back while accounts still has its old value
+- Remedy: write the state before the call, or use a reentrancy guard
+
+## Mitigations
+
+In the source, for the functions that change something:
+
+- Check of the caller, with: sweep; without: pay
+- Guard against re-entry by its name, with: none; without: pay, sweep
+- Event, with: pay; without: sweep
+
+To decide:
+
+- [ ] More than one key for each role
+- [ ] A delay before a change by a role takes effect
+- [ ] A way to stop the contract, and who may use it
+- [ ] Watching the events, and somebody who acts on them
+
+## Limits
+
+Written from the source alone, by rules. Go through it with the people who know what the
+contract is for, and write it anew when the source changes.

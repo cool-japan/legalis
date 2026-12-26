@@ -1,0 +1,66 @@
+# SMTChecker
+
+Contract: MeansTest
+
+## Assertions
+
+Save this as `src/MeansTestChecks.sol`:
+
+```solidity
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+import {MeansTest} from "./MeansTest.sol";
+
+contract MeansTestChecks is MeansTest {
+    function only_owner_applyEffect(address a0) public {
+        applyEffect(a0);
+        assert(msg.sender == owner);
+    }
+
+    /// What checkEligibility accepts meets its rule
+    function eligibility(uint256 age, string memory attr_class, uint256 duration_years, bool has_class, bool has_disability_card_1ae62388, uint256 income, uint256 num_assets, uint256 num_debts) public {
+        if (checkEligibility(age, attr_class, duration_years, has_class, has_disability_card_1ae62388, income, num_assets, num_debts)) assert((((age >= 65) ? uint256(5) : uint256(0)) + ((has_disability_card_1ae62388) ? uint256(3) : uint256(0)) + ((income <= 10000) ? uint256(2) : uint256(0)) >= 5) && (2 * num_assets < num_debts + 3000) && (income != 2000) && (duration_years == 3) && (num_assets <= 1525) && (block.timestamp <= 1962255844) && (block.timestamp >= 1704067200) && (!has_class || (keccak256(bytes(attr_class)) != 0xf73fdb35152ce6e1f5faa0cb05256df9b576f1f2bdb022521bf224a1bcb3a991)));
+    }
+}
+```
+
+## solc
+
+```bash
+solc --model-checker-engine chc --model-checker-targets assert,divByZero,popEmptyArray,outOfBounds \
+     --model-checker-contracts src/MeansTestChecks.sol:MeansTestChecks --model-checker-timeout 20000 \
+     --model-checker-show-proved-safe --model-checker-show-unproved src/MeansTestChecks.sol
+```
+
+## Foundry
+
+```toml
+[profile.default.model_checker]
+contracts = { 'src/MeansTestChecks.sol' = ['MeansTestChecks'] }
+engine = 'chc'
+timeout = 20000
+targets = ['assert', 'divByZero', 'popEmptyArray', 'outOfBounds']
+show_proved_safe = true
+```
+
+## Hardhat
+
+```javascript
+module.exports = {
+  solidity: {
+    settings: {
+      modelChecker: {
+        contracts: { 'src/MeansTestChecks.sol': ['MeansTestChecks'] },
+        engine: 'chc',
+        timeout: 20000,
+        targets: ['assert', 'divByZero', 'popEmptyArray', 'outOfBounds'],
+        showProvedSafe: true,
+      },
+    },
+  },
+};
+```
+
+solc needs Z3 or another solver of Horn clauses on the machine; without one it warns and
+proves nothing. What it proves it reports as `check is safe`.

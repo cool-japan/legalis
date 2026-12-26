@@ -1,0 +1,68 @@
+{
+  "ulf_version": "1.0.0",
+  "metadata": {
+    "id": "tax-duty",
+    "title": "Tax Duty",
+    "source_format": "Legalis",
+    "jurisdiction": null,
+    "document_type": "statute",
+    "created_at": "2026-12-25T07:12:06.934708Z",
+    "modified_at": "2026-12-25T07:12:06.934708Z",
+    "authors": [],
+    "version": "1.0",
+    "language": "en",
+    "custom": {}
+  },
+  "provisions": [
+    {
+      "id": "tax-duty",
+      "title": "Tax Duty",
+      "provision_type": "obligation",
+      "conditions": [
+        {
+          "condition_type": "custom",
+          "description": "Income { operator: GreaterThan, value: 50000 }",
+          "operator": null,
+          "sub_conditions": [],
+          "parameters": {}
+        },
+        {
+          "condition_type": "custom",
+          "description": "HasAttribute { key: \"resident\" }",
+          "operator": null,
+          "sub_conditions": [],
+          "parameters": {}
+        }
+      ],
+      "effects": [
+        {
+          "effect_type": "obligation",
+          "description": "Pay the tax",
+          "target": null,
+          "action": "Pay the tax",
+          "parameters": {}
+        }
+      ],
+      "exceptions": [],
+      "discretion": null,
+      "temporal": {
+        "start": null,
+        "end": null,
+        "duration": null,
+        "renewal": null
+      },
+      "scope": {
+        "geographic": [],
+        "subject_matter": [],
+        "entities": [],
+        "custom": {}
+      },
+      "provenance": null,
+      "format_specific": {}
+    }
+  ],
+  "structure": null,
+  "cross_references": [],
+  "annotations": [],
+  "extensions": {}
+}

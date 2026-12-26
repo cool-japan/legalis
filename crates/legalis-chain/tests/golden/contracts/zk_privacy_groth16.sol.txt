@@ -1,0 +1,95 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+/// @dev Written by verifiers::groth16_verifier
+interface IGroth16Verifier {
+    function verifyProof(
+        uint256[2] calldata a,
+        uint256[2][2] calldata b,
+        uint256[2] calldata c,
+        uint256[] calldata publicInputs
+    ) external view returns (bool);
+}
+
+/// @title Sample - Privacy-Preserving Contract
+/// @notice Keeps commitments and checks Groth16 proofs about them
+/// @dev Both circuits have to range-check the values they commit to
+contract Sample {
+    IGroth16Verifier public immutable transferVerifier;
+    IGroth16Verifier public immutable balanceVerifier;
+
+    address public immutable issuer;
+
+    /// @notice Commitments that can be spent
+    mapping(bytes32 => bool) public commitments;
+    /// @notice Commitments that exist or existed
+    mapping(bytes32 => bool) public known;
+    mapping(bytes32 => bool) public nullifiers;
+
+    event CommitmentCreated(bytes32 indexed commitment);
+    event NullifierUsed(bytes32 indexed nullifier);
+
+    constructor(address transferVerifierAddress, address balanceVerifierAddress) {
+        require(transferVerifierAddress.code.length > 0, "Verifier required");
+        transferVerifier = IGroth16Verifier(transferVerifierAddress);
+        require(balanceVerifierAddress.code.length > 0, "Verifier required");
+        balanceVerifier = IGroth16Verifier(balanceVerifierAddress);
+        issuer = msg.sender;
+    }
+
+    /// @notice Issue a commitment
+    function createCommitment(bytes32 commitment) external {
+        require(msg.sender == issuer, "Not authorized");
+        require(!known[commitment], "Commitment exists");
+        known[commitment] = true;
+        commitments[commitment] = true;
+        emit CommitmentCreated(commitment);
+    }
+
+    /// @notice Replace a commitment by a new one of the same value
+    /// @dev Public inputs: spent, nullifier, newCommitment
+    function privateTransfer(
+        bytes32 spent,
+        bytes32 nullifier,
+        bytes32 newCommitment,
+        bytes calldata proof
+    ) external {
+        require(commitments[spent], "Unknown commitment");
+        require(!nullifiers[nullifier], "Nullifier used");
+        require(!known[newCommitment], "Commitment exists");
+        uint256[] memory inputs = new uint256[](3);
+        inputs[0] = uint256(spent);
+        inputs[1] = uint256(nullifier);
+        inputs[2] = uint256(newCommitment);
+        require(_verify(transferVerifier, proof, inputs), "Invalid proof");
+
+        nullifiers[nullifier] = true;
+        commitments[spent] = false;
+        known[newCommitment] = true;
+        commitments[newCommitment] = true;
+        emit NullifierUsed(nullifier);
+        emit CommitmentCreated(newCommitment);
+    }
+
+    /// @notice Whether the proof shows that a commitment holds at least `minimum`
+    /// @dev Public inputs: commitment, minimum
+    function holdsAtLeast(bytes32 commitment, uint256 minimum, bytes calldata proof)
+        external view returns (bool)
+    {
+        if (!commitments[commitment]) return false;
+        uint256[] memory inputs = new uint256[](2);
+        inputs[0] = uint256(commitment);
+        inputs[1] = minimum;
+        return _verify(balanceVerifier, proof, inputs);
+    }
+
+    /// @dev The proof is abi.encode(uint256[2] a, uint256[2][2] b, uint256[2] c)
+    function _verify(IGroth16Verifier target, bytes calldata proof, uint256[] memory publicInputs)
+        internal view returns (bool)
+    {
+        if (proof.length != 256) return false;
+        (uint256[2] memory a, uint256[2][2] memory b, uint256[2] memory c) =
+            abi.decode(proof, (uint256[2], uint256[2][2], uint256[2]));
+        return target.verifyProof(a, b, c, publicInputs);
+    }
+}

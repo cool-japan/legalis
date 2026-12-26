@@ -1,0 +1,155 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+/// @dev Accepts EIP-712 statements of registered signers
+abstract contract AttestedStatements {
+    address public immutable signerAdmin;
+    mapping(address => bool) public isSigner;
+    /// @notice The nonce of the next statement about a subject
+    mapping(bytes32 => uint256) public nonces;
+    bytes32 private immutable _nameHash;
+
+    event SignerSet(address indexed signer, bool accepted);
+
+    constructor(string memory name, address firstSigner) {
+        require(firstSigner != address(0), "Signer required");
+        signerAdmin = msg.sender;
+        _nameHash = keccak256(bytes(name));
+        isSigner[firstSigner] = true;
+        emit SignerSet(firstSigner, true);
+    }
+
+    /// @notice Register or remove a signer
+    function setSigner(address signer, bool accepted) external {
+        require(msg.sender == signerAdmin, "Not authorized");
+        require(signer != address(0), "Signer required");
+        isSigner[signer] = accepted;
+        emit SignerSet(signer, accepted);
+    }
+
+    /// @notice The EIP-712 domain separator
+    function domainSeparator() public view returns (bytes32) {
+        return keccak256(abi.encode(
+            keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"),
+            _nameHash,
+            keccak256("1"),
+            block.chainid,
+            address(this)
+        ));
+    }
+
+    /// @dev Whether a registered signer signed the statement
+    function _isAttested(bytes32 structHash, uint256 deadline, bytes calldata signature)
+        internal view returns (bool)
+    {
+        if (block.timestamp > deadline || signature.length != 65) return false;
+        bytes32 r = bytes32(signature[0:32]);
+        bytes32 s = bytes32(signature[32:64]);
+        uint8 v = uint8(signature[64]);
+        // Of the two signatures (r, s) and (r, -s) only the lower one is accepted.
+        if (uint256(s) > 0x7fffffffffffffffffffffffffffffff5d576e7357a4501ddfe92f46681b20a0) return false;
+        bytes32 digest = keccak256(abi.encodePacked("\x19\x01", domainSeparator(), structHash));
+        address signer = ecrecover(digest, v, r, s);
+        return signer != address(0) && isSigner[signer];
+    }
+
+    /// @dev Requires the statement and uses up the nonce it was signed with
+    function _requireAttested(
+        bytes32 subject,
+        bytes32 structHash,
+        uint256 deadline,
+        bytes calldata signature
+    ) internal {
+        require(_isAttested(structHash, deadline, signature), "Statement not attested");
+        nonces[subject] += 1;
+    }
+}
+
+/// @title Sample - Biometric Verification Contract
+/// @notice Records results of Multi-Factor Biometric verification that a registered signer attests
+/// @dev Threshold: 95%, liveness required: true
+contract Sample is AttestedStatements {
+    /// @notice Biometric template (hash only)
+    struct BiometricTemplate {
+        bytes32 templateHash;
+        address owner;
+        uint256 enrolledAt;
+        bool active;
+    }
+
+    mapping(address => BiometricTemplate) public templates;
+
+    /// @notice Verification attempts
+    struct VerificationAttempt {
+        uint256 timestamp;
+        bool successful;
+        uint8 confidenceScore;
+    }
+
+    mapping(address => VerificationAttempt[]) public verificationHistory;
+
+    uint8 public constant THRESHOLD = 95;
+
+    /// @notice Type of the statement a signer signs
+    bytes32 public constant BIOMETRIC_MATCH_TYPEHASH = keccak256(
+        "BiometricMatch(address user,bytes32 templateHash,uint8 confidenceScore,bool live,uint256 nonce,uint256 deadline)"
+    );
+
+    event BiometricEnrolled(address indexed user, bytes32 templateHash);
+    event VerificationAttempted(address indexed user, bool successful, uint8 score);
+    event TemplateRevoked(address indexed user);
+
+    constructor(address firstSigner) AttestedStatements("Sample", firstSigner) {}
+
+    /// @notice Enroll biometric template
+    /// @dev Template data processed off-chain, only hash stored
+    function enrollBiometric(bytes32 templateHash) external {
+        require(!templates[msg.sender].active, "Already enrolled");
+        require(templateHash != bytes32(0), "Invalid template");
+        templates[msg.sender] = BiometricTemplate({
+            templateHash: templateHash,
+            owner: msg.sender,
+            enrolledAt: block.timestamp,
+            active: true
+        });
+        emit BiometricEnrolled(msg.sender, templateHash);
+    }
+
+    /// @notice Record the signed result of a comparison with the enrolled template
+    function verifyBiometric(
+        address user,
+        uint8 confidenceScore,
+        bool live,
+        uint256 deadline,
+        bytes calldata signature
+    ) external returns (bool) {
+        require(templates[user].active, "User not enrolled");
+        require(confidenceScore <= 100, "Invalid score");
+        bytes32 subject = keccak256(abi.encode(BIOMETRIC_MATCH_TYPEHASH, user));
+        bytes32 statement = keccak256(abi.encode(
+            BIOMETRIC_MATCH_TYPEHASH, user, templates[user].templateHash, confidenceScore, live, nonces[subject], deadline
+        ));
+        _requireAttested(subject, statement, deadline, signature);
+
+        bool successful = confidenceScore >= THRESHOLD && live;
+        verificationHistory[user].push(VerificationAttempt({
+            timestamp: block.timestamp,
+            successful: successful,
+            confidenceScore: confidenceScore
+        }));
+        emit VerificationAttempted(user, successful, confidenceScore);
+        return successful;
+    }
+
+    /// @notice Revoke biometric template
+    function revokeBiometric() external {
+        require(templates[msg.sender].active, "Not enrolled");
+        templates[msg.sender].active = false;
+        emit TemplateRevoked(msg.sender);
+    }
+
+    /// @notice Get verification history count
+    function getVerificationCount(address user) external view returns (uint256) {
+        return verificationHistory[user].length;
+    }
+}

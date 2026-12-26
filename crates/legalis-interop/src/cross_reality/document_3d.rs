@@ -345,12 +345,9 @@ impl Default for Document3DExporter {
     }
 }
 
-impl FormatExporter for Document3DExporter {
-    fn format(&self) -> LegalFormat {
-        LegalFormat::SpatialDocument3D
-    }
-
-    fn export(&self, statutes: &[Statute]) -> InteropResult<(String, ConversionReport)> {
+impl Document3DExporter {
+    /// Writes the document. Its report does not name every loss.
+    fn render(&self, statutes: &[Statute]) -> InteropResult<(String, ConversionReport)> {
         let scene = Scene3D::build(statutes, self.config);
         let json = scene.to_json()?;
         let mut report =
@@ -358,9 +355,19 @@ impl FormatExporter for Document3DExporter {
         report.statutes_converted = statutes.len();
         Ok((json, report))
     }
+}
 
-    fn can_represent(&self, _statute: &Statute) -> Vec<String> {
-        vec![]
+impl FormatExporter for Document3DExporter {
+    fn format(&self) -> LegalFormat {
+        LegalFormat::SpatialDocument3D
+    }
+
+    fn export(&self, statutes: &[Statute]) -> InteropResult<(String, ConversionReport)> {
+        crate::loss::with_report(statutes, self.format(), |s| self.render(s))
+    }
+
+    fn can_represent(&self, statute: &Statute) -> Vec<String> {
+        crate::loss::unrepresented(statute, self.format(), |s| self.render(s))
     }
 }
 

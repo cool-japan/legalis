@@ -8,7 +8,7 @@
 //! - Role-based diff access control
 
 use crate::StatuteDiff;
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Months, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -47,10 +47,11 @@ impl RetentionPolicy {
     pub fn should_retain(&self, archived_at: DateTime<Utc>, current_time: DateTime<Utc>) -> bool {
         match self {
             RetentionPolicy::Permanent | RetentionPolicy::Manual => true,
-            RetentionPolicy::Years(years) => {
-                let retention_end = archived_at + Duration::days((years * 365) as i64);
-                current_time < retention_end
-            }
+            // Calendar years; a time beyond the calendar never comes.
+            RetentionPolicy::Years(years) => years
+                .checked_mul(12)
+                .and_then(|months| archived_at.checked_add_months(Months::new(months)))
+                .is_none_or(|retention_end| current_time < retention_end),
             RetentionPolicy::UntilDate(date) => current_time < *date,
         }
     }
@@ -549,6 +550,7 @@ impl SearchQuery {
 mod tests {
     use super::*;
     use crate::diff;
+    use chrono::Duration;
     use legalis_core::{Effect, EffectType, Statute};
 
     fn test_statute(title: &str) -> Statute {
@@ -700,5 +702,18 @@ mod tests {
 
         let results = query.search(&archive);
         assert_eq!(results.len(), 1);
+    }
+
+    #[test]
+    fn years_are_calendar_years() {
+        let day = |y, m, d| {
+            use chrono::TimeZone;
+            Utc.with_ymd_and_hms(y, m, d, 0, 0, 0).unwrap()
+        };
+        // 0.1.6 let it go two days early (365 days a year).
+        let seven = RetentionPolicy::Years(7);
+        assert!(seven.should_retain(day(2020, 1, 1), day(2026, 12, 31)));
+        assert!(!seven.should_retain(day(2020, 1, 1), day(2027, 1, 1)));
+        assert!(RetentionPolicy::Years(u32::MAX).should_retain(day(2020, 1, 1), day(2027, 1, 1)));
     }
 }

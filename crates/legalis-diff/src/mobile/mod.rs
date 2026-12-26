@@ -2,7 +2,7 @@
 //!
 //! This module brings statute diffing to constrained and disconnected
 //! environments — mobile handsets, wearables, edge nodes and browsers. It is
-//! organised into five self-contained, pure-Rust sub-modules:
+//! organised into five sub-modules:
 //!
 //! - [`sdk`] — a synchronous, JSON-in/JSON-out **mobile SDK facade**
 //!   ([`sdk::MobileSdk`]) that a thin iOS/Android language binding can wrap,
@@ -21,21 +21,17 @@
 //!   vector clocks, delta sync and convergent conflict resolution so replicas on
 //!   different devices reconcile to an identical state.
 //!
-//! # Deferred external bindings
+//! # What this module does not contain
 //!
-//! Two concerns require platforms this offline workspace does not contain, and
-//! are abstracted behind traits / generators with pure-Rust backends:
+//! Two concerns belong to platforms outside this crate:
 //!
 //! - the **native mobile SDK binding** (UniFFI / cbindgen + Swift / Kotlin,
-//!   Keychain / Android Keystore, APNs / FCM) is deferred behind
-//!   [`sdk::MobileBridge`]; an [`sdk::InMemoryBridge`] implements the full
-//!   contract for tests and embedding;
+//!   Keychain / Android Keystore, APNs / FCM): an application implements
+//!   [`sdk::MobileBridge`]. [`sdk::InMemoryBridge`] keeps values and
+//!   notifications in memory and delivers nothing;
 //! - **live hosting / browser runtime** of the generated PWA is external — the
 //!   [`pwa`] generator produces deployable, standards-compliant assets but does
 //!   not serve them.
-//!
-//! Everything else (diffing, budgeting, the operation log, vector-clock sync,
-//! asset generation) is implemented in full.
 //!
 //! # Example
 //!
@@ -51,9 +47,9 @@
 //! assert!(phone.network_quality.is_connected());
 //! ```
 
+pub(crate) use crate::hashing::{sha256_hex, sha256_parts};
 use legalis_core::Statute;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 pub mod edge;
 pub mod offline;
@@ -76,27 +72,6 @@ pub use sync::{
     ClockOrder, ConflictResolution, SyncConflict, SyncDelta, SyncEngine, SyncOp, SyncOutcome,
     SyncPayload, VectorClock, sync_pair,
 };
-
-/// Computes a lowercase hex SHA-256 digest over a single byte slice.
-pub(crate) fn sha256_hex(data: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(data);
-    hex::encode(hasher.finalize())
-}
-
-/// Computes a lowercase hex SHA-256 digest over several byte slices.
-///
-/// Each part is length-prefixed before hashing so that, for example,
-/// `["ab", "c"]` and `["a", "bc"]` produce different digests (domain separation
-/// against trivial concatenation collisions).
-pub(crate) fn sha256_parts(parts: &[&[u8]]) -> String {
-    let mut hasher = Sha256::new();
-    for part in parts {
-        hasher.update((part.len() as u64).to_le_bytes());
-        hasher.update(part);
-    }
-    hex::encode(hasher.finalize())
-}
 
 /// Deterministic content fingerprint of a statute, or `None` if it cannot be
 /// serialized.

@@ -1,0 +1,82 @@
+{
+  "diff": {
+    "statute_id": "law-1",
+    "version_info": null,
+    "changes": [
+      {
+        "change_type": "Modified",
+        "target": "Title",
+        "description": "Title was modified",
+        "old_value": "Old title",
+        "new_value": "New title"
+      },
+      {
+        "change_type": "Added",
+        "target": {
+          "Precondition": {
+            "index": 0
+          }
+        },
+        "description": "New precondition added at position 1",
+        "old_value": null,
+        "new_value": "Age { operator: GreaterOrEqual, value: 18 }"
+      }
+    ],
+    "impact": {
+      "severity": "Major",
+      "affects_eligibility": true,
+      "affects_outcome": false,
+      "discretion_changed": false,
+      "notes": [
+        "New eligibility conditions added"
+      ]
+    }
+  },
+  "signature": [
+    18,
+    112,
+    136,
+    240,
+    158,
+    44,
+    92,
+    196
+  ],
+  "signer_public_key": {
+    "bytes": [
+      112,
+      117,
+      98,
+      108,
+      105,
+      99,
+      95,
+      107,
+      101,
+      121,
+      95,
+      112,
+      108,
+      97,
+      99,
+      101,
+      104,
+      111,
+      108,
+      100,
+      101,
+      114,
+      95,
+      51,
+      50,
+      95,
+      98,
+      121,
+      116,
+      101,
+      115,
+      33
+    ]
+  },
+  "signed_at": 1798166296
+}

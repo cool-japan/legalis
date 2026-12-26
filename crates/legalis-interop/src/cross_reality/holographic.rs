@@ -309,21 +309,28 @@ impl Default for HolographicExporter {
     }
 }
 
-impl FormatExporter for HolographicExporter {
-    fn format(&self) -> LegalFormat {
-        LegalFormat::Holographic
-    }
-
-    fn export(&self, statutes: &[Statute]) -> InteropResult<(String, ConversionReport)> {
+impl HolographicExporter {
+    /// Writes the document. Its report does not name every loss.
+    fn render(&self, statutes: &[Statute]) -> InteropResult<(String, ConversionReport)> {
         let display = HologramDisplay::build(statutes, self.config);
         let json = display.to_json()?;
         let mut report = ConversionReport::new(LegalFormat::Legalis, LegalFormat::Holographic);
         report.statutes_converted = statutes.len();
         Ok((json, report))
     }
+}
 
-    fn can_represent(&self, _statute: &Statute) -> Vec<String> {
-        vec![]
+impl FormatExporter for HolographicExporter {
+    fn format(&self) -> LegalFormat {
+        LegalFormat::Holographic
+    }
+
+    fn export(&self, statutes: &[Statute]) -> InteropResult<(String, ConversionReport)> {
+        crate::loss::with_report(statutes, self.format(), |s| self.render(s))
+    }
+
+    fn can_represent(&self, statute: &Statute) -> Vec<String> {
+        crate::loss::unrepresented(statute, self.format(), |s| self.render(s))
     }
 }
 

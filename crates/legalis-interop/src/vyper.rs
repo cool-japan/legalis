@@ -11,7 +11,11 @@
 //! This module provides bidirectional conversion between Vyper contracts
 //! and legalis_core::Statute format.
 
-use crate::{ConversionReport, FormatExporter, FormatImporter, InteropResult, LegalFormat};
+use crate::contract_source::{self, Names, Syntax, UniqueIds, declarations, title};
+use crate::{
+    ConversionReport, FormatExporter, FormatImporter, InteropResult, LegalFormat, loss, prose,
+};
+use legalis_core::text::comment_text;
 use legalis_core::{Condition, Effect, EffectType, Statute};
 use serde::{Deserialize, Serialize};
 
@@ -110,14 +114,14 @@ impl VyperImporter {
             return Ok(contract);
         }
 
-        // Simple Vyper source code parser
+        // Declarations and `assert` conditions of a source
         self.parse_vyper_source(source)
     }
 
     fn parse_vyper_source(&self, source: &str) -> InteropResult<VyperContract> {
         let mut contract = VyperContract {
-            name: "Contract".to_string(),
-            version: "0.3.0".to_string(),
+            name: String::new(),
+            version: String::new(),
             license: None,
             documentation: None,
             functions: Vec::new(),
@@ -145,11 +149,10 @@ impl VyperImporter {
         // Extract contract name from first comment or use default
         for line in source.lines() {
             let trimmed = line.trim();
-            if trimmed.starts_with("# ") && !trimmed.contains("@") {
-                contract.name = trimmed
-                    .strip_prefix("# ")
-                    .expect("invariant: starts_with checked before strip_prefix")
-                    .to_string();
+            if let Some(name) = trimmed.strip_prefix("# ")
+                && !name.contains('@')
+            {
+                contract.name = name.to_string();
                 break;
             }
         }
@@ -177,20 +180,19 @@ impl VyperImporter {
             }
         }
 
-        // Extract functions
-        let mut current_decorators = Vec::new();
-        for line in source.lines() {
-            let trimmed = line.trim();
-            if trimmed.starts_with('@') {
-                current_decorators.push(trimmed.to_string());
-            } else if trimmed.starts_with("def ") {
-                if let Some(func) = self.parse_function_signature(trimmed, &current_decorators) {
-                    contract.functions.push(func);
-                }
-                current_decorators.clear();
-            } else if !trimmed.is_empty() && !trimmed.starts_with("#") {
-                current_decorators.clear();
-            }
+        // Extract functions; a declaration may span several lines.
+        for declaration in declarations(source, Syntax::Vyper) {
+            contract.functions.push(VyperFunction {
+                name: declaration.name,
+                decorators: declaration.modifiers,
+                parameters: declaration
+                    .parameters
+                    .into_iter()
+                    .map(|(name, param_type)| VyperParameter { name, param_type })
+                    .collect(),
+                return_type: declaration.returns,
+                documentation: None,
+            });
         }
 
         Ok(contract)
@@ -244,44 +246,25 @@ impl VyperImporter {
         })
     }
 
-    fn parse_function_signature(&self, line: &str, decorators: &[String]) -> Option<VyperFunction> {
-        let def_start = line.find("def ")? + "def ".len();
-        let name_end = line[def_start..].find('(')?;
-        let name = line[def_start..def_start + name_end].to_string();
-
-        let decorators = decorators.to_vec();
-
-        // Extract return type
-        let return_type = if line.contains(" -> ") {
-            let ret_start = line.find(" -> ")? + " -> ".len();
-            let ret_end = line[ret_start..]
-                .find(':')
-                .unwrap_or(line[ret_start..].len());
-            Some(line[ret_start..ret_start + ret_end].trim().to_string())
-        } else {
-            None
-        };
-
-        Some(VyperFunction {
-            name,
-            decorators,
-            parameters: Vec::new(),
-            return_type,
-            documentation: None,
-        })
-    }
-
-    fn convert_to_statutes(&self, contract: &VyperContract) -> Vec<Statute> {
+    /// `ids` are the ids that the source states for its functions.
+    fn convert_to_statutes(
+        &self,
+        contract: &VyperContract,
+        ids: &[Option<String>],
+    ) -> Vec<Statute> {
         let mut statutes = Vec::new();
+        let mut unique = UniqueIds::default();
 
         // Convert each function to a statute
-        for function in &contract.functions {
-            let statute_id = format!(
-                "{}_{}",
-                contract.name.to_lowercase().replace(' ', "_"),
-                function.name.to_lowercase()
-            );
-            let title = format!("{} - {}", contract.name, function.name);
+        for (n, function) in contract.functions.iter().enumerate() {
+            let statute_id = match ids.get(n) {
+                Some(Some(id)) => unique.join(&[id]),
+                _ => unique.join(&[
+                    &contract.name.to_lowercase().replace(' ', "_"),
+                    &function.name.to_lowercase(),
+                ]),
+            };
+            let title = title(&contract.name, &function.name);
 
             let effect_type = if function.decorators.contains(&"@view".to_string())
                 || function.decorators.contains(&"@pure".to_string())
@@ -309,6 +292,24 @@ impl VyperImporter {
                         description: format!("Modifier: {}", decorator),
                     });
                 }
+            }
+
+            if !function.parameters.is_empty() {
+                let parameters: Vec<String> = function
+                    .parameters
+                    .iter()
+                    .map(|p| format!("{}: {}", p.name, p.param_type))
+                    .collect();
+                statute
+                    .effect
+                    .parameters
+                    .insert("parameters".to_string(), parameters.join(", "));
+            }
+            if let Some(returns) = &function.return_type {
+                statute
+                    .effect
+                    .parameters
+                    .insert("returns".to_string(), returns.clone());
             }
 
             // Add contract metadata
@@ -351,9 +352,35 @@ impl FormatImporter for VyperImporter {
 
     fn import(&self, source: &str) -> InteropResult<(Vec<Statute>, ConversionReport)> {
         let contract = self.parse_vyper(source)?;
-        let statutes = self.convert_to_statutes(&contract);
-
         let mut report = ConversionReport::new(LegalFormat::Vyper, LegalFormat::Legalis);
+        let is_source = serde_json::from_str::<serde::de::IgnoredAny>(source).is_err();
+        let read = if is_source {
+            contract_source::read(source, Syntax::Vyper)
+        } else {
+            contract_source::Declarations::default()
+        };
+        read.report_unreadable(&mut report);
+        let lines: Vec<usize> = read.functions.iter().map(|d| d.line).collect();
+        let ids = contract_source::stated_ids(source, &lines);
+        let mut statutes = self.convert_to_statutes(&contract, &ids);
+
+        if is_source {
+            let functions: Vec<(usize, Option<usize>)> = lines
+                .iter()
+                .enumerate()
+                .map(|(n, line)| (*line, Some(n)))
+                .collect();
+            prose::add_guards(
+                source,
+                &functions,
+                |line| line.strip_prefix("assert ").map(str::to_string),
+                &mut statutes,
+                &mut report,
+            );
+        }
+        if statutes.is_empty() {
+            crate::check_marks(self, source)?;
+        }
         report.statutes_converted = statutes.len();
 
         if contract.functions.is_empty() {
@@ -382,53 +409,48 @@ impl VyperExporter {
         Self
     }
 
-    fn convert_to_vyper(&self, statutes: &[Statute]) -> VyperContract {
-        let contract_name = statutes
-            .first()
-            .and_then(|s| s.effect.parameters.get("contract"))
-            .cloned()
-            .unwrap_or_else(|| "LegalisContract".to_string());
-
-        let license = statutes
-            .first()
-            .and_then(|s| s.effect.parameters.get("license"))
-            .cloned();
+    fn convert_to_vyper(
+        &self,
+        statutes: &[Statute],
+        report: &mut ConversionReport,
+    ) -> VyperContract {
+        let first = |key: &str| {
+            let parameters = statutes.first().map(|s| &s.effect.parameters);
+            parameters.and_then(|p| p.get(key))
+        };
+        contract_source::report_other_values(statutes, "contract", report);
+        // Only a comment names the contract.
+        let contract_name = first("contract").filter(|name| !name.is_empty());
+        let contract_name = contract_name.map_or("LegalisContract", String::as_str);
+        let contract_name = comment_text(contract_name);
+        let license = first("license").cloned();
+        let mut names = Names::new(Syntax::Vyper);
 
         let mut functions = Vec::new();
 
         for statute in statutes {
-            let function_name = statute
-                .effect
-                .parameters
-                .get("function")
-                .cloned()
-                .unwrap_or_else(|| statute.id.clone());
-
-            let mut decorators = Vec::new();
+            let stated = statute.effect.parameters.get("function");
+            let stated = stated.filter(|name| !name.is_empty());
+            let function_name = names.name(stated.unwrap_or(&statute.id), report);
 
             // Add visibility decorator
-            let visibility = statute.preconditions.iter().find_map(|cond| {
-                if let Condition::Custom { description, .. } = cond {
-                    if description.starts_with("Visibility: ") {
-                        Some(
-                            description
-                                .strip_prefix("Visibility: ")
-                                .expect("invariant: description starts_with 'Visibility: '")
-                                .to_string(),
-                        )
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
+            let visibility = statute.preconditions.iter().find_map(|cond| match cond {
+                Condition::Custom { description } => description.strip_prefix("Visibility: "),
+                _ => None,
             });
-
-            if let Some(vis) = visibility {
-                decorators.push(vis);
-            } else {
-                decorators.push("@external".to_string());
-            }
+            let visibility = match visibility {
+                Some("@external") => "@external",
+                // One that is not known is lost, and the report says so.
+                Some(_) => "@internal",
+                None => {
+                    report.add_warning(format!(
+                        "statute '{}' states no visibility; its function is external",
+                        statute.id
+                    ));
+                    "@external"
+                }
+            };
+            let mut decorators = vec![visibility.to_string()];
 
             // Add state mutability decorators
             match statute.effect.effect_type {
@@ -437,17 +459,14 @@ impl VyperExporter {
                 _ => {}
             }
 
-            // Add other modifiers
+            // Add other modifiers. Text that is no decorator is not written:
+            // the report names the condition as lost.
             for cond in &statute.preconditions {
-                if let Condition::Custom { description, .. } = cond
-                    && description.starts_with("Modifier: ")
+                if let Condition::Custom { description } = cond
+                    && let Some(modifier) = description.strip_prefix("Modifier: @")
+                    && let Some(modifier) = contract_source::call(modifier, Syntax::Vyper)
                 {
-                    decorators.push(
-                        description
-                            .strip_prefix("Modifier: ")
-                            .expect("invariant: starts_with checked before strip_prefix")
-                            .to_string(),
-                    );
+                    decorators.push(format!("@{modifier}"));
                 }
             }
 
@@ -472,21 +491,22 @@ impl VyperExporter {
         }
     }
 
-    fn generate_vyper_source(&self, contract: &VyperContract) -> String {
+    /// `ids` are the ids of the statutes of the functions.
+    fn generate_vyper_source(&self, contract: &VyperContract, ids: &[&str]) -> String {
         let mut output = String::new();
 
         // License
         if let Some(license) = &contract.license {
-            output.push_str(&format!("# @license {}\n", license));
+            output.push_str(&format!("# @license {}\n", comment_text(license)));
         }
 
         // Version
         output.push_str(&format!("# @version {}\n\n", contract.version));
 
         // Contract name as comment
-        output.push_str(&format!("# {}\n", contract.name));
+        output.push_str(&format!("# {}\n", comment_text(&contract.name)));
         if let Some(doc) = &contract.documentation {
-            output.push_str(&format!("# {}\n", doc));
+            output.push_str(&format!("# {}\n", comment_text(doc)));
         }
         output.push('\n');
 
@@ -512,10 +532,14 @@ impl VyperExporter {
         }
 
         // Functions
-        for func in &contract.functions {
+        for (n, func) in contract.functions.iter().enumerate() {
             // Function documentation
             if let Some(doc) = &func.documentation {
-                output.push_str(&format!("# {}\n", doc));
+                output.push_str(&format!("# {}\n", comment_text(doc)));
+            }
+
+            if let Some(id) = ids.get(n) {
+                output.push_str(&format!("# {}\n", contract_source::id_comment(id)));
             }
 
             // Decorators
@@ -538,6 +562,18 @@ impl VyperExporter {
 
         output
     }
+
+    /// The source, and what of the statutes had to be changed for it.
+    fn render(&self, statutes: &[Statute]) -> InteropResult<(String, ConversionReport)> {
+        let mut report = ConversionReport::new(LegalFormat::Legalis, LegalFormat::Vyper);
+        report.statutes_converted = statutes.len();
+        if statutes.is_empty() {
+            report.add_warning("No statutes to convert");
+        }
+        let contract = self.convert_to_vyper(statutes, &mut report);
+        let ids: Vec<&str> = statutes.iter().map(|s| s.id.as_str()).collect();
+        Ok((self.generate_vyper_source(&contract, &ids), report))
+    }
 }
 
 impl Default for VyperExporter {
@@ -552,21 +588,11 @@ impl FormatExporter for VyperExporter {
     }
 
     fn export(&self, statutes: &[Statute]) -> InteropResult<(String, ConversionReport)> {
-        let contract = self.convert_to_vyper(statutes);
-        let output = self.generate_vyper_source(&contract);
-
-        let mut report = ConversionReport::new(LegalFormat::Legalis, LegalFormat::Vyper);
-        report.statutes_converted = statutes.len();
-
-        if statutes.is_empty() {
-            report.add_warning("No statutes to convert");
-        }
-
-        Ok((output, report))
+        loss::with_report(statutes, LegalFormat::Vyper, |s| self.render(s))
     }
 
-    fn can_represent(&self, _statute: &Statute) -> Vec<String> {
-        Vec::new()
+    fn can_represent(&self, statute: &Statute) -> Vec<String> {
+        loss::unrepresented(statute, LegalFormat::Vyper, |s| self.render(s))
     }
 }
 

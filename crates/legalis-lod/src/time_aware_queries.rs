@@ -7,8 +7,38 @@
 //! - Historical queries
 //! - Change detection queries
 
+use crate::iri::{iri_ref, prefix_declaration};
 use crate::temporal_rdf::{TEMPORAL_NS, TIME_NS, TimePeriod};
 use chrono::{DateTime, Utc};
+
+const RDF_NS: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
+
+fn instant(time: DateTime<Utc>) -> String {
+    format!("\"{}\"^^xsd:dateTime", time.to_rfc3339())
+}
+
+/// The patterns that bind `?subject ?predicate ?object` of an assertion.
+fn statement(assertion: &str, number: &str) -> String {
+    format!(
+        "  ?{assertion} temporal:assertedTriple ?triple{number} .
+  ?triple{number} rdf:subject ?subject .
+  ?triple{number} rdf:predicate ?predicate .
+  ?triple{number} rdf:object ?object ."
+    )
+}
+
+/// The patterns that hold when an assertion is valid at `time`: from its
+/// start up to its end, or at the one instant when the two are the same.
+fn valid(assertion: &str, from: &str, to: &str, time: DateTime<Utc>) -> String {
+    let time = instant(time);
+    format!(
+        "  OPTIONAL {{ ?{assertion} temporal:validFrom ?{from} }}
+  OPTIONAL {{ ?{assertion} temporal:validTo ?{to} }}
+  FILTER (!bound(?{from}) || ?{from} <= {time})
+  FILTER (!bound(?{to}) || ?{to} > {time} || (?{from} = {time} && ?{to} = {time}))
+"
+    )
+}
 
 /// Time-aware SPARQL query builder
 #[derive(Debug, Clone)]
@@ -76,219 +106,194 @@ impl TimeAwareQuery {
         self
     }
 
-    /// Queries triples valid at a specific time
+    /// Queries triples valid at a specific time. An assertion without a
+    /// valid time holds always, as [`crate::temporal_rdf::TemporalTriple::is_valid_at`]
+    /// has it.
     pub fn valid_at(time: DateTime<Utc>) -> String {
-        let time_str = time.to_rfc3339();
         format!(
-            r#"PREFIX temporal: <{}>
+            r#"PREFIX temporal: <{TEMPORAL_NS}>
+PREFIX rdf: <{RDF_NS}>
 PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
 
 SELECT ?subject ?predicate ?object
 WHERE {{
   ?assertion a temporal:TemporalAssertion .
-  ?assertion temporal:assertedTriple ?triple .
-  ?assertion temporal:validFrom ?validFrom .
-  OPTIONAL {{ ?assertion temporal:validTo ?validTo }}
-
-  FILTER (?validFrom <= "{}"^^xsd:dateTime)
-  FILTER (!bound(?validTo) || ?validTo > "{}"^^xsd:dateTime)
-
-  # Extract triple components (simplified)
-  BIND (str(?triple) AS ?tripleStr)
-}}
+{}
+{}}}
 "#,
-            TEMPORAL_NS, time_str, time_str
+            statement("assertion", ""),
+            valid("assertion", "validFrom", "validTo", time),
         )
     }
 
-    /// Queries changes that occurred during a time period
+    /// Queries changes that occurred during a time period: what was recorded
+    /// in it (`"addition"`) and what was withdrawn (`"deletion"`). A period
+    /// without an end includes everything after its start.
     pub fn changes_during(period: &TimePeriod) -> String {
-        let start_str = period.start.to_rfc3339();
-        let end_str = period
-            .end
-            .map(|e| e.to_rfc3339())
-            .unwrap_or_else(|| Utc::now().to_rfc3339());
-
+        let mut range = format!("?changeTime >= {}", instant(period.start));
+        if let Some(end) = period.end {
+            range.push_str(&format!(" && ?changeTime < {}", instant(end)));
+        }
         format!(
-            r#"PREFIX temporal: <{}>
+            r#"PREFIX temporal: <{TEMPORAL_NS}>
+PREFIX rdf: <{RDF_NS}>
 PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
 
 SELECT ?subject ?predicate ?object ?changeTime ?changeType
 WHERE {{
   ?assertion a temporal:TemporalAssertion .
-  ?assertion temporal:assertedTriple ?triple .
-  ?assertion temporal:transactionFrom ?changeTime .
-
-  FILTER (?changeTime >= "{}"^^xsd:dateTime && ?changeTime < "{}"^^xsd:dateTime)
-
-  BIND (IF(bound(?object), "addition", "deletion") AS ?changeType)
+{}
+  {{
+    ?assertion temporal:transactionFrom ?changeTime .
+    BIND ("addition" AS ?changeType)
+  }}
+  UNION
+  {{
+    ?assertion temporal:transactionTo ?changeTime .
+    BIND ("deletion" AS ?changeType)
+  }}
+  FILTER ({range})
 }}
 ORDER BY ?changeTime
 "#,
-            TEMPORAL_NS, start_str, end_str
+            statement("assertion", ""),
         )
     }
 
     /// Queries the history of a specific subject
     pub fn history_of(subject_uri: &str) -> String {
         format!(
-            r#"PREFIX temporal: <{}>
+            r#"PREFIX temporal: <{TEMPORAL_NS}>
+PREFIX rdf: <{RDF_NS}>
 
 SELECT ?predicate ?object ?validFrom ?validTo ?transactionFrom
 WHERE {{
   ?assertion a temporal:TemporalAssertion .
   ?assertion temporal:assertedTriple ?triple .
-  ?assertion temporal:validFrom ?validFrom .
+  ?triple rdf:subject {} .
+  ?triple rdf:predicate ?predicate .
+  ?triple rdf:object ?object .
+  OPTIONAL {{ ?assertion temporal:validFrom ?validFrom }}
   OPTIONAL {{ ?assertion temporal:validTo ?validTo }}
   OPTIONAL {{ ?assertion temporal:transactionFrom ?transactionFrom }}
-
-  FILTER (strstarts(str(?triple), "<{}>"))
 }}
 ORDER BY DESC(?validFrom)
 "#,
-            TEMPORAL_NS, subject_uri
+            iri_ref(subject_uri)
         )
     }
 
     /// Queries facts that were true at one time but not at another
     pub fn changed_between(time1: DateTime<Utc>, time2: DateTime<Utc>) -> String {
-        let time1_str = time1.to_rfc3339();
-        let time2_str = time2.to_rfc3339();
-
-        format!(
-            r#"PREFIX temporal: <{}>
-PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
-
-SELECT ?subject ?predicate ?object ?changeType
-WHERE {{
-  # Find assertions valid at time1 but not time2
-  {{
+        let side = |here, there, change: &str| {
+            format!(
+                r#"  {{
     ?assertion1 a temporal:TemporalAssertion .
-    ?assertion1 temporal:assertedTriple ?triple .
-    ?assertion1 temporal:validFrom ?vf1 .
-    OPTIONAL {{ ?assertion1 temporal:validTo ?vt1 }}
-
-    FILTER (?vf1 <= "{}"^^xsd:dateTime)
-    FILTER (!bound(?vt1) || ?vt1 > "{}"^^xsd:dateTime)
-
+{}
+{}
     FILTER NOT EXISTS {{
       ?assertion2 a temporal:TemporalAssertion .
-      ?assertion2 temporal:assertedTriple ?triple .
-      ?assertion2 temporal:validFrom ?vf2 .
-      OPTIONAL {{ ?assertion2 temporal:validTo ?vt2 }}
-
-      FILTER (?vf2 <= "{}"^^xsd:dateTime)
-      FILTER (!bound(?vt2) || ?vt2 > "{}"^^xsd:dateTime)
-    }}
-
-    BIND ("removed" AS ?changeType)
+{}
+{}    }}
+    BIND ("{change}" AS ?changeType)
   }}
-  UNION
-  {{
-    # Find assertions valid at time2 but not time1
-    ?assertion3 a temporal:TemporalAssertion .
-    ?assertion3 temporal:assertedTriple ?triple .
-    ?assertion3 temporal:validFrom ?vf3 .
-    OPTIONAL {{ ?assertion3 temporal:validTo ?vt3 }}
-
-    FILTER (?vf3 <= "{}"^^xsd:dateTime)
-    FILTER (!bound(?vt3) || ?vt3 > "{}"^^xsd:dateTime)
-
-    FILTER NOT EXISTS {{
-      ?assertion4 a temporal:TemporalAssertion .
-      ?assertion4 temporal:assertedTriple ?triple .
-      ?assertion4 temporal:validFrom ?vf4 .
-      OPTIONAL {{ ?assertion4 temporal:validTo ?vt4 }}
-
-      FILTER (?vf4 <= "{}"^^xsd:dateTime)
-      FILTER (!bound(?vt4) || ?vt4 > "{}"^^xsd:dateTime)
-    }}
-
-    BIND ("added" AS ?changeType)
-  }}
-}}
 "#,
-            TEMPORAL_NS,
-            time1_str,
-            time1_str,
-            time2_str,
-            time2_str,
-            time2_str,
-            time2_str,
-            time1_str,
-            time1_str
+                statement("assertion1", "1"),
+                valid("assertion1", "vf1", "vt1", here),
+                statement("assertion2", "2"),
+                valid("assertion2", "vf2", "vt2", there),
+            )
+        };
+        format!(
+            r#"PREFIX temporal: <{TEMPORAL_NS}>
+PREFIX rdf: <{RDF_NS}>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+
+SELECT DISTINCT ?subject ?predicate ?object ?changeType
+WHERE {{
+{}  UNION
+{}}}
+"#,
+            side(time1, time2, "removed"),
+            side(time2, time1, "added"),
         )
     }
 
-    /// Queries overlapping valid time periods
+    /// Queries pairs of assertions about one subject and predicate whose
+    /// valid times overlap. An assertion without an end is still valid.
+    /// Every pair is returned once.
     pub fn overlapping_validities(subject_uri: &str) -> String {
+        let subject = iri_ref(subject_uri);
         format!(
-            r#"PREFIX temporal: <{}>
+            r#"PREFIX temporal: <{TEMPORAL_NS}>
+PREFIX rdf: <{RDF_NS}>
 
 SELECT ?assertion1 ?assertion2 ?vf1 ?vt1 ?vf2 ?vt2
 WHERE {{
   ?assertion1 a temporal:TemporalAssertion .
   ?assertion1 temporal:assertedTriple ?triple1 .
+  ?triple1 rdf:subject {subject} .
+  ?triple1 rdf:predicate ?predicate .
   ?assertion1 temporal:validFrom ?vf1 .
-  ?assertion1 temporal:validTo ?vt1 .
+  OPTIONAL {{ ?assertion1 temporal:validTo ?vt1 }}
 
   ?assertion2 a temporal:TemporalAssertion .
   ?assertion2 temporal:assertedTriple ?triple2 .
+  ?triple2 rdf:subject {subject} .
+  ?triple2 rdf:predicate ?predicate .
   ?assertion2 temporal:validFrom ?vf2 .
-  ?assertion2 temporal:validTo ?vt2 .
+  OPTIONAL {{ ?assertion2 temporal:validTo ?vt2 }}
 
   FILTER (?assertion1 != ?assertion2)
-  FILTER (strstarts(str(?triple1), "<{}>"))
-  FILTER (strstarts(str(?triple2), "<{}>"))
-  FILTER (?vf1 < ?vt2 && ?vf2 < ?vt1)
+  FILTER (str(?assertion1) < str(?assertion2))
+  FILTER ((!bound(?vt2) || ?vf1 < ?vt2) && (!bound(?vt1) || ?vf2 < ?vt1))
 }}
-"#,
-            TEMPORAL_NS, subject_uri, subject_uri
+"#
         )
     }
 
-    /// Queries the current (most recent) state
+    /// Queries the current (most recent) state: what is valid without an end
     pub fn current_state() -> String {
         format!(
-            r#"PREFIX temporal: <{}>
+            r#"PREFIX temporal: <{TEMPORAL_NS}>
+PREFIX rdf: <{RDF_NS}>
 
 SELECT ?subject ?predicate ?object ?validFrom
 WHERE {{
   ?assertion a temporal:TemporalAssertion .
-  ?assertion temporal:assertedTriple ?triple .
+{}
   ?assertion temporal:validFrom ?validFrom .
   FILTER NOT EXISTS {{ ?assertion temporal:validTo ?validTo }}
-
-  # Extract subject from triple (simplified representation)
-  BIND (str(?triple) AS ?tripleStr)
 }}
 ORDER BY DESC(?validFrom)
 "#,
-            TEMPORAL_NS
+            statement("assertion", ""),
         )
     }
 
-    /// Queries for statute versions over time
+    /// Queries for the versions of the statute with the IRI `statute_id`
+    /// over time: the resources that realize it, with the valid times of the
+    /// assertions about them
     pub fn statute_versions(statute_id: &str) -> String {
         format!(
-            r#"PREFIX temporal: <{}>
+            r#"PREFIX temporal: <{TEMPORAL_NS}>
+PREFIX rdf: <{RDF_NS}>
 PREFIX eli: <http://data.europa.eu/eli/ontology#>
+PREFIX dcterms: <http://purl.org/dc/terms/>
 
-SELECT ?version ?validFrom ?validTo ?title
+SELECT DISTINCT ?version ?validFrom ?validTo ?title
 WHERE {{
-  ?version eli:realizes <{}> .
-  ?assertion a temporal:TemporalAssertion .
+  ?version eli:realizes {} .
+  ?version dcterms:title ?title .
   ?assertion temporal:assertedTriple ?triple .
+  ?triple rdf:subject ?version .
+  ?assertion a temporal:TemporalAssertion .
   ?assertion temporal:validFrom ?validFrom .
   OPTIONAL {{ ?assertion temporal:validTo ?validTo }}
-
-  ?version dcterms:title ?title .
-
-  FILTER (contains(str(?triple), str(?version)))
 }}
 ORDER BY ?validFrom
 "#,
-            TEMPORAL_NS, statute_id
+            iri_ref(statute_id)
         )
     }
 
@@ -298,7 +303,7 @@ ORDER BY ?validFrom
 
         // Prefixes
         for (prefix, uri) in &self.prefixes {
-            query.push_str(&format!("PREFIX {}: <{}>\n", prefix, uri));
+            query.push_str(&prefix_declaration(prefix, uri));
         }
         query.push('\n');
 

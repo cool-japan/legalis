@@ -1,0 +1,137 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+/// @title Genes
+/// @notice Register of genetic records (controlled access), by the hash of each file
+/// @dev Each person enters the own records, so that everybody sees that an account has some.
+/// A deleted record is gone from the state of the contract, not from the history of the chain:
+/// hashes of data that can be guessed need a salt, which is deleted with the file.
+contract Genes {
+    struct GeneticRecord {
+        bytes32 dataHash;
+        uint256 createdAt;
+        uint256 scheduledDeletion;
+    }
+
+    uint256 public constant RETENTION_PERIOD = 30 days;
+    uint256 public constant MAX_RECORDS = 50;
+    mapping(address => GeneticRecord[]) private records;
+    /// @notice Until when an account may get the files
+    mapping(address => mapping(address accessor => uint256)) public accessUntil;
+
+    struct Consent {
+        bool dataCollection;
+        bool dataSharing;
+        bool research;
+        uint256 grantedAt;
+        uint256 expiresAt;
+    }
+
+    mapping(address => Consent) public consents;
+
+    event ConsentGranted(address indexed subject, uint256 expiresAt);
+    event ConsentRevoked(address indexed subject);
+
+    struct AccessLog {
+        address accessor;
+        bytes32 dataHash;
+        uint256 timestamp;
+        string purpose;
+    }
+
+    mapping(address => AccessLog[]) private accessLogs;
+
+    event DataAccessed(address indexed subject, address indexed accessor, bytes32 dataHash, string purpose);
+
+    event GeneticDataStored(address indexed subject, bytes32 dataHash);
+    event DataDeleted(address indexed subject, uint256 recordCount);
+    event AccessSet(address indexed subject, address indexed accessor, uint256 until);
+
+    /// @notice Give the caller's consent, for the retention period
+    function grantConsent(bool dataCollection, bool dataSharing, bool research) external {
+        uint256 expiresAt = block.timestamp + RETENTION_PERIOD;
+        consents[msg.sender] = Consent(dataCollection, dataSharing, research, block.timestamp, expiresAt);
+        emit ConsentGranted(msg.sender, expiresAt);
+    }
+
+    /// @notice Take the consent back. It ends all access; the records stay until they are deleted.
+    function revokeConsent() external {
+        delete consents[msg.sender];
+        emit ConsentRevoked(msg.sender);
+    }
+
+    /// @notice Store the hash of a file
+    function storeGeneticData(bytes32 dataHash) external {
+        require(consents[msg.sender].dataCollection, "No consent for data collection");
+        require(block.timestamp < consents[msg.sender].expiresAt, "Consent expired");
+        require(dataHash != bytes32(0), "Invalid data hash");
+        require(records[msg.sender].length < MAX_RECORDS, "Too many records");
+        records[msg.sender].push(GeneticRecord(dataHash, block.timestamp, block.timestamp + RETENTION_PERIOD));
+        emit GeneticDataStored(msg.sender, dataHash);
+    }
+
+    /// @notice Delete a record before its time. The last one takes its number.
+    function deleteRecord(uint256 index) external {
+        require(index < records[msg.sender].length, "No such record");
+        _remove(msg.sender, index);
+        emit DataDeleted(msg.sender, 1);
+    }
+
+    /// @notice Delete the records whose retention period is over. Anybody may do it.
+    function deleteExpiredData(address subject) external returns (uint256 count) {
+        uint256 i = records[subject].length;
+        while (i > 0) {
+            i--;
+            if (block.timestamp >= records[subject][i].scheduledDeletion) {
+                _remove(subject, i);
+                count++;
+            }
+        }
+        emit DataDeleted(subject, count);
+    }
+
+    /// @notice Let an account get the files until a point in time, or no longer with 0
+    function setAccess(address accessor, uint256 until) external {
+        require(until == 0 || consents[msg.sender].dataSharing, "No consent for data sharing");
+        accessUntil[msg.sender][accessor] = until;
+        emit AccessSet(msg.sender, accessor, until);
+    }
+
+    /// @notice Whether an account may get the files now
+    function mayAccess(address subject, address accessor) public view returns (bool) {
+        if (!consents[subject].dataSharing || block.timestamp >= consents[subject].expiresAt) return false;
+        return block.timestamp < accessUntil[subject][accessor];
+    }
+
+    /// @notice Note that the caller gets a file, and why, before it is handed out
+    function accessData(address subject, uint256 index, string calldata purpose) external returns (bytes32 dataHash) {
+        require(mayAccess(subject, msg.sender), "No access");
+        require(index < records[subject].length, "No such record");
+        require(bytes(purpose).length > 0, "Purpose required");
+        dataHash = records[subject][index].dataHash;
+        accessLogs[subject].push(AccessLog(msg.sender, dataHash, block.timestamp, purpose));
+        emit DataAccessed(subject, msg.sender, dataHash, purpose);
+    }
+
+    function getAccessLogCount(address subject) external view returns (uint256) {
+        return accessLogs[subject].length;
+    }
+
+    function getAccessLog(address subject, uint256 index) external view returns (AccessLog memory) {
+        return accessLogs[subject][index];
+    }
+
+    function getRecordCount(address subject) external view returns (uint256) {
+        return records[subject].length;
+    }
+
+    function getRecord(address subject, uint256 index) external view returns (GeneticRecord memory) {
+        return records[subject][index];
+    }
+
+    function _remove(address subject, uint256 index) private {
+        GeneticRecord[] storage list = records[subject];
+        list[index] = list[list.length - 1];
+        list.pop();
+    }
+}

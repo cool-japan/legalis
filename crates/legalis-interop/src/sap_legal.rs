@@ -1,4 +1,4 @@
-//! SAP Legal Module integration format support.
+//! An interchange format for legal management systems (SAP Legal).
 //!
 //! SAP Legal Module is an enterprise legal management system that handles:
 //! - Legal document management
@@ -7,9 +7,20 @@
 //! - Legal obligations and deadlines
 //! - Clause libraries and templates
 //!
-//! This module provides bidirectional conversion between SAP Legal Module
-//! format and legalis_core::Statute format.
+//! This module reads and writes a JSON interchange form that **Legalis
+//! defines** ([`SapLegalDocument`]). SAP publishes no schema for it, and no
+//! SAP system is known to read it as it is: it has to be mapped onto the
+//! system in use.
+//!
+//! An export needs, in the effect parameters of the statutes,
+//! `sap_document_id`, `sap_document_title`, `sap_document_type`,
+//! `legal_entity` and `sap_status` (or
+//! [`SapLegalExporter::export_with_metadata`]), a jurisdiction, and for every
+//! obligation `responsible_party`. `sap_owner`, `sap_created_date` and
+//! `sap_modified_date` are written when they are there. Statutes with a
+//! `clause_type` parameter are written as clauses.
 
+use crate::report_fields;
 use crate::{
     ConversionReport, FormatExporter, FormatImporter, InteropError, InteropResult, LegalFormat,
 };
@@ -126,75 +137,111 @@ impl SapLegalImporter {
             .map_err(|e| InteropError::ParseError(format!("Failed to parse SAP Legal JSON: {}", e)))
     }
 
-    fn convert_condition(&self, condition: &SapLegalCondition) -> Condition {
-        match condition.data_type.as_str() {
-            "number" | "integer" => {
-                if let Ok(value) = condition.value.parse::<i64>() {
-                    let op = match condition.operator.as_str() {
-                        "greater_than" | "gt" | ">" => ComparisonOp::GreaterThan,
-                        "greater_or_equal" | "gte" | ">=" => ComparisonOp::GreaterOrEqual,
-                        "less_than" | "lt" | "<" => ComparisonOp::LessThan,
-                        "less_or_equal" | "lte" | "<=" => ComparisonOp::LessOrEqual,
-                        "equals" | "eq" | "==" | "=" => ComparisonOp::Equal,
-                        _ => ComparisonOp::GreaterOrEqual,
-                    };
-
-                    // Check if it's an age field
-                    if condition.field.to_lowercase().contains("age") {
-                        return Condition::Age {
-                            operator: op,
-                            value: value as u32,
-                        };
-                    }
-
-                    Condition::Custom {
-                        description: format!(
-                            "{} {} {}",
-                            condition.field, condition.operator, value
-                        ),
-                    }
-                } else {
-                    Condition::Custom {
-                        description: condition.description.clone(),
-                    }
-                }
-            }
-            "boolean" => {
-                let value = condition.value.to_lowercase() == "true";
-                Condition::Custom {
-                    description: format!("{} is {}", condition.field, value),
-                }
-            }
-            "date" => Condition::Custom {
-                description: format!(
-                    "{} {} {}",
-                    condition.field, condition.operator, condition.value
-                ),
-            },
-            _ => Condition::Custom {
-                description: condition.description.clone(),
-            },
+    /// Reads the field, the operator and the value together. What they do
+    /// not state in a form that can be decided stays as text with all three,
+    /// and the report names it.
+    fn convert_condition(
+        &self,
+        condition: &SapLegalCondition,
+        report: &mut ConversionReport,
+    ) -> Condition {
+        // What the export writes for a condition without a field, and what
+        // 0.1.6 wrote for it.
+        if condition.field == "custom" {
+            return Condition::custom(condition.description.clone());
         }
+        let operator = match condition.operator.to_lowercase().as_str() {
+            "greater_than" | "gt" | ">" => Some(ComparisonOp::GreaterThan),
+            "greater_or_equal" | "gte" | ">=" => Some(ComparisonOp::GreaterOrEqual),
+            "less_than" | "lt" | "<" => Some(ComparisonOp::LessThan),
+            "less_or_equal" | "lte" | "<=" => Some(ComparisonOp::LessOrEqual),
+            "equals" | "eq" | "==" | "=" => Some(ComparisonOp::Equal),
+            "not_equals" | "ne" | "!=" | "<>" => Some(ComparisonOp::NotEqual),
+            _ => None,
+        };
+        let is = |value: &str| {
+            let equals = Condition::attribute_equals(&condition.field, value);
+            match operator {
+                Some(ComparisonOp::Equal) => Some(equals),
+                Some(ComparisonOp::NotEqual) => Some(Condition::Not(Box::new(equals))),
+                _ => None,
+            }
+        };
+        let value = condition.value.trim();
+        let read = match condition.data_type.as_str() {
+            _ if condition.field.trim().is_empty() => None,
+            "number" | "integer" => operator.and_then(|op| comparison(&condition.field, op, value)),
+            "boolean" => match value.to_lowercase().as_str() {
+                "true" | "1" => is("true"),
+                "false" | "0" => is("false"),
+                _ => None,
+            },
+            // The model compares no attribute with a date.
+            "date" => None,
+            _ => is(&condition.value),
+        };
+        read.unwrap_or_else(|| {
+            let text = [&condition.field, &condition.operator, &condition.value]
+                .map(String::as_str)
+                .join(" ");
+            report.add_unsupported(format!(
+                "a condition of the type '{}' is kept as text: {}",
+                condition.data_type,
+                crate::condition_expr::excerpt(&text)
+            ));
+            Condition::custom(match condition.description.trim() {
+                "" => text,
+                description if description == text => text,
+                description => format!("{text} ({description})"),
+            })
+        })
     }
 
-    fn convert_obligation_to_statute(&self, obligation: &SapLegalObligation) -> Statute {
-        // Determine effect type based on obligation type
-        let effect_type = match obligation.obligation_type.as_str() {
-            "reporting" | "notification" => EffectType::Grant,
-            "payment" => EffectType::Obligation,
-            "delivery" => EffectType::Grant,
-            "prohibition" => EffectType::Prohibition,
-            _ => EffectType::Grant,
+    fn convert_obligation_to_statute(
+        &self,
+        obligation: &SapLegalObligation,
+        old_export: bool,
+        report: &mut ConversionReport,
+    ) -> Statute {
+        // The exact effect type when the export wrote it; else by the kind.
+        // 0.1.6 wrote a permission as "delivery".
+        let exact = obligation.custom_attributes.get(EFFECT_TYPE);
+        let effect_type = match exact.and_then(|name| effect_type_named(name)) {
+            Some(effect_type) => effect_type,
+            None => match obligation.obligation_type.as_str() {
+                "delivery" if old_export => EffectType::Grant,
+                "reporting" | "notification" | "payment" | "delivery" | "obligation" => {
+                    EffectType::Obligation
+                }
+                other => effect_type_named(other).unwrap_or_else(|| {
+                    report.add_warning(format!(
+                        "obligation '{}' has an unknown type ('{other}'); its effect is Custom",
+                        obligation.obligation_id
+                    ));
+                    EffectType::Custom
+                }),
+            },
         };
 
         let mut effect = Effect::new(effect_type, &obligation.title);
         effect
             .parameters
             .insert("description".to_string(), obligation.description.clone());
+        if !(old_export && obligation.responsible_party == "DefaultParty") {
+            effect.parameters.insert(
+                "responsible_party".to_string(),
+                obligation.responsible_party.clone(),
+            );
+        }
         effect.parameters.insert(
-            "responsible_party".to_string(),
-            obligation.responsible_party.clone(),
+            "obligation_type".to_string(),
+            obligation.obligation_type.clone(),
         );
+        if let Some(rule) = &obligation.due_date_rule {
+            effect
+                .parameters
+                .insert("due_date_rule".to_string(), rule.clone());
+        }
 
         if let Some(counterparty) = &obligation.counterparty {
             effect
@@ -216,26 +263,38 @@ impl SapLegalImporter {
 
         // Add custom attributes to effect parameters
         for (key, value) in &obligation.custom_attributes {
-            effect.parameters.insert(key.clone(), value.clone());
+            if key != EFFECT_TYPE {
+                effect.parameters.insert(key.clone(), value.clone());
+            }
         }
 
         let mut statute = Statute::new(&obligation.obligation_id, &obligation.title, effect);
 
         // Add trigger conditions as preconditions
         for condition in &obligation.trigger_conditions {
-            statute = statute.with_precondition(self.convert_condition(condition));
+            statute = statute.with_precondition(self.convert_condition(condition, report));
         }
 
         statute
     }
 
-    fn convert_clause_to_statute(&self, clause: &SapLegalClause) -> Statute {
+    fn convert_clause_to_statute(
+        &self,
+        clause: &SapLegalClause,
+        report: &mut ConversionReport,
+    ) -> Statute {
         // Determine effect type based on clause type
         let effect_type = match clause.clause_type.as_str() {
             "indemnity" | "warranty" => EffectType::Grant,
             "liability" | "limitation" => EffectType::Prohibition,
             "termination" => EffectType::Revoke,
-            _ => EffectType::Grant,
+            other => {
+                report.add_warning(format!(
+                    "clause '{}' has an unknown type ('{other}'); its effect is Custom",
+                    clause.clause_id
+                ));
+                EffectType::Custom
+            }
         };
 
         let mut effect = Effect::new(effect_type, &clause.title);
@@ -262,7 +321,7 @@ impl SapLegalImporter {
 
         // Add applicability conditions as preconditions
         for condition in &clause.conditions {
-            statute = statute.with_precondition(self.convert_condition(condition));
+            statute = statute.with_precondition(self.convert_condition(condition, report));
         }
 
         statute
@@ -285,14 +344,64 @@ impl FormatImporter for SapLegalImporter {
         let mut report = ConversionReport::new(LegalFormat::SapLegal, LegalFormat::Legalis);
         let mut statutes = Vec::new();
 
+        // 0.1.6 wrote these values when it knew none.
+        let metadata = &doc.metadata;
+        let old_export =
+            metadata.document_id == "SAP-DOC-001" && metadata.legal_entity == "Default Entity";
+
         // Convert obligations to statutes
         for obligation in &doc.obligations {
-            statutes.push(self.convert_obligation_to_statute(obligation));
+            statutes.push(self.convert_obligation_to_statute(obligation, old_export, &mut report));
         }
 
         // Convert clauses to statutes
         for clause in &doc.clauses {
-            statutes.push(self.convert_clause_to_statute(clause));
+            statutes.push(self.convert_clause_to_statute(clause, &mut report));
+        }
+
+        if old_export {
+            // 0.1.6 wrote the jurisdiction of the first statute, and "US"
+            // when it had none.
+            if metadata.jurisdiction == "US" {
+                report.add_warning(
+                    "the jurisdiction 'US' may be the placeholder of legalis-interop 0.1.6 \
+                     and is left out"
+                        .to_string(),
+                );
+            } else if !metadata.jurisdiction.is_empty() {
+                for statute in &mut statutes {
+                    statute.jurisdiction = Some(metadata.jurisdiction.clone());
+                }
+            }
+            report.add_warning(
+                "the metadata of the document are the placeholders of legalis-interop 0.1.6 \
+                 and are left out"
+                    .to_string(),
+            );
+        } else {
+            let values = [
+                ("sap_document_id", Some(&metadata.document_id)),
+                ("sap_document_title", Some(&metadata.title)),
+                ("sap_document_type", Some(&metadata.document_type)),
+                ("legal_entity", Some(&metadata.legal_entity)),
+                ("sap_status", Some(&metadata.status)),
+                ("sap_owner", metadata.owner.as_ref()),
+                ("sap_created_date", metadata.created_date.as_ref()),
+                ("sap_modified_date", metadata.modified_date.as_ref()),
+            ];
+            for statute in &mut statutes {
+                for (name, value) in values {
+                    if let Some(value) = value.filter(|v| !v.is_empty()) {
+                        statute
+                            .effect
+                            .parameters
+                            .insert(name.to_string(), value.clone());
+                    }
+                }
+                if !metadata.jurisdiction.is_empty() {
+                    statute.jurisdiction = Some(metadata.jurisdiction.clone());
+                }
+            }
         }
 
         report.statutes_converted = statutes.len();
@@ -340,34 +449,114 @@ impl SapLegalExporter {
         Self
     }
 
-    fn convert_condition_from_statute(&self, condition: &Condition) -> SapLegalCondition {
-        match condition {
-            Condition::Age { operator, value } => SapLegalCondition {
-                description: format!(
-                    "Age must be {} {}",
-                    Self::operator_to_string(operator),
-                    value
-                ),
-                field: "age".to_string(),
-                operator: Self::operator_to_sap_operator(operator),
-                value: value.to_string(),
-                data_type: "number".to_string(),
-            },
-            Condition::Custom { description } => SapLegalCondition {
-                description: description.clone(),
-                field: "custom".to_string(),
-                operator: "equals".to_string(),
-                value: "true".to_string(),
-                data_type: "boolean".to_string(),
-            },
-            _ => SapLegalCondition {
-                description: format!("{:?}", condition),
-                field: "custom".to_string(),
-                operator: "equals".to_string(),
-                value: "true".to_string(),
-                data_type: "boolean".to_string(),
-            },
-        }
+    /// [`FormatExporter::export`] with the metadata of the document given
+    /// beside the statutes, which then need none of it in their parameters.
+    pub fn export_with_metadata(
+        &self,
+        statutes: &[Statute],
+        metadata: &SapLegalMetadata,
+    ) -> InteropResult<(String, ConversionReport)> {
+        let mut statutes = report_fields::with_parameters(
+            statutes,
+            &[
+                ("sap_document_id", Some(&metadata.document_id)),
+                ("sap_document_title", Some(&metadata.title)),
+                ("sap_document_type", Some(&metadata.document_type)),
+                ("legal_entity", Some(&metadata.legal_entity)),
+                ("sap_status", Some(&metadata.status)),
+                ("sap_owner", metadata.owner.as_deref()),
+                ("sap_created_date", metadata.created_date.as_deref()),
+                ("sap_modified_date", metadata.modified_date.as_deref()),
+            ],
+        )?;
+        report_fields::set_jurisdiction(&mut statutes, &metadata.jurisdiction)?;
+        self.export(&statutes)
+    }
+
+    fn convert_condition_from_statute(
+        &self,
+        statute: &Statute,
+        condition: &Condition,
+        report: &mut ConversionReport,
+    ) -> InteropResult<SapLegalCondition> {
+        condition
+            .check_nesting()
+            .map_err(|e| report_fields::invalid(statute, e))?;
+        let comparison = |field: &str, operator: &ComparisonOp, value: String| SapLegalCondition {
+            description: format!(
+                "{} must be {} {}",
+                if field == "age" { "Age" } else { "Income" },
+                Self::operator_to_string(operator),
+                value
+            ),
+            field: field.to_string(),
+            operator: Self::operator_to_sap_operator(operator),
+            value,
+            data_type: "number".to_string(),
+        };
+        let is_field = |key: &str| key != "custom" && !key.trim().is_empty();
+        let attribute = |field: &str, operator: &str, value: &str| SapLegalCondition {
+            description: format!("{field} {operator} {value}"),
+            field: field.to_string(),
+            operator: operator.to_string(),
+            value: value.to_string(),
+            data_type: if matches!(value, "true" | "false") {
+                "boolean"
+            } else {
+                "string"
+            }
+            .to_string(),
+        };
+        let text = |description: String| SapLegalCondition {
+            value: description.clone(),
+            description,
+            field: "custom".to_string(),
+            operator: "text".to_string(),
+            data_type: "text".to_string(),
+        };
+        Ok(match condition {
+            Condition::Age { operator, value } => comparison("age", operator, value.to_string()),
+            Condition::Income { operator, value } => {
+                comparison("income", operator, value.to_string())
+            }
+            Condition::Custom { description } => text(description.clone()),
+            Condition::Threshold {
+                attributes,
+                operator,
+                value,
+            } if matches!(attributes.as_slice(), [(field, factor)]
+                if *factor == 1.0 && field != "custom" && !field.trim().is_empty()
+                    && self::comparison(field, *operator, &value.to_string()).as_ref()
+                        == Some(condition)) =>
+            {
+                let field = attributes.first().map_or("", |(field, _)| field.as_str());
+                SapLegalCondition {
+                    description: format!(
+                        "{field} must be {} {value}",
+                        Self::operator_to_string(operator)
+                    ),
+                    ..comparison(field, operator, value.to_string())
+                }
+            }
+            Condition::AttributeEquals { key, value } if is_field(key) => {
+                attribute(key, "equals", value)
+            }
+            Condition::Not(inner) if matches!(&**inner, Condition::AttributeEquals { key, .. } if is_field(key)) => {
+                match &**inner {
+                    Condition::AttributeEquals { key, value } => {
+                        attribute(key, "not_equals", value)
+                    }
+                    other => text(other.to_string()),
+                }
+            }
+            other => {
+                report.add_unsupported(format!(
+                    "a condition of statute '{}' is written as text",
+                    statute.id
+                ));
+                text(other.to_string())
+            }
+        })
     }
 
     fn operator_to_string(op: &ComparisonOp) -> &'static str {
@@ -392,69 +581,193 @@ impl SapLegalExporter {
         }
     }
 
-    fn convert_statute_to_obligation(&self, statute: &Statute) -> SapLegalObligation {
-        let obligation_type = match statute.effect.effect_type {
-            EffectType::Grant => "delivery",
-            EffectType::Obligation => "payment",
-            EffectType::Prohibition => "prohibition",
-            EffectType::Revoke => "termination",
-            _ => "reporting",
-        };
-
-        let trigger_conditions: Vec<SapLegalCondition> = statute
+    fn convert_conditions(
+        &self,
+        statute: &Statute,
+        report: &mut ConversionReport,
+    ) -> InteropResult<Vec<SapLegalCondition>> {
+        statute
             .preconditions
             .iter()
-            .map(|c| self.convert_condition_from_statute(c))
-            .collect();
+            .map(|c| self.convert_condition_from_statute(statute, c, report))
+            .collect()
+    }
 
-        let description = statute
-            .effect
-            .parameters
-            .get("description")
-            .cloned()
-            .unwrap_or_else(|| statute.title.clone());
-
-        let responsible_party = statute
-            .effect
-            .parameters
-            .get("responsible_party")
-            .cloned()
-            .unwrap_or_else(|| "DefaultParty".to_string());
-
-        let counterparty = statute.effect.parameters.get("counterparty").cloned();
-
-        let deadline_days = statute
-            .effect
-            .parameters
-            .get("deadline_days")
-            .and_then(|s| s.parse::<i32>().ok());
-
-        let penalty = statute.effect.parameters.get("penalty").cloned();
+    fn convert_statute_to_obligation(
+        &self,
+        statute: &Statute,
+        report: &mut ConversionReport,
+    ) -> InteropResult<SapLegalObligation> {
+        let own = |name| report_fields::optional(statute, name);
+        let effect_type = effect_type_name(&statute.effect.effect_type);
+        let trigger_conditions = self.convert_conditions(statute, report)?;
+        let description = own("description").unwrap_or(&statute.title).to_string();
+        let responsible_party = report_fields::need(statute, "responsible_party")?.to_string();
+        let deadline_days = own("deadline_days")
+            .map(|text| {
+                text.parse::<i32>().map_err(|_| {
+                    report_fields::invalid(statute, "'deadline_days' is not a whole number")
+                })
+            })
+            .transpose()?;
 
         let mut custom_attributes = HashMap::new();
         for (key, value) in &statute.effect.parameters {
-            if !matches!(
-                key.as_str(),
-                "description" | "responsible_party" | "counterparty" | "deadline_days" | "penalty"
-            ) {
+            if !OWN_PARAMETERS.contains(&key.as_str()) {
                 custom_attributes.insert(key.clone(), value.clone());
             }
         }
+        custom_attributes.insert(EFFECT_TYPE.to_string(), effect_type.to_string());
 
-        SapLegalObligation {
+        Ok(SapLegalObligation {
             obligation_id: statute.id.clone(),
             title: statute.title.clone(),
-            obligation_type: obligation_type.to_string(),
+            obligation_type: own("obligation_type").unwrap_or(effect_type).to_string(),
             description,
             trigger_conditions,
             responsible_party,
-            counterparty,
-            due_date_rule: None,
+            counterparty: own("counterparty").map(str::to_string),
+            due_date_rule: own("due_date_rule").map(str::to_string),
             deadline_days,
-            penalty,
+            penalty: own("penalty").map(str::to_string),
             custom_attributes,
-        }
+        })
     }
+
+    fn convert_statute_to_clause(
+        &self,
+        statute: &Statute,
+        report: &mut ConversionReport,
+    ) -> InteropResult<SapLegalClause> {
+        let own = |name| report_fields::optional(statute, name);
+        Ok(SapLegalClause {
+            clause_id: statute.id.clone(),
+            clause_type: report_fields::need(statute, "clause_type")?.to_string(),
+            title: statute.title.clone(),
+            text: statute
+                .effect
+                .parameters
+                .get("clause_text")
+                .cloned()
+                .unwrap_or_default(),
+            conditions: self.convert_conditions(statute, report)?,
+            template_ref: own("template_ref").map(str::to_string),
+            risk_level: own("risk_level").map(str::to_string),
+        })
+    }
+
+    /// Writes the document. Its report does not name every loss.
+    fn render(&self, statutes: &[Statute]) -> InteropResult<(String, ConversionReport)> {
+        let mut report = ConversionReport::new(LegalFormat::Legalis, LegalFormat::SapLegal);
+        let value = |name| report_fields::of_the_report(statutes, name);
+        let agreed = |name| report_fields::agreed(statutes, name);
+
+        let mut obligations = Vec::new();
+        let mut clauses = Vec::new();
+        for statute in statutes {
+            if report_fields::optional(statute, "clause_type").is_some() {
+                clauses.push(self.convert_statute_to_clause(statute, &mut report)?);
+            } else {
+                obligations.push(self.convert_statute_to_obligation(statute, &mut report)?);
+            }
+        }
+
+        let metadata = SapLegalMetadata {
+            document_id: value("sap_document_id")?,
+            title: value("sap_document_title")?,
+            document_type: value("sap_document_type")?,
+            legal_entity: value("legal_entity")?,
+            jurisdiction: report_fields::jurisdiction(statutes)?,
+            created_date: agreed("sap_created_date")?,
+            modified_date: agreed("sap_modified_date")?,
+            status: value("sap_status")?,
+            owner: agreed("sap_owner")?,
+        };
+
+        let doc = SapLegalDocument {
+            metadata,
+            obligations,
+            clauses,
+        };
+
+        let json = serde_json::to_string_pretty(&doc).map_err(|e| {
+            InteropError::SerializationError(format!("JSON serialization failed: {}", e))
+        })?;
+
+        report.statutes_converted = statutes.len();
+        Ok((json, report))
+    }
+}
+
+/// `field operator value` for a number. Only the fields that mean the age and
+/// the income of the person have a condition of their own; `account_age` is
+/// the age of something else.
+fn comparison(field: &str, operator: ComparisonOp, value: &str) -> Option<Condition> {
+    let name = field.trim().to_ascii_lowercase();
+    let own = match name.as_str() {
+        "age" | "person_age" | "age_of_person" => {
+            value.parse().ok().map(|v| Condition::age(operator, v))
+        }
+        "income" => value.parse().ok().map(|v| Condition::income(operator, v)),
+        _ => None,
+    };
+    let number = crate::condition_expr::number(value);
+    own.or_else(|| {
+        number.map(|value| Condition::Threshold {
+            attributes: vec![(field.to_string(), 1.0)],
+            operator,
+            value,
+        })
+    })
+}
+
+/// The custom attribute that says which effect type an obligation was.
+const EFFECT_TYPE: &str = "legalis_effect_type";
+
+/// The parameters that have a place of their own in the document.
+const OWN_PARAMETERS: [&str; 16] = [
+    "description",
+    "responsible_party",
+    "counterparty",
+    "deadline_days",
+    "penalty",
+    "obligation_type",
+    "due_date_rule",
+    "sap_document_id",
+    "sap_document_title",
+    "sap_document_type",
+    "legal_entity",
+    "sap_status",
+    "sap_owner",
+    "sap_created_date",
+    "sap_modified_date",
+    EFFECT_TYPE,
+];
+
+fn effect_type_name(effect: &EffectType) -> &'static str {
+    match effect {
+        EffectType::Grant => "grant",
+        EffectType::Revoke => "termination",
+        EffectType::Obligation => "obligation",
+        EffectType::Prohibition => "prohibition",
+        EffectType::MonetaryTransfer => "monetary_transfer",
+        EffectType::StatusChange => "status_change",
+        EffectType::Custom => "custom",
+    }
+}
+
+fn effect_type_named(name: &str) -> Option<EffectType> {
+    [
+        EffectType::Grant,
+        EffectType::Revoke,
+        EffectType::Obligation,
+        EffectType::Prohibition,
+        EffectType::MonetaryTransfer,
+        EffectType::StatusChange,
+        EffectType::Custom,
+    ]
+    .into_iter()
+    .find(|effect| effect_type_name(effect) == name)
 }
 
 impl Default for SapLegalExporter {
@@ -469,53 +782,11 @@ impl FormatExporter for SapLegalExporter {
     }
 
     fn export(&self, statutes: &[Statute]) -> InteropResult<(String, ConversionReport)> {
-        let mut report = ConversionReport::new(LegalFormat::Legalis, LegalFormat::SapLegal);
-
-        let metadata = SapLegalMetadata {
-            document_id: "SAP-DOC-001".to_string(),
-            title: "Exported Legal Document".to_string(),
-            document_type: "contract".to_string(),
-            legal_entity: "Default Entity".to_string(),
-            jurisdiction: statutes
-                .first()
-                .and_then(|s| s.jurisdiction.clone())
-                .unwrap_or_else(|| "US".to_string()),
-            created_date: Some(chrono::Utc::now().to_rfc3339()),
-            modified_date: Some(chrono::Utc::now().to_rfc3339()),
-            status: "active".to_string(),
-            owner: None,
-        };
-
-        let obligations: Vec<SapLegalObligation> = statutes
-            .iter()
-            .map(|s| self.convert_statute_to_obligation(s))
-            .collect();
-
-        let doc = SapLegalDocument {
-            metadata,
-            obligations,
-            clauses: Vec::new(), // Could be extended to separate obligations and clauses
-        };
-
-        let json = serde_json::to_string_pretty(&doc).map_err(|e| {
-            InteropError::SerializationError(format!("JSON serialization failed: {}", e))
-        })?;
-
-        report.statutes_converted = statutes.len();
-
-        if statutes.len() > 10 {
-            report.add_warning(format!(
-                "Exported {} statutes as SAP Legal obligations",
-                statutes.len()
-            ));
-        }
-
-        Ok((json, report))
+        crate::loss::with_report(statutes, self.format(), |s| self.render(s))
     }
 
-    fn can_represent(&self, _statute: &Statute) -> Vec<String> {
-        // SAP Legal can represent most legal concepts
-        Vec::new()
+    fn can_represent(&self, statute: &Statute) -> Vec<String> {
+        crate::loss::unrepresented(statute, self.format(), |s| self.render(s))
     }
 }
 
@@ -607,9 +878,27 @@ mod tests {
             value: 21,
         });
 
-        let (output, report) = exporter.export(&[statute]).unwrap();
+        let mut statute = statute;
+        statute
+            .effect
+            .parameters
+            .insert("responsible_party".to_string(), "HR".to_string());
+        let metadata = SapLegalMetadata {
+            document_id: "SAP-77".to_string(),
+            title: "Policy".to_string(),
+            document_type: "policy".to_string(),
+            legal_entity: "Test Corp".to_string(),
+            jurisdiction: "US".to_string(),
+            created_date: None,
+            modified_date: None,
+            status: "draft".to_string(),
+            owner: None,
+        };
+        let (output, report) = exporter
+            .export_with_metadata(&[statute], &metadata)
+            .unwrap();
         assert_eq!(report.statutes_converted, 1);
-        assert!(output.contains("SAP-DOC-001"));
+        assert!(output.contains("SAP-77"));
         assert!(output.contains("Test Obligation"));
     }
 
@@ -648,9 +937,72 @@ mod tests {
         let (statutes, _) = importer.import(original_json).unwrap();
         let (output, _) = exporter.export(&statutes).unwrap();
 
-        // Verify the exported JSON is valid
-        let doc: SapLegalDocument = serde_json::from_str(&output).unwrap();
-        assert_eq!(doc.obligations.len(), 1);
-        assert_eq!(doc.obligations[0].title, "Reporting Obligation");
+        let original: serde_json::Value = serde_json::from_str(original_json).unwrap();
+        let written: SapLegalDocument = serde_json::from_str(&output).unwrap();
+        assert_eq!(
+            serde_json::to_value(&written.metadata.legal_entity).unwrap(),
+            original["metadata"]["legal_entity"]
+        );
+        assert_eq!(written.metadata.document_id, "SAP-001");
+        assert_eq!(written.metadata.created_date, None);
+        assert_eq!(written.obligations.len(), 1);
+        let obligation = &written.obligations[0];
+        assert_eq!(obligation.obligation_type, "reporting");
+        assert_eq!(obligation.responsible_party, "Company");
+        assert_eq!(obligation.deadline_days, Some(90));
+        assert_eq!(
+            statutes[0].effect.effect_type,
+            EffectType::Obligation,
+            "a reporting obligation is an obligation"
+        );
+    }
+
+    #[test]
+    fn the_placeholders_of_0_1_6_are_left_out() {
+        // The shape of the document that SapLegalExporter::export of 0.1.6
+        // builds (its source, commit 071089f).
+        let document = |jurisdiction: &str| {
+            format!(
+                r#"{{"metadata": {{"document_id": "SAP-DOC-001", "title": "Exported Legal Document",
+                "document_type": "contract", "legal_entity": "Default Entity",
+                "jurisdiction": "{jurisdiction}", "status": "active"}},
+              "obligations": [{{"obligation_id": "o", "title": "t", "obligation_type": "delivery",
+                "description": "d", "trigger_conditions": [], "responsible_party": "DefaultParty",
+                "counterparty": null, "due_date_rule": null, "deadline_days": null,
+                "penalty": null, "custom_attributes": {{}}}}], "clauses": []}}"#
+            )
+        };
+        let importer = SapLegalImporter::new();
+        let (statutes, _) = importer.import(&document("DE")).unwrap();
+        assert_eq!(statutes[0].jurisdiction.as_deref(), Some("DE"));
+        assert_eq!(statutes[0].effect.effect_type, EffectType::Grant);
+        for name in ["responsible_party", "legal_entity", "sap_document_id"] {
+            assert!(!statutes[0].effect.parameters.contains_key(name), "{name}");
+        }
+        let (statutes, report) = importer.import(&document("US")).unwrap();
+        assert_eq!(statutes[0].jurisdiction, None);
+        assert!(report.warnings.iter().any(|w| w.contains("'US'")));
+    }
+
+    #[test]
+    fn clauses_and_conditions_are_written_back() {
+        let source = r#"{"metadata": {"document_id": "D", "title": "T", "document_type": "contract",
+            "legal_entity": "E", "jurisdiction": "DE", "status": "draft"},
+          "obligations": [],
+          "clauses": [{"clause_id": "c", "clause_type": "liability", "title": "Cap", "text": "t",
+            "conditions": [{"description": "the loss is indirect", "field": "custom",
+              "operator": "text", "value": "the loss is indirect", "data_type": "text"}]}]}"#;
+        let (statutes, _) = SapLegalImporter::new().import(source).unwrap();
+        assert_eq!(
+            statutes[0].preconditions,
+            [Condition::custom("the loss is indirect")]
+        );
+        let (output, _) = SapLegalExporter::new().export(&statutes).unwrap();
+        let written: SapLegalDocument = serde_json::from_str(&output).unwrap();
+        assert_eq!(written.clauses.len(), 1);
+        assert_eq!(
+            written.clauses[0].conditions[0].description,
+            "the loss is indirect"
+        );
     }
 }

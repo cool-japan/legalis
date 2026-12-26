@@ -1,0 +1,26 @@
+# Adult Rights
+
+```ciceromark
+The party must be at least 18 years of age.
+
+The party MAY Right to sign.
+```
+
+
+# Tax Duty
+
+```ciceromark
+Additional conditions apply.
+Additional conditions apply.
+
+The party SHALL Pay the tax.
+```
+
+
+# Ban
+
+```ciceromark
+The party must be less than 20 years of age.
+
+The party SHALL NOT Sell alcohol.
+```

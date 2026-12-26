@@ -1,15 +1,56 @@
-//! Cloud Storage Backend Integration
+//! Object storage for statute diffs: Amazon S3 and compatible stores, Azure
+//! Blob Storage and Google Cloud Storage.
 //!
-//! This module provides cloud storage backend support for statute diffs,
-//! allowing storage and retrieval from cloud providers like S3, Azure Blob Storage,
-//! and Google Cloud Storage.
+//! [`CloudStorage`] writes every diff to the configured bucket through
+//! [`legalis_net::blob`] and reads it back from there. It keeps a copy of what
+//! it wrote or read for [`CloudStorageConfig::cache_ttl`] seconds; the copy
+//! only saves requests and is never the place where a diff is stored.
+//!
+//! * Without credentials every operation is a "not configured" error
+//!   ([`crate::DiffError::is_not_configured`]). There is no local fall-back.
+//! * With [`CloudStorageConfig::encryption`] (the default) a diff is sealed
+//!   before it leaves the process, so [`CloudStorage::with_keys`] has to supply
+//!   the keys; without them nothing is sent. The ciphertext is bound to the
+//!   object key, so an object that was copied to another key does not open, and
+//!   an object that is not encrypted is refused.
+//! * With `encryption: false` nothing here protects a diff from someone who
+//!   can write to the bucket.
+//!
+//! The clients need the cargo feature `cloud-storage` (on by default); without
+//! it every operation is an "unsupported" error.
+//!
+//! The synchronous methods run the request on a thread of its own and block
+//! the caller; the `_async` methods are for async callers.
 
+use crate::runtime::block_on_scoped;
 use crate::{DiffResult, StatuteDiff};
+use chrono::{DateTime, Utc};
+use legalis_core::clock::{Clock, SystemClock};
+use legalis_crypto::aead::KeyRing;
+use legalis_net::HttpClientOptions;
+use legalis_net::http::RetryPolicy;
+use legalis_net::redact::REDACTED;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::fmt;
+use std::panic::AssertUnwindSafe;
+use std::sync::Arc;
 
-/// Cloud storage backend configuration
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg(feature = "cloud-storage")]
+mod object;
+mod remote;
+#[cfg(all(test, feature = "cloud-storage"))]
+mod tests;
+
+#[cfg(feature = "cloud-storage")]
+pub use object::MAX_DIFF_BYTES;
+use remote::Remote;
+
+/// Cloud storage backend configuration.
+///
+/// `Debug` hides the secrets. Serialization does not, so that a configuration
+/// can be saved: treat the serialized form as a secret.
+#[derive(Clone, Serialize, Deserialize)]
 pub enum CloudBackend {
     /// Amazon S3 storage
     S3 {
@@ -21,7 +62,8 @@ pub enum CloudBackend {
         access_key: String,
         /// Secret access key (sensitive)
         secret_key: String,
-        /// Optional endpoint override for S3-compatible services
+        /// Optional endpoint override for S3-compatible services, addressed
+        /// as `<endpoint>/<bucket>/<key>`
         endpoint: Option<String>,
     },
     /// Azure Blob Storage
@@ -30,7 +72,7 @@ pub enum CloudBackend {
         account_name: String,
         /// Container name
         container: String,
-        /// Account key (sensitive)
+        /// Account key, Base64 as Azure shows it (sensitive)
         account_key: String,
         /// Optional endpoint override
         endpoint: Option<String>,
@@ -39,11 +81,59 @@ pub enum CloudBackend {
     GCS {
         /// GCS bucket name
         bucket: String,
-        /// Project ID
+        /// Project ID. No request on objects needs it; it is only shown in
+        /// `Debug` output
         project_id: String,
         /// Service account credentials JSON (sensitive)
         credentials_json: String,
     },
+}
+
+impl fmt::Debug for CloudBackend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::S3 {
+                bucket,
+                region,
+                access_key,
+                secret_key: _,
+                endpoint,
+            } => f
+                .debug_struct("S3")
+                .field("bucket", bucket)
+                .field("region", region)
+                .field("access_key", access_key)
+                .field("secret_key", &REDACTED)
+                .field("endpoint", &endpoint.as_deref().map(redacted_url))
+                .finish(),
+            Self::Azure {
+                account_name,
+                container,
+                account_key: _,
+                endpoint,
+            } => f
+                .debug_struct("Azure")
+                .field("account_name", account_name)
+                .field("container", container)
+                .field("account_key", &REDACTED)
+                .field("endpoint", &endpoint.as_deref().map(redacted_url))
+                .finish(),
+            Self::GCS {
+                bucket,
+                project_id,
+                credentials_json: _,
+            } => f
+                .debug_struct("GCS")
+                .field("bucket", bucket)
+                .field("project_id", project_id)
+                .field("credentials_json", &REDACTED)
+                .finish(),
+        }
+    }
+}
+
+fn redacted_url(url: &str) -> String {
+    legalis_net::redact::redact_url(url)
 }
 
 /// Cloud storage configuration
@@ -51,11 +141,13 @@ pub enum CloudBackend {
 pub struct CloudStorageConfig {
     /// Cloud backend to use
     pub backend: CloudBackend,
-    /// Enable compression for stored diffs
+    /// Compress stored diffs (Zstandard). Reading does not depend on it: each
+    /// object says whether it is compressed
     pub compression: bool,
-    /// Enable encryption at rest
+    /// Encrypt diffs before they are sent, with the keys given to
+    /// [`CloudStorage::with_keys`], and refuse objects that are not encrypted
     pub encryption: bool,
-    /// Cache time-to-live in seconds
+    /// How long the local copy of a diff is used, in seconds; 0 keeps none
     pub cache_ttl: u64,
 }
 
@@ -76,21 +168,80 @@ impl Default for CloudStorageConfig {
     }
 }
 
+struct CacheEntry {
+    diff: StatuteDiff,
+    /// Length of the diff as JSON.
+    size: usize,
+    stored_at: DateTime<Utc>,
+}
+
+/// The local copies.
+struct Cache {
+    entries: HashMap<String, CacheEntry>,
+    ttl: u64,
+    clock: Arc<dyn Clock>,
+}
+
+impl Cache {
+    fn fresh(&self, key: &str) -> Option<StatuteDiff> {
+        let entry = self.entries.get(key)?;
+        let age = self.clock.now().signed_duration_since(entry.stored_at);
+        // A negative age (the clock was set back) says nothing: not fresh.
+        let age = u64::try_from(age.num_milliseconds()).ok()? / 1000;
+        (age < self.ttl).then(|| entry.diff.clone())
+    }
+
+    fn insert(&mut self, key: &str, diff: StatuteDiff, size: usize) {
+        if self.ttl > 0 {
+            let stored_at = self.clock.now();
+            self.entries.insert(
+                key.to_string(),
+                CacheEntry {
+                    diff,
+                    size,
+                    stored_at,
+                },
+            );
+        }
+    }
+
+    fn remove(&mut self, key: &str) {
+        self.entries.remove(key);
+    }
+}
+
 /// Cloud storage client for statute diffs
 pub struct CloudStorage {
     config: CloudStorageConfig,
-    cache: HashMap<String, (StatuteDiff, std::time::Instant)>,
+    cache: Cache,
+    remote: Remote,
+}
+
+impl fmt::Debug for CloudStorage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CloudStorage")
+            .field("config", &self.config)
+            .field("cached", &self.cache.entries.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl CloudStorage {
-    /// Creates a new cloud storage client with the given configuration
+    /// Creates a client. Nothing is sent and nothing is checked before the
+    /// first operation.
     ///
     /// # Examples
     ///
     /// ```
-    /// use legalis_diff::cloud::{CloudStorage, CloudStorageConfig, CloudBackend};
+    /// use legalis_crypto::aead::{AeadAlgorithm, KeyId, KeyRing, SymmetricKey};
+    /// use legalis_diff::cloud::{CloudBackend, CloudStorage, CloudStorageConfig};
     ///
-    /// let config = CloudStorageConfig {
+    /// let mut keys = KeyRing::new();
+    /// keys.insert_primary(
+    ///     KeyId::new("diffs-2026")?,
+    ///     SymmetricKey::generate(AeadAlgorithm::XChaCha20Poly1305)?,
+    /// )?;
+    /// let storage = CloudStorage::new(CloudStorageConfig {
     ///     backend: CloudBackend::S3 {
     ///         bucket: "my-bucket".to_string(),
     ///         region: "us-west-2".to_string(),
@@ -101,22 +252,67 @@ impl CloudStorage {
     ///     compression: true,
     ///     encryption: true,
     ///     cache_ttl: 3600,
-    /// };
-    ///
-    /// let storage = CloudStorage::new(config);
+    /// })
+    /// .with_keys(keys);
+    /// assert_eq!(storage.cache_stats().entries, 0);
+    /// # Ok::<(), legalis_crypto::CryptoError>(())
     /// ```
     pub fn new(config: CloudStorageConfig) -> Self {
         Self {
+            cache: Cache {
+                entries: HashMap::new(),
+                ttl: config.cache_ttl,
+                clock: Arc::new(SystemClock),
+            },
             config,
-            cache: HashMap::new(),
+            remote: Remote::default(),
         }
     }
 
-    /// Stores a diff to the cloud backend
+    /// The keys that diffs are encrypted with (the primary key of the ring)
+    /// and decrypted with (the key an object names).
+    #[must_use]
+    pub fn with_keys(mut self, keys: KeyRing) -> Self {
+        self.remote.keys = Some(keys);
+        self
+    }
+
+    /// HTTP options of the requests: private certificate authorities, proxies,
+    /// connection timeout.
+    #[must_use]
+    pub fn with_http_options(mut self, options: HttpClientOptions) -> Self {
+        self.remote.options = AssertUnwindSafe(options);
+        self
+    }
+
+    /// Which failed requests are repeated, and how often.
+    #[must_use]
+    pub fn with_retry_policy(mut self, policy: RetryPolicy) -> Self {
+        self.remote.retry = policy;
+        self
+    }
+
+    /// Another endpoint of the store. It replaces the one in the backend
+    /// configuration, and is the only way to set one for
+    /// [`CloudBackend::GCS`], whose configuration has no such field.
+    #[must_use]
+    pub fn with_endpoint(mut self, endpoint: impl Into<String>) -> Self {
+        self.remote.endpoint = Some(endpoint.into());
+        self
+    }
+
+    /// The clock that decides when a cached diff is too old.
+    #[must_use]
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.cache.clock = clock;
+        self
+    }
+
+    /// Stores a diff in the bucket under `key`, replacing what is there.
     ///
     /// # Examples
     ///
-    /// ```no_run
+    /// ```
     /// use legalis_core::{Statute, Effect, EffectType};
     /// use legalis_diff::{diff, cloud::{CloudStorage, CloudStorageConfig}};
     ///
@@ -124,289 +320,225 @@ impl CloudStorage {
     /// let new = Statute::new("law", "New Title", Effect::new(EffectType::Grant, "Benefit"));
     /// let diff_result = diff(&old, &new).unwrap();
     ///
+    /// // The default configuration has no credentials.
     /// let mut storage = CloudStorage::new(CloudStorageConfig::default());
-    /// // storage.store("diff-001", &diff_result).await.unwrap();
+    /// let error = storage.store("diff-001", &diff_result).unwrap_err();
+    /// assert!(error.is_not_configured() || error.is_unsupported());
     /// ```
+    ///
+    /// # Errors
+    ///
+    /// "Not configured" without credentials or, with encryption, without keys
+    /// (nothing is sent); a refusal or failure of the store. After an error
+    /// for which [`crate::DiffError::is_outcome_unknown`] is true the object may
+    /// have been written; storing it again is safe.
     pub fn store(&mut self, key: &str, diff: &StatuteDiff) -> DiffResult<()> {
-        // Simulate storage operation
-        // In a real implementation, this would:
-        // 1. Serialize the diff to JSON/binary
-        // 2. Optionally compress it
-        // 3. Optionally encrypt it
-        // 4. Upload to the cloud backend
-        // 5. Update cache
-
-        self.cache
-            .insert(key.to_string(), (diff.clone(), std::time::Instant::now()));
-
-        Ok(())
+        block_on_scoped(self.store_async(key, diff))?
     }
 
-    /// Retrieves a diff from the cloud backend
+    /// [`Self::store`] for async callers.
     ///
-    /// # Examples
+    /// # Errors
     ///
-    /// ```no_run
-    /// use legalis_diff::cloud::{CloudStorage, CloudStorageConfig};
-    ///
-    /// let mut storage = CloudStorage::new(CloudStorageConfig::default());
-    /// // let diff = storage.retrieve("diff-001").await.unwrap();
-    /// ```
-    pub fn retrieve(&mut self, key: &str) -> DiffResult<Option<StatuteDiff>> {
-        // Check cache first
-        if let Some((diff, timestamp)) = self.cache.get(key) {
-            let elapsed = timestamp.elapsed().as_secs();
-            if elapsed < self.config.cache_ttl {
-                return Ok(Some(diff.clone()));
-            }
-        }
-
-        // Simulate retrieval operation
-        // In a real implementation, this would:
-        // 1. Download from the cloud backend
-        // 2. Optionally decrypt
-        // 3. Optionally decompress
-        // 4. Deserialize from JSON/binary
-        // 5. Update cache
-
-        Ok(None)
-    }
-
-    /// Deletes a diff from the cloud backend
-    pub fn delete(&mut self, key: &str) -> DiffResult<()> {
+    /// As [`Self::store`].
+    pub async fn store_async(&mut self, key: &str, diff: &StatuteDiff) -> DiffResult<()> {
+        // Whatever happens, the copy of the former object is no longer known
+        // to be right.
         self.cache.remove(key);
+        let session = self.remote.connect(&self.config)?;
+        let size = session.put(key, diff).await?;
+        self.cache.insert(key, diff.clone(), size);
         Ok(())
     }
 
-    /// Lists all available diffs in the cloud backend
-    pub fn list(&self, prefix: Option<&str>) -> DiffResult<Vec<String>> {
-        let keys: Vec<String> = self
-            .cache
-            .keys()
-            .filter(|k| {
-                if let Some(p) = prefix {
-                    k.starts_with(p)
-                } else {
-                    true
-                }
-            })
-            .cloned()
-            .collect();
+    /// Retrieves a diff: from the local copy while it is fresh, otherwise from
+    /// the bucket. `None` means that the bucket has no such object.
+    ///
+    /// # Errors
+    ///
+    /// "Not configured" without credentials; a refusal or failure of the
+    /// store; an object that is damaged, was not written by this module, does
+    /// not decrypt, or is not encrypted although the configuration asks for
+    /// encryption.
+    pub fn retrieve(&mut self, key: &str) -> DiffResult<Option<StatuteDiff>> {
+        if let Some(diff) = self.cache.fresh(key) {
+            return Ok(Some(diff));
+        }
+        block_on_scoped(self.retrieve_async(key))?
+    }
 
+    /// [`Self::retrieve`] for async callers.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::retrieve`].
+    pub async fn retrieve_async(&mut self, key: &str) -> DiffResult<Option<StatuteDiff>> {
+        if let Some(diff) = self.cache.fresh(key) {
+            return Ok(Some(diff));
+        }
+        self.cache.remove(key);
+        let session = self.remote.connect(&self.config)?;
+        let Some((diff, size)) = session.get(key).await? else {
+            return Ok(None);
+        };
+        self.cache.insert(key, diff.clone(), size);
+        Ok(Some(diff))
+    }
+
+    /// Deletes a diff from the bucket. Deleting what is not there succeeds.
+    ///
+    /// # Errors
+    ///
+    /// "Not configured" without credentials; a refusal or failure of the
+    /// store.
+    pub fn delete(&mut self, key: &str) -> DiffResult<()> {
+        block_on_scoped(self.delete_async(key))?
+    }
+
+    /// [`Self::delete`] for async callers.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::delete`].
+    pub async fn delete_async(&mut self, key: &str) -> DiffResult<()> {
+        self.cache.remove(key);
+        self.remote.connect(&self.config)?.delete(key).await
+    }
+
+    /// The keys of all objects in the bucket that start with `prefix`, sorted.
+    /// The bucket may hold objects that are not diffs; they are listed too.
+    ///
+    /// # Errors
+    ///
+    /// "Not configured" without credentials; a refusal or failure of the
+    /// store.
+    pub fn list(&self, prefix: Option<&str>) -> DiffResult<Vec<String>> {
+        block_on_scoped(self.list_async(prefix))?
+    }
+
+    /// [`Self::list`] for async callers.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::list`].
+    pub async fn list_async(&self, prefix: Option<&str>) -> DiffResult<Vec<String>> {
+        let session = self.remote.connect(&self.config)?;
+        let mut keys = session.list(prefix.unwrap_or_default()).await?;
+        keys.sort();
         Ok(keys)
     }
 
-    /// Clears the local cache
+    /// Clears the local cache. The bucket is not touched.
     pub fn clear_cache(&mut self) {
-        self.cache.clear();
+        self.cache.entries.clear();
     }
 
     /// Gets cache statistics
     pub fn cache_stats(&self) -> CacheStats {
         CacheStats {
-            entries: self.cache.len(),
-            size_bytes: self.estimate_cache_size(),
+            entries: self.cache.entries.len(),
+            size_bytes: self.cache.entries.values().map(|entry| entry.size).sum(),
         }
-    }
-
-    fn estimate_cache_size(&self) -> usize {
-        // Rough estimation
-        self.cache.len() * 1024 // Assume 1KB per entry average
     }
 }
 
 /// Cache statistics
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CacheStats {
-    /// Number of cached entries
+    /// Number of cached entries, including those that are too old to be used
+    /// and were not asked for since
     pub entries: usize,
-    /// Estimated cache size in bytes
+    /// Total length in bytes of the cached diffs as JSON
     pub size_bytes: usize,
 }
 
-/// Batch upload multiple diffs to cloud storage
+/// Uploads several diffs, one after the other over one client, and returns
+/// their keys.
+///
+/// # Errors
+///
+/// The first failure. The diffs before it are stored, those after it were not
+/// sent; [`batch_upload_each`] reports each one.
 pub fn batch_upload(
     storage: &mut CloudStorage,
     diffs: &[(String, StatuteDiff)],
 ) -> DiffResult<Vec<String>> {
-    let mut uploaded = Vec::new();
-
-    for (key, diff) in diffs {
-        storage.store(key, diff)?;
-        uploaded.push(key.clone());
-    }
-
-    Ok(uploaded)
+    let results = upload(storage, diffs, true)?;
+    results
+        .into_iter()
+        .map(|(key, result)| result.map(|()| key))
+        .collect()
 }
 
-/// Batch download multiple diffs from cloud storage
+/// Uploads several diffs, goes on after a failure, and reports the result for
+/// each key.
+///
+/// # Errors
+///
+/// When no request could be made at all ("not configured").
+pub fn batch_upload_each(
+    storage: &mut CloudStorage,
+    diffs: &[(String, StatuteDiff)],
+) -> DiffResult<Vec<(String, DiffResult<()>)>> {
+    upload(storage, diffs, false)
+}
+
+fn upload(
+    storage: &mut CloudStorage,
+    diffs: &[(String, StatuteDiff)],
+    stop_at_failure: bool,
+) -> DiffResult<Vec<(String, DiffResult<()>)>> {
+    if diffs.is_empty() {
+        return Ok(Vec::new());
+    }
+    block_on_scoped(async {
+        let session = storage.remote.connect(&storage.config)?;
+        session.check_writable()?;
+        let mut results = Vec::with_capacity(diffs.len());
+        for (key, diff) in diffs {
+            storage.cache.remove(key);
+            let result = session.put(key, diff).await;
+            let failed = result.is_err();
+            results.push((
+                key.clone(),
+                result.map(|size| storage.cache.insert(key, diff.clone(), size)),
+            ));
+            if failed && stop_at_failure {
+                break;
+            }
+        }
+        Ok(results)
+    })?
+}
+
+/// Downloads several diffs over one client. A key that the bucket does not
+/// have is missing from the result.
+///
+/// # Errors
+///
+/// The first failure, as [`CloudStorage::retrieve`].
 pub fn batch_download(
     storage: &mut CloudStorage,
     keys: &[String],
 ) -> DiffResult<Vec<(String, StatuteDiff)>> {
-    let mut diffs = Vec::new();
-
-    for key in keys {
-        if let Some(diff) = storage.retrieve(key)? {
-            diffs.push((key.clone(), diff));
+    block_on_scoped(async {
+        let mut session = None;
+        let mut diffs = Vec::with_capacity(keys.len());
+        for key in keys {
+            if let Some(diff) = storage.cache.fresh(key) {
+                diffs.push((key.clone(), diff));
+                continue;
+            }
+            storage.cache.remove(key);
+            let session = match &session {
+                Some(session) => session,
+                None => session.insert(storage.remote.connect(&storage.config)?),
+            };
+            if let Some((diff, size)) = session.get(key).await? {
+                storage.cache.insert(key, diff.clone(), size);
+                diffs.push((key.clone(), diff));
+            }
         }
-    }
-
-    Ok(diffs)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{Change, ChangeTarget, ChangeType, ImpactAssessment, Severity};
-
-    fn create_test_diff() -> StatuteDiff {
-        StatuteDiff {
-            statute_id: "test-statute".to_string(),
-            version_info: None,
-            changes: vec![Change {
-                change_type: ChangeType::Modified,
-                target: ChangeTarget::Title,
-                description: "Title changed".to_string(),
-                old_value: Some("Old".to_string()),
-                new_value: Some("New".to_string()),
-            }],
-            impact: ImpactAssessment {
-                severity: Severity::Minor,
-                affects_eligibility: false,
-                affects_outcome: false,
-                discretion_changed: false,
-                notes: vec![],
-            },
-        }
-    }
-
-    #[test]
-    fn test_cloud_storage_new() {
-        let config = CloudStorageConfig::default();
-        let _storage = CloudStorage::new(config);
-    }
-
-    #[test]
-    fn test_store_and_retrieve() {
-        let config = CloudStorageConfig::default();
-        let mut storage = CloudStorage::new(config);
-        let diff = create_test_diff();
-
-        storage.store("test-key", &diff).unwrap();
-        let retrieved = storage.retrieve("test-key").unwrap();
-
-        assert!(retrieved.is_some());
-        let retrieved_diff = retrieved.unwrap();
-        assert_eq!(retrieved_diff.statute_id, diff.statute_id);
-    }
-
-    #[test]
-    fn test_cache_expiry() {
-        let config = CloudStorageConfig {
-            cache_ttl: 0, // Immediate expiry
-            ..Default::default()
-        };
-
-        let mut storage = CloudStorage::new(config);
-        let diff = create_test_diff();
-
-        storage.store("test-key", &diff).unwrap();
-
-        // Sleep to ensure cache expires
-        std::thread::sleep(std::time::Duration::from_millis(10));
-
-        let retrieved = storage.retrieve("test-key").unwrap();
-        assert!(retrieved.is_none()); // Should be expired
-    }
-
-    #[test]
-    fn test_delete() {
-        let config = CloudStorageConfig::default();
-        let mut storage = CloudStorage::new(config);
-        let diff = create_test_diff();
-
-        storage.store("test-key", &diff).unwrap();
-        storage.delete("test-key").unwrap();
-
-        let retrieved = storage.retrieve("test-key").unwrap();
-        assert!(retrieved.is_none());
-    }
-
-    #[test]
-    fn test_list() {
-        let config = CloudStorageConfig::default();
-        let mut storage = CloudStorage::new(config);
-        let diff = create_test_diff();
-
-        storage.store("test-key-1", &diff).unwrap();
-        storage.store("test-key-2", &diff).unwrap();
-        storage.store("other-key", &diff).unwrap();
-
-        let all_keys = storage.list(None).unwrap();
-        assert_eq!(all_keys.len(), 3);
-
-        let filtered_keys = storage.list(Some("test-")).unwrap();
-        assert_eq!(filtered_keys.len(), 2);
-    }
-
-    #[test]
-    fn test_batch_upload() {
-        let config = CloudStorageConfig::default();
-        let mut storage = CloudStorage::new(config);
-        let diff = create_test_diff();
-
-        let diffs = vec![
-            ("key1".to_string(), diff.clone()),
-            ("key2".to_string(), diff.clone()),
-            ("key3".to_string(), diff),
-        ];
-
-        let uploaded = batch_upload(&mut storage, &diffs).unwrap();
-        assert_eq!(uploaded.len(), 3);
-    }
-
-    #[test]
-    fn test_batch_download() {
-        let config = CloudStorageConfig::default();
-        let mut storage = CloudStorage::new(config);
-        let diff = create_test_diff();
-
-        storage.store("key1", &diff).unwrap();
-        storage.store("key2", &diff).unwrap();
-
-        let keys = vec!["key1".to_string(), "key2".to_string()];
-        let downloaded = batch_download(&mut storage, &keys).unwrap();
-        assert_eq!(downloaded.len(), 2);
-    }
-
-    #[test]
-    fn test_cache_stats() {
-        let config = CloudStorageConfig::default();
-        let mut storage = CloudStorage::new(config);
-        let diff = create_test_diff();
-
-        let stats_before = storage.cache_stats();
-        assert_eq!(stats_before.entries, 0);
-
-        storage.store("key1", &diff).unwrap();
-        storage.store("key2", &diff).unwrap();
-
-        let stats_after = storage.cache_stats();
-        assert_eq!(stats_after.entries, 2);
-        assert!(stats_after.size_bytes > 0);
-    }
-
-    #[test]
-    fn test_clear_cache() {
-        let config = CloudStorageConfig::default();
-        let mut storage = CloudStorage::new(config);
-        let diff = create_test_diff();
-
-        storage.store("key1", &diff).unwrap();
-        storage.clear_cache();
-
-        let stats = storage.cache_stats();
-        assert_eq!(stats.entries, 0);
-    }
+        Ok(diffs)
+    })?
 }

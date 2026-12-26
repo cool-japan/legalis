@@ -1,0 +1,14 @@
+#!/bin/bash
+# Arbitrum Stylus deployment script
+# RPC_URL is the network, PRIVATE_KEY_PATH a file with the key of the owner
+set -euo pipefail
+
+echo "Deploying aid to Arbitrum Stylus..."
+
+# Build the contract, and ask the network whether it would take it
+cargo stylus check --endpoint="$RPC_URL"
+
+# Deploy and activate it
+cargo stylus deploy --endpoint="$RPC_URL" --private-key-path="$PRIVATE_KEY_PATH"
+
+echo "Contract deployed to Arbitrum Stylus!"

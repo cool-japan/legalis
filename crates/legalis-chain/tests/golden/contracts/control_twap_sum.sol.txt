@@ -1,0 +1,94 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+/// @dev A price feed of Chainlink, or one with the same interface
+interface IPriceFeed {
+    function decimals() external view returns (uint8);
+
+    function latestRoundData()
+        external
+        view
+        returns (uint80 roundId, int256 answer, uint256 startedAt, uint256 updatedAt, uint80 answeredInRound);
+}
+
+/// @title Average
+/// @notice The average price of a feed over the last 3600 seconds, weighted by time
+/// @dev Anybody may call `updatePrice`: the price comes from the feed, not from the caller.
+/// Between two observations the earlier price counts.
+contract Average {
+    struct Observation {
+        uint256 timestamp;
+        uint256 price;
+    }
+
+    /// @notice Least seconds between two observations
+    uint256 public constant UPDATE_INTERVAL = 300;
+    /// @notice Seconds that the average covers
+    uint256 public constant WINDOW_SIZE = 3600;
+    /// @notice Least observations that the average rests on
+    uint256 public constant MIN_OBSERVATIONS = 12;
+
+    IPriceFeed public immutable feed;
+    Observation[] public observations;
+
+    event PriceUpdated(uint256 timestamp, uint256 price);
+
+    constructor(IPriceFeed priceFeed) {
+        require(address(priceFeed).code.length > 0, "Feed has no code");
+        feed = priceFeed;
+    }
+
+    /// @notice Decimals of the prices
+    function decimals() external view returns (uint8) {
+        return feed.decimals();
+    }
+
+    function observationCount() external view returns (uint256) {
+        return observations.length;
+    }
+
+    /// @notice Record the price that the feed gives now
+    function updatePrice() external {
+        (, int256 answer, , uint256 updatedAt, ) = feed.latestRoundData();
+        require(answer > 0 && uint256(answer) <= type(uint128).max, "Invalid price");
+        require(updatedAt != 0 && updatedAt <= block.timestamp, "Incomplete round");
+        require(block.timestamp - updatedAt <= WINDOW_SIZE, "Price is stale");
+        uint256 price = uint256(answer);
+        if (observations.length > 0) {
+            Observation storage last = observations[observations.length - 1];
+            require(block.timestamp - last.timestamp >= UPDATE_INTERVAL, "Too early");
+        }
+        observations.push(Observation(block.timestamp, price));
+        emit PriceUpdated(block.timestamp, price);
+    }
+
+    /// @notice The average over the window that ends now
+    function getTwap() external view returns (uint256) {
+        (uint256 first, uint256 from) = _window();
+        uint256 sum = 0;
+        for (uint256 i = first; i < observations.length; i++) {
+            uint256 until = i + 1 < observations.length ? observations[i + 1].timestamp : block.timestamp;
+            sum += observations[i].price * (until - from);
+            from = until;
+        }
+        return sum / WINDOW_SIZE;
+    }
+
+    /// @dev The last observation at or before the start of the window, and that start
+    function _window() private view returns (uint256 first, uint256 start) {
+        uint256 length = observations.length;
+        require(length > 0 && block.timestamp >= WINDOW_SIZE, "Insufficient data");
+        start = block.timestamp - WINDOW_SIZE;
+        require(observations[0].timestamp <= start, "Window not covered");
+        uint256 high = length;
+        while (high - first > 1) {
+            uint256 middle = (first + high) / 2;
+            if (observations[middle].timestamp <= start) {
+                first = middle;
+            } else {
+                high = middle;
+            }
+        }
+        require(length - first >= MIN_OBSERVATIONS, "Too few observations");
+    }
+}

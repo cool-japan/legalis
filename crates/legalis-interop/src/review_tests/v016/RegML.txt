@@ -1,0 +1,36 @@
+{
+  "metadata": {
+    "regulation_id": "reg-001",
+    "title": "Adult Rights",
+    "authority": "Regulatory Authority",
+    "jurisdiction": "Global",
+    "publication_date": null,
+    "effective_date": null
+  },
+  "provisions": [
+    {
+      "id": "adult-rights",
+      "title": "Adult Rights",
+      "text": "Right to sign",
+      "provision_type": "permission",
+      "conditions": [],
+      "sanctions": []
+    },
+    {
+      "id": "tax-duty",
+      "title": "Tax Duty",
+      "text": "Pay the tax",
+      "provision_type": "obligation",
+      "conditions": [],
+      "sanctions": []
+    },
+    {
+      "id": "ban",
+      "title": "Ban",
+      "text": "Sell alcohol",
+      "provision_type": "prohibition",
+      "conditions": [],
+      "sanctions": []
+    }
+  ]
+}

@@ -1,0 +1,91 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+/// @title AdaptivePayments
+/// @notice A parameter that adapts itself: by at most an eighth, up when it is used more than the target
+/// @dev Between two adaptations pass at least UPDATE_FREQUENCY blocks
+contract AdaptivePayments {
+    string public parameterName = "payments";
+    uint256 public constant INITIAL_VALUE = 500;
+    uint256 public constant MIN_VALUE = 100;
+    uint256 public constant MAX_VALUE = 900;
+    uint256 public constant UPDATE_FREQUENCY = 10;
+
+    uint256 public currentValue = INITIAL_VALUE;
+    uint256 public lastUpdateBlock = block.number;
+
+    struct ParameterHistory {
+        uint256 value;
+        uint256 blockNumber;
+        uint256 timestamp;
+    }
+
+    ParameterHistory[] public history;
+
+    /// @notice Who reports the usage
+    address public immutable meter;
+    /// @notice Usage in UPDATE_FREQUENCY blocks at which the value stays as it is
+    uint256 public immutable targetUsage;
+    /// @notice Usage since the last adaptation
+    uint256 public usage;
+
+    event ParameterUpdated(uint256 oldValue, uint256 newValue, uint256 blockNumber);
+
+    constructor(address usageMeter, uint256 target) {
+        require(usageMeter != address(0), "Meter required");
+        require(target > 0 && target <= type(uint64).max, "Invalid target");
+        meter = usageMeter;
+        targetUsage = target;
+        history.push(ParameterHistory(INITIAL_VALUE, block.number, block.timestamp));
+    }
+
+    /// @notice Adapt the parameter; anyone can call this when it is due
+    function adaptParameter() external {
+        require(canUpdate(), "Too soon");
+        uint256 newValue = calculateAdaptation();
+        lastUpdateBlock = block.number;
+        usage = 0;
+        if (newValue != currentValue) {
+            emit ParameterUpdated(currentValue, newValue, block.number);
+            currentValue = newValue;
+            history.push(ParameterHistory(newValue, block.number, block.timestamp));
+        }
+    }
+
+    /// @notice The value that an adaptation would give now, within the limits
+    function calculateAdaptation() public view returns (uint256 value) {
+        value = _usageValue();
+        if (value < MIN_VALUE) return MIN_VALUE;
+        if (value > MAX_VALUE) return MAX_VALUE;
+    }
+
+    /// @notice Report usage
+    function recordUsage(uint256 units) external {
+        require(msg.sender == meter, "Not authorized");
+        usage += units;
+    }
+
+    /// @dev The rule for the base fee in EIP-1559: the value changes by an eighth of its relative
+    /// distance to the target, and usage above twice the target counts as twice the target
+    function _usageValue() private view returns (uint256) {
+        uint256 blocks = block.number - lastUpdateBlock;
+        if (blocks < UPDATE_FREQUENCY) blocks = UPDATE_FREQUENCY;
+        uint256 target = targetUsage * blocks / UPDATE_FREQUENCY;
+        uint256 used = usage < 2 * target ? usage : 2 * target;
+        if (used > target) {
+            uint256 up = currentValue * (used - target) / target / 8;
+            return currentValue + (up > 0 ? up : 1);
+        }
+        return currentValue - currentValue * (target - used) / target / 8;
+    }
+
+    /// @notice Get parameter history
+    function getHistory() external view returns (ParameterHistory[] memory) {
+        return history;
+    }
+
+    /// @notice Whether an adaptation is due
+    function canUpdate() public view returns (bool) {
+        return block.number >= lastUpdateBlock + UPDATE_FREQUENCY;
+    }
+}

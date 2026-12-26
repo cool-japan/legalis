@@ -1,0 +1,43 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
+import {Vault} from "../src/Vault.sol";
+
+// Properties for Vault, derived from its source.
+// Run with: echidna . --contract VaultEchidna --config echidna.yaml
+// and this echidna.yaml:
+//
+//   testMode: property
+//   testLimit: 100000
+
+contract Stranger {
+    function tryCall(address to, bytes memory data) external returns (bool, bytes memory) {
+        return to.call(data);
+    }
+}
+
+contract VaultEchidna {
+    Vault internal target;
+    Stranger internal stranger = new Stranger();
+    bool internal setValueOpen;
+    address internal OWNER = address(this);
+
+    constructor() {
+        target = Vault(payable(address(new ERC1967Proxy(address(new Vault()), abi.encodeWithSignature("initialize(address)", OWNER)))));
+        require(target.owner() == address(this), "this contract has to own the target");
+    }
+
+    function stranger_setValue(uint256 a0) public {
+        (bool accepted, ) = stranger.tryCall(
+            address(target),
+            abi.encodeWithSignature("setValue(uint256)", a0)
+        );
+        if (accepted) setValueOpen = true;
+    }
+
+    /// Nobody but the owner can call setValue(uint256)
+    function echidna_only_owner_setValue() public view returns (bool) {
+        return !setValueOpen;
+    }
+}

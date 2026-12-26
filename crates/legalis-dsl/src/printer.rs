@@ -149,6 +149,8 @@ impl DslPrinter {
         output.push_str(&self.format_effect_type(&statute.effect.effect_type));
         output.push(' ');
         output.push_str(&self.quote(&statute.effect.description));
+        let parameters = &statute.effect.parameters;
+        output.push_str(&with_clause(&self.kw("WITH"), parameters.iter()));
         output.push('\n');
 
         // Discretion
@@ -465,16 +467,7 @@ impl DslPrinter {
 
     /// Formats an effect type.
     fn format_effect_type(&self, effect_type: &EffectType) -> String {
-        let name = match effect_type {
-            EffectType::Grant => "GRANT",
-            EffectType::Revoke => "REVOKE",
-            EffectType::Obligation => "OBLIGATION",
-            EffectType::Prohibition => "PROHIBITION",
-            EffectType::MonetaryTransfer => "MONETARY_TRANSFER",
-            EffectType::StatusChange => "STATUS_CHANGE",
-            EffectType::Custom => "CUSTOM",
-        };
-        self.kw(name)
+        self.kw(effect_keyword(effect_type))
     }
 
     /// Applies keyword casing based on configuration.
@@ -730,7 +723,50 @@ fn format_effect_node(effect: &EffectNode) -> String {
     output.push_str(" \"");
     output.push_str(&effect.description);
     output.push('"');
+    let parameters = effect.parameters.iter().map(|(key, value)| (key, value));
+    output.push_str(&with_clause("WITH", parameters));
     output
+}
+
+/// Formats the parameters of an effect as they follow its description:
+/// ` WITH "amount" = "1200.50", "currency" = "EUR"`, or nothing when there
+/// are none. The order is that of the names.
+pub fn format_effect_parameters(effect: &legalis_core::Effect) -> String {
+    with_clause("WITH", effect.parameters.iter())
+}
+
+/// The word with which an effect of this type is written.
+pub fn effect_keyword(effect_type: &EffectType) -> &'static str {
+    crate::contract::effect_type_keyword(effect_type)
+}
+
+/// Names are always quoted, because any of them may be a keyword.
+///
+/// The reader knows no escapes, so a backslash is written as it is, and a
+/// name or value with a quotation mark has no text form. What stands for it
+/// is refused by the parser: written as `\"`, the rest of the text could be
+/// read as further parameters, such as an amount.
+fn with_clause<'a>(
+    keyword: &str,
+    parameters: impl Iterator<Item = (&'a String, &'a String)>,
+) -> String {
+    let quote = |text: &str| {
+        if text.contains('"') {
+            "<text with a quotation mark>".to_string()
+        } else {
+            format!("\"{text}\"")
+        }
+    };
+    let mut parameters: Vec<_> = parameters.collect();
+    if parameters.is_empty() {
+        return String::new();
+    }
+    parameters.sort();
+    let parameters: Vec<String> = parameters
+        .into_iter()
+        .map(|(key, value)| format!("{} = {}", quote(key), quote(value)))
+        .collect();
+    format!(" {keyword} {}", parameters.join(", "))
 }
 
 // ---------------------------------------------------------------------------

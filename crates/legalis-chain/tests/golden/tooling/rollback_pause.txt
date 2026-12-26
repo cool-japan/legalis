@@ -1,0 +1,35 @@
+# Rollback Runbook for Stoppable
+
+The code of this contract is final: nothing can put a previous version in its place. What can be
+done is to pause it, and to deploy another contract at another address.
+
+## Before the deployment
+
+- Know who may call the functions below, and that this account can be reached
+- Go through the script on a fork: `anvil --fork-url "$RPC_URL"`
+
+## Script
+
+```bash
+#!/bin/bash
+# Needs cast from Foundry, and an account in its keystore
+set -euo pipefail
+: "${RPC_URL:?}" "${ACCOUNT:?}" "${CONTRACT:?the address that the users call}"
+export ETH_RPC_URL="$RPC_URL"
+send() { cast send --account "$ACCOUNT" "$@"; }
+
+# Stop the contract
+send "$CONTRACT" "pause()"
+```
+
+The contract is paused now. When its state has been looked at:
+
+```bash
+cast send --account "$ACCOUNT" --rpc-url "$RPC_URL" "$CONTRACT" "unpause()"
+```
+
+## What to look at afterwards
+
+- `cast call "$CONTRACT" "n()"`
+- `cast call "$CONTRACT" "paused()"`
+

@@ -5,6 +5,7 @@
 use super::{
     BASIS_POINTS_DENOMINATOR, FractionalOwnership, jurisdiction_compliance_tag, price_per_share,
 };
+use crate::ident::{checked_address, checked_name, quoted};
 use crate::{ChainError, ChainResult, ContractGenerator, GeneratedContract};
 
 impl ContractGenerator {
@@ -18,6 +19,15 @@ impl ContractGenerator {
         &self,
         config: &FractionalOwnership,
     ) -> ChainResult<GeneratedContract> {
+        checked_name("FractionalOwnership.name", &config.name)?;
+        let nft = checked_address("FractionalOwnership.underlying_nft", &config.underlying_nft)?;
+        let curator = checked_address("FractionalOwnership.curator", &config.curator)?;
+        if config.buyout_enabled && config.reserve_price == 0 {
+            return Err(ChainError::GenerationError(
+                "FractionalOwnership.reserve_price must be greater than zero for a buyout"
+                    .to_string(),
+            ));
+        }
         if config.total_fractions == 0 {
             return Err(ChainError::GenerationError(
                 "FractionalOwnership.total_fractions must be greater than zero".to_string(),
@@ -44,7 +54,7 @@ impl ContractGenerator {
         source.push_str(&format!("/// @title {}\n", config.name));
         source.push_str(&format!(
             "/// @notice Fractionalizes ERC-721 {} token #{} into {} fungible fractions.\n",
-            config.underlying_nft, config.underlying_token_id, config.total_fractions
+            nft, config.underlying_token_id, config.total_fractions
         ));
         source.push_str(&format!(
             "/// @notice Reserve price: {}; implied value per fraction: {}.\n",
@@ -75,7 +85,7 @@ impl ContractGenerator {
         // -- Constants & storage ----------------------------------------------
         source.push_str(&format!(
             "    /// @notice ERC-721 collection held by this vault.\n    IERC721 public immutable nft = IERC721({});\n",
-            config.underlying_nft
+            nft
         ));
         source.push_str(&format!(
             "    /// @notice Token id escrowed by this vault.\n    uint256 public constant TOKEN_ID = {};\n",
@@ -89,9 +99,13 @@ impl ContractGenerator {
             "    /// @notice Implied value of a single fraction at the reserve price.\n    uint256 public constant IMPLIED_FRACTION_PRICE = {};\n",
             implied_fraction_price
         ));
-        source.push_str("    /// @notice Curator who deposited the NFT.\n");
-        source.push_str("    address public curator;\n");
-        source.push_str("    /// @notice Reserve (buyout) price in wei.\n");
+        source.push_str("    /// @notice Curator: gets the fractions first, deposits the NFT and is paid the fee.\n");
+        source.push_str(&format!(
+            "    address public immutable curator = {curator};\n"
+        ));
+        source.push_str(
+            "    /// @notice Reserve (buyout) price in wei, fixed once a fraction is sold.\n",
+        );
         source.push_str("    uint256 public reservePrice;\n");
         source.push_str("    /// @notice Whether the NFT has been deposited into the vault.\n");
         source.push_str("    bool public active;\n");
@@ -120,16 +134,17 @@ impl ContractGenerator {
 
         // -- Constructor -------------------------------------------------------
         source.push_str(&format!(
-            "    constructor() ERC20(\"{}\", \"{}\") Ownable(msg.sender) {{\n",
-            config.name, config.symbol
+            "    constructor() ERC20(\"{}\", \"{}\") Ownable({}) {{\n",
+            config.name,
+            quoted(&config.symbol),
+            curator
         ));
-        source.push_str("        curator = msg.sender;\n");
         source.push_str(&format!(
             "        reservePrice = {};\n",
             config.reserve_price
         ));
         source.push_str(&format!(
-            "        _mint(msg.sender, {});\n",
+            "        _mint(curator, {});\n",
             config.total_fractions
         ));
         source.push_str("    }\n\n");
@@ -140,6 +155,7 @@ impl ContractGenerator {
         );
         source.push_str("    function activate() external onlyOwner {\n");
         source.push_str("        require(!active, \"Vault: already active\");\n");
+        source.push_str("        require(totalSupply() > 0, \"Vault: already redeemed\");\n");
         source.push_str("        active = true; // effects before interaction\n");
         source.push_str("        emit VaultActivated(msg.sender);\n");
         source.push_str("        nft.safeTransferFrom(msg.sender, address(this), TOKEN_ID);\n");
@@ -179,9 +195,13 @@ impl ContractGenerator {
 
     /// Appends the reserve-price buyout and proceeds-redemption functions.
     fn push_fractional_buyout(&self, source: &mut String) {
-        source.push_str("    /// @notice Curator adjusts the reserve price before any buyout.\n");
+        source.push_str("    /// @notice The curator adjusts the reserve price while it holds every fraction.\n");
         source.push_str("    function setReservePrice(uint256 newReserve) external onlyOwner {\n");
         source.push_str("        require(!boughtOut, \"Vault: bought out\");\n");
+        source.push_str("        require(newReserve > 0, \"Vault: zero reserve\");\n");
+        source.push_str(
+            "        require(balanceOf(msg.sender) == totalSupply(), \"Vault: fractions sold\");\n",
+        );
         source.push_str("        reservePrice = newReserve;\n");
         source.push_str("        emit ReservePriceUpdated(newReserve);\n");
         source.push_str("    }\n\n");

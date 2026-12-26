@@ -8,6 +8,7 @@
 //! - Round-trip fidelity testing
 //! - Conversion confidence calibration
 
+use crate::comparison;
 use crate::{ConversionReport, InteropResult, LegalConverter, LegalFormat};
 use legalis_core::Statute;
 use serde::{Deserialize, Serialize};
@@ -139,7 +140,12 @@ impl QualityAnalyzer {
         })
     }
 
-    /// Calculates structure preservation score (0-100).
+    /// Calculates structure preservation score (0-100): the conditions,
+    /// exceptions and effects of the original that are there again. A
+    /// condition counts as preserved when the statute that corresponds to its
+    /// own has a condition that says the same (conjunctions split, operands
+    /// of AND and OR in any order, double negations removed). What a lost
+    /// statute said is lost.
     fn calculate_structure_score(
         &self,
         original: &[Statute],
@@ -153,22 +159,28 @@ impl QualityAnalyzer {
         let mut preserved = 0;
         let mut total = 0;
 
-        // Compare preconditions
-        for (orig, rt) in original.iter().zip(roundtrip.iter()) {
-            breakdown.preconditions_total += orig.preconditions.len();
+        for (orig, rt) in corresponding(original, roundtrip) {
+            let conditions = comparison::conjuncts(&orig.preconditions);
+            let exceptions = comparison::exceptions(orig);
+            let (conditions_kept, exceptions_kept, effect_kept) = rt.map_or((0, 0, false), |rt| {
+                let found = comparison::conjuncts(&rt.preconditions);
+                let excepted = comparison::exceptions(rt);
+                (
+                    conditions.keys().filter(|k| found.contains_key(*k)).count(),
+                    exceptions
+                        .keys()
+                        .filter(|k| excepted.contains_key(*k))
+                        .count(),
+                    orig.effect.effect_type == rt.effect.effect_type,
+                )
+            });
+
+            breakdown.preconditions_total += conditions.len();
+            breakdown.preconditions_preserved += conditions_kept;
             breakdown.effects_total += 1;
-            total += orig.preconditions.len() + 1;
-
-            // Count preserved preconditions
-            let preserved_preconditions = orig.preconditions.len().min(rt.preconditions.len());
-            breakdown.preconditions_preserved += preserved_preconditions;
-            preserved += preserved_preconditions;
-
-            // Check effect preservation
-            if orig.effect.effect_type == rt.effect.effect_type {
-                breakdown.effects_preserved += 1;
-                preserved += 1;
-            }
+            breakdown.effects_preserved += usize::from(effect_kept);
+            total += conditions.len() + exceptions.len() + 1;
+            preserved += conditions_kept + exceptions_kept + usize::from(effect_kept);
         }
 
         breakdown.structure_elements_total = total;
@@ -195,26 +207,17 @@ impl QualityAnalyzer {
         let mut total_fields = 0;
         let mut preserved_fields = 0;
 
-        for (orig, rt) in original.iter().zip(roundtrip.iter()) {
-            // Check jurisdiction
+        for (orig, rt) in corresponding(original, roundtrip) {
+            let kept = |same: &dyn Fn(&Statute) -> bool| usize::from(rt.is_some_and(same));
             if orig.jurisdiction.is_some() {
                 total_fields += 1;
-                if orig.jurisdiction == rt.jurisdiction {
-                    preserved_fields += 1;
-                }
+                preserved_fields += kept(&|rt| orig.jurisdiction == rt.jurisdiction);
             }
-
-            // Check version
-            total_fields += 1;
-            if orig.version == rt.version {
-                preserved_fields += 1;
-            }
-
-            // Check temporal validity
-            total_fields += 1;
-            if orig.temporal_validity.effective_date == rt.temporal_validity.effective_date {
-                preserved_fields += 1;
-            }
+            total_fields += 2;
+            preserved_fields += kept(&|rt| orig.version == rt.version);
+            preserved_fields += kept(&|rt| {
+                orig.temporal_validity.effective_date == rt.temporal_validity.effective_date
+            });
         }
 
         breakdown.metadata_fields_total = total_fields;
@@ -227,72 +230,33 @@ impl QualityAnalyzer {
         }
     }
 
-    /// Calculates round-trip fidelity score (0-100).
+    /// Calculates round-trip fidelity score (0-100): a fifth each for the
+    /// number of statutes, their ids, titles, effect types and conditions.
     fn calculate_roundtrip_score(&self, original: &[Statute], roundtrip: &[Statute]) -> f64 {
-        if original.is_empty() && roundtrip.is_empty() {
-            return 100.0;
+        if original.is_empty() {
+            return if roundtrip.is_empty() { 100.0 } else { 0.0 };
         }
 
-        // Check statute count preservation
-        let count_match = if original.len() == roundtrip.len() {
-            20.0
-        } else {
-            20.0 * (roundtrip.len().min(original.len()) as f64 / original.len().max(1) as f64)
+        let pairs = corresponding(original, roundtrip);
+        let part = |same: &dyn Fn(&Statute, &Statute) -> bool| {
+            let matching = pairs
+                .iter()
+                .filter(|(orig, rt)| rt.is_some_and(|rt| same(orig, rt)))
+                .count();
+            20.0 * matching as f64 / original.len() as f64
         };
+        let count = 20.0 * original.len().min(roundtrip.len()) as f64
+            / original.len().max(roundtrip.len()) as f64;
 
-        // Check ID preservation
-        let mut id_matches = 0;
-        for (orig, rt) in original.iter().zip(roundtrip.iter()) {
-            if orig.id == rt.id || orig.id.to_lowercase() == rt.id.to_lowercase() {
-                id_matches += 1;
-            }
-        }
-        let id_score = if !original.is_empty() {
-            20.0 * (id_matches as f64 / original.len() as f64)
-        } else {
-            20.0
-        };
-
-        // Check title preservation
-        let mut title_matches = 0;
-        for (orig, rt) in original.iter().zip(roundtrip.iter()) {
-            if orig.title == rt.title {
-                title_matches += 1;
-            }
-        }
-        let title_score = if !original.is_empty() {
-            20.0 * (title_matches as f64 / original.len() as f64)
-        } else {
-            20.0
-        };
-
-        // Check effect type preservation
-        let mut effect_type_matches = 0;
-        for (orig, rt) in original.iter().zip(roundtrip.iter()) {
-            if orig.effect.effect_type == rt.effect.effect_type {
-                effect_type_matches += 1;
-            }
-        }
-        let effect_score = if !original.is_empty() {
-            20.0 * (effect_type_matches as f64 / original.len() as f64)
-        } else {
-            20.0
-        };
-
-        // Check precondition count preservation
-        let mut precondition_matches = 0;
-        for (orig, rt) in original.iter().zip(roundtrip.iter()) {
-            if orig.preconditions.len() == rt.preconditions.len() {
-                precondition_matches += 1;
-            }
-        }
-        let precondition_score = if !original.is_empty() {
-            20.0 * (precondition_matches as f64 / original.len() as f64)
-        } else {
-            20.0
-        };
-
-        count_match + id_score + title_score + effect_score + precondition_score
+        count
+            + part(&|a, b| a.id.to_lowercase() == b.id.to_lowercase())
+            + part(&|a, b| a.title == b.title)
+            + part(&|a, b| a.effect.effect_type == b.effect.effect_type)
+            + part(&|a, b| {
+                comparison::conjuncts(&a.preconditions)
+                    .keys()
+                    .eq(comparison::conjuncts(&b.preconditions).keys())
+            })
     }
 
     /// Calculates semantic loss percentage (0-100).
@@ -477,8 +441,51 @@ impl QualityMatrix {
     }
 }
 
+/// Every original statute with the statute that corresponds to it, if any.
+fn corresponding<'a>(
+    original: &'a [Statute],
+    roundtrip: &'a [Statute],
+) -> Vec<(&'a Statute, Option<&'a Statute>)> {
+    let pairs: HashMap<usize, usize> = comparison::align(original, roundtrip)
+        .pairs
+        .into_iter()
+        .collect();
+    original
+        .iter()
+        .enumerate()
+        .map(|(n, statute)| (statute, pairs.get(&n).and_then(|&m| roundtrip.get(m))))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_replaced_condition_and_a_lost_statute_are_not_preserved() {
+        use legalis_core::{ComparisonOp, Condition, Effect, EffectType};
+        let analyzer = QualityAnalyzer::new();
+        let statute = |id: &str, age| {
+            Statute::new(id, id, Effect::new(EffectType::Grant, "aid"))
+                .with_precondition(Condition::age(ComparisonOp::GreaterOrEqual, age))
+        };
+        let original = [statute("a", 18), statute("b", 21)];
+
+        let mut breakdown = QualityBreakdown::default();
+        let score = analyzer.calculate_structure_score(
+            &original,
+            &[statute("a", 65), statute("b", 21)],
+            &mut breakdown,
+        );
+        assert_eq!(breakdown.preconditions_preserved, 1);
+        assert!((score - 75.0).abs() < 1e-9, "{score}");
+
+        // The second statute is gone: half of the structure is.
+        let mut breakdown = QualityBreakdown::default();
+        let score = analyzer.calculate_structure_score(&original, &original[..1], &mut breakdown);
+        assert!((score - 50.0).abs() < 1e-9, "{score}");
+        let score = analyzer.calculate_roundtrip_score(&original, &original[..1]);
+        assert!((score - 50.0).abs() < 1e-9, "{score}");
+    }
+
     use super::*;
     use legalis_core::{ComparisonOp, Condition, Effect, EffectType};
 

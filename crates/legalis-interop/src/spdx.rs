@@ -60,31 +60,69 @@ pub enum SpdxExpression {
 }
 
 impl SpdxExpression {
-    /// Parses an SPDX license expression.
+    /// Parses an SPDX license expression: OR binds loosest, then AND, then
+    /// WITH.
     fn parse(expr: &str) -> Result<Self, String> {
-        let expr = expr.trim();
-
-        // Simple parsing: handle AND and OR operators
-        if let Some(or_pos) = expr.find(" OR ") {
-            let left = Self::parse(&expr[..or_pos])?;
-            let right = Self::parse(&expr[or_pos + 4..])?;
-            return Ok(SpdxExpression::Or(Box::new(left), Box::new(right)));
+        const MAX_LICENSES: usize = 256;
+        const MAX_DEPTH: usize = 64;
+        let spaced = expr.replace('(', " ( ").replace(')', " ) ");
+        let words: Vec<&str> = spaced.split_whitespace().collect();
+        if words.iter().filter(|w| matches!(**w, "AND" | "OR")).count() >= MAX_LICENSES {
+            return Err(format!("more than {MAX_LICENSES} licenses"));
         }
 
-        if let Some(and_pos) = expr.find(" AND ") {
-            let left = Self::parse(&expr[..and_pos])?;
-            let right = Self::parse(&expr[and_pos + 5..])?;
-            return Ok(SpdxExpression::And(Box::new(left), Box::new(right)));
+        fn or(words: &[&str], at: &mut usize, depth: usize) -> Result<SpdxExpression, String> {
+            let mut left = and(words, at, depth)?;
+            while words.get(*at) == Some(&"OR") {
+                *at += 1;
+                left = SpdxExpression::Or(Box::new(left), Box::new(and(words, at, depth)?));
+            }
+            Ok(left)
+        }
+        fn and(words: &[&str], at: &mut usize, depth: usize) -> Result<SpdxExpression, String> {
+            let mut left = one(words, at, depth)?;
+            while words.get(*at) == Some(&"AND") {
+                *at += 1;
+                left = SpdxExpression::And(Box::new(left), Box::new(one(words, at, depth)?));
+            }
+            Ok(left)
+        }
+        fn one(words: &[&str], at: &mut usize, depth: usize) -> Result<SpdxExpression, String> {
+            if words.get(*at) == Some(&"(") {
+                if depth >= MAX_DEPTH {
+                    return Err(format!("more than {MAX_DEPTH} nested parentheses"));
+                }
+                *at += 1;
+                let inner = or(words, at, depth + 1)?;
+                if words.get(*at) != Some(&")") {
+                    return Err("a parenthesis is not closed".to_string());
+                }
+                *at += 1;
+                return Ok(inner);
+            }
+            let start = *at;
+            while words
+                .get(*at)
+                .is_some_and(|w| !matches!(*w, "AND" | "OR" | "(" | ")"))
+            {
+                *at += 1;
+            }
+            match words.get(start..*at).unwrap_or_default() {
+                [_] | [_, "WITH", _] => {
+                    let text = words.get(start..*at).unwrap_or_default().join(" ");
+                    Ok(SpdxExpression::License(SpdxLicense::parse(&text)?))
+                }
+                [] => Err("a license identifier is missing".to_string()),
+                other => Err(format!("'{}' is not a license", other.join(" "))),
+            }
         }
 
-        // Handle parentheses
-        if expr.starts_with('(') && expr.ends_with(')') {
-            return Self::parse(&expr[1..expr.len() - 1]);
+        let mut at = 0;
+        let parsed = or(&words, &mut at, 0)?;
+        match words.get(at) {
+            Some(word) => Err(format!("unexpected '{word}'")),
+            None => Ok(parsed),
         }
-
-        // Single license
-        let license = SpdxLicense::parse(expr)?;
-        Ok(SpdxExpression::License(license))
     }
 
     /// Flattens expression to list of licenses.
@@ -145,12 +183,23 @@ impl FormatImporter for SpdxImporter {
 
         // Convert to statutes
         let licenses = expr.flatten();
+        if licenses.len() > 1 {
+            // One statute a license: whether all of them have to be observed
+            // or one may be chosen is not in the statutes.
+            report.add_unsupported(format!("the SPDX combination {expr}"));
+        }
         let mut statutes = Vec::new();
 
         for license in licenses {
             let id = license.id.to_lowercase().replace(['-', '.'], "_");
             let title = format!("License: {}", license.id);
             let mut effect = Effect::new(EffectType::Grant, "use under license");
+
+            if matches!(license.id.as_str(), "NOASSERTION" | "NONE") {
+                // Nobody grants anything with these.
+                effect = Effect::new(EffectType::Custom, "no license is stated");
+                report.add_unsupported(format!("'{}' names no license", license.id));
+            }
 
             // Store SPDX ID in effect parameters
             effect
@@ -172,7 +221,11 @@ impl FormatImporter for SpdxImporter {
     }
 
     fn validate(&self, source: &str) -> bool {
-        // Check for common SPDX license identifiers
+        // Any single word is an identifier, so one has to be known; the
+        // letters of one inside another text are none.
+        let Ok(expression) = SpdxExpression::parse(source) else {
+            return false;
+        };
         let common_licenses = [
             "MIT",
             "Apache-2.0",
@@ -190,11 +243,17 @@ impl FormatImporter for SpdxImporter {
             "LGPL-2.1",
         ];
 
-        let has_license = common_licenses.iter().any(|lic| source.contains(lic));
-        let has_operator =
-            source.contains(" AND ") || source.contains(" OR ") || source.contains(" WITH ");
-
-        has_license || has_operator
+        if !matches!(expression, SpdxExpression::License(_)) {
+            return true;
+        }
+        expression.flatten().iter().any(|license| {
+            license.exception.is_some()
+                || license.id.starts_with("LicenseRef-")
+                || common_licenses.iter().any(|known| {
+                    let rest = license.id.strip_prefix(known);
+                    rest.is_some_and(|rest| matches!(rest, "" | "+" | "-only" | "-or-later"))
+                })
+        })
     }
 }
 
@@ -214,17 +273,16 @@ impl Default for SpdxExporter {
     }
 }
 
-impl FormatExporter for SpdxExporter {
-    fn format(&self) -> LegalFormat {
-        LegalFormat::Spdx
-    }
-
-    fn export(&self, statutes: &[Statute]) -> InteropResult<(String, ConversionReport)> {
+impl SpdxExporter {
+    /// Writes the document. Its report does not name every loss.
+    fn render(&self, statutes: &[Statute]) -> InteropResult<(String, ConversionReport)> {
         let mut report = ConversionReport::new(LegalFormat::Legalis, LegalFormat::Spdx);
 
         if statutes.is_empty() {
             return Ok(("NOASSERTION".to_string(), report));
         }
+
+        report.add_unsupported("Only license identifiers supported");
 
         let mut license_ids = Vec::new();
 
@@ -263,12 +321,19 @@ impl FormatExporter for SpdxExporter {
 
         Ok((output, report))
     }
+}
 
-    fn can_represent(&self, _statute: &Statute) -> Vec<String> {
-        vec![
-            "Only license identifiers supported".to_string(),
-            "Preconditions and complex rules not supported".to_string(),
-        ]
+impl FormatExporter for SpdxExporter {
+    fn format(&self) -> LegalFormat {
+        LegalFormat::Spdx
+    }
+
+    fn export(&self, statutes: &[Statute]) -> InteropResult<(String, ConversionReport)> {
+        crate::loss::with_report(statutes, self.format(), |s| self.render(s))
+    }
+
+    fn can_represent(&self, statute: &Statute) -> Vec<String> {
+        crate::loss::unrepresented(statute, self.format(), |s| self.render(s))
     }
 }
 
@@ -358,5 +423,16 @@ mod tests {
             imported[0].effect.parameters.get("spdx_id"),
             Some(&"Apache-2.0".to_string())
         );
+    }
+
+    #[test]
+    fn no_assertion_is_no_grant() {
+        for text in ["NOASSERTION", "NONE"] {
+            let (read, report) = SpdxImporter::new().import(text).unwrap();
+            assert_eq!(read[0].effect.effect_type, EffectType::Custom);
+            assert!(!report.is_lossless());
+            let (again, _) = SpdxExporter::new().export(&read).unwrap();
+            assert_eq!(again, text);
+        }
     }
 }

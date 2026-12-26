@@ -28,6 +28,11 @@ use serde::{Deserialize, Serialize};
 /// The rollback diff can be used to understand what needs to be done to
 /// reverse a set of changes.
 ///
+/// Every change keeps its target. For a precondition that stands at another
+/// position in the old version, the index is therefore still the one of the
+/// new version; `diff(&new, &old)` gives the positions of the reverse
+/// direction.
+///
 /// # Examples
 ///
 /// ```

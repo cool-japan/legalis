@@ -3,9 +3,12 @@
 //! This module provides tools to validate statutes, check conversion quality,
 //! and ensure semantic preservation during format conversions.
 
+use crate::comparison;
 use crate::{ConversionReport, InteropError, InteropResult};
+use legalis_core::subsumption::check_subsumption;
 use legalis_core::{Condition, EffectType, Statute};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 
 /// Validation result for a statute.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -225,105 +228,85 @@ impl Validator {
         Ok(())
     }
 
-    /// Checks if two statutes are semantically equivalent.
+    /// Whether `a` and `b` are established to be semantically equivalent:
+    /// [`Self::check_equivalence`] answers [`Equivalence::Equivalent`].
+    /// `false` also covers statutes for which this is not decided.
     pub fn are_equivalent(&self, a: &Statute, b: &Statute) -> bool {
-        // Check effect types match
-        if a.effect.effect_type != b.effect.effect_type {
-            return false;
-        }
-
-        // Check same number of preconditions
-        if a.preconditions.len() != b.preconditions.len() {
-            return false;
-        }
-
-        // For a full semantic equivalence check, we'd need to compare
-        // conditions structurally (handling commutative operations, etc.)
-        // For now, we do a simple structural comparison
-        for (cond_a, cond_b) in a.preconditions.iter().zip(b.preconditions.iter()) {
-            if !Self::conditions_equivalent(cond_a, cond_b) {
-                return false;
-            }
-        }
-
-        true
+        self.check_equivalence(a, b) == Equivalence::Equivalent
     }
 
-    /// Checks if two conditions are equivalent (simplified check).
-    fn conditions_equivalent(a: &Condition, b: &Condition) -> bool {
-        // This is a simplified check - a full implementation would handle
-        // commutativity (AND/OR order doesn't matter), double negation, etc.
-        match (a, b) {
-            (
-                Condition::Age {
-                    operator: op1,
-                    value: v1,
-                },
-                Condition::Age {
-                    operator: op2,
-                    value: v2,
-                },
-            ) => op1 == op2 && v1 == v2,
-            (
-                Condition::Income {
-                    operator: op1,
-                    value: v1,
-                },
-                Condition::Income {
-                    operator: op2,
-                    value: v2,
-                },
-            ) => op1 == op2 && v1 == v2,
-            (Condition::And(l1, r1), Condition::And(l2, r2))
-            | (Condition::Or(l1, r1), Condition::Or(l2, r2)) => {
-                Self::conditions_equivalent(l1, l2) && Self::conditions_equivalent(r1, r2)
-            }
-            (Condition::Not(i1), Condition::Not(i2)) => Self::conditions_equivalent(i1, i2),
-            (
-                Condition::AttributeEquals { key: k1, value: v1 },
-                Condition::AttributeEquals { key: k2, value: v2 },
-            ) => k1 == k2 && v1 == v2,
-            (Condition::HasAttribute { key: k1 }, Condition::HasAttribute { key: k2 }) => k1 == k2,
-            (
-                Condition::DateRange { start: s1, end: e1 },
-                Condition::DateRange { start: s2, end: e2 },
-            ) => s1 == s2 && e1 == e2,
-            (
-                Condition::Geographic {
-                    region_type: rt1,
-                    region_id: ri1,
-                },
-                Condition::Geographic {
-                    region_type: rt2,
-                    region_id: ri2,
-                },
-            ) => rt1 == rt2 && ri1 == ri2,
-            (
-                Condition::EntityRelationship {
-                    relationship_type: rt1,
-                    target_entity_id: te1,
-                },
-                Condition::EntityRelationship {
-                    relationship_type: rt2,
-                    target_entity_id: te2,
-                },
-            ) => rt1 == rt2 && te1 == te2,
-            (
-                Condition::ResidencyDuration {
-                    operator: op1,
-                    months: m1,
-                },
-                Condition::ResidencyDuration {
-                    operator: op2,
-                    months: m2,
-                },
-            ) => op1 == op2 && m1 == m2,
-            (Condition::Custom { description: d1 }, Condition::Custom { description: d2 }) => {
-                d1 == d2
-            }
-            _ => false,
+    /// Compares what two statutes say: effect (type, description and
+    /// parameters), jurisdiction, `applies_to`, discretion logic and when they apply
+    /// (preconditions, exceptions and period of validity). Ids, titles and
+    /// versions are not compared.
+    ///
+    /// Whether they apply in the same cases is decided by
+    /// [`legalis_core::subsumption::check_subsumption`] in both directions,
+    /// which knows for instance that `age >= 18` and `age > 17` are the same;
+    /// `Custom` conditions are propositions, equal when their descriptions
+    /// are. Where it cannot decide (`Pattern`, `Calculation`, `Threshold`,
+    /// `Fuzzy`, `Temporal`, very large problems), only statutes that are the
+    /// same after splitting conjunctions, ordering operands and removing
+    /// double negations are equivalent, and all others are
+    /// [`Equivalence::Undecided`].
+    pub fn check_equivalence(&self, a: &Statute, b: &Statute) -> Equivalence {
+        if a.effect != b.effect
+            || a.jurisdiction != b.jurisdiction
+            || a.discretion_logic != b.discretion_logic
+            || a.applies_to.iter().collect::<BTreeSet<_>>()
+                != b.applies_to.iter().collect::<BTreeSet<_>>()
+        {
+            return Equivalence::Different;
+        }
+        let deep = |s: &Statute| {
+            let exceptions = s.exceptions.iter().map(|e| &e.condition);
+            let mut all = s.preconditions.iter().chain(exceptions);
+            all.any(|c| c.check_nesting().is_err())
+        };
+        if deep(a) || deep(b) {
+            return Equivalence::Undecided;
+        }
+        let same_text = comparison::conjuncts(&a.preconditions)
+            .keys()
+            .eq(comparison::conjuncts(&b.preconditions).keys())
+            && excepted(a) == excepted(b)
+            && a.temporal_validity.effective_date == b.temporal_validity.effective_date
+            && a.temporal_validity.expiry_date == b.temporal_validity.expiry_date;
+        if same_text {
+            return Equivalence::Equivalent;
+        }
+        match (check_subsumption(a, b), check_subsumption(b, a)) {
+            (Ok(one), Ok(other)) if one.holds() && other.holds() => Equivalence::Equivalent,
+            (Ok(one), _) if !one.holds() => Equivalence::Different,
+            (_, Ok(other)) if !other.holds() => Equivalence::Different,
+            _ => Equivalence::Undecided,
         }
     }
+}
+
+/// When the exceptions of `statute` hold, without their names.
+fn excepted(statute: &Statute) -> BTreeSet<Vec<String>> {
+    statute
+        .exceptions
+        .iter()
+        .map(|e| {
+            comparison::conjuncts(std::slice::from_ref(&e.condition))
+                .into_keys()
+                .collect()
+        })
+        .collect()
+}
+
+/// The answer of [`Validator::check_equivalence`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum Equivalence {
+    /// The statutes say the same.
+    Equivalent,
+    /// They say something different.
+    Different,
+    /// Not decided either way.
+    Undecided,
 }
 
 impl Default for Validator {
@@ -540,6 +523,56 @@ mod tests {
         });
 
         assert!(!validator.are_equivalent(&statute1, &statute2));
+    }
+
+    #[test]
+    fn equivalence_has_three_answers() {
+        let validator = Validator::new();
+        let with = |condition| {
+            Statute::new("s", "T", Effect::new(EffectType::Grant, "aid"))
+                .with_precondition(condition)
+        };
+        let pattern = |p: &str| Condition::Pattern {
+            attribute: "code".to_string(),
+            pattern: p.to_string(),
+            negated: false,
+        };
+        let age = |operator, value| Condition::age(operator, value);
+        let check = |a, b| validator.check_equivalence(&with(a), &with(b));
+        assert_eq!(check(pattern("a+"), pattern("a+")), Equivalence::Equivalent);
+        assert_eq!(check(pattern("a+"), pattern("aa*")), Equivalence::Undecided);
+        assert_eq!(
+            check(
+                age(ComparisonOp::GreaterThan, 17),
+                age(ComparisonOp::GreaterThan, 18)
+            ),
+            Equivalence::Different
+        );
+        // An exception is part of what a statute says.
+        let mut excepted = with(age(ComparisonOp::GreaterThan, 17));
+        excepted
+            .exceptions
+            .push(legalis_core::StatuteException::new(
+                "e",
+                "students",
+                Condition::has_attribute("student"),
+            ));
+        assert!(!validator.are_equivalent(&with(age(ComparisonOp::GreaterThan, 17)), &excepted));
+    }
+
+    #[test]
+    fn whom_a_statute_applies_to_is_part_of_what_it_says() {
+        let of = |who: &[&str]| {
+            let mut statute = Statute::new("s", "T", Effect::new(EffectType::Grant, "aid"));
+            statute.applies_to = who.iter().map(ToString::to_string).collect();
+            statute
+        };
+        let validator = Validator::new();
+        assert!(validator.are_equivalent(&of(&["a", "b"]), &of(&["b", "a"])));
+        assert_eq!(
+            validator.check_equivalence(&of(&["a"]), &of(&["b"])),
+            Equivalence::Different
+        );
     }
 
     #[test]

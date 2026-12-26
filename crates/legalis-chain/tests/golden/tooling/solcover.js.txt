@@ -1,0 +1,7 @@
+// Solidity coverage configuration: .solcover.js, for `npx hardhat coverage`
+module.exports = {
+  // Below the folder of the contracts
+  skipFiles: ['test/', 'mock/'],
+  mocha: { timeout: 100000 },
+  istanbulReporter: ['html', 'json', 'lcov', 'text']
+};

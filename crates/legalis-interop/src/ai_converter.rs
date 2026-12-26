@@ -1,12 +1,14 @@
-//! AI-powered format conversion utilities.
+//! Conversion utilities: format detection, recovery, structure inference,
+//! migration suggestions and format documentation.
 //!
-//! This module provides AI-enhanced conversion capabilities:
-//! - LLM-assisted format detection
-//! - AI-powered lossy conversion recovery
-//! - Semantic structure inference
-//! - Format migration suggestions
-//! - Automated format documentation
+//! All of them work by rules. A language model takes part only in the
+//! `*_with_model` methods, which need a [`LegalTextModel`]; without one they
+//! answer with a "not configured" error.
 
+#[cfg(feature = "llm")]
+pub use crate::ai_model::ProviderModel;
+pub use crate::ai_model::{LegalTextModel, ModelFuture};
+use crate::labels::{Labelled, labelled};
 use crate::{ConversionReport, InteropError, InteropResult, LegalConverter, LegalFormat};
 use legalis_core::Statute;
 use serde::{Deserialize, Serialize};
@@ -46,200 +48,147 @@ impl AIFormatDetector {
         }
     }
 
-    /// Detects format using AI analysis
+    /// Detects the format by the markers that the content has.
     ///
-    /// This combines pattern matching with LLM-based semantic analysis
-    /// to provide more accurate format detection, especially for:
-    /// - Ambiguous or malformed documents
-    /// - Mixed-format documents
-    /// - Custom or extended format variants
+    /// The confidence of a format is the part of its markers that are in the
+    /// content. This is a rule, no language model; for one, see
+    /// [`Self::detect_with_model`].
+    ///
+    /// # Errors
+    ///
+    /// [`InteropError::ParseError`] when no format reaches
+    /// [`Self::confidence_threshold`].
     pub fn detect(&self, content: &str) -> InteropResult<AIFormatDetection> {
-        // First, try pattern-based detection as a baseline
-        let pattern_scores = self.pattern_based_detection(content);
+        let mut scores = marker_scores(content);
+        match scores.first() {
+            Some(best) if best.ratio() >= self.confidence_threshold => {}
+            _ => {
+                return Err(InteropError::ParseError(
+                    "Could not detect format with sufficient confidence".to_string(),
+                ));
+            }
+        }
+        let best = scores.remove(0);
+        Ok(AIFormatDetection {
+            format: best.format,
+            confidence: best.ratio(),
+            reasoning: format!(
+                "{} of {} markers: {}",
+                best.found.len(),
+                best.markers,
+                best.found.join(", ")
+            ),
+            alternatives: scores
+                .iter()
+                .take(3)
+                .map(|m| (m.format, m.ratio()))
+                .collect(),
+        })
+    }
+}
 
-        // If we have high confidence from pattern matching, use that
-        if let Some((format, score)) = pattern_scores.first()
-            && *score >= 0.9
-        {
-            return Ok(AIFormatDetection {
-                format: *format,
-                confidence: *score,
-                reasoning: "High-confidence pattern match".to_string(),
-                alternatives: pattern_scores[1..].iter().take(3).copied().collect(),
+/// The markers of the formats that the detector knows.
+const MARKERS: [(LegalFormat, &[&str]); 16] = [
+    (
+        LegalFormat::Basel3,
+        &[
+            "{",
+            "\"capital_requirements\"",
+            "\"liquidity_requirements\"",
+        ],
+    ),
+    (
+        LegalFormat::MiFID2,
+        &["{", "\"transactions\"", "\"entity_lei\""],
+    ),
+    (LegalFormat::Xbrl, &["{", "\"facts\"", "\"contexts\""]),
+    (
+        LegalFormat::FinReg,
+        &["{", "\"requirements\"", "\"thresholds\""],
+    ),
+    (LegalFormat::CommonForm, &["{", "\"content\"", "\"form\""]),
+    (LegalFormat::Cicero, &["{", "\"template\"", "\"cicero\""]),
+    (LegalFormat::RegML, &["<RegML"]),
+    (LegalFormat::AkomaNtoso, &["<akomaNtoso"]),
+    (LegalFormat::LegalRuleML, &["LegalRuleML"]),
+    (LegalFormat::Bpmn, &["<definitions", "BPMN", "<process"]),
+    (
+        LegalFormat::Xbrl,
+        &["<xbrl", "http://www.xbrl.org/2003/instance"],
+    ),
+    (LegalFormat::Formex, &["<FORMEX"]),
+    (LegalFormat::Niem, &["<", "xmlns:niem"]),
+    (
+        LegalFormat::Catala,
+        &["declaration", "scope", "consequence"],
+    ),
+    (LegalFormat::Stipula, &["party", "asset", "agreement"]),
+    (LegalFormat::L4, &["RULE ", "WHEN ", "THEN "]),
+];
+
+struct Markers {
+    format: LegalFormat,
+    found: Vec<&'static str>,
+    markers: usize,
+}
+
+impl Markers {
+    fn ratio(&self) -> f64 {
+        self.found.len() as f64 / self.markers as f64
+    }
+}
+
+/// Whether `content` has `marker`; an XML element name may have a prefix.
+fn has_marker(content: &str, marker: &str) -> bool {
+    match marker.strip_prefix('<') {
+        Some(name) if !name.is_empty() => content.match_indices(name).any(|(at, _)| {
+            let before = content.get(..at).unwrap_or_default();
+            let prefixed = before.strip_suffix(':').is_some_and(|b| {
+                b.trim_end_matches(|c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | '.'))
+                    .ends_with('<')
             });
-        }
-
-        // For lower confidence, use AI-enhanced detection
-        self.ai_enhanced_detection(content, pattern_scores)
+            before.ends_with('<') || prefixed
+        }),
+        _ => content.contains(marker),
     }
+}
 
-    fn pattern_based_detection(&self, content: &str) -> Vec<(LegalFormat, f64)> {
-        let mut scores = Vec::new();
+/// The formats with a marker in `content` other than the mere syntax, the
+/// best first.
+fn marker_scores(content: &str) -> Vec<Markers> {
+    let mut scores: Vec<Markers> = MARKERS
+        .iter()
+        .map(|(format, markers)| Markers {
+            format: *format,
+            found: markers
+                .iter()
+                .copied()
+                .filter(|m| has_marker(content, m))
+                .collect(),
+            markers: markers.len(),
+        })
+        .filter(|m| m.found.iter().any(|f| !matches!(*f, "{" | "<")))
+        .collect();
+    scores.sort_by(|a, b| {
+        b.ratio()
+            .total_cmp(&a.ratio())
+            .then_with(|| b.found.len().cmp(&a.found.len()))
+    });
+    let mut seen = Vec::new();
+    scores.retain(|m| {
+        let new = !seen.contains(&m.format);
+        seen.push(m.format);
+        new
+    });
+    scores
+}
 
-        // JSON-based formats
-        if content.trim_start().starts_with('{') {
-            if content.contains("\"capital_requirements\"")
-                || content.contains("\"liquidity_requirements\"")
-            {
-                scores.push((LegalFormat::Basel3, 0.95));
-            } else if content.contains("\"transactions\"") && content.contains("\"entity_lei\"") {
-                scores.push((LegalFormat::MiFID2, 0.95));
-            } else if content.contains("\"facts\"") && content.contains("\"contexts\"") {
-                scores.push((LegalFormat::Xbrl, 0.95));
-            } else if content.contains("\"requirements\"") && content.contains("\"thresholds\"") {
-                scores.push((LegalFormat::FinReg, 0.90));
-            } else if content.contains("\"clauses\"") {
-                scores.push((LegalFormat::CommonForm, 0.85));
-            } else if content.contains("\"template\"") && content.contains("\"cicero\"") {
-                scores.push((LegalFormat::Cicero, 0.90));
-            }
-        }
-
-        // XML-based formats
-        if content.contains("<RegML") || content.contains("<regml") {
-            scores.push((LegalFormat::RegML, 0.95));
-        }
-        if content.contains("<akomaNtoso") || content.contains("<an:") {
-            scores.push((LegalFormat::AkomaNtoso, 0.95));
-        }
-        if content.contains("<lrml:") || content.contains("<LegalRuleML") {
-            scores.push((LegalFormat::LegalRuleML, 0.95));
-        }
-        if content.contains("<bpmn:") || content.contains("<definitions") {
-            scores.push((LegalFormat::Bpmn, 0.90));
-        }
-        if content.contains("<xbrl") || content.contains("xbrl-instance") {
-            scores.push((LegalFormat::Xbrl, 0.90));
-        }
-        if content.contains("<FORMEX") {
-            scores.push((LegalFormat::Formex, 0.95));
-        }
-        if content.contains("<niem-") || content.contains("xmlns:niem") {
-            scores.push((LegalFormat::Niem, 0.95));
-        }
-
-        // Text-based DSLs
-        if content.contains("scope")
-            && (content.contains("consequence") || content.contains("data"))
-        {
-            scores.push((LegalFormat::Catala, 0.85));
-        }
-        if content.contains("party") && content.contains("asset") {
-            scores.push((LegalFormat::Stipula, 0.85));
-        }
-        if content.contains("DECLARE") || (content.contains("DECIDE") && content.contains("IF")) {
-            scores.push((LegalFormat::L4, 0.85));
-        }
-
-        // Sort by confidence descending
-        scores.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-        scores
-    }
-
-    fn ai_enhanced_detection(
-        &self,
-        content: &str,
-        pattern_scores: Vec<(LegalFormat, f64)>,
-    ) -> InteropResult<AIFormatDetection> {
-        // For now, use semantic heuristics (in production, this would call LLM)
-        let semantic_features = self.extract_semantic_features(content);
-
-        // Combine pattern scores with semantic analysis
-        let mut final_scores = pattern_scores;
-
-        // Boost scores based on semantic features
-        for (format, score) in &mut final_scores {
-            let semantic_boost = self.calculate_semantic_boost(*format, &semantic_features);
-            *score = (*score * 0.7 + semantic_boost * 0.3).min(1.0);
-        }
-
-        // Re-sort after boosting
-        final_scores.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-
-        if let Some((format, confidence)) = final_scores.first() {
-            Ok(AIFormatDetection {
-                format: *format,
-                confidence: *confidence,
-                reasoning: format!(
-                    "Combined pattern matching and semantic analysis. Key features: {}",
-                    semantic_features.join(", ")
-                ),
-                alternatives: final_scores[1..].iter().take(3).copied().collect(),
-            })
-        } else {
-            Err(InteropError::ParseError(
-                "Could not detect format with sufficient confidence".to_string(),
-            ))
-        }
-    }
-
-    fn extract_semantic_features(&self, content: &str) -> Vec<String> {
-        let mut features = Vec::new();
-
-        if content.contains("obligation") || content.contains("MUST") {
-            features.push("deontic-obligations".to_string());
-        }
-        if content.contains("prohibition") || content.contains("SHALL NOT") {
-            features.push("deontic-prohibitions".to_string());
-        }
-        if content.contains("article") || content.contains("section") {
-            features.push("legislative-structure".to_string());
-        }
-        if content.contains("party") || content.contains("contract") {
-            features.push("contractual-elements".to_string());
-        }
-        if content.contains("regulation") || content.contains("compliance") {
-            features.push("regulatory-content".to_string());
-        }
-        if content.contains("capital") || content.contains("liquidity") || content.contains("ratio")
-        {
-            features.push("financial-metrics".to_string());
-        }
-        if content.contains("transaction") || content.contains("reporting") {
-            features.push("reporting-requirements".to_string());
-        }
-
-        features
-    }
-
-    fn calculate_semantic_boost(&self, format: LegalFormat, features: &[String]) -> f64 {
-        let mut boost: f64 = 0.5;
-
-        match format {
-            LegalFormat::Basel3 | LegalFormat::FinReg | LegalFormat::MiFID2 => {
-                if features.contains(&"financial-metrics".to_string()) {
-                    boost += 0.3;
-                }
-                if features.contains(&"regulatory-content".to_string()) {
-                    boost += 0.2;
-                }
-            }
-            LegalFormat::RegML | LegalFormat::LegalRuleML => {
-                if features.contains(&"deontic-obligations".to_string()) {
-                    boost += 0.25;
-                }
-                if features.contains(&"regulatory-content".to_string()) {
-                    boost += 0.25;
-                }
-            }
-            LegalFormat::Catala | LegalFormat::L4 | LegalFormat::Stipula => {
-                if features.contains(&"deontic-obligations".to_string()) {
-                    boost += 0.2;
-                }
-                if features.contains(&"legislative-structure".to_string()) {
-                    boost += 0.3;
-                }
-            }
-            LegalFormat::Cicero | LegalFormat::CommonForm | LegalFormat::OpenLaw
-                if features.contains(&"contractual-elements".to_string()) =>
-            {
-                boost += 0.3;
-            }
-            _ => {}
-        }
-
-        boost.min(1.0)
-    }
+/// The confidence of the detector that `content` is of `format`.
+pub(crate) fn marker_confidence(content: &str, format: LegalFormat) -> f64 {
+    marker_scores(content)
+        .iter()
+        .find(|m| m.format == format)
+        .map_or(0.0, Markers::ratio)
 }
 
 impl Default for AIFormatDetector {
@@ -248,9 +197,10 @@ impl Default for AIFormatDetector {
     }
 }
 
-/// AI-powered lossy conversion recovery
+/// Recovery of what a conversion lost, from the source document.
 pub struct LossyConversionRecovery {
-    /// Whether to use aggressive recovery (may hallucinate)
+    /// Whether to also read conditions from the wording of the source for
+    /// statutes that have none. This is a guess by rules and can be wrong.
     pub aggressive: bool,
 }
 
@@ -265,107 +215,168 @@ impl LossyConversionRecovery {
         Self { aggressive: true }
     }
 
-    /// Attempts to recover lost information from conversion
+    /// Restores what `statutes` lack and `original_source` states.
     ///
-    /// This analyzes the conversion report and attempts to infer
-    /// missing information that was lost during conversion.
+    /// The source is read again in the source format of `report`; a statute
+    /// gets the conditions, exceptions, discretion, dates, addressees and
+    /// parameters that its counterpart with the same id has and it lacks.
+    /// A jurisdiction and an effective date are also taken from labelled
+    /// fields (`jurisdiction:`, `effective_date:`): one in the section of a
+    /// statute for that statute, one before the first provision for all, any
+    /// other for none (see [`Self::recover_with_notes`]). Each is marked in the
+    /// parameters of the effect. Nothing that is there is changed, and a
+    /// lossless conversion is left alone.
+    ///
+    /// # Errors
+    ///
+    /// None at present; a source that cannot be read again restores what its
+    /// labelled fields say.
     pub fn recover(
         &self,
         statutes: &[Statute],
         report: &ConversionReport,
         original_source: &str,
     ) -> InteropResult<Vec<Statute>> {
+        self.recover_with_notes(statutes, report, original_source)
+            .map(|(recovered, _)| recovered)
+    }
+
+    /// [`Self::recover`], and what the source states without saying about
+    /// which statute.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::recover`].
+    pub fn recover_with_notes(
+        &self,
+        statutes: &[Statute],
+        report: &ConversionReport,
+        original_source: &str,
+    ) -> InteropResult<(Vec<Statute>, Vec<String>)> {
         let mut recovered = statutes.to_vec();
-
-        // Analyze what was lost
-        let losses = self.analyze_losses(report);
-
-        // Attempt recovery for each loss
-        for loss in losses {
-            match loss.as_str() {
-                "metadata" => {
-                    self.recover_metadata(&mut recovered, original_source)?;
+        if report.warnings.is_empty() && report.unsupported_features.is_empty() {
+            return Ok((recovered, Vec::new()));
+        }
+        if let Some(format) = report.source_format
+            && let Ok((original, _)) = LegalConverter::new().import(original_source, format)
+        {
+            for statute in &mut recovered {
+                if let Some(source) = original.iter().find(|o| o.id == statute.id) {
+                    restore(statute, source);
                 }
-                "structure" => {
-                    self.recover_structure(&mut recovered, original_source)?;
-                }
-                "conditions" => {
-                    self.recover_conditions(&mut recovered, original_source)?;
-                }
-                _ => {}
             }
         }
-
-        Ok(recovered)
-    }
-
-    fn analyze_losses(&self, report: &ConversionReport) -> Vec<String> {
-        let mut losses = Vec::new();
-
-        for warning in &report.warnings {
-            if warning.contains("metadata") {
-                losses.push("metadata".to_string());
-            }
-            if warning.contains("structure") || warning.contains("hierarchy") {
-                losses.push("structure".to_string());
-            }
-            if warning.contains("condition") {
-                losses.push("conditions".to_string());
-            }
-        }
-
-        losses
-    }
-
-    fn recover_metadata(&self, statutes: &mut [Statute], source: &str) -> InteropResult<()> {
-        // Simple pattern matching to recover common metadata
-        for statute in statutes.iter_mut() {
-            // Try to find jurisdiction
+        let mut jurisdictions = labelled(original_source, JURISDICTION_LABEL, &recovered);
+        let mut dates = labelled(original_source, DATE_LABEL, &recovered);
+        for (n, statute) in recovered.iter_mut().enumerate() {
+            let value = |found: &mut Labelled| found.values.get_mut(n).and_then(Option::take);
             if statute.jurisdiction.is_none()
-                && let Some(jurisdiction) = self.extract_jurisdiction(source)
+                && let Some(jurisdiction) = value(&mut jurisdictions)
             {
                 statute.jurisdiction = Some(jurisdiction);
+                mark(statute, "jurisdiction");
             }
-
-            // Try to find effective date
-            if let Some(date) = self.extract_date(source) {
-                statute
-                    .effect
-                    .parameters
-                    .entry("effective_date".to_string())
-                    .or_insert(date);
-            }
-        }
-
-        Ok(())
-    }
-
-    fn recover_structure(&self, _statutes: &mut [Statute], _source: &str) -> InteropResult<()> {
-        // Would use AI to infer hierarchical structure
-        // For now, we keep it simple
-        Ok(())
-    }
-
-    fn recover_conditions(&self, _statutes: &mut [Statute], _source: &str) -> InteropResult<()> {
-        // Would use AI to infer missing conditions
-        // For now, we keep it simple
-        Ok(())
-    }
-
-    fn extract_jurisdiction(&self, source: &str) -> Option<String> {
-        let jurisdictions = ["EU", "US", "UK", "Global", "International"];
-        for jur in &jurisdictions {
-            if source.contains(jur) {
-                return Some(jur.to_string());
+            let date = value(&mut dates)
+                .and_then(|d| chrono::NaiveDate::parse_from_str(&d, "%Y-%m-%d").ok());
+            if statute.temporal_validity.effective_date.is_none()
+                && let Some(date) = date
+            {
+                statute.temporal_validity.effective_date = Some(date);
+                mark(statute, "effective_date");
             }
         }
-        None
+        let named = |field: &str, found: Labelled| {
+            let notes = found.notes.into_iter();
+            notes
+                .map(|note| format!("{field} not recovered: {note}"))
+                .collect::<Vec<_>>()
+        };
+        let mut notes = named("jurisdiction", jurisdictions);
+        notes.extend(named("effective_date", dates));
+        if self.aggressive {
+            let inferred = SemanticStructureInference::new().infer_structure(original_source)?;
+            for statute in &mut recovered {
+                if statute.preconditions.is_empty()
+                    && let Some(found) = inferred
+                        .iter()
+                        .find(|i| i.effect.description.contains(&statute.effect.description))
+                    && !statute.effect.description.is_empty()
+                    && !found.preconditions.is_empty()
+                {
+                    statute.preconditions.clone_from(&found.preconditions);
+                    mark(statute, "preconditions");
+                }
+            }
+        }
+        Ok((recovered, notes))
     }
+}
 
-    fn extract_date(&self, source: &str) -> Option<String> {
-        // Simple ISO date pattern matching
-        let date_pattern = regex_lite::Regex::new(r"\d{4}-\d{2}-\d{2}").ok()?;
-        date_pattern.find(source).map(|m| m.as_str().to_string())
+const JURISDICTION_LABEL: &str = r#"(?im)^[ \t]*"?(?:jurisdiction|dcterms:coverage)"?[ \t]*[:=][ \t]*"?([^"\r\n,<]+)|<dcterms:coverage>([^<]+)<"#;
+const DATE_LABEL: &str = r#"(?im)^[ \t]*"?(?:effective[_ ]?date|eli:date_entry_into_force)"?[ \t]*[:=][ \t]*"?(\d{4}-\d{2}-\d{2})|<eli:date_entry_into_force[^>]*>(\d{4}-\d{2}-\d{2})<"#;
+
+/// Notes in the statute that `field` was recovered.
+fn mark(statute: &mut Statute, field: &str) {
+    let parameters = &mut statute.effect.parameters;
+    let list = parameters.entry("recovered".to_string()).or_default();
+    if !list.is_empty() {
+        list.push(',');
+    }
+    list.push_str(field);
+}
+
+/// The conditions that all have to hold, with the `AND`s taken apart.
+fn conjuncts(conditions: &[legalis_core::Condition]) -> Vec<&legalis_core::Condition> {
+    let mut open: Vec<&legalis_core::Condition> = conditions.iter().rev().collect();
+    let mut found = Vec::new();
+    while let Some(condition) = open.pop() {
+        match condition {
+            legalis_core::Condition::And(a, b) => open.extend([&**b, &**a]),
+            other => found.push(other),
+        }
+    }
+    found
+}
+
+fn restore(statute: &mut Statute, source: &Statute) {
+    // What is left of the conditions is all in the source: the others were
+    // lost. Conditions that differ are left alone.
+    let (left, stated) = (
+        conjuncts(&statute.preconditions),
+        conjuncts(&source.preconditions),
+    );
+    if left.len() < stated.len() && left.iter().all(|c| stated.contains(c)) {
+        statute.preconditions.clone_from(&source.preconditions);
+    }
+    for exception in &source.exceptions {
+        if !statute.exceptions.iter().any(|e| e.id == exception.id) {
+            statute.exceptions.push(exception.clone());
+        }
+    }
+    if statute.discretion_logic.is_none() {
+        statute
+            .discretion_logic
+            .clone_from(&source.discretion_logic);
+    }
+    let validity = &mut statute.temporal_validity;
+    let from = &source.temporal_validity;
+    validity.effective_date = validity.effective_date.or(from.effective_date);
+    validity.expiry_date = validity.expiry_date.or(from.expiry_date);
+    if statute.jurisdiction.is_none() {
+        statute.jurisdiction.clone_from(&source.jurisdiction);
+    }
+    if statute.applies_to.is_empty() {
+        statute.applies_to.clone_from(&source.applies_to);
+    }
+    if statute.derives_from.is_empty() {
+        statute.derives_from.clone_from(&source.derives_from);
+    }
+    for (name, value) in &source.effect.parameters {
+        statute
+            .effect
+            .parameters
+            .entry(name.clone())
+            .or_insert_with(|| value.clone());
     }
 }
 
@@ -375,7 +386,7 @@ impl Default for LossyConversionRecovery {
     }
 }
 
-/// Semantic structure inference for unstructured legal text
+/// Structure inference for unstructured legal text, by rules.
 pub struct SemanticStructureInference;
 
 impl SemanticStructureInference {
@@ -384,66 +395,22 @@ impl SemanticStructureInference {
         Self
     }
 
-    /// Infers structure from unstructured legal text
+    /// Reads provisions from plain text.
     ///
-    /// This uses AI to identify:
-    /// - Legal provisions and obligations
-    /// - Hierarchical structure (articles, sections, paragraphs)
-    /// - Conditions and exceptions
-    /// - References and citations
+    /// Headings (`Part`, `Chapter`, `Section`, `Article`, `§`) and numbered
+    /// paragraphs `(1)` and points `(a)` give the place of a provision, kept
+    /// in the parameters of its effect. A block with a modal word is a
+    /// provision; its modality is the effect, its conditional clauses are the
+    /// preconditions, and the provisions it cites are in the parameter
+    /// `citations`. Only fixed phrases are understood; other conditions are
+    /// kept as text. No language model is involved; for one, see
+    /// [`Self::infer_with_model`].
+    ///
+    /// # Errors
+    ///
+    /// None at present.
     pub fn infer_structure(&self, text: &str) -> InteropResult<Vec<Statute>> {
-        let mut statutes = Vec::new();
-
-        // Split into paragraphs
-        let paragraphs: Vec<&str> = text
-            .split("\n\n")
-            .filter(|p| !p.trim().is_empty())
-            .collect();
-
-        for (idx, paragraph) in paragraphs.iter().enumerate() {
-            // Infer if this is a legal provision
-            if self.is_legal_provision(paragraph) {
-                let statute = self.paragraph_to_statute(paragraph, idx)?;
-                statutes.push(statute);
-            }
-        }
-
-        Ok(statutes)
-    }
-
-    fn is_legal_provision(&self, text: &str) -> bool {
-        // Check for legal language patterns
-        text.contains("shall")
-            || text.contains("must")
-            || text.contains("may not")
-            || text.contains("required to")
-            || text.contains("prohibited from")
-            || text.contains("Article")
-            || text.contains("Section")
-    }
-
-    fn paragraph_to_statute(&self, text: &str, index: usize) -> InteropResult<Statute> {
-        use legalis_core::{Effect, EffectType};
-
-        // Determine effect type from text
-        let effect_type = if text.contains("shall not")
-            || text.contains("may not")
-            || text.contains("prohibited")
-        {
-            EffectType::Prohibition
-        } else if text.contains("shall") || text.contains("must") || text.contains("required") {
-            EffectType::Obligation
-        } else {
-            EffectType::Grant
-        };
-
-        let effect = Effect::new(effect_type, text.trim());
-
-        Ok(Statute::new(
-            format!("inferred_{}", index + 1),
-            format!("Inferred Provision {}", index + 1),
-            effect,
-        ))
+        Ok(crate::ai_inference::infer(text))
     }
 }
 
@@ -479,111 +446,81 @@ impl FormatMigrationSuggester {
         Self
     }
 
-    /// Suggests optimal migration path
+    /// Suggests target formats and measures what each loses of `statutes`.
+    ///
+    /// Candidates follow from the parameters of the statutes and from the
+    /// desired features `xml` and `json`. Each is tried: the statutes are
+    /// exported and read back, and `confidence` is the fidelity of the result
+    /// ([`crate::fidelity::FidelityAnalyzer::calculate_fidelity`]),
+    /// `estimated_loss` what it lacks. A format that cannot write or read
+    /// them loses everything; the reasoning says why.
     pub fn suggest_migration(
         &self,
         statutes: &[Statute],
         current_format: LegalFormat,
         desired_features: &[String],
     ) -> Vec<MigrationSuggestion> {
-        let mut suggestions = Vec::new();
-
-        // Analyze statute characteristics
-        let has_financial = statutes.iter().any(|s| {
-            s.effect.parameters.contains_key("capital_type")
-                || s.effect.parameters.contains_key("liquidity_type")
-                || s.effect.parameters.contains_key("value")
-        });
-
-        let has_regulatory = statutes.iter().any(|s| {
-            s.effect.parameters.contains_key("requirement_type")
-                || s.effect.parameters.contains_key("regulation_id")
-        });
-
-        let has_contractual = statutes.iter().any(|s| {
-            s.effect.parameters.contains_key("party") || s.effect.parameters.contains_key("asset")
-        });
-
-        // Generate suggestions based on content
-        if has_financial {
-            suggestions.push(MigrationSuggestion {
-                from: current_format,
-                to: LegalFormat::Xbrl,
-                confidence: 0.9,
-                reasoning: "Content contains financial metrics suitable for XBRL".to_string(),
-                estimated_loss: 0.1,
-                preprocessing: vec!["Normalize monetary values".to_string()],
-            });
-
-            suggestions.push(MigrationSuggestion {
-                from: current_format,
-                to: LegalFormat::Basel3,
-                confidence: 0.85,
-                reasoning: "Content contains capital/liquidity ratios".to_string(),
-                estimated_loss: 0.15,
-                preprocessing: vec!["Extract ratio calculations".to_string()],
-            });
+        let has = |names: &[&str]| {
+            statutes
+                .iter()
+                .any(|s| names.iter().any(|n| s.effect.parameters.contains_key(*n)))
+        };
+        let mut candidates: Vec<(LegalFormat, &str)> = Vec::new();
+        if has(&["capital_type", "liquidity_type", "value"]) {
+            candidates.push((LegalFormat::Xbrl, "financial metrics"));
+            candidates.push((LegalFormat::Basel3, "capital or liquidity figures"));
         }
-
-        if has_regulatory {
-            suggestions.push(MigrationSuggestion {
-                from: current_format,
-                to: LegalFormat::RegML,
-                confidence: 0.9,
-                reasoning: "Content contains regulatory provisions".to_string(),
-                estimated_loss: 0.05,
-                preprocessing: vec!["Extract regulatory requirements".to_string()],
-            });
+        if has(&["requirement_type", "regulation_id"]) {
+            candidates.push((LegalFormat::RegML, "regulatory provisions"));
         }
-
-        if has_contractual {
-            suggestions.push(MigrationSuggestion {
-                from: current_format,
-                to: LegalFormat::Cicero,
-                confidence: 0.85,
-                reasoning: "Content contains contractual elements".to_string(),
-                estimated_loss: 0.1,
-                preprocessing: vec!["Identify parties and obligations".to_string()],
-            });
+        if has(&["party", "asset"]) {
+            candidates.push((LegalFormat::Cicero, "contractual elements"));
         }
-
-        // Consider desired features
         for feature in desired_features {
             match feature.as_str() {
-                "xml" => {
-                    suggestions.push(MigrationSuggestion {
-                        from: current_format,
-                        to: LegalFormat::AkomaNtoso,
-                        confidence: 0.8,
-                        reasoning: "XML format requested - Akoma Ntoso is comprehensive"
-                            .to_string(),
-                        estimated_loss: 0.0,
-                        preprocessing: vec![],
-                    });
-                }
-                "json" => {
-                    suggestions.push(MigrationSuggestion {
-                        from: current_format,
-                        to: LegalFormat::CommonForm,
-                        confidence: 0.75,
-                        reasoning: "JSON format requested - CommonForm is well-structured"
-                            .to_string(),
-                        estimated_loss: 0.05,
-                        preprocessing: vec![],
-                    });
-                }
+                "xml" => candidates.push((LegalFormat::AkomaNtoso, "XML was asked for")),
+                "json" => candidates.push((LegalFormat::CommonForm, "JSON was asked for")),
                 _ => {}
             }
         }
 
-        // Sort by confidence
-        suggestions.sort_by(|a, b| {
-            b.confidence
-                .partial_cmp(&a.confidence)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
+        let mut suggestions: Vec<MigrationSuggestion> = candidates
+            .into_iter()
+            .map(|(to, why)| {
+                let (fidelity, notes, preprocessing) = match round_trip(statutes, to) {
+                    Ok((fidelity, losses)) => (
+                        fidelity,
+                        format!("read back with fidelity {fidelity:.2}"),
+                        losses,
+                    ),
+                    Err(error) => (0.0, format!("not convertible: {error}"), Vec::new()),
+                };
+                MigrationSuggestion {
+                    from: current_format,
+                    to,
+                    confidence: fidelity,
+                    reasoning: format!("Candidate for {why}; {notes}"),
+                    estimated_loss: 1.0 - fidelity,
+                    preprocessing,
+                }
+            })
+            .collect();
+        suggestions.sort_by(|a, b| b.confidence.total_cmp(&a.confidence));
         suggestions
     }
+}
+
+/// Exports `statutes` to `format` and reads them back: the fidelity of the
+/// result and what the export says it loses.
+pub(crate) fn round_trip(
+    statutes: &[Statute],
+    format: LegalFormat,
+) -> InteropResult<(f64, Vec<String>)> {
+    let mut converter = LegalConverter::new();
+    let (output, report) = converter.export(statutes, format)?;
+    let (back, _) = converter.import(&output, format)?;
+    let score = crate::fidelity::FidelityAnalyzer::new().calculate_fidelity(statutes, &back);
+    Ok((score.overall.clamp(0.0, 1.0), report.unsupported_features))
 }
 
 impl Default for FormatMigrationSuggester {
@@ -618,71 +555,60 @@ impl FormatDocumentationGenerator {
         Self
     }
 
-    /// Generates documentation for a format
+    /// Generates documentation for a format from
+    /// [`crate::coverage::FormatCoverage`] and
+    /// [`crate::fidelity::FormatCapabilityMatrix`].
     pub fn generate(&self, format: LegalFormat) -> FormatDocumentation {
-        match format {
-            LegalFormat::Basel3 => FormatDocumentation {
-                format,
-                summary: "Basel III compliance format for banking regulations".to_string(),
-                features: vec![
-                    "Capital adequacy requirements".to_string(),
-                    "Liquidity coverage ratio (LCR)".to_string(),
-                    "Leverage ratio requirements".to_string(),
-                ],
-                limitations: vec![
-                    "JSON format only".to_string(),
-                    "Limited to banking sector".to_string(),
-                ],
-                examples: vec![
-                    "Import Basel III compliance reports".to_string(),
-                    "Export capital requirement statutes".to_string(),
-                ],
-                conversion_notes: HashMap::from([
-                    (
-                        LegalFormat::FinReg,
-                        "Compatible for financial regulations".to_string(),
-                    ),
-                    (
-                        LegalFormat::Xbrl,
-                        "Complementary for financial reporting".to_string(),
-                    ),
-                ]),
-            },
-            LegalFormat::Xbrl => FormatDocumentation {
-                format,
-                summary: "eXtensible Business Reporting Language for financial reporting"
-                    .to_string(),
-                features: vec![
-                    "Financial statements".to_string(),
-                    "Regulatory reporting".to_string(),
-                    "Business performance metrics".to_string(),
-                    "Taxonomy support (US-GAAP, IFRS)".to_string(),
-                ],
-                limitations: vec![
-                    "Complex taxonomy management".to_string(),
-                    "Requires context definitions".to_string(),
-                ],
-                examples: vec![
-                    "Import financial reports".to_string(),
-                    "Export accounting data".to_string(),
-                ],
-                conversion_notes: HashMap::from([
-                    (LegalFormat::Basel3, "Use for capital reporting".to_string()),
-                    (
-                        LegalFormat::MiFID2,
-                        "Use for transaction reporting".to_string(),
-                    ),
-                ]),
-            },
-            // Add more formats as needed
-            _ => FormatDocumentation {
-                format,
-                summary: format!("{:?} format", format),
-                features: vec!["General legal document support".to_string()],
-                limitations: vec![],
-                examples: vec![],
-                conversion_notes: HashMap::new(),
-            },
+        let coverage = crate::coverage::FormatCoverage::new(format);
+        let converter = LegalConverter::new();
+        let reads = converter.supported_imports().contains(&format);
+        let writes = converter.supported_exports().contains(&format);
+        let directions = match (reads, writes) {
+            (true, true) => "read and written",
+            (true, false) => "read only",
+            (false, true) => "written only",
+            (false, false) => "neither read nor written",
+        };
+        let mut features = coverage.supported_features;
+        let mut partial: Vec<String> = coverage
+            .partial_features
+            .iter()
+            .map(|(name, note)| format!("{name} (partial: {note})"))
+            .collect();
+        partial.sort();
+        features.extend(partial);
+        let mut examples = Vec::new();
+        if reads {
+            examples.push(format!(
+                "LegalConverter::new().import(source, LegalFormat::{format:?})"
+            ));
+        }
+        if writes {
+            examples.push(format!(
+                "LegalConverter::new().export(&statutes, LegalFormat::{format:?})"
+            ));
+        }
+        let matrix = crate::fidelity::FormatCapabilityMatrix::new();
+        let conversion_notes = converter
+            .supported_exports()
+            .into_iter()
+            .filter(|other| *other != format && matrix.get_capabilities(*other).is_some())
+            .filter_map(|other| {
+                let lost = matrix.get_incompatibilities(format, other);
+                (!lost.is_empty()).then(|| (other, format!("does not carry: {}", lost.join(", "))))
+            })
+            .collect();
+        FormatDocumentation {
+            format,
+            summary: format!(
+                "{format:?} (.{}), {directions}; {:.0}% of the features listed for it are supported",
+                format.extension(),
+                coverage.coverage_percentage
+            ),
+            features,
+            limitations: coverage.unsupported_features,
+            examples,
+            conversion_notes,
         }
     }
 
@@ -768,10 +694,22 @@ impl AIEnhancedConverter {
 
         let (mut statutes, mut report) = self.converter.import(content, detection.format)?;
 
-        // Attempt recovery if there were warnings
-        if !report.warnings.is_empty() && !self.recovery.aggressive {
-            statutes = self.recovery.recover(&statutes, &report, content)?;
-            report.add_warning("Applied AI-powered lossy conversion recovery");
+        let (recovered, notes) = self
+            .recovery
+            .recover_with_notes(&statutes, &report, content)?;
+        for note in notes {
+            report.add_warning(note);
+        }
+        let changed = recovered
+            .iter()
+            .zip(&statutes)
+            .filter(|(a, b)| serde_json::to_value(a).ok() != serde_json::to_value(b).ok())
+            .count();
+        if changed > 0 {
+            statutes = recovered;
+            report.add_warning(format!(
+                "Recovered from the source what {changed} statute(s) lacked"
+            ));
         }
 
         Ok((statutes, report, detection))

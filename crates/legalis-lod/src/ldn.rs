@@ -1,7 +1,11 @@
-//! Linked Data Notifications (LDN) support.
+//! Linked Data Notifications (LDN): the notifications themselves.
 //!
-//! This module implements the W3C Linked Data Notifications specification
-//! for sending and receiving notifications about RDF dataset changes.
+//! Notifications about changes of RDF datasets, as Activity Streams 2.0 in
+//! JSON-LD or as triples. Nothing in this module uses the network: a
+//! [`NotificationSender`] makes notifications, and a [`NotificationInbox`]
+//! is a list in memory for a server of yours to fill. The module
+//! `ldn_client` (feature `ldn`) finds the inbox of a resource, delivers
+//! notifications to it and reads what an inbox contains.
 
 use crate::{RdfValue, Triple};
 use chrono::{DateTime, Utc};
@@ -208,7 +212,8 @@ impl Notification {
     }
 }
 
-/// Notification inbox for receiving notifications.
+/// A list of notifications in memory. It does not listen for requests: call
+/// [`Self::receive`] from the server that does.
 #[derive(Debug)]
 pub struct NotificationInbox {
     /// Inbox URI
@@ -261,7 +266,8 @@ impl NotificationInbox {
     }
 }
 
-/// Notification sender for publishing notifications.
+/// Makes notifications in the name of an actor. To deliver one, give it to
+/// `ldn_client::LdnClient` (feature `ldn`).
 #[derive(Debug)]
 pub struct NotificationSender {
     /// Default actor for notifications

@@ -1,0 +1,74 @@
+// Certora specification for Revocation, derived from its source.
+// Run with: certoraRun src/Revocation.sol:Revocation --verify Revocation:Revocation.spec
+
+methods {
+    function checkEligibility() external returns (bool);
+    function applyEffect(address) external;
+    function owner() external returns (address) envfree;
+    function eligible(address) external returns (bool) envfree;
+    function effectApplied(address) external returns (bool) envfree;
+}
+
+// Nobody but the owner can call applyEffect(address)
+rule onlyOwner_applyEffect(address a0) {
+    env e;
+    address contractOwner = owner();
+
+    applyEffect@withrevert(e, a0);
+
+    assert !lastReverted => e.msg.sender == contractOwner;
+}
+
+// No call changes the owner
+rule ownerStays(method f) {
+    env e;
+    calldataarg args;
+    address before = owner();
+
+    f(e, args);
+
+    assert owner() == before;
+}
+
+// The contract has an owner from the start
+invariant ownerIsSomebody()
+    owner() != 0
+    {
+        preserved constructor() with (env e) {
+            require e.msg.sender != 0;
+        }
+    }
+
+// applyEffect does not ask checkEligibility: the owner answers for whom the effect is
+// applied to, and no rule here says that this account was eligible.
+
+// The owner applies the effect, and the contract records it
+rule applyEffectRecords(address who) {
+    env e;
+    applyEffect(e, who);
+
+    assert effectApplied(who);
+}
+
+// Nobody but the owner changes a record
+rule recordIsOfTheOwner(method f, address who) {
+    env e;
+    calldataarg args;
+    address contractOwner = owner();
+    bool before = effectApplied(who);
+
+    f(e, args);
+
+    assert effectApplied(who) != before => e.msg.sender == contractOwner;
+}
+
+// checkEligibility accepts exactly the facts that meet the rule
+rule eligibilityFollowsTheRule() {
+    env e;
+    require e.msg.value == 0;
+
+    bool result = checkEligibility@withrevert(e);
+    bool accepted = !lastReverted && result;
+
+    assert accepted <=> (true);
+}

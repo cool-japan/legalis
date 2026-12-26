@@ -14,6 +14,7 @@
 
 use crate::{
     ConversionReport, FormatExporter, FormatImporter, InteropError, InteropResult, LegalFormat,
+    condition_expr, loss, prose,
 };
 use legalis_core::{Condition, Effect, EffectType, Statute};
 use serde::{Deserialize, Serialize};
@@ -67,33 +68,36 @@ impl ClauseIoImporter {
         Self
     }
 
-    fn extract_conditions(&self, template: &ClauseTemplate) -> Vec<Condition> {
+    /// The conditions of all sections, also of nested ones, and their text.
+    fn sections(
+        template: &ClauseTemplate,
+        report: &mut ConversionReport,
+    ) -> (Vec<Condition>, String) {
         let mut conditions = Vec::new();
-
-        // Extract conditions from section conditions
-        for section in &template.sections {
-            if let Some(cond) = &section.condition
-                && cond.contains("age")
-            {
-                let re =
-                    regex_lite::Regex::new(r"age\s*>=\s*(\d+)").expect("regex pattern is valid");
-                if let Some(cap) = re.captures(cond)
-                    && let Some(age_str) = cap.get(1)
-                    && let Ok(age_val) = age_str.as_str().parse::<u32>()
-                {
-                    conditions.push(Condition::Age {
-                        operator: legalis_core::ComparisonOp::GreaterOrEqual,
-                        value: age_val,
-                    });
-                }
+        let mut text = String::new();
+        let mut open: Vec<&ClauseSection> = template.sections.iter().rev().collect();
+        while let Some(section) = open.pop() {
+            if let Some(condition) = &section.condition {
+                conditions.extend(prose::expression(condition, report));
+            }
+            text.push_str(&section.content);
+            text.push_str("\n\n");
+            open.extend(section.subsections.iter().rev());
+        }
+        for condition in prose::conditions(&text, report) {
+            if !conditions.contains(&condition) {
+                conditions.push(condition);
             }
         }
-
-        conditions
+        (conditions, text.trim().to_string())
     }
 
-    fn template_to_statute(&self, template: &ClauseTemplate) -> Statute {
-        let conditions = self.extract_conditions(template);
+    fn template_to_statute(
+        &self,
+        template: &ClauseTemplate,
+        report: &mut ConversionReport,
+    ) -> Statute {
+        let (conditions, text) = Self::sections(template, report);
 
         let title = if template.name.is_empty() {
             "Clause.io Template".to_string()
@@ -101,38 +105,9 @@ impl ClauseIoImporter {
             template.name.clone()
         };
 
-        let id = title
-            .to_lowercase()
-            .replace(|c: char| !c.is_alphanumeric(), "-")
-            .trim_matches('-')
-            .to_string();
-
-        // Combine all section content to determine effect type
-        let all_content: String = template
-            .sections
-            .iter()
-            .map(|s| s.content.clone())
-            .collect::<Vec<_>>()
-            .join(" ");
-
-        let effect_type = if all_content.to_lowercase().contains("shall")
-            || all_content.to_lowercase().contains("must")
-            || all_content.to_lowercase().contains("required")
-        {
-            EffectType::Obligation
-        } else if all_content.to_lowercase().contains("may")
-            || all_content.to_lowercase().contains("permitted")
-        {
-            EffectType::Grant
-        } else if all_content.to_lowercase().contains("prohibited")
-            || all_content.to_lowercase().contains("shall not")
-        {
-            EffectType::Prohibition
-        } else {
-            EffectType::Grant
-        };
-
-        let mut effect = Effect::new(effect_type, "clause");
+        let id = prose::id_of(&title);
+        let effect_type = prose::modality(&text, &format!("'{title}'"), report);
+        let mut effect = Effect::new(effect_type, "clause").with_parameter("text", text);
 
         // Store variables as parameters
         for var in &template.variables {
@@ -174,23 +149,38 @@ impl FormatImporter for ClauseIoImporter {
     fn import(&self, source: &str) -> InteropResult<(Vec<Statute>, ConversionReport)> {
         let mut report = ConversionReport::new(LegalFormat::ClauseIo, LegalFormat::Legalis);
 
-        let template: ClauseTemplate = serde_json::from_str(source).map_err(|e| {
+        // The exporter writes several statutes as an array.
+        let templates: Result<Vec<ClauseTemplate>, _> = if source.trim_start().starts_with('[') {
+            serde_json::from_str(source)
+        } else {
+            serde_json::from_str(source).map(|template| vec![template])
+        };
+        let templates = templates.map_err(|e| {
             InteropError::ParseError(format!("Failed to parse Clause.io template: {}", e))
         })?;
 
-        let statute = self.template_to_statute(&template);
+        let statutes: Vec<Statute> = templates
+            .iter()
+            .map(|template| self.template_to_statute(template, &mut report))
+            .collect();
 
-        report.statutes_converted = 1;
+        report.statutes_converted = statutes.len();
 
-        Ok((vec![statute], report))
+        Ok((statutes, report))
     }
 
     fn validate(&self, source: &str) -> bool {
         if let Ok(value) = serde_json::from_str::<serde_json::Value>(source) {
             // Check for Clause.io-specific fields
-            value.get("name").is_some()
-                || value.get("variables").is_some()
-                || value.get("sections").is_some()
+            let is_template = |value: &serde_json::Value| {
+                value.get("name").is_some()
+                    || value.get("variables").is_some()
+                    || value.get("sections").is_some()
+            };
+            match value.as_array() {
+                Some(templates) => !templates.is_empty() && templates.iter().all(is_template),
+                None => is_template(&value),
+            }
         } else {
             false
         }
@@ -206,7 +196,13 @@ impl ClauseIoExporter {
         Self
     }
 
-    fn statute_to_template(&self, statute: &Statute) -> ClauseTemplate {
+    fn statute_to_template(
+        &self,
+        statute: &Statute,
+        report: &mut ConversionReport,
+    ) -> InteropResult<ClauseTemplate> {
+        prose::report_effect(statute, report);
+        loss::text_conditions(statute, report)?;
         let mut variables = Vec::new();
 
         // Extract variables from effect parameters
@@ -246,41 +242,14 @@ impl ClauseIoExporter {
 
         // Add condition sections
         for (i, condition) in statute.preconditions.iter().enumerate() {
-            let (title, content, cond) = match condition {
-                Condition::Age { operator, value } => {
-                    let op_str = match operator {
-                        legalis_core::ComparisonOp::GreaterOrEqual => ">=",
-                        legalis_core::ComparisonOp::LessThan => "<",
-                        legalis_core::ComparisonOp::Equal => "==",
-                        legalis_core::ComparisonOp::GreaterThan => ">",
-                        legalis_core::ComparisonOp::LessOrEqual => "<=",
-                        legalis_core::ComparisonOp::NotEqual => "!=",
-                    };
-                    (
-                        format!("Age Requirement {}", i + 1),
-                        format!(
-                            "The party must meet the age requirement of {} years.",
-                            value
-                        ),
-                        Some(format!("age {} {}", op_str, value)),
-                    )
-                }
-                Condition::AttributeEquals { key, value } if key == "citizenship" => (
-                    format!("Citizenship Requirement {}", i + 1),
-                    format!("The party must be a citizen of {}.", value),
-                    Some(format!("citizenship == \"{}\"", value)),
-                ),
-                _ => (
-                    format!("Condition {}", i + 1),
-                    "Additional condition applies.".to_string(),
-                    Some("custom_condition".to_string()),
-                ),
+            let title = match condition {
+                Condition::Age { .. } => format!("Age Requirement {}", i + 1),
+                _ => format!("Condition {}", i + 1),
             };
-
             sections.push(ClauseSection {
                 title,
-                content,
-                condition: cond,
+                content: "The main provision has the condition of this section.".to_string(),
+                condition: Some(condition_expr::write(condition)?.text),
                 subsections: Vec::new(),
             });
         }
@@ -292,14 +261,14 @@ impl ClauseIoExporter {
             .cloned()
             .unwrap_or_else(|| "1.0.0".to_string());
 
-        ClauseTemplate {
+        Ok(ClauseTemplate {
             name: statute.title.clone(),
             description: String::new(), // Statute description not available in current structure
             version,
             variables,
             sections,
             metadata: None,
-        }
+        })
     }
 }
 
@@ -309,12 +278,9 @@ impl Default for ClauseIoExporter {
     }
 }
 
-impl FormatExporter for ClauseIoExporter {
-    fn format(&self) -> LegalFormat {
-        LegalFormat::ClauseIo
-    }
-
-    fn export(&self, statutes: &[Statute]) -> InteropResult<(String, ConversionReport)> {
+impl ClauseIoExporter {
+    /// Writes the document. Its report does not name every loss.
+    fn render(&self, statutes: &[Statute]) -> InteropResult<(String, ConversionReport)> {
         let mut report = ConversionReport::new(LegalFormat::Legalis, LegalFormat::ClauseIo);
 
         if statutes.is_empty() {
@@ -325,7 +291,7 @@ impl FormatExporter for ClauseIoExporter {
 
         // For multiple statutes, export as array
         if statutes.len() == 1 {
-            let template = self.statute_to_template(&statutes[0]);
+            let template = self.statute_to_template(&statutes[0], &mut report)?;
             let output = serde_json::to_string_pretty(&template)
                 .map_err(|e| InteropError::SerializationError(e.to_string()))?;
             report.statutes_converted = 1;
@@ -335,8 +301,8 @@ impl FormatExporter for ClauseIoExporter {
         // Multiple statutes as array
         let templates: Vec<ClauseTemplate> = statutes
             .iter()
-            .map(|s| self.statute_to_template(s))
-            .collect();
+            .map(|s| self.statute_to_template(s, &mut report))
+            .collect::<InteropResult<_>>()?;
 
         let output = serde_json::to_string_pretty(&templates)
             .map_err(|e| InteropError::SerializationError(e.to_string()))?;
@@ -344,10 +310,19 @@ impl FormatExporter for ClauseIoExporter {
         report.statutes_converted = statutes.len();
         Ok((output, report))
     }
+}
 
-    fn can_represent(&self, _statute: &Statute) -> Vec<String> {
-        // Clause.io can represent most features
-        Vec::new()
+impl FormatExporter for ClauseIoExporter {
+    fn format(&self) -> LegalFormat {
+        LegalFormat::ClauseIo
+    }
+
+    fn export(&self, statutes: &[Statute]) -> InteropResult<(String, ConversionReport)> {
+        crate::loss::with_report(statutes, self.format(), |s| self.render(s))
+    }
+
+    fn can_represent(&self, statute: &Statute) -> Vec<String> {
+        crate::loss::unrepresented(statute, self.format(), |s| self.render(s))
     }
 }
 

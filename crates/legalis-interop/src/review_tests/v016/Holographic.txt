@@ -1,0 +1,125 @@
+{
+  "schema": "legalis.holographic-display/v1",
+  "projection": "multiplane_light_field",
+  "light_field": {
+    "view_count": 45,
+    "angular_range_deg": 40.0,
+    "wavelength_nm": 532.0
+  },
+  "depth_layers": [
+    {
+      "index": 0,
+      "depth_m": 0.0,
+      "opacity": 1.0,
+      "elements": [
+        {
+          "id": "holo-0001-tax-duty",
+          "source_id": "tax-duty",
+          "label": "Tax Duty",
+          "plane_position": [
+            0.0,
+            0.0
+          ],
+          "parallax": 1.0,
+          "luminance": 0.667,
+          "color": {
+            "r": 0.2,
+            "g": 0.42,
+            "b": 0.82,
+            "a": 1.0
+          },
+          "content": "## Tax Duty\n- statute_id: tax-duty\n- effect: obligation -- Pay the tax\n- conditions:\n  - income > 50000\n  - has resident\n"
+        }
+      ]
+    },
+    {
+      "index": 1,
+      "depth_m": 0.25,
+      "opacity": 0.85,
+      "elements": [
+        {
+          "id": "holo-0000-adult-rights",
+          "source_id": "adult-rights",
+          "label": "Adult Rights",
+          "plane_position": [
+            0.0,
+            0.0
+          ],
+          "parallax": 0.667,
+          "luminance": 0.6,
+          "color": {
+            "r": 0.2,
+            "g": 0.7,
+            "b": 0.32,
+            "a": 1.0
+          },
+          "content": "## Adult Rights\n- statute_id: adult-rights\n- effect: grant -- Right to sign\n- conditions:\n  - age >= 18\n"
+        }
+      ]
+    },
+    {
+      "index": 2,
+      "depth_m": 0.5,
+      "opacity": 0.7,
+      "elements": [
+        {
+          "id": "holo-0002-ban",
+          "source_id": "ban",
+          "label": "Ban",
+          "plane_position": [
+            0.0,
+            0.0
+          ],
+          "parallax": 0.333,
+          "luminance": 0.6,
+          "color": {
+            "r": 0.92,
+            "g": 0.52,
+            "b": 0.12,
+            "a": 1.0
+          },
+          "content": "## Ban\n- statute_id: ban\n- effect: prohibition -- Sell alcohol\n- conditions:\n  - age < 20\n"
+        }
+      ]
+    },
+    {
+      "index": 3,
+      "depth_m": 0.75,
+      "opacity": 0.55,
+      "elements": []
+    }
+  ],
+  "provenance": [
+    {
+      "id": "adult-rights",
+      "title": "Adult Rights",
+      "version": 1,
+      "effect_type": "grant",
+      "effect_description": "Right to sign",
+      "conditions": [
+        "age >= 18"
+      ]
+    },
+    {
+      "id": "tax-duty",
+      "title": "Tax Duty",
+      "version": 1,
+      "effect_type": "obligation",
+      "effect_description": "Pay the tax",
+      "conditions": [
+        "income > 50000",
+        "has resident"
+      ]
+    },
+    {
+      "id": "ban",
+      "title": "Ban",
+      "version": 1,
+      "effect_type": "prohibition",
+      "effect_description": "Sell alcohol",
+      "conditions": [
+        "age < 20"
+      ]
+    }
+  ]
+}

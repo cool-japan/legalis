@@ -1,0 +1,34 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+
+interface IMailbox {
+    function dispatch(
+        uint32 destinationDomain,
+        bytes32 recipientAddress,
+        bytes calldata messageBody
+    ) external payable returns (bytes32);
+}
+
+/// @title Sample Hyperlane Integration
+contract SampleHyperlane {
+    IMailbox public mailbox;
+
+    event MessageDispatched(bytes32 indexed messageId, uint32 destination);
+
+    constructor(address _mailbox) {
+        mailbox = IMailbox(_mailbox);
+    }
+
+    /// @notice Send cross-chain message via Hyperlane; the value pays the fee
+    function sendMessage(
+        uint32 destinationDomain,
+        bytes32 recipient,
+        bytes calldata message
+    ) external payable returns (bytes32) {
+        bytes32 messageId = mailbox.dispatch{value: msg.value}(
+            destinationDomain, recipient, message
+        );
+        emit MessageDispatched(messageId, destinationDomain);
+        return messageId;
+    }
+}

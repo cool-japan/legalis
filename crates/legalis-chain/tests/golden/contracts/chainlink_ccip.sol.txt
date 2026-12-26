@@ -1,0 +1,50 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+
+interface IRouterClient {
+    struct EVMTokenAmount {
+        address token;
+        uint256 amount;
+    }
+
+    struct EVM2AnyMessage {
+        bytes receiver;
+        bytes data;
+        EVMTokenAmount[] tokenAmounts;
+        address feeToken;
+        bytes extraArgs;
+    }
+
+    function ccipSend(uint64 destinationChainSelector, EVM2AnyMessage calldata message)
+        external payable returns (bytes32);
+}
+
+/// @title Sample Chainlink CCIP Integration
+contract SampleChainlinkCCIP {
+    IRouterClient public router;
+
+    event MessageSent(bytes32 indexed messageId, uint64 destinationChain);
+
+    constructor(address _router) {
+        router = IRouterClient(_router);
+    }
+
+    /// @notice Send cross-chain message via CCIP
+    function sendMessage(
+        uint64 destinationChain,
+        bytes calldata receiver,
+        bytes calldata data
+    ) external payable returns (bytes32) {
+        IRouterClient.EVM2AnyMessage memory message = IRouterClient.EVM2AnyMessage({
+            receiver: receiver,
+            data: data,
+            tokenAmounts: new IRouterClient.EVMTokenAmount[](0),
+            feeToken: address(0),
+            extraArgs: ""
+        });
+
+        bytes32 messageId = router.ccipSend{value: msg.value}(destinationChain, message);
+        emit MessageSent(messageId, destinationChain);
+        return messageId;
+    }
+}

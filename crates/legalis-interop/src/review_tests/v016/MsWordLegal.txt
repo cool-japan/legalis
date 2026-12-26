@@ -1,0 +1,44 @@
+{
+  "metadata": {
+    "title": "Legal Document",
+    "document_type": "Agreement",
+    "version": "1.0",
+    "author": "System",
+    "created": "2026-12-25T07:12:06.921514+00:00",
+    "modified": "2026-12-25T07:12:06.921515+00:00"
+  },
+  "sections": [
+    {
+      "id": "section-1",
+      "title": "Terms and Conditions",
+      "number": "1",
+      "content": "Legal provisions",
+      "clauses": [
+        {
+          "id": "adult-rights",
+          "clause_type": "Grant",
+          "title": "Adult Rights",
+          "text": "Adult Rights",
+          "required": true,
+          "condition": "[Age { operator: GreaterOrEqual, value: 18 }]"
+        },
+        {
+          "id": "tax-duty",
+          "clause_type": "Obligation",
+          "title": "Tax Duty",
+          "text": "Tax Duty",
+          "required": true,
+          "condition": "[Income { operator: GreaterThan, value: 50000 }, HasAttribute { key: \"resident\" }]"
+        },
+        {
+          "id": "ban",
+          "clause_type": "Limitation",
+          "title": "Ban",
+          "text": "Ban",
+          "required": true,
+          "condition": "[Age { operator: LessThan, value: 20 }]"
+        }
+      ]
+    }
+  ]
+}

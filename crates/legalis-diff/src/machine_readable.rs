@@ -1,11 +1,21 @@
 //! Machine-readable diff formats for external integrations.
 //!
 //! This module provides support for various machine-readable diff formats:
-//! - JSON Patch (RFC 6902)
-//! - JSON Merge Patch (RFC 7386)
+//! - JSON Patch (RFC 6902) and JSON Merge Patch (RFC 7386) over the JSON form
+//!   of a statute, with functions that apply them
 //! - OpenAPI diff specification
 //! - GraphQL schema diff
-//! - Protocol Buffers serialization
+//! - Protocol Buffers ([`encode_protobuf`], [`decode_protobuf`])
+
+mod patch;
+mod wire;
+
+pub(crate) use patch::is_readable;
+pub use patch::{
+    apply_json_merge_patch, apply_json_patch, statute_json_merge_patch, statute_json_patch,
+    try_to_json_merge_patch, try_to_json_patch,
+};
+pub use wire::{decode_protobuf, encode_protobuf};
 
 use crate::{ChangeTarget, ChangeType, DiffError, DiffResult, StatuteDiff};
 use serde::{Deserialize, Serialize};
@@ -19,159 +29,95 @@ pub struct JsonPatchOp {
     pub op: String,
     /// The target path.
     pub path: String,
-    /// The value (for add, replace, test operations).
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// The value (for add, replace, test operations). An explicit `null` is
+    /// the value `null`, not the absence of one.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
     pub value: Option<Value>,
     /// The source path (for move and copy operations).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub from: Option<String>,
 }
 
+/// Reads a member that is there, whatever its value.
+fn present<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(deserializer).map(Some)
+}
+
 /// JSON Patch document (array of operations).
 pub type JsonPatch = Vec<JsonPatchOp>;
 
-/// Converts a StatuteDiff to JSON Patch format (RFC 6902).
+/// Converts a StatuteDiff to a JSON Patch (RFC 6902) for the JSON form of the
+/// old statute.
 ///
-/// # Examples
-///
-/// ```
-/// use legalis_core::{Statute, Effect, EffectType, Condition, ComparisonOp};
-/// use legalis_diff::{diff, machine_readable::to_json_patch};
-///
-/// let old = Statute::new("law", "Old Title", Effect::new(EffectType::Grant, "Benefit"));
-/// let mut new = old.clone();
-/// new.title = "New Title".to_string();
-///
-/// let diff_result = diff(&old, &new).unwrap();
-/// let patch = to_json_patch(&diff_result);
-///
-/// assert!(!patch.is_empty());
-/// ```
-pub fn to_json_patch(diff: &StatuteDiff) -> JsonPatch {
-    let mut patch = Vec::new();
-
-    for change in &diff.changes {
-        match change.change_type {
-            ChangeType::Added => {
-                if let Some(ref value) = change.new_value {
-                    patch.push(JsonPatchOp {
-                        op: "add".to_string(),
-                        path: format_path(&change.target),
-                        value: Some(Value::String(value.clone())),
-                        from: None,
-                    });
-                }
-            }
-            ChangeType::Removed => {
-                patch.push(JsonPatchOp {
-                    op: "remove".to_string(),
-                    path: format_path(&change.target),
-                    value: None,
-                    from: None,
-                });
-            }
-            ChangeType::Modified => {
-                if let Some(ref value) = change.new_value {
-                    patch.push(JsonPatchOp {
-                        op: "replace".to_string(),
-                        path: format_path(&change.target),
-                        value: Some(Value::String(value.clone())),
-                        from: None,
-                    });
-                }
-            }
-            ChangeType::Reordered => {
-                // JSON Patch doesn't have a direct "reorder" operation
-                // We represent it as a move operation
-                if let (Some(old_val), Some(new_val)) = (&change.old_value, &change.new_value) {
-                    patch.push(JsonPatchOp {
-                        op: "move".to_string(),
-                        path: new_val.clone(),
-                        value: None,
-                        from: Some(old_val.clone()),
-                    });
-                }
-            }
-        }
-    }
-
-    patch
-}
-
-/// Formats a ChangeTarget as a JSON Pointer path.
-fn format_path(target: &ChangeTarget) -> String {
-    match target {
-        ChangeTarget::Title => "/title".to_string(),
-        ChangeTarget::Precondition { index } => format!("/preconditions/{}", index),
-        ChangeTarget::Effect => "/effect".to_string(),
-        ChangeTarget::DiscretionLogic => "/discretion_logic".to_string(),
-        ChangeTarget::Metadata { key } => format!("/metadata/{}", key),
-    }
-}
-
-/// JSON Merge Patch (RFC 7386) representation.
-pub type JsonMergePatch = HashMap<String, Value>;
-
-/// Converts a StatuteDiff to JSON Merge Patch format (RFC 7386).
+/// A diff whose values or positions are not those [`crate::diff`] writes has
+/// no patch: the result is then a single `test` operation that no statute
+/// passes. [`try_to_json_patch`] tells why, and [`statute_json_patch`] works
+/// from the statutes themselves.
 ///
 /// # Examples
 ///
 /// ```
 /// use legalis_core::{Statute, Effect, EffectType};
-/// use legalis_diff::{diff, machine_readable::to_json_merge_patch};
+/// use legalis_diff::{diff, machine_readable::{apply_json_patch, to_json_patch}};
+///
+/// let old = Statute::new("law", "Old Title", Effect::new(EffectType::Grant, "Benefit"));
+/// let mut new = old.clone();
+/// new.title = "New Title".to_string();
+///
+/// let patch = to_json_patch(&diff(&old, &new).unwrap());
+/// let patched = apply_json_patch(&serde_json::to_value(&old).unwrap(), &patch).unwrap();
+/// assert_eq!(patched, serde_json::to_value(&new).unwrap());
+/// ```
+pub fn to_json_patch(diff: &StatuteDiff) -> JsonPatch {
+    try_to_json_patch(diff).unwrap_or_else(|_| {
+        vec![JsonPatchOp {
+            op: "test".to_string(),
+            path: "/id".to_string(),
+            value: Some(Value::Null),
+            from: None,
+        }]
+    })
+}
+
+/// JSON Merge Patch (RFC 7386) representation.
+pub type JsonMergePatch = HashMap<String, Value>;
+
+/// The members of a StatuteDiff that a JSON Merge Patch (RFC 7386) can carry.
+///
+/// Changes of single preconditions or exceptions are left out: a merge patch
+/// replaces an array whole.
+///
+/// # Examples
+///
+/// ```
+/// use legalis_core::{Statute, Effect, EffectType};
+/// use legalis_diff::{diff, machine_readable::try_to_json_merge_patch};
 ///
 /// let old = Statute::new("law", "Old", Effect::new(EffectType::Grant, "Benefit"));
 /// let mut new = old.clone();
 /// new.title = "New".to_string();
 ///
-/// let diff_result = diff(&old, &new).unwrap();
-/// let merge_patch = to_json_merge_patch(&diff_result);
-///
-/// assert!(merge_patch.contains_key("title"));
+/// let patch = try_to_json_merge_patch(&diff(&old, &new).unwrap()).unwrap();
+/// assert_eq!(patch["title"], "New");
 /// ```
+#[deprecated(
+    since = "0.1.7",
+    note = "leaves out precondition and exception changes; use try_to_json_merge_patch or statute_json_merge_patch"
+)]
 pub fn to_json_merge_patch(diff: &StatuteDiff) -> JsonMergePatch {
-    let mut patch = HashMap::new();
-
+    let mut patch = Value::Object(serde_json::Map::new());
     for change in &diff.changes {
-        match &change.target {
-            ChangeTarget::Title => {
-                if let Some(ref value) = change.new_value {
-                    patch.insert("title".to_string(), Value::String(value.clone()));
-                } else {
-                    patch.insert("title".to_string(), Value::Null);
-                }
-            }
-            ChangeTarget::Effect => {
-                if let Some(ref value) = change.new_value {
-                    patch.insert("effect".to_string(), Value::String(value.clone()));
-                } else {
-                    patch.insert("effect".to_string(), Value::Null);
-                }
-            }
-            ChangeTarget::DiscretionLogic => {
-                if let Some(ref value) = change.new_value {
-                    patch.insert("discretion_logic".to_string(), Value::String(value.clone()));
-                } else {
-                    patch.insert("discretion_logic".to_string(), Value::Null);
-                }
-            }
-            ChangeTarget::Precondition { index } => {
-                if let Some(ref value) = change.new_value {
-                    patch.insert(
-                        format!("precondition_{}", index),
-                        Value::String(value.clone()),
-                    );
-                }
-            }
-            ChangeTarget::Metadata { key } => {
-                if let Some(ref value) = change.new_value {
-                    patch.insert(format!("metadata_{}", key), Value::String(value.clone()));
-                }
-            }
-        }
+        // What cannot be expressed is left out, as documented.
+        let _ = patch::add_member(&mut patch, change);
     }
-
-    patch
+    match patch {
+        Value::Object(members) => members.into_iter().collect(),
+        _ => HashMap::new(),
+    }
 }
 
 /// OpenAPI diff specification.
@@ -233,7 +179,7 @@ pub fn to_openapi_diff(diff: &StatuteDiff, version: &str) -> OpenApiDiff {
 
     for change in &diff.changes {
         let api_change = OpenApiChange {
-            path: format_path(&change.target),
+            path: patch::pointer(&change.target),
             description: change.description.clone(),
             old_value: change.old_value.clone(),
             new_value: change.new_value.clone(),
@@ -331,7 +277,7 @@ pub fn to_graphql_schema_diff(diff: &StatuteDiff) -> GraphQlSchemaDiff {
                 ChangeTarget::DiscretionLogic => "directive".to_string(),
                 ChangeTarget::Metadata { .. } => "field".to_string(),
             },
-            path: format!("Statute.{}", format_path(&change.target)),
+            path: format!("Statute.{}", patch::pointer(&change.target)),
             description: change.description.clone(),
             criticality: criticality.to_string(),
         };
@@ -415,12 +361,7 @@ pub fn to_protobuf(diff: &StatuteDiff) -> ProtobufDiff {
         .changes
         .iter()
         .map(|c| {
-            let change_type = match c.change_type {
-                ChangeType::Added => 0,
-                ChangeType::Removed => 1,
-                ChangeType::Modified => 2,
-                ChangeType::Reordered => 3,
-            };
+            let change_type = wire::change_type_number(c.change_type) as i32;
 
             let (target_type, target_index) = match &c.target {
                 ChangeTarget::Title => (0, 0),
@@ -441,13 +382,7 @@ pub fn to_protobuf(diff: &StatuteDiff) -> ProtobufDiff {
         })
         .collect();
 
-    let severity = match diff.impact.severity {
-        crate::Severity::None => 0,
-        crate::Severity::Minor => 1,
-        crate::Severity::Moderate => 2,
-        crate::Severity::Major => 3,
-        crate::Severity::Breaking => 4,
-    };
+    let severity = wire::severity_number(diff.impact.severity) as i32;
 
     ProtobufDiff {
         statute_id: diff.statute_id.clone(),
@@ -464,15 +399,23 @@ pub fn to_protobuf(diff: &StatuteDiff) -> ProtobufDiff {
 }
 
 /// Serializes a StatuteDiff to JSON Patch format as a JSON string.
+///
+/// # Errors
+///
+/// As [`try_to_json_patch`].
 pub fn serialize_json_patch(diff: &StatuteDiff) -> DiffResult<String> {
-    let patch = to_json_patch(diff);
+    let patch = try_to_json_patch(diff)?;
     serde_json::to_string_pretty(&patch)
         .map_err(|e| DiffError::SerializationError(format!("JSON Patch: {}", e)))
 }
 
 /// Serializes a StatuteDiff to JSON Merge Patch format as a JSON string.
+///
+/// # Errors
+///
+/// As [`try_to_json_merge_patch`].
 pub fn serialize_json_merge_patch(diff: &StatuteDiff) -> DiffResult<String> {
-    let patch = to_json_merge_patch(diff);
+    let patch = try_to_json_merge_patch(diff)?;
     serde_json::to_string_pretty(&patch)
         .map_err(|e| DiffError::SerializationError(format!("JSON Merge Patch: {}", e)))
 }
@@ -491,7 +434,9 @@ pub fn serialize_graphql(diff: &StatuteDiff) -> DiffResult<String> {
         .map_err(|e| DiffError::SerializationError(format!("GraphQL: {}", e)))
 }
 
-/// Serializes a StatuteDiff to Protocol Buffers format as a JSON string.
+/// The [`ProtobufDiff`] view of a diff as JSON text. This is not the binary
+/// encoding: that is [`encode_protobuf`].
+#[deprecated(since = "0.1.7", note = "returns JSON text; use encode_protobuf")]
 pub fn serialize_protobuf(diff: &StatuteDiff) -> DiffResult<String> {
     let proto = to_protobuf(diff);
     serde_json::to_string_pretty(&proto)
@@ -502,7 +447,8 @@ pub fn serialize_protobuf(diff: &StatuteDiff) -> DiffResult<String> {
 mod tests {
     use super::*;
     use crate::diff;
-    use legalis_core::{ComparisonOp, Condition, Effect, EffectType, Statute};
+    use legalis_core::{ComparisonOp, Condition, Effect, EffectType, Statute, StatuteException};
+    use proptest::prelude::*;
 
     fn test_statute() -> Statute {
         Statute::new(
@@ -531,6 +477,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)]
     fn test_json_merge_patch() {
         let old = test_statute();
         let mut new = old.clone();
@@ -540,6 +487,203 @@ mod tests {
         let merge_patch = to_json_merge_patch(&diff_result);
 
         assert!(merge_patch.contains_key("title"));
+    }
+
+    fn condition(kind: u8, value: u32) -> Condition {
+        match kind {
+            0 => Condition::age(ComparisonOp::GreaterOrEqual, value),
+            1 => Condition::age(ComparisonOp::LessThan, value),
+            _ => Condition::income(ComparisonOp::LessThan, u64::from(value)),
+        }
+    }
+
+    type Shape = (
+        Vec<(u8, u32)>,
+        Vec<(u8, u8, u32)>,
+        Option<u8>,
+        u8,
+        Option<u8>,
+    );
+
+    fn build((conditions, exceptions, discretion, version, parameter): &Shape) -> Statute {
+        let mut statute = test_statute();
+        statute.preconditions = conditions.iter().map(|&(k, v)| condition(k, v)).collect();
+        for &(id, kind, value) in exceptions {
+            let id = format!("e{id}");
+            if statute.exceptions.iter().all(|e| e.id != id) {
+                statute.exceptions.push(StatuteException::new(
+                    id,
+                    "exception",
+                    condition(kind, value),
+                ));
+            }
+        }
+        statute.discretion_logic = discretion.map(|d| format!("consider {d}"));
+        statute.temporal_validity.effective_date =
+            discretion.and_then(|d| chrono::NaiveDate::from_ymd_opt(2026, 1, u32::from(d) + 1));
+        statute.temporal_validity.enacted_at =
+            parameter.and_then(|p| chrono::DateTime::from_timestamp(i64::from(p) * 3600, 0));
+        statute.version = u32::from(*version);
+        statute.jurisdiction = discretion.map(|d| format!("J/~{d}"));
+        statute.applies_to = (0..*version).map(|i| format!("kind \"{i}\"")).collect();
+        if let Some(p) = parameter {
+            statute.effect = statute.effect.clone().with_parameter(format!("p{p}"), "1");
+        }
+        statute
+    }
+
+    fn shape() -> impl Strategy<Value = Shape> {
+        (
+            proptest::collection::vec((0u8..3, 0u32..4), 0..6),
+            proptest::collection::vec((0u8..4, 0u8..3, 0u32..3), 0..4),
+            proptest::option::of(0u8..3),
+            0u8..3,
+            proptest::option::of(0u8..3),
+        )
+    }
+
+    proptest! {
+        #[test]
+        fn every_patch_turns_the_old_statute_into_the_new_one(a in shape(), b in shape()) {
+            let (old, new) = (build(&a), build(&b));
+            let document = serde_json::to_value(&old).unwrap();
+            let expected = serde_json::to_value(&new).unwrap();
+            let result = diff(&old, &new).unwrap();
+            for patch in [
+                statute_json_patch(&old, &new).unwrap(),
+                to_json_patch(&result),
+            ] {
+                // Through the text, as a consumer would get it.
+                let text = serde_json::to_string(&patch).unwrap();
+                let read: JsonPatch = serde_json::from_str(&text).unwrap();
+                prop_assert_eq!(apply_json_patch(&document, &read).unwrap(), expected.clone());
+            }
+            let merge = statute_json_merge_patch(&old, &new).unwrap();
+            let merged: Statute =
+                serde_json::from_value(apply_json_merge_patch(&document, &merge)).unwrap();
+            prop_assert_eq!(serde_json::to_value(&merged).unwrap(), expected);
+            if let Ok(merge) = try_to_json_merge_patch(&result) {
+                let merged: Statute =
+                    serde_json::from_value(apply_json_merge_patch(&document, &merge)).unwrap();
+                prop_assert_eq!(
+                    serde_json::to_value(&merged).unwrap(),
+                    serde_json::to_value(&new).unwrap()
+                );
+            }
+            prop_assert_eq!(
+                serde_json::to_value(decode_protobuf(&encode_protobuf(&result)).unwrap()).unwrap(),
+                serde_json::to_value(&result).unwrap()
+            );
+        }
+
+        #[test]
+        fn changed_protobuf_bytes_are_read_or_refused(
+            at in any::<prop::sample::Index>(),
+            byte in any::<u8>(),
+        ) {
+            let old = test_statute();
+            let mut new = old.clone();
+            new.title = "New".to_string();
+            new.preconditions.clear();
+            let mut bytes = encode_protobuf(&diff(&old, &new).unwrap());
+            let at = at.index(bytes.len());
+            bytes[at] = byte;
+            let _ = decode_protobuf(&bytes);
+        }
+    }
+
+    #[test]
+    fn a_patch_cannot_grow_a_document_without_bound() {
+        let document = serde_json::json!({"a": "x".repeat(1024)});
+        let step = |op: &str, path: &str, from: &str| JsonPatchOp {
+            op: op.to_string(),
+            path: path.to_string(),
+            value: None,
+            from: Some(from.to_string()),
+        };
+        let doubling: Vec<_> = (0..64)
+            .map(|i| step("copy", &format!("/c{i}"), ""))
+            .collect();
+        let error = apply_json_patch(&document, &doubling).unwrap_err();
+        assert!(error.to_string().contains("too large"), "{error}");
+        // Each copy puts the whole document one level further down.
+        let nesting: Vec<_> = (0..600).map(|_| step("copy", "/a", "")).collect();
+        assert!(apply_json_patch(&serde_json::json!({"a": 1}), &nesting).is_err());
+    }
+
+    proptest! {
+        #[test]
+        fn a_changed_patch_text_is_applied_or_refused(
+            at in any::<prop::sample::Index>(),
+            put in prop_oneof![
+                Just(""), Just("\""), Just("/"), Just("~"), Just("9"), Just("-"),
+                Just("move"), Just("copy"), Just(","), Just("}"),
+            ],
+            cut in 0usize..5,
+        ) {
+            let old = test_statute();
+            let mut new = old.clone();
+            new.title = "New".to_string();
+            new.preconditions.clear();
+            let patch = statute_json_patch(&old, &new).unwrap();
+            let text: Vec<char> = serde_json::to_string(&patch).unwrap().chars().collect();
+            let at = at.index(text.len());
+            let changed: String = text[..at]
+                .iter()
+                .copied()
+                .chain(put.chars())
+                .chain(text[(at + cut).min(text.len())..].iter().copied())
+                .collect();
+            if let Ok(patch) = serde_json::from_str::<JsonPatch>(&changed) {
+                let _ = apply_json_patch(&serde_json::to_value(&old).unwrap(), &patch);
+            }
+        }
+    }
+
+    #[test]
+    fn the_bytes_are_those_of_the_schema() {
+        // Assembled by hand from proto/statute_diff.proto: tag (field << 3 |
+        // wire type), then the length or the number.
+        let diff = StatuteDiff {
+            statute_id: "a".to_string(),
+            version_info: None,
+            changes: vec![crate::Change {
+                change_type: ChangeType::Removed,
+                target: ChangeTarget::Precondition { index: 2 },
+                description: "d".to_string(),
+                old_value: Some(String::new()),
+                new_value: None,
+            }],
+            impact: crate::ImpactAssessment {
+                severity: crate::Severity::Major,
+                affects_eligibility: true,
+                ..Default::default()
+            },
+        };
+        let expected: &[u8] = &[
+            0x0a, 1, b'a', // statute_id
+            0x1a, 11, // changes, 11 bytes
+            0x08, 1, 0x10, 1, 0x18, 2, // removed, precondition, index 2
+            0x2a, 1, b'd', // description
+            0x32, 0, // old_value, present and empty
+            0x22, 4, 0x08, 3, 0x10, 1, // impact: major, eligibility
+        ];
+        assert_eq!(encode_protobuf(&diff), expected);
+        assert!(decode_protobuf(&[0x1a, 2, 0x08, 9]).is_err());
+        assert!(decode_protobuf(&[0x0a, 1, b'a']).is_err());
+    }
+
+    #[test]
+    fn an_unreadable_diff_has_a_patch_that_fails() {
+        let old = test_statute();
+        let mut new = old.clone();
+        new.preconditions = vec![condition(0, 21)];
+        let mut result = diff(&old, &new).unwrap();
+        result.changes[0].new_value = Some("twenty-one".to_string());
+        assert!(try_to_json_patch(&result).is_err());
+        assert!(serialize_json_patch(&result).is_err());
+        let document = serde_json::to_value(&old).unwrap();
+        assert!(apply_json_patch(&document, &to_json_patch(&result)).is_err());
     }
 
     #[test]

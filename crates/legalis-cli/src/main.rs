@@ -171,8 +171,9 @@ async fn main() -> Result<()> {
                 old,
                 new,
                 diff_format,
+                fail_on,
             } => {
-                commands::handle_diff(old, new, diff_format)?;
+                commands::handle_diff(old, new, diff_format, *fail_on)?;
             }
             Commands::Simulate {
                 input,

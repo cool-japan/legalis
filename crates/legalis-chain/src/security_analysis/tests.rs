@@ -491,7 +491,7 @@ fn test_analyze_security_by_category() {
 }
 
 #[test]
-fn test_analyze_security_non_evm_is_clean() {
+fn what_was_not_analyzed_is_not_clean() {
     let contract = GeneratedContract {
         name: "MoveThing".to_string(),
         source: "module 0x1::thing { public fun f() {} }".to_string(),
@@ -500,7 +500,16 @@ fn test_analyze_security_non_evm_is_clean() {
         deployment_script: None,
     };
     let scan = analyze_security(&contract);
-    assert!(scan.is_clean());
+    assert!(!scan.analyzed && !scan.is_clean());
+    assert_eq!(scan.risk_score, 0);
+    // The platform alone does not make a text Solidity.
+    let scan = analyze_security(&solidity("Empty", ""));
+    assert!(!scan.analyzed && !scan.is_clean());
+    let scan = analyze_security(&solidity(
+        "Plain",
+        "pragma solidity ^0.8.20; contract Plain {}",
+    ));
+    assert!(scan.analyzed && scan.is_clean());
     assert_eq!(scan.risk_score, 100);
 }
 

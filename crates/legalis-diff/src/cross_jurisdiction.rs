@@ -7,10 +7,18 @@
 //! - Harmonization gap detection
 //! - Treaty comparison support
 
-use crate::{DiffResult, StatuteDiff, diff};
+use crate::service_error::{ServiceError, ServiceResult};
+use crate::{ChangeTarget, DiffResult, ImpactAssessment, StatuteDiff, diff_with};
 use legalis_core::Statute;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+mod gale_church;
+mod multilingual;
+mod terminology;
+
+pub use multilingual::{AlignedPair, AlignmentOptions, TranslationAlignment, align_translations};
+pub use terminology::{NormalizationReport, TermMapping};
 
 /// A jurisdiction identifier.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -164,6 +172,11 @@ pub enum GapSeverity {
 
 /// Compares statutes across jurisdictions.
 ///
+/// The two statutes need not share an id: their contents are compared field by
+/// field, except the jurisdiction and the version number. When the legal
+/// systems differ, both are first normalized with
+/// [`NormalizationStrategy::International`].
+///
 /// # Examples
 ///
 /// ```
@@ -195,13 +208,31 @@ pub fn compare_across_jurisdictions(
     from: &JurisdictionalStatute,
     to: &JurisdictionalStatute,
 ) -> DiffResult<CrossJurisdictionDiff> {
-    let diff_result = diff(&from.statute, &to.statute)?;
+    // Terms of different systems are brought to the neutral ones first.
+    let strategy = if from.jurisdiction.legal_system == to.jurisdiction.legal_system {
+        NormalizationStrategy::None
+    } else {
+        NormalizationStrategy::International
+    };
+    let old = normalize_for_comparison(from, strategy).statute;
+    let mut new = normalize_for_comparison(to, strategy).statute;
+    new.id.clone_from(&old.id);
 
-    // Detect harmonization gaps
+    let mut diff_result = diff_with(&old, &new, None);
+    // The jurisdictions differ by definition, and the version numbers of two
+    // laws have no relation to each other.
+    diff_result.changes.retain(|change| {
+        !matches!(&change.target, ChangeTarget::Metadata { key }
+            if key == crate::fields::JURISDICTION || key == crate::fields::VERSION)
+    });
+    diff_result.version_info = None;
+    diff_result.impact = ImpactAssessment::default();
+    for change in &diff_result.changes {
+        crate::fields::rate_change(change, &mut diff_result.impact);
+    }
+
     let harmonization_gaps =
         detect_harmonization_gaps(&diff_result, &from.jurisdiction, &to.jurisdiction);
-
-    // Calculate similarity score
     let similarity_score = calculate_similarity(&diff_result);
 
     Ok(CrossJurisdictionDiff {
@@ -214,7 +245,7 @@ pub fn compare_across_jurisdictions(
     })
 }
 
-/// Detects harmonization gaps from a diff.
+/// Detects harmonization gaps from a diff. Each change is rated on its own.
 fn detect_harmonization_gaps(
     diff: &StatuteDiff,
     from_jur: &Jurisdiction,
@@ -234,13 +265,14 @@ fn detect_harmonization_gaps(
         });
     }
 
-    // Analyze changes
     for change in &diff.changes {
-        let severity = if diff.impact.affects_outcome {
+        let mut own = ImpactAssessment::default();
+        crate::fields::rate_change(change, &mut own);
+        let severity = if own.affects_outcome {
             GapSeverity::Critical
-        } else if diff.impact.affects_eligibility {
+        } else if own.affects_eligibility {
             GapSeverity::Major
-        } else if diff.impact.severity >= crate::Severity::Moderate {
+        } else if own.severity >= crate::Severity::Moderate {
             GapSeverity::Moderate
         } else {
             GapSeverity::Minor
@@ -299,6 +331,11 @@ pub enum NormalizationStrategy {
 
 /// Normalizes a statute for cross-jurisdiction comparison.
 ///
+/// English terms that have a counterpart in the table of the strategy are
+/// replaced in the title, the effect description, the discretion logic, the
+/// exceptions and the attribute names of conditions. A statute in another
+/// language is returned as it is; [`normalize_with_report`] says so.
+///
 /// # Examples
 ///
 /// ```
@@ -315,26 +352,39 @@ pub enum NormalizationStrategy {
 /// let normalized = normalize_for_comparison(&jur_statute, NormalizationStrategy::International);
 /// assert_eq!(normalized.statute.id, "law");
 /// ```
-#[allow(dead_code)]
+#[must_use]
 pub fn normalize_for_comparison(
     statute: &JurisdictionalStatute,
     strategy: NormalizationStrategy,
 ) -> JurisdictionalStatute {
-    match strategy {
-        NormalizationStrategy::None => statute.clone(),
-        NormalizationStrategy::CommonLaw => {
-            // In practice, this would transform civil law terms to common law equivalents
-            statute.clone()
-        }
-        NormalizationStrategy::CivilLaw => {
-            // Transform common law terms to civil law equivalents
-            statute.clone()
-        }
-        NormalizationStrategy::International => {
-            // Transform to international standards
-            statute.clone()
-        }
-    }
+    terminology::normalize(statute, strategy).0
+}
+
+/// [`normalize_for_comparison`] together with what was replaced.
+///
+/// ```
+/// use legalis_core::{Effect, EffectType, Statute};
+/// use legalis_diff::cross_jurisdiction::{
+///     Jurisdiction, JurisdictionalStatute, LegalSystem, NormalizationStrategy,
+///     normalize_with_report,
+/// };
+///
+/// let statute = Statute::new("law", "Liability in tort", Effect::new(EffectType::Grant, "x"));
+/// let source = JurisdictionalStatute::new(
+///     statute,
+///     Jurisdiction::new("US", LegalSystem::CommonLaw),
+///     "en",
+/// );
+/// let (normalized, report) = normalize_with_report(&source, NormalizationStrategy::CivilLaw);
+/// assert_eq!(normalized.statute.title, "Liability in delict");
+/// assert_eq!(report.mappings[0].from, "tort");
+/// ```
+#[must_use]
+pub fn normalize_with_report(
+    statute: &JurisdictionalStatute,
+    strategy: NormalizationStrategy,
+) -> (JurisdictionalStatute, NormalizationReport) {
+    terminology::normalize(statute, strategy)
 }
 
 /// Treaty comparison result.
@@ -347,56 +397,132 @@ pub struct TreatyComparison {
     /// Implementation variations by jurisdiction.
     pub variations: HashMap<String, Vec<String>>,
     /// Overall compliance level.
+    #[serde(deserialize_with = "crate::semantic::number_or_null")]
     pub compliance_level: f64,
 }
 
-/// Compares how different jurisdictions implement a treaty.
+/// Lists what jurisdictions report about a treaty.
+///
+/// The texts are passed through as `variations`. How complete an
+/// implementation is cannot be told without the articles of the treaty, so
+/// `compliance_level` is NaN (`null` in JSON) and the legal systems are
+/// [`LegalSystem::Mixed`], which says nothing.
 ///
 /// # Examples
 ///
 /// ```
-/// use legalis_diff::cross_jurisdiction::{Jurisdiction, LegalSystem, compare_treaty_implementations};
+/// use legalis_diff::cross_jurisdiction::compare_treaty_implementations;
 /// use std::collections::HashMap;
 ///
-/// let mut implementations = HashMap::new();
-/// implementations.insert(
-///     "US".to_string(),
-///     vec!["Article 1 implemented".to_string()],
-/// );
-/// implementations.insert(
-///     "CA".to_string(),
-///     vec!["Article 1 implemented".to_string()],
-/// );
-///
+/// let implementations = HashMap::from([("US".to_string(), vec!["Article 1".to_string()])]);
+/// # #[allow(deprecated)]
 /// let result = compare_treaty_implementations("treaty-123", implementations);
-/// assert_eq!(result.treaty_id, "treaty-123");
+/// assert!(result.compliance_level.is_nan());
 /// ```
-#[allow(dead_code)]
+#[deprecated(
+    since = "0.1.7",
+    note = "a compliance level needs the treaty's articles: use compare_treaty_coverage"
+)]
 pub fn compare_treaty_implementations(
     treaty_id: &str,
     implementations: HashMap<String, Vec<String>>,
 ) -> TreatyComparison {
-    let jurisdictions = implementations
-        .keys()
+    let mut codes: Vec<&String> = implementations.keys().collect();
+    codes.sort();
+    let jurisdictions = codes
+        .into_iter()
         .map(|k| Jurisdiction::new(k, LegalSystem::Mixed))
         .collect();
-
-    // Calculate compliance level based on implementation consistency
-    let compliance_level = if implementations.is_empty() {
-        0.0
-    } else {
-        // Simple heuristic: average implementation count
-        let total: usize = implementations.values().map(|v| v.len()).sum();
-        let avg = total as f64 / implementations.len() as f64;
-        (avg / 10.0).min(1.0) // Assume 10 articles = 100% compliance
-    };
 
     TreatyComparison {
         treaty_id: treaty_id.to_string(),
         jurisdictions,
         variations: implementations,
-        compliance_level,
+        compliance_level: f64::NAN,
     }
+}
+
+/// How far jurisdictions implement the articles of a treaty.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct TreatyCoverage {
+    /// `variations` lists for each jurisdiction (by [`Jurisdiction::display`])
+    /// the articles it does not implement; `compliance_level` is the mean of
+    /// the coverages.
+    pub comparison: TreatyComparison,
+    /// Implemented articles divided by all articles, for each jurisdiction.
+    pub coverage: BTreeMap<String, f64>,
+}
+
+/// Measures which articles of a treaty jurisdictions implement. Articles are
+/// compared by their exact identifiers.
+///
+/// ```
+/// use legalis_diff::cross_jurisdiction::{
+///     Jurisdiction, LegalSystem, compare_treaty_coverage,
+/// };
+///
+/// let ids = |list: &[&str]| list.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+/// let us = Jurisdiction::new("US", LegalSystem::CommonLaw);
+/// let result = compare_treaty_coverage(
+///     "treaty",
+///     &ids(&["1", "2", "3", "4"]),
+///     &[(us, ids(&["1", "2", "4"]))],
+/// )?;
+/// assert_eq!(result.coverage["US"], 0.75);
+/// assert_eq!(result.comparison.variations["US"], ["3"]);
+/// # Ok::<(), legalis_diff::service_error::ServiceError>(())
+/// ```
+///
+/// # Errors
+///
+/// [`ServiceError::InvalidInput`] without articles or jurisdictions, for a
+/// repeated article or jurisdiction, and for an implemented article that the
+/// treaty does not have.
+pub fn compare_treaty_coverage(
+    treaty_id: &str,
+    articles: &[String],
+    implementations: &[(Jurisdiction, Vec<String>)],
+) -> ServiceResult<TreatyCoverage> {
+    let all: BTreeSet<&str> = articles.iter().map(String::as_str).collect();
+    if all.is_empty() || all.len() != articles.len() || implementations.is_empty() {
+        return Err(ServiceError::invalid(
+            "a treaty comparison needs distinct articles and at least one jurisdiction",
+        ));
+    }
+    let mut coverage = BTreeMap::new();
+    let mut variations = HashMap::new();
+    let mut jurisdictions = Vec::new();
+    for (jurisdiction, implemented) in implementations {
+        let name = jurisdiction.display();
+        let implemented: BTreeSet<&str> = implemented.iter().map(String::as_str).collect();
+        if let Some(unknown) = implemented.iter().find(|a| !all.contains(*a)) {
+            return Err(ServiceError::invalid(format!(
+                "{name} names the article {unknown:?}, which the treaty does not have"
+            )));
+        }
+        let share = implemented.len() as f64 / all.len() as f64;
+        if coverage.insert(name.clone(), share).is_some() {
+            return Err(ServiceError::invalid(format!("{name} is listed twice")));
+        }
+        let missing = articles
+            .iter()
+            .filter(|a| !implemented.contains(a.as_str()))
+            .cloned()
+            .collect();
+        variations.insert(name, missing);
+        jurisdictions.push(jurisdiction.clone());
+    }
+    let compliance_level = coverage.values().sum::<f64>() / coverage.len() as f64;
+    Ok(TreatyCoverage {
+        comparison: TreatyComparison {
+            treaty_id: treaty_id.to_string(),
+            jurisdictions,
+            variations,
+            compliance_level,
+        },
+        coverage,
+    })
 }
 
 /// Multilingual alignment information.
@@ -410,7 +536,13 @@ pub struct MultilingualAlignment {
     pub confidence_scores: HashMap<String, f64>,
 }
 
-/// Aligns multilingual versions of a statute.
+/// Aligns multilingual versions of a statute with the English one.
+///
+/// The score of a language is computed from sentence lengths only (see
+/// [`align_translations`], which this calls with `en` as the reference): it
+/// says whether the two texts can be translations of each other sentence by
+/// sentence, not whether they say the same. Without an `en` text there is
+/// nothing to align with and there are no scores.
 ///
 /// # Examples
 ///
@@ -426,27 +558,21 @@ pub struct MultilingualAlignment {
 /// assert_eq!(alignment.statute_id, "law-123");
 /// assert_eq!(alignment.translations.len(), 2);
 /// ```
-#[allow(dead_code)]
+#[must_use]
 pub fn align_multilingual_statute(
     statute_id: &str,
     translations: HashMap<String, String>,
 ) -> MultilingualAlignment {
-    let mut confidence_scores = HashMap::new();
-
-    // Calculate confidence scores based on translation length similarity
-    if let Some(en_text) = translations.get("en") {
-        let en_len = en_text.len() as f64;
-        for (lang, text) in &translations {
-            if lang != "en" {
-                let len = text.len() as f64;
-                let ratio = (len / en_len).min(en_len / len);
-                confidence_scores.insert(lang.clone(), ratio);
-            }
-        }
-    }
-
-    // English is assumed to be the reference
-    confidence_scores.insert("en".to_string(), 1.0);
+    let confidence_scores = align_translations("en", &translations, &AlignmentOptions::default())
+        .map(|alignments| {
+            let mut scores: HashMap<String, f64> = alignments
+                .into_iter()
+                .map(|(language, alignment)| (language, alignment.confidence))
+                .collect();
+            scores.insert("en".to_string(), 1.0);
+            scores
+        })
+        .unwrap_or_default();
 
     MultilingualAlignment {
         statute_id: statute_id.to_string(),
@@ -499,6 +625,7 @@ impl EquivalenceMapping {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::diff;
     use legalis_core::{ComparisonOp, Condition, Effect, EffectType};
 
     fn test_statute(title: &str) -> Statute {
@@ -594,6 +721,7 @@ mod tests {
         implementations.insert("US".to_string(), vec!["Article 1".to_string()]);
         implementations.insert("CA".to_string(), vec!["Article 1".to_string()]);
 
+        #[allow(deprecated)]
         let comparison = compare_treaty_implementations("treaty-xyz", implementations);
         assert_eq!(comparison.treaty_id, "treaty-xyz");
         assert_eq!(comparison.jurisdictions.len(), 2);

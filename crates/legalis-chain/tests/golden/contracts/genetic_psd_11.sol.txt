@@ -1,0 +1,155 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+/// @title Genes
+/// @notice Register of genetic records (pseudonymous), by the hash of each file
+/// @dev The custodian enters records under pseudonyms, which are random or salted hashes, and
+/// keeps apart from the chain who is behind them: whoever has that list can tell, so that the
+/// data are pseudonymous, not anonymous.
+/// A deleted record is gone from the state of the contract, not from the history of the chain:
+/// hashes of data that can be guessed need a salt, which is deleted with the file.
+contract Genes {
+    struct GeneticRecord {
+        bytes32 dataHash;
+        uint256 createdAt;
+        uint256 scheduledDeletion;
+    }
+
+    uint256 public constant RETENTION_PERIOD = 30 days;
+    uint256 public constant MAX_RECORDS = 50;
+    mapping(bytes32 => GeneticRecord[]) private records;
+    /// @notice Until when an account may get the files
+    mapping(bytes32 => mapping(address accessor => uint256)) public accessUntil;
+    address public immutable custodian;
+
+    struct Consent {
+        bool dataCollection;
+        bool dataSharing;
+        bool research;
+        uint256 grantedAt;
+        uint256 expiresAt;
+        /// @dev Hash of the signed form
+        bytes32 form;
+    }
+
+    mapping(bytes32 => Consent) public consents;
+
+    event ConsentGranted(bytes32 indexed subject, uint256 expiresAt);
+    event ConsentRevoked(bytes32 indexed subject);
+
+    struct AccessLog {
+        address accessor;
+        bytes32 dataHash;
+        uint256 timestamp;
+        string purpose;
+    }
+
+    mapping(bytes32 => AccessLog[]) private accessLogs;
+
+    event DataAccessed(bytes32 indexed subject, address indexed accessor, bytes32 dataHash, string purpose);
+
+    event GeneticDataStored(bytes32 indexed subject, bytes32 dataHash);
+    event DataDeleted(bytes32 indexed subject, uint256 recordCount);
+    event AccessSet(bytes32 indexed subject, address indexed accessor, uint256 until);
+
+    modifier onlyCustodian() {
+        require(msg.sender == custodian, "Not the custodian");
+        _;
+    }
+
+    constructor() {
+        custodian = msg.sender;
+    }
+
+    /// @notice Enter a person's consent, for the retention period
+    function grantConsent(bytes32 subject, bytes32 form, bool dataCollection, bool dataSharing, bool research)
+        external
+        onlyCustodian
+    {
+        require(form != bytes32(0), "Signed form required");
+        uint256 expiresAt = block.timestamp + RETENTION_PERIOD;
+        consents[subject] = Consent(dataCollection, dataSharing, research, block.timestamp, expiresAt, form);
+        emit ConsentGranted(subject, expiresAt);
+    }
+
+    /// @notice Take the consent back. It ends all access; the records stay until they are deleted.
+    function revokeConsent(bytes32 subject) external onlyCustodian {
+        delete consents[subject];
+        emit ConsentRevoked(subject);
+    }
+
+    /// @notice Store the hash of a file
+    function storeGeneticData(bytes32 subject, bytes32 dataHash) external onlyCustodian {
+        require(consents[subject].dataCollection, "No consent for data collection");
+        require(block.timestamp < consents[subject].expiresAt, "Consent expired");
+        require(dataHash != bytes32(0), "Invalid data hash");
+        require(records[subject].length < MAX_RECORDS, "Too many records");
+        records[subject].push(GeneticRecord(dataHash, block.timestamp, block.timestamp + RETENTION_PERIOD));
+        emit GeneticDataStored(subject, dataHash);
+    }
+
+    /// @notice Delete a record before its time. The last one takes its number.
+    function deleteRecord(bytes32 subject, uint256 index) external onlyCustodian {
+        require(index < records[subject].length, "No such record");
+        _remove(subject, index);
+        emit DataDeleted(subject, 1);
+    }
+
+    /// @notice Delete the records whose retention period is over. Anybody may do it.
+    function deleteExpiredData(bytes32 subject) external returns (uint256 count) {
+        uint256 i = records[subject].length;
+        while (i > 0) {
+            i--;
+            if (block.timestamp >= records[subject][i].scheduledDeletion) {
+                _remove(subject, i);
+                count++;
+            }
+        }
+        emit DataDeleted(subject, count);
+    }
+
+    /// @notice Let an account get the files until a point in time, or no longer with 0
+    function setAccess(bytes32 subject, address accessor, uint256 until) external onlyCustodian {
+        require(until == 0 || consents[subject].dataSharing, "No consent for data sharing");
+        accessUntil[subject][accessor] = until;
+        emit AccessSet(subject, accessor, until);
+    }
+
+    /// @notice Whether an account may get the files now
+    function mayAccess(bytes32 subject, address accessor) public view returns (bool) {
+        if (!consents[subject].dataSharing || block.timestamp >= consents[subject].expiresAt) return false;
+        return block.timestamp < accessUntil[subject][accessor];
+    }
+
+    /// @notice Note that the caller gets a file, and why, before it is handed out
+    function accessData(bytes32 subject, uint256 index, string calldata purpose) external returns (bytes32 dataHash) {
+        require(mayAccess(subject, msg.sender), "No access");
+        require(index < records[subject].length, "No such record");
+        require(bytes(purpose).length > 0, "Purpose required");
+        dataHash = records[subject][index].dataHash;
+        accessLogs[subject].push(AccessLog(msg.sender, dataHash, block.timestamp, purpose));
+        emit DataAccessed(subject, msg.sender, dataHash, purpose);
+    }
+
+    function getAccessLogCount(bytes32 subject) external view returns (uint256) {
+        return accessLogs[subject].length;
+    }
+
+    function getAccessLog(bytes32 subject, uint256 index) external view returns (AccessLog memory) {
+        return accessLogs[subject][index];
+    }
+
+    function getRecordCount(bytes32 subject) external view returns (uint256) {
+        return records[subject].length;
+    }
+
+    function getRecord(bytes32 subject, uint256 index) external view returns (GeneticRecord memory) {
+        return records[subject][index];
+    }
+
+    function _remove(bytes32 subject, uint256 index) private {
+        GeneticRecord[] storage list = records[subject];
+        list[index] = list[list.length - 1];
+        list.pop();
+    }
+}

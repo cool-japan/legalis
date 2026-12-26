@@ -1,16 +1,22 @@
 //! Round-Trip Fidelity - Comprehensive fidelity analysis for format conversions.
 //!
 //! This module provides:
-//! - Lossless round-trip verification for format conversions
-//! - Detailed fidelity scoring with multiple metrics
-//! - Conversion delta tracking to identify changes
+//! - Round-trip verification: the statutes before and after are matched by id
+//!   and compared field by field. Conditions count as equal when they are the
+//!   same up to the order of AND and OR, nested ANDs and double negations;
+//!   whether two different conditions are equivalent is not examined.
+//! - Fidelity scores: the part of the fields that are equal
+//! - A list of every changed field
 //! - Format capability matrices to understand format limitations
-//! - Automatic fallback strategies for unsupported features
+//! - Fallback strategies for what a target format cannot hold, applied by
+//!   [`FidelityAnalyzer::convert`] and [`FidelityAnalyzer::verify_roundtrip`]
 
+use crate::comparison::{self, Alignment, Aspect, Comparison};
+use crate::fallback;
 use crate::{ConversionReport, InteropResult, LegalConverter, LegalFormat};
 use legalis_core::Statute;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 /// Fidelity score for a conversion
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -25,7 +31,7 @@ pub struct FidelityScore {
     pub semantic: f64,
     /// Syntax preservation score
     pub syntax: f64,
-    /// Number of statutes preserved
+    /// Number of statutes that have a counterpart after the round trip
     pub statutes_preserved: usize,
     /// Total number of statutes
     pub total_statutes: usize,
@@ -50,9 +56,11 @@ impl FidelityScore {
         self.overall = (self.structure + self.metadata + self.semantic + self.syntax) / 4.0;
     }
 
-    /// Returns true if the conversion is considered lossless (overall >= 0.95)
+    /// Returns true if the conversion is considered lossless: every statute
+    /// is there and says the same (structure and semantic are 1), and at
+    /// most a few names or origins differ (overall >= 0.95).
     pub fn is_lossless(&self) -> bool {
-        self.overall >= 0.95
+        self.overall >= 0.95 && self.structure >= 1.0 && self.semantic >= 1.0
     }
 
     /// Returns true if the conversion is high fidelity (overall >= 0.8)
@@ -91,7 +99,7 @@ pub struct ConversionDelta {
     pub added_statutes: Vec<String>,
     /// Statutes removed during round-trip
     pub removed_statutes: Vec<String>,
-    /// Statutes modified during round-trip
+    /// Statutes modified during round-trip, with one entry per field
     pub modified_statutes: Vec<StatuteModification>,
     /// Metadata changes
     pub metadata_changes: Vec<MetadataChange>,
@@ -185,7 +193,7 @@ pub struct RoundTripVerification {
     pub export_report: ConversionReport,
     /// Re-import report
     pub reimport_report: ConversionReport,
-    /// Whether the round-trip was successful
+    /// Whether every statute came back and says the same
     pub success: bool,
 }
 
@@ -294,15 +302,19 @@ impl FormatCapabilityMatrix {
             .collect()
     }
 
-    /// Recommends best target format for a source format
+    /// The format, other than `source`, that has the most of
+    /// `required_features`; `None` when none has any of them.
     pub fn recommend_target(
         &self,
         source: LegalFormat,
         required_features: &[String],
     ) -> Option<LegalFormat> {
         let mut best_match: Option<(LegalFormat, usize)> = None;
+        // In the same order every time.
+        let mut capabilities: Vec<_> = self.capabilities.iter().collect();
+        capabilities.sort_unstable_by_key(|(format, _)| **format);
 
-        for (format, caps) in &self.capabilities {
+        for (format, caps) in capabilities {
             if *format == source {
                 continue;
             }
@@ -312,6 +324,9 @@ impl FormatCapabilityMatrix {
                 .filter(|feature| caps.supported_features.contains(feature))
                 .count();
 
+            if matching_features == 0 && !required_features.is_empty() {
+                continue;
+            }
             match best_match {
                 None => best_match = Some((*format, matching_features)),
                 Some((_, count)) if matching_features > count => {
@@ -342,22 +357,30 @@ pub struct FormatCapabilities {
     pub limitations: Vec<String>,
 }
 
-/// Fallback strategy for unsupported features
+/// What to do with a feature of a statute that the export would lose.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum FallbackStrategy {
-    /// Skip the unsupported feature
+    /// Leave it out; the report of the export names it
     Skip,
-    /// Use a default value
+    /// Write this text in its place, in the description of the effect
     UseDefault(String),
-    /// Convert to closest equivalent
+    /// Say it in another way: an exception as a condition that must not hold,
+    /// everything else in words in the description of the effect
     Approximate,
-    /// Store as metadata/comment
+    /// Keep it as JSON in the effect parameter `legalis_preserved`, from which
+    /// [`FidelityAnalyzer`] restores it; the report says when the format has
+    /// no place for parameters
     PreserveAsMetadata,
-    /// Fail the conversion
+    /// End the conversion with [`InteropError::UnsupportedFeature`](crate::InteropError::UnsupportedFeature)
     Fail,
 }
 
-/// Fallback configuration
+/// The strategy for each feature.
+///
+/// The features are `conditions`, `exceptions`, `discretion`, `dates` (of the
+/// validity), `effect` (its type and description), `parameters` (of the
+/// effect) and `other` (what only the exporter of a format reports; it can
+/// be skipped or be an error).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FallbackConfig {
     /// Default strategy
@@ -394,6 +417,16 @@ impl Default for FallbackConfig {
     }
 }
 
+/// The matched statutes.
+fn pairs<'a>(
+    alignment: &'a Alignment,
+    original: &'a [Statute],
+    roundtrip: &'a [Statute],
+) -> impl Iterator<Item = (&'a Statute, &'a Statute)> {
+    let pairs = alignment.pairs.iter();
+    pairs.filter_map(|&(n, m)| Some((original.get(n)?, roundtrip.get(m)?)))
+}
+
 /// Round-trip fidelity analyzer
 pub struct FidelityAnalyzer {
     converter: LegalConverter,
@@ -416,23 +449,64 @@ impl FidelityAnalyzer {
         self.fallback_config = config;
     }
 
-    /// Performs round-trip verification
+    /// Converts `source` with the fallback strategies.
+    ///
+    /// What an earlier conversion kept in `legalis_preserved` is restored
+    /// first. The report is that of the export: `unsupported_features` has
+    /// what the format still does not hold itself, `warnings` what was done
+    /// about it.
+    ///
+    /// # Errors
+    ///
+    /// [`InteropError::UnsupportedFeature`](crate::InteropError::UnsupportedFeature) when something is lost whose
+    /// strategy is [`FallbackStrategy::Fail`], and the errors of the import
+    /// and the export.
+    pub fn convert(
+        &mut self,
+        source: &str,
+        source_format: LegalFormat,
+        target_format: LegalFormat,
+    ) -> InteropResult<(String, ConversionReport)> {
+        let (statutes, import_report) = self.read(source, source_format)?;
+        let (output, mut report) = self.write(&statutes, target_format)?;
+        report.source_format = Some(source_format);
+        crate::loss::add_notes(&mut report, import_report);
+        Ok((output, report))
+    }
+
+    fn read(
+        &mut self,
+        source: &str,
+        format: LegalFormat,
+    ) -> InteropResult<(Vec<Statute>, ConversionReport)> {
+        let (mut statutes, mut report) = self.converter.import(source, format)?;
+        fallback::restore(&mut statutes, &mut report)?;
+        Ok((statutes, report))
+    }
+
+    fn write(
+        &mut self,
+        statutes: &[Statute],
+        format: LegalFormat,
+    ) -> InteropResult<(String, ConversionReport)> {
+        fallback::export(&mut self.converter, &self.fallback_config, statutes, format)
+    }
+
+    /// Converts `source` to `target_format` as [`Self::convert`] does, reads
+    /// the result again and compares.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::convert`].
     pub fn verify_roundtrip(
         &mut self,
         source: &str,
         source_format: LegalFormat,
         target_format: LegalFormat,
     ) -> InteropResult<RoundTripVerification> {
-        // Import from source
-        let (original_statutes, import_report) = self.converter.import(source, source_format)?;
-
-        // Export to target
-        let (target_output, export_report) =
-            self.converter.export(&original_statutes, target_format)?;
-
-        // Re-import from target
-        let (roundtrip_statutes, reimport_report) =
-            self.converter.import(&target_output, target_format)?;
+        let (original_statutes, import_report) = self.read(source, source_format)?;
+        let (target_output, export_report) = self.write(&original_statutes, target_format)?;
+        let (roundtrip_statutes, reimport_report) = self.read(&target_output, target_format)?;
 
         // Calculate fidelity
         let fidelity = self.calculate_fidelity(&original_statutes, &roundtrip_statutes);
@@ -440,8 +514,9 @@ impl FidelityAnalyzer {
         // Calculate delta
         let delta = self.calculate_delta(&original_statutes, &roundtrip_statutes);
 
-        // Determine success
-        let success = fidelity.is_high_fidelity() && delta.total_changes() < 10;
+        // A name or an origin may be lost, but not what the law says.
+        let success =
+            fidelity.is_high_fidelity() && fidelity.structure >= 1.0 && fidelity.semantic >= 1.0;
 
         Ok(RoundTripVerification {
             source_format,
@@ -455,113 +530,79 @@ impl FidelityAnalyzer {
         })
     }
 
-    /// Calculates fidelity score
-    fn calculate_fidelity(&self, original: &[Statute], roundtrip: &[Statute]) -> FidelityScore {
+    /// Scores how much of `original` is in `roundtrip`.
+    ///
+    /// Statutes are matched by their id, not by their place. Of every pair
+    /// the conditions, the exceptions, the effect with its parameters, the
+    /// discretion, the dates and the addressees are the semantic score,
+    /// jurisdiction, version and origin the metadata score, id and title the
+    /// syntax score: each the part of the fields that are equal. The fields
+    /// of a statute without a counterpart count as different. The structure
+    /// score is the part of the statutes that have one.
+    pub fn calculate_fidelity(&self, original: &[Statute], roundtrip: &[Statute]) -> FidelityScore {
+        let alignment = comparison::align(original, roundtrip);
+        let mut all = Comparison::default();
+        for (before, after) in pairs(&alignment, original, roundtrip) {
+            all.count(&comparison::compare(before, after));
+        }
+        let removed = alignment.removed.iter().filter_map(|&n| original.get(n));
+        let added = alignment.added.iter().filter_map(|&n| roundtrip.get(n));
+        for statute in removed.chain(added) {
+            all.count(&comparison::alone(statute));
+        }
+
         let mut score = FidelityScore::new();
         score.total_statutes = original.len();
-        score.statutes_preserved = roundtrip.len();
-
-        // Structure score: how many statutes preserved
-        score.structure = if original.is_empty() {
-            1.0
-        } else {
-            roundtrip.len() as f64 / original.len() as f64
-        };
-
-        // Metadata score: check jurisdiction preservation
-        let mut metadata_matches = 0;
-        let mut total_metadata = 0;
-        for (orig, rt) in original.iter().zip(roundtrip.iter()) {
-            total_metadata += 1; // jurisdiction
-            if orig.jurisdiction == rt.jurisdiction {
-                metadata_matches += 1;
-            }
+        score.statutes_preserved = alignment.pairs.len();
+        let statutes = original.len().max(roundtrip.len());
+        if statutes > 0 {
+            score.structure = alignment.pairs.len() as f64 / statutes as f64;
         }
-        score.metadata = if total_metadata == 0 {
-            1.0
-        } else {
-            metadata_matches as f64 / total_metadata as f64
-        };
-
-        // Semantic score: check effect types and preconditions
-        let mut semantic_matches = 0;
-        let mut total_semantic = 0;
-        for (orig, rt) in original.iter().zip(roundtrip.iter()) {
-            total_semantic += 2; // effect type + precondition count
-            if orig.effect.effect_type == rt.effect.effect_type {
-                semantic_matches += 1;
-            }
-            if orig.preconditions.len() == rt.preconditions.len() {
-                semantic_matches += 1;
-            }
-        }
-        score.semantic = if total_semantic == 0 {
-            1.0
-        } else {
-            semantic_matches as f64 / total_semantic as f64
-        };
-
-        // Syntax score: based on title and ID preservation
-        let mut syntax_matches = 0;
-        let mut total_syntax = 0;
-        for (orig, rt) in original.iter().zip(roundtrip.iter()) {
-            total_syntax += 2;
-            if orig.id == rt.id || orig.id.to_lowercase() == rt.id.to_lowercase() {
-                syntax_matches += 1;
-            }
-            if orig.title == rt.title {
-                syntax_matches += 1;
-            }
-        }
-        score.syntax = if total_syntax == 0 {
-            1.0
-        } else {
-            syntax_matches as f64 / total_syntax as f64
-        };
-
+        score.semantic = all.semantic.score();
+        score.metadata = all.metadata.score();
+        score.syntax = all.naming.score();
         score.calculate_overall();
         score
     }
 
-    /// Calculates conversion delta
-    fn calculate_delta(&self, original: &[Statute], roundtrip: &[Statute]) -> ConversionDelta {
+    /// Lists every difference between `original` and `roundtrip`, with
+    /// statutes matched as in [`Self::calculate_fidelity`]. A statute whose
+    /// id changed is one that was modified. The key of a metadata change is
+    /// the id of the statute and the field.
+    pub fn calculate_delta(&self, original: &[Statute], roundtrip: &[Statute]) -> ConversionDelta {
+        let alignment = comparison::align(original, roundtrip);
         let mut delta = ConversionDelta::new();
-
-        // Build ID sets
-        let original_ids: HashSet<_> = original.iter().map(|s| &s.id).collect();
-        let roundtrip_ids: HashSet<_> = roundtrip.iter().map(|s| &s.id).collect();
-
-        // Find added statutes
-        for id in roundtrip_ids.difference(&original_ids) {
-            delta.added_statutes.push((*id).clone());
-        }
-
-        // Find removed statutes
-        for id in original_ids.difference(&roundtrip_ids) {
-            delta.removed_statutes.push((*id).clone());
-        }
-
-        // Find modified statutes
-        for (orig, rt) in original.iter().zip(roundtrip.iter()) {
-            if orig.title != rt.title {
-                delta.modified_statutes.push(StatuteModification {
-                    statute_id: orig.id.clone(),
-                    field: "title".to_string(),
-                    original: orig.title.clone(),
-                    modified: rt.title.clone(),
-                });
-            }
-
-            if orig.effect.description != rt.effect.description {
-                delta.modified_statutes.push(StatuteModification {
-                    statute_id: orig.id.clone(),
-                    field: "effect.description".to_string(),
-                    original: orig.effect.description.clone(),
-                    modified: rt.effect.description.clone(),
-                });
+        for (before, after) in pairs(&alignment, original, roundtrip) {
+            for change in comparison::compare(before, after).differences {
+                if change.aspect == Aspect::Metadata {
+                    let present = |value: Option<String>| value.filter(|v| !v.is_empty());
+                    let (original, new) = (present(change.before), present(change.after));
+                    delta.metadata_changes.push(MetadataChange {
+                        key: format!("{}: {}", before.id, change.field),
+                        change_type: match (&original, &new) {
+                            (None, _) => MetadataChangeType::Added,
+                            (_, None) => MetadataChangeType::Removed,
+                            _ => MetadataChangeType::Modified,
+                        },
+                        original,
+                        new,
+                    });
+                } else {
+                    delta.modified_statutes.push(StatuteModification {
+                        statute_id: before.id.clone(),
+                        field: change.field,
+                        original: change.before.unwrap_or_default(),
+                        modified: change.after.unwrap_or_default(),
+                    });
+                }
             }
         }
-
+        let ids = |statutes: &[Statute], places: &[usize]| {
+            let found = places.iter().filter_map(|&n| statutes.get(n));
+            found.map(|s| s.id.clone()).collect()
+        };
+        delta.removed_statutes = ids(original, &alignment.removed);
+        delta.added_statutes = ids(roundtrip, &alignment.added);
         delta
     }
 
@@ -570,10 +611,16 @@ impl FidelityAnalyzer {
         &self.capability_matrix
     }
 
-    /// Checks if conversion is recommended
+    /// Whether a conversion keeps the law: a statute with conditions, an
+    /// exception, a parameter and a date is written in the source format and
+    /// read, and what that gives is converted. It is recommended when no
+    /// statute and at most half of the fields that say what the law is are
+    /// lost. A conversion that fails, for example because the target requires
+    /// data that the source does not have, is not.
     pub fn is_conversion_recommended(&self, source: LegalFormat, target: LegalFormat) -> bool {
-        let incompatibilities = self.capability_matrix.get_incompatibilities(source, target);
-        incompatibilities.len() < 5 // Recommend if fewer than 5 incompatibilities
+        source == target
+            || crate::measured::conversion(source, target)
+                .is_ok_and(|score| crate::measured::keeps_the_law(&score))
     }
 
     /// Gets recommended formats for a source

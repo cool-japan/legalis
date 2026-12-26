@@ -2,11 +2,12 @@
 //!
 //! 🤖 Generated with [SplitRS](https://github.com/cool-japan/splitrs)
 
+use super::functions::ChainResult;
 use super::types_19::{
     AdaptationStrategy, AiModelConfig, ClauseType, ComplianceSeverity, GeneratedContract,
     HealthDataType, IntentCondition, IntentConstraint, IoTSensorType, Jurisdiction,
     LatticeCryptoPattern, Layer2Platform, PlanetaryJurisdiction, QuantumResistantPattern,
-    ReputationCalculation, RiskType, TargetPlatform, VerificationMethod, ZkProofSystem,
+    ReputationCalculation, RiskType, VerificationMethod, ZkProofSystem,
 };
 
 /// AI-assisted vulnerability detection configuration.
@@ -30,7 +31,7 @@ pub struct PaymasterConfig {
     pub paymaster_type: PaymasterType,
     /// Deposit amount in wei for initial funding
     pub initial_deposit: Option<u64>,
-    /// Whether to include token payment support
+    /// The gas is paid in tokens: for the type Token only
     pub token_payment: bool,
     /// Allowed ERC-20 tokens for payment
     pub allowed_tokens: Vec<String>,
@@ -178,7 +179,8 @@ pub struct JurisdictionAdaptationConfig {
 pub struct HealthDataConfig {
     /// Health data type
     pub data_type: HealthDataType,
-    /// Enable HIPAA compliance mode
+    /// Providers state why they get a record, and access is logged. This alone
+    /// makes nobody compliant with HIPAA
     pub hipaa_compliant: bool,
     /// Enable data encryption
     pub encrypted: bool,
@@ -294,7 +296,7 @@ pub struct TokenConfig {
     pub name: String,
     /// Token symbol
     pub symbol: String,
-    /// Initial supply (for ERC-20)
+    /// Initial supply in whole tokens (for ERC-20 only)
     pub initial_supply: Option<u64>,
     /// Token standard to use
     pub standard: TokenStandard,
@@ -304,7 +306,7 @@ pub struct TokenConfig {
     pub burnable: bool,
     /// Include mintable functionality (with access control)
     pub mintable: bool,
-    /// Include snapshot functionality
+    /// Include snapshots of all balances (ERC-20 in Solidity only)
     pub snapshot: bool,
     /// Base URI for metadata (for NFTs)
     pub base_uri: Option<String>,
@@ -638,7 +640,7 @@ pub struct BridgeConfig {
     pub source_chain_id: u64,
     /// Destination chain ID
     pub destination_chain_id: u64,
-    /// Supported token addresses
+    /// Addresses on the source chain of the tokens to move
     pub supported_tokens: Vec<String>,
     /// Bridge fee percentage (basis points, e.g., 30 = 0.3%)
     pub fee_basis_points: u16,
@@ -1068,9 +1070,10 @@ pub struct CrossChainSettlementConfig {
 pub struct VestingConfig {
     /// Contract name
     pub name: String,
-    /// Beneficiary address
+    /// Beneficiary address, or the zero address for one that is given at the
+    /// deployment
     pub beneficiary: String,
-    /// Start timestamp (Unix time)
+    /// Start timestamp (Unix time), 0 for the time of the deployment
     pub start: u64,
     /// Cliff duration in seconds
     pub cliff_duration: u64,
@@ -1258,7 +1261,7 @@ pub struct AccountAbstractionConfig {
     pub social_recovery: bool,
     /// Recovery guardians (for social recovery)
     pub guardians: Vec<String>,
-    /// Include paymaster support
+    /// Accept operations whose gas a paymaster pays
     pub paymaster: bool,
     /// Include spending limits
     pub spending_limits: bool,
@@ -1428,286 +1431,32 @@ pub struct LatencyTolerantConsensusConfig {
 /// Security analyzer for smart contracts.
 pub struct SecurityAnalyzer;
 impl SecurityAnalyzer {
-    /// Performs security analysis on a generated contract.
+    /// Looks for the weaknesses of [`VulnerabilityType`] in a contract with
+    /// the rules for the language of its platform.
+    ///
+    /// The rules read tokens or the syntax tree: comments, strings and the
+    /// mere name of a variable neither make a finding nor hide one, and each
+    /// finding has its line. They are rules, not proofs: a finding needs a
+    /// person's judgment, and no finding does not mean that a contract is
+    /// safe. Which rules a language has differs; the fewest are for Leo and
+    /// Solana, and for `RustWasm` only verifiers and panics are looked at.
+    ///
+    /// The score is 100 less 30, 20, 10 or 5 for each critical, high, medium
+    /// or low finding. A source that cannot be read gets the score 0 and a
+    /// critical finding without a line that begins with "Not analysed"; see
+    /// [`Self::try_analyze`] for an error instead.
     pub fn analyze(contract: &GeneratedContract) -> SecurityAnalysis {
-        let mut vulnerabilities = Vec::new();
-        match contract.platform {
-            TargetPlatform::Solidity | TargetPlatform::Vyper => {
-                Self::check_evm_vulnerabilities(contract, &mut vulnerabilities);
-            }
-            TargetPlatform::ZkSyncEra
-            | TargetPlatform::Base
-            | TargetPlatform::PolygonZkEvm
-            | TargetPlatform::Scroll
-            | TargetPlatform::Linea
-            | TargetPlatform::AvalancheSubnet => {
-                Self::check_evm_vulnerabilities(contract, &mut vulnerabilities);
-            }
-            TargetPlatform::Move => {
-                Self::check_move_vulnerabilities(contract, &mut vulnerabilities);
-            }
-            TargetPlatform::Cairo => {
-                Self::check_cairo_vulnerabilities(contract, &mut vulnerabilities);
-            }
-            TargetPlatform::RustWasm | TargetPlatform::Ink | TargetPlatform::CosmWasm => {
-                Self::check_wasm_vulnerabilities(contract, &mut vulnerabilities);
-            }
-            TargetPlatform::ArbitrumStylus | TargetPlatform::Near => {
-                Self::check_wasm_vulnerabilities(contract, &mut vulnerabilities);
-            }
-            TargetPlatform::Solana => {
-                Self::check_wasm_vulnerabilities(contract, &mut vulnerabilities);
-            }
-            TargetPlatform::PolkadotAssetHub => {
-                Self::check_wasm_vulnerabilities(contract, &mut vulnerabilities);
-            }
-            TargetPlatform::Ton => {
-                Self::check_wasm_vulnerabilities(contract, &mut vulnerabilities);
-            }
-            TargetPlatform::Teal => {
-                Self::check_move_vulnerabilities(contract, &mut vulnerabilities);
-            }
-            TargetPlatform::Sway => {
-                Self::check_wasm_vulnerabilities(contract, &mut vulnerabilities);
-            }
-            TargetPlatform::Clarity => {
-                Self::check_move_vulnerabilities(contract, &mut vulnerabilities);
-            }
-            TargetPlatform::Noir | TargetPlatform::Leo | TargetPlatform::Circom => {
-                Self::check_move_vulnerabilities(contract, &mut vulnerabilities);
-            }
-        }
-        let score = Self::calculate_security_score(&vulnerabilities);
-        SecurityAnalysis {
-            contract_name: contract.name.clone(),
-            vulnerabilities,
-            score,
-        }
+        crate::security_analysis::analyzer::analyze(contract)
     }
-    fn check_evm_vulnerabilities(
-        contract: &GeneratedContract,
-        vulnerabilities: &mut Vec<Vulnerability>,
-    ) {
-        if (contract.source.contains("transfer(") || contract.source.contains("send("))
-            && !contract.source.contains("CEI pattern")
-            && !contract.source.contains("ReentrancyGuard")
-        {
-            vulnerabilities.push(Vulnerability {
-                vulnerability_type: VulnerabilityType::Reentrancy,
-                severity: Severity::High,
-                description: "Potential reentrancy vulnerability in external call".to_string(),
-                line: None,
-                recommendation: "Use checks-effects-interactions pattern or ReentrancyGuard"
-                    .to_string(),
-            });
-        }
-        if contract.source.contains("call{") && !contract.source.contains("require(success") {
-            vulnerabilities.push(Vulnerability {
-                vulnerability_type: VulnerabilityType::UncheckedExternalCall,
-                severity: Severity::Medium,
-                description: "External call without checking return value".to_string(),
-                line: None,
-                recommendation: "Always check return values from external calls".to_string(),
-            });
-        }
-        if contract.source.contains("pragma solidity") {
-            let version_check =
-                contract.source.contains("^0.8") || contract.source.contains(">=0.8");
-            if !version_check {
-                vulnerabilities.push(Vulnerability {
-                    vulnerability_type: VulnerabilityType::IntegerOverflow,
-                    severity: Severity::High,
-                    description: "Solidity version < 0.8.0 without SafeMath".to_string(),
-                    line: None,
-                    recommendation: "Upgrade to Solidity ^0.8.0 or use SafeMath library"
-                        .to_string(),
-                });
-            }
-        }
-        if !contract.source.contains("owner") && !contract.source.contains("onlyOwner") {
-            vulnerabilities.push(Vulnerability {
-                vulnerability_type: VulnerabilityType::AccessControl,
-                severity: Severity::Low,
-                description: "No access control mechanism detected".to_string(),
-                line: None,
-                recommendation: "Implement access control for sensitive functions".to_string(),
-            });
-        }
-        if contract.source.contains("mapping") && contract.source.contains("public") {
-            vulnerabilities.push(Vulnerability {
-                vulnerability_type: VulnerabilityType::FrontRunning,
-                severity: Severity::Low,
-                description: "Public state variables may be vulnerable to front-running"
-                    .to_string(),
-                line: None,
-                recommendation: "Consider using commit-reveal schemes for sensitive operations"
-                    .to_string(),
-            });
-        }
-        if contract.source.contains("balanceOf")
-            && (contract.source.contains("transfer") || contract.source.contains("borrow"))
-            && !contract.source.contains("flashLoanLock")
-            && !contract.source.contains("block.timestamp")
-        {
-            vulnerabilities
-                .push(Vulnerability {
-                    vulnerability_type: VulnerabilityType::FlashLoan,
-                    severity: Severity::Critical,
-                    description: "Potential flash loan attack vulnerability - balance checks without time locks"
-                        .to_string(),
-                    line: None,
-                    recommendation: "Implement flash loan protection: use block.timestamp checks, flash loan locks, or TWAPs for price calculations"
-                        .to_string(),
-                });
-        }
-        if (contract.source.contains("getPrice") || contract.source.contains("oracle"))
-            && !contract.source.contains("chainlink")
-            && !contract.source.contains("TWAP")
-            && !contract.source.contains("median")
-        {
-            vulnerabilities
-                .push(Vulnerability {
-                    vulnerability_type: VulnerabilityType::OracleManipulation,
-                    severity: Severity::High,
-                    description: "Potential oracle manipulation - single price source without validation"
-                        .to_string(),
-                    line: None,
-                    recommendation: "Use multiple oracle sources, implement TWAP, use Chainlink or other decentralized oracles, add price deviation checks"
-                        .to_string(),
-                });
-        }
-        if contract.source.contains("owner =")
-            || contract.source.contains("admin =")
-            || contract.source.contains("transferOwnership")
-        {
-            let has_timelock = contract.source.contains("timelock");
-            let has_multisig =
-                contract.source.contains("multisig") || contract.source.contains("threshold");
-            let has_two_step = contract.source.contains("pendingOwner")
-                || contract.source.contains("acceptOwnership");
-            if !has_timelock && !has_multisig && !has_two_step {
-                vulnerabilities
-                    .push(Vulnerability {
-                        vulnerability_type: VulnerabilityType::PrivilegeEscalation,
-                        severity: Severity::High,
-                        description: "Privilege transfer without protection - immediate ownership transfer"
-                            .to_string(),
-                        line: None,
-                        recommendation: "Implement two-step ownership transfer, use timelock, or require multisig for privilege changes"
-                            .to_string(),
-                    });
-            }
-        }
-        if (contract.source.contains(".call") || contract.source.contains("delegatecall"))
-            && contract.source.contains("external")
-            && !contract.source.contains("nonReentrant")
-            && !contract.source.contains("ReentrancyGuard")
-        {
-            let has_state_changes_after_call = contract.source.contains("call")
-                && (contract.source.contains("balance") || contract.source.contains("storage"));
-            if has_state_changes_after_call {
-                vulnerabilities
-                    .push(Vulnerability {
-                        vulnerability_type: VulnerabilityType::CrossContractReentrancy,
-                        severity: Severity::Critical,
-                        description: "Cross-contract reentrancy vulnerability - external calls with state changes"
-                            .to_string(),
-                        line: None,
-                        recommendation: "Use ReentrancyGuard for all external-calling functions, follow CEI pattern strictly, use read-only reentrancy protection"
-                            .to_string(),
-                    });
-            }
-        }
-        let has_mev_risk = (contract.source.contains("swap")
-            || contract.source.contains("exchange")
-            || contract.source.contains("deadline")
-            || contract.source.contains("slippage"))
-            && (!contract.source.contains("minOutput")
-                && !contract.source.contains("slippageTolerance")
-                && !contract.source.contains("deadline"));
-        if has_mev_risk {
-            vulnerabilities
-                .push(Vulnerability {
-                    vulnerability_type: VulnerabilityType::Mev,
-                    severity: Severity::High,
-                    description: "MEV vulnerability - swap/exchange without slippage protection or deadline"
-                        .to_string(),
-                    line: None,
-                    recommendation: "Add slippage protection (minOutput), implement deadline checks, use private mempools, or MEV-protected RPCs"
-                        .to_string(),
-                });
-        }
-        if contract.source.contains("liquidate")
-            && !contract.source.contains("incentive")
-            && !contract.source.contains("delay")
-        {
-            vulnerabilities
-                .push(Vulnerability {
-                    vulnerability_type: VulnerabilityType::Mev,
-                    severity: Severity::Medium,
-                    description: "Liquidation function may be vulnerable to MEV extraction"
-                        .to_string(),
-                    line: None,
-                    recommendation: "Implement liquidation incentives properly, add delays or auctions, use keeper networks"
-                        .to_string(),
-                });
-        }
-    }
-    fn check_move_vulnerabilities(
-        contract: &GeneratedContract,
-        vulnerabilities: &mut Vec<Vulnerability>,
-    ) {
-        if !contract.source.contains("assert!(") && !contract.source.contains("owner") {
-            vulnerabilities.push(Vulnerability {
-                vulnerability_type: VulnerabilityType::AccessControl,
-                severity: Severity::Medium,
-                description: "Insufficient access control checks".to_string(),
-                line: None,
-                recommendation: "Add proper authorization checks using assert! or require"
-                    .to_string(),
-            });
-        }
-    }
-    fn check_cairo_vulnerabilities(
-        contract: &GeneratedContract,
-        vulnerabilities: &mut Vec<Vulnerability>,
-    ) {
-        if !contract.source.contains("assert(") && !contract.source.contains("owner") {
-            vulnerabilities.push(Vulnerability {
-                vulnerability_type: VulnerabilityType::AccessControl,
-                severity: Severity::Medium,
-                description: "No access control mechanism detected".to_string(),
-                line: None,
-                recommendation: "Implement proper access control checks".to_string(),
-            });
-        }
-    }
-    fn check_wasm_vulnerabilities(
-        contract: &GeneratedContract,
-        vulnerabilities: &mut Vec<Vulnerability>,
-    ) {
-        if contract.source.contains("unwrap()") {
-            vulnerabilities.push(Vulnerability {
-                vulnerability_type: VulnerabilityType::DenialOfService,
-                severity: Severity::Medium,
-                description: "Use of unwrap() can cause panics".to_string(),
-                line: None,
-                recommendation: "Use proper error handling with Result types".to_string(),
-            });
-        }
-    }
-    fn calculate_security_score(vulnerabilities: &[Vulnerability]) -> u8 {
-        let mut score = 100u8;
-        for vuln in vulnerabilities {
-            let deduction = match vuln.severity {
-                Severity::Critical => 30,
-                Severity::High => 20,
-                Severity::Medium => 10,
-                Severity::Low => 5,
-            };
-            score = score.saturating_sub(deduction);
-        }
-        score
+
+    /// As [`Self::analyze`], with an error for what cannot be read.
+    ///
+    /// # Errors
+    ///
+    /// An error for a source that is not of the language of its platform, is
+    /// too long or too deeply nested, or has no function to look at.
+    pub fn try_analyze(contract: &GeneratedContract) -> ChainResult<SecurityAnalysis> {
+        crate::security_analysis::analyzer::try_analyze(contract)
     }
 }
 /// Intent condition types.
@@ -1787,6 +1536,6 @@ pub struct TreasuryConfig {
     pub authorized_spenders: Vec<String>,
     /// Daily spending limit in wei
     pub daily_limit: u64,
-    /// Require multiple approvals for large transactions
+    /// Payments of this many wei or more need two approvals
     pub multi_approval_threshold: u64,
 }

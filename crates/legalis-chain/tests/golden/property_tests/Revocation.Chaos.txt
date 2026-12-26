@@ -1,0 +1,150 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+import {Test} from "forge-std/Test.sol";
+import {Revocation} from "../src/Revocation.sol";
+
+// Random sequences of calls for Revocation, derived from its source.
+// Run with: forge test --match-contract RevocationChaosTest
+
+address constant OWNER = address(0xA11CE);
+address constant STRANGER = address(0xBAD);
+
+/// A stranger that makes its call once more while it is paid
+contract RevocationReentrant {
+    address private immutable target;
+    bytes private again;
+
+    constructor(address contractUnderTest) {
+        target = contractUnderTest;
+    }
+
+    function arm(bytes memory data) external {
+        again = data;
+    }
+
+    receive() external payable {
+        bytes memory data = again;
+        if (data.length == 0) return;
+        delete again;
+        (bool accepted, ) = target.call(data);
+        accepted;
+    }
+}
+
+/// Calls that Foundry puts together at random
+contract RevocationChaos is Test {
+    Revocation internal immutable target;
+    RevocationReentrant internal immutable reentrant;
+    /// The first promise that a call has broken
+    string public broken;
+    /// All the ether that the strangers had at the start
+    uint256 public startCapital;
+    /// How often the owner applied the effect to each beneficiary
+    mapping(address => uint256) public applied;
+
+    constructor(Revocation contractUnderTest) {
+        target = contractUnderTest;
+        reentrant = new RevocationReentrant(address(contractUnderTest));
+        for (uint256 i = 0; i < 4; i++) vm.deal(stranger(i), 1000 ether);
+        startCapital = capital();
+    }
+
+    /// Four strangers, one of them a contract that calls back
+    function stranger(uint256 seed) public view returns (address) {
+        return seed % 4 == 0 ? address(reentrant) : address(uint160(0xC0000 + seed % 4));
+    }
+
+    function beneficiary(uint256 seed) public pure returns (address) {
+        return address(uint160(0xBE0000 + seed % 4));
+    }
+
+    /// All the ether that the strangers have now
+    function capital() public view returns (uint256 sum) {
+        for (uint256 i = 0; i < 4; i++) sum += stranger(i).balance;
+    }
+
+    /// An address for a parameter: a stranger more often than not
+    function _account(uint256 seed) private view returns (address) {
+        return seed % 3 == 0 ? beneficiary(seed / 3) : stranger(seed / 3);
+    }
+
+    function _note(string memory found) private {
+        if (bytes(broken).length == 0) broken = found;
+    }
+
+    /// Time and blocks go on, by seconds or by years
+    function passTime(uint256 seconds_, uint256 blocks) public {
+        vm.warp(block.timestamp + (seconds_ % 2 == 0 ? seconds_ % 1 hours : seconds_ % 1000 days));
+        vm.roll(block.number + blocks % 100000);
+    }
+
+    function stranger_applyEffect(uint256 seed, address a0) public {
+        address caller = stranger(seed);
+        bytes memory data = abi.encodeWithSignature("applyEffect(address)", _account(uint160(a0)));
+        if (caller == address(reentrant)) reentrant.arm(data);
+        vm.prank(caller);
+        (bool accepted, ) = address(target).call(data);
+        if (accepted) _note("a stranger may call applyEffect(address)");
+    }
+
+    function owner_applyEffect(uint256 seed) public {
+        address who = beneficiary(seed);
+        address owner = target.owner();
+        vm.prank(owner);
+        target.applyEffect(who);
+        applied[who]++;
+    }
+
+    /// Whatever was called before, checkEligibility accepts exactly the facts that meet the rule
+    function rule_checkEligibility() public {
+        bool wanted;
+        try this.expected() returns (bool answer) {
+            wanted = answer;
+        } catch {}
+        (bool accepted, bytes memory result) = address(target).call(
+            abi.encodeWithSignature("checkEligibility()")
+        );
+        accepted = accepted && abi.decode(result, (bool));
+        if (accepted != wanted) _note("checkEligibility does not follow the rule");
+    }
+
+    /// The rule of the source of the contract
+    function expected() external pure returns (bool) {
+        return true;
+    }
+}
+
+contract RevocationChaosTest is Test {
+    RevocationChaos internal chaos;
+    Revocation internal target;
+    address internal owner;
+
+    function setUp() public {
+        vm.startPrank(OWNER);
+        target = new Revocation();
+        vm.stopPrank();
+        owner = target.owner();
+        chaos = new RevocationChaos(target);
+        vm.deal(address(target), 100 ether);
+        targetContract(address(chaos));
+    }
+
+    /// No stranger did what only the owner may do, and the rule stayed the same
+    function invariant_noPromiseIsBroken() public view {
+        assertEq(chaos.broken(), "");
+    }
+
+    /// No call changes the owner
+    function invariant_ownerStays() public view {
+        assertEq(target.owner(), owner);
+    }
+
+    /// The record holds what the owner applied, and nothing else
+    function invariant_recordIsOfTheOwner() public view {
+        for (uint256 i = 0; i < 4; i++) {
+            address who = chaos.beneficiary(i);
+            assertEq(target.effectApplied(who), chaos.applied(who) > 0);
+        }
+    }
+}

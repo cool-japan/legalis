@@ -1,0 +1,34 @@
+// Compilation test suite for adult_grant, derived from its source.
+// Needs: npm install --save-dev hardhat@2 @nomicfoundation/hardhat-toolbox@hh2
+//   and for Vyper: npm install --save-dev @nomiclabs/hardhat-vyper@3
+// Run with: npx hardhat test
+const { expect } = require("chai");
+const { artifacts, ethers } = require("hardhat");
+
+describe("adult_grant Compilation Tests", function () {
+
+  it("should compile to code that a chain accepts", async function () {
+    const artifact = await artifacts.readArtifact("adult_grant");
+    const size = (artifact.deployedBytecode.length - 2) / 2;
+    expect(size).to.be.greaterThan(0);
+    // EIP-170 limits the code of a contract
+    expect(size).to.be.at.most(24576);
+  });
+
+  it("should have the functions of the source", async function () {
+    const artifact = await artifacts.readArtifact("adult_grant");
+    const abi = new ethers.Interface(artifact.abi);
+    const wanted = [
+      "owner()",
+      "eligible(address)",
+      "check_eligibility(uint256,bool)",
+      "apply_effect(address)",
+    ];
+    for (const signature of wanted) {
+      expect(abi.getFunction(signature), signature).to.not.equal(null);
+    }
+    // and no others
+    const found = artifact.abi.filter((entry) => entry.type === "function");
+    expect(found.length).to.equal(wanted.length);
+  });
+});

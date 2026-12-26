@@ -1,28 +1,63 @@
 //! Token ledger and metered, pay-per-call pricing for paid API access.
 //!
 //! [`TokenLedger`] is an account-based, integer-exact ledger of a utility token
-//! used to pay for diff-service API calls. It models the parts of a
-//! cryptocurrency that are meaningful offline:
+//! used to pay for diff-service API calls. It lives in this process:
 //!
-//! - **Ownership** — an account's [`Address`] is the hash of its key material;
-//!   spending requires presenting the secret key, which the ledger verifies by
-//!   re-deriving the address (the standard "address = H(key)" ownership model).
-//! - **Replay protection** — every account has a monotonically increasing nonce
-//!   that each spend must match.
+//! - **Ownership** — an account's [`Address`] is the hash of a public key
+//!   ([`address_of`](super::authorization::address_of)). Every operation on the
+//!   account is a [`SignedTransaction`] of that key. The ledger never sees the
+//!   secret key, and anyone can check the signature later.
+//! - **Replay protection** — every account has a nonce that each operation
+//!   uses up, and a signature names the ledger it is for: give each ledger a
+//!   name of its own ([`TokenLedger::with_id`]).
 //! - **Conservation** — `mint`/`burn` adjust the total supply; transfers and
 //!   fees never create or destroy tokens, and all arithmetic is overflow-checked.
 //! - **Metering** — a [`PricingTable`] assigns a token cost to each
-//!   [`ApiOperation`]; [`TokenLedger::charge`] debits the caller and credits the
-//!   treasury, recording per-account usage for billing.
+//!   [`ApiOperation`]; [`TokenLedger::submit_charge`] debits the caller and
+//!   credits the treasury, recording per-account usage for billing.
 //!
-//! Interoperable on-chain settlement (submitting these transfers to a public
-//! chain via ECDSA/ed25519 signatures) is a deferred external binding; the
-//! economic core here is complete and self-contained.
+//! Whoever runs the process decides what is minted and could change any
+//! balance: the ledger proves what the owners ordered, not that the operator is
+//! honest. Tokens at an address that is not the hash of a public key (a label,
+//! or a secret of 0.1.6) cannot be spent, and neither can those of the treasury.
+//! Nothing here is settled on a public chain.
+//!
+//! ```
+//! use legalis_crypto::sign::SigningKey;
+//! use legalis_diff::blockchain::authorization::address_of;
+//! use legalis_diff::blockchain::{Address, TokenLedger};
+//! use legalis_diff::blockchain::token::{SignedTransaction, TokenOperation};
+//!
+//! let key = SigningKey::generate(Default::default())?;
+//! let alice = address_of(key.public_key());
+//! let bob = Address::from_label("bob");
+//! let mut ledger = TokenLedger::with_id("billing.example/2026");
+//! ledger.mint(&alice, 1_000)?;
+//!
+//! let transfer = SignedTransaction::sign(
+//!     ledger.id(),
+//!     ledger.expected_nonce(&alice),
+//!     TokenOperation::Transfer { to: bob.clone(), amount: 300, fee: 10 },
+//!     &key,
+//! )?;
+//! ledger.submit(&transfer)?;
+//! assert_eq!(ledger.balance(&bob), 300);
+//! assert!(ledger.submit(&transfer).is_err(), "used up");
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
 
 use super::{Address, sha256_parts};
 use crate::{DiffError, DiffResult};
+use legalis_crypto::sign::SigningKey;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
+
+mod signed;
+
+pub use signed::{SignedTransaction, TokenOperation};
+
+/// [`TokenLedger::id`] of a ledger that was not given a name.
+const DEFAULT_ID: &str = "legalis-diff";
 
 /// The well-known treasury account that receives fees and API charges.
 fn treasury() -> Address {
@@ -42,7 +77,7 @@ pub struct TokenTransaction {
     pub fee: u64,
     /// Sender nonce consumed by this transfer.
     pub nonce: u64,
-    /// Authorization tag binding the transfer to the secret-key holder.
+    /// The signature of the sender, checked by [`TokenTransaction::verify`].
     pub auth_tag: String,
 }
 
@@ -61,6 +96,20 @@ pub enum ApiOperation {
     QuantumCompare,
     /// Anchoring a diff hash to an external chain.
     ChainAnchor,
+}
+
+impl ApiOperation {
+    /// The name in signatures and usage reports.
+    fn name(self) -> &'static str {
+        match self {
+            Self::ComputeDiff => "ComputeDiff",
+            Self::SemanticAnalysis => "SemanticAnalysis",
+            Self::LlmExplanation => "LlmExplanation",
+            Self::BatchExport => "BatchExport",
+            Self::QuantumCompare => "QuantumCompare",
+            Self::ChainAnchor => "ChainAnchor",
+        }
+    }
 }
 
 /// Maps [`ApiOperation`]s to token prices.
@@ -128,19 +177,36 @@ struct AccountState {
 /// An account-based token ledger.
 #[derive(Debug, Clone)]
 pub struct TokenLedger {
+    id: String,
     accounts: HashMap<Address, AccountState>,
     supply: u64,
 }
 
 impl TokenLedger {
-    /// Creates an empty ledger with a zero-balance treasury.
+    /// Creates an empty ledger with a zero-balance treasury, named
+    /// `legalis-diff` like every other ledger made this way. A signature for
+    /// one of them is good for all: where there are several, use
+    /// [`Self::with_id`].
     pub fn new() -> Self {
+        Self::with_id(DEFAULT_ID)
+    }
+
+    /// Creates an empty ledger with a name that no other ledger has. The
+    /// owners sign it with every operation.
+    pub fn with_id(id: impl Into<String>) -> Self {
         let mut accounts = HashMap::new();
         accounts.insert(treasury(), AccountState::default());
         Self {
+            id: id.into(),
             accounts,
             supply: 0,
         }
+    }
+
+    /// The name of the ledger.
+    #[must_use]
+    pub fn id(&self) -> &str {
+        &self.id
     }
 
     /// The treasury address.
@@ -172,7 +238,8 @@ impl TokenLedger {
         self.accounts.entry(address.clone()).or_default()
     }
 
-    /// Mints `amount` tokens to `to`, increasing total supply.
+    /// Mints `amount` tokens to `to`, increasing total supply. This is the
+    /// operator's decision; nobody signs it.
     ///
     /// # Errors
     ///
@@ -190,38 +257,171 @@ impl TokenLedger {
         Ok(())
     }
 
-    /// Burns `amount` tokens from the address derived from `secret`.
+    /// Carries out a transfer or burn that the owner of the account signed.
     ///
     /// # Errors
     ///
-    /// Returns [`DiffError::InsufficientBalance`] if the balance is too low.
-    pub fn burn(&mut self, secret: &[u8], amount: u64) -> DiffResult<()> {
-        let from = Address::from_key(secret);
-        let balance = self.balance(&from);
-        if balance < amount {
-            return Err(DiffError::InsufficientBalance {
-                account: from.to_string(),
-                available: balance,
-                required: amount,
-            });
+    /// Nothing changes on an error:
+    ///
+    /// - [`DiffError::InvalidTransaction`] when it is for another ledger, does
+    ///   not use the [`expected_nonce`](Self::expected_nonce), or is a charge
+    ///   (see [`Self::submit_charge`]).
+    /// - [`DiffError::AccessDenied`] or [`DiffError::AuthenticationFailed`]
+    ///   when the owner did not sign it.
+    /// - [`DiffError::InsufficientBalance`] when the account does not cover it.
+    pub fn submit(&mut self, transaction: &SignedTransaction) -> DiffResult<()> {
+        match transaction.operation() {
+            TokenOperation::Transfer { to, amount, fee } => {
+                let total = amount.checked_add(*fee).ok_or_else(|| {
+                    DiffError::InvalidTransaction("amount + fee overflow".to_string())
+                })?;
+                self.debit(transaction, total)?;
+                self.credit(to, *amount);
+                self.credit(&treasury(), *fee);
+            }
+            TokenOperation::Burn { amount } => {
+                self.debit(transaction, *amount)?;
+                self.supply -= amount;
+            }
+            TokenOperation::Charge { .. } => {
+                return Err(DiffError::InvalidTransaction(
+                    "a charge needs the price list; use submit_charge".to_string(),
+                ));
+            }
         }
-        let account = self.entry(&from);
-        account.balance -= amount;
-        self.supply -= amount;
         Ok(())
     }
 
-    /// Transfers `amount` (plus `fee`) from the secret-key holder to `to`.
-    ///
-    /// The sender address is derived from `secret`; `nonce` must equal the
-    /// sender's [`expected_nonce`](Self::expected_nonce). The fee is credited to
-    /// the treasury.
+    /// Carries out a charge that the payer signed, crediting the treasury and
+    /// recording usage. Returns the amount charged.
     ///
     /// # Errors
     ///
-    /// Returns [`DiffError::InvalidTransaction`] on nonce mismatch/overflow,
-    /// [`DiffError::InsufficientBalance`] if the sender cannot cover
-    /// `amount + fee`.
+    /// As [`Self::submit`], and [`DiffError::InvalidTransaction`] when the
+    /// price is not the one of `pricing` or the transaction is no charge.
+    pub fn submit_charge(
+        &mut self,
+        transaction: &SignedTransaction,
+        pricing: &PricingTable,
+    ) -> DiffResult<u64> {
+        let TokenOperation::Charge { operation, price } = transaction.operation() else {
+            return Err(DiffError::InvalidTransaction(
+                "the transaction is not a charge".to_string(),
+            ));
+        };
+        let listed = pricing.price_of(*operation);
+        if *price != listed {
+            return Err(DiffError::InvalidTransaction(format!(
+                "the payer agreed to a price of {price} for {}, but it is {listed}",
+                operation.name()
+            )));
+        }
+        self.debit(transaction, listed)?;
+        let account = self.entry(transaction.from());
+        account.spent += listed;
+        *account.usage.entry(*operation).or_insert(0) += 1;
+        self.credit(&treasury(), listed);
+        Ok(listed)
+    }
+
+    /// Checks a transaction, takes `total` from its account and uses up the
+    /// nonce.
+    fn debit(&mut self, transaction: &SignedTransaction, total: u64) -> DiffResult<()> {
+        if transaction.ledger() != self.id {
+            return Err(DiffError::InvalidTransaction(format!(
+                "the transaction is for the ledger '{}', not for '{}'",
+                transaction.ledger(),
+                self.id
+            )));
+        }
+        let from = transaction.from();
+        let expected = self.expected_nonce(from);
+        if transaction.nonce() != expected {
+            return Err(DiffError::InvalidTransaction(format!(
+                "nonce mismatch for {}: expected {}, got {}",
+                from,
+                expected,
+                transaction.nonce()
+            )));
+        }
+        let next = expected
+            .checked_add(1)
+            .ok_or_else(|| DiffError::InvalidTransaction("nonces used up".to_string()))?;
+        transaction.verify()?;
+        let available = self.balance(from);
+        let balance =
+            available
+                .checked_sub(total)
+                .ok_or_else(|| DiffError::InsufficientBalance {
+                    account: from.to_string(),
+                    available,
+                    required: total,
+                })?;
+        let account = self.entry(from);
+        account.balance = balance;
+        account.nonce = next;
+        Ok(())
+    }
+
+    /// Adds tokens that were taken from another account. The balances add up
+    /// to the supply, so this cannot overflow.
+    fn credit(&mut self, to: &Address, amount: u64) {
+        self.entry(to).balance += amount;
+    }
+
+    /// Returns whether an account covers the price of an operation.
+    #[must_use]
+    pub fn can_pay(&self, payer: &Address, op: ApiOperation, pricing: &PricingTable) -> bool {
+        self.balance(payer) >= pricing.price_of(op)
+    }
+
+    /// Signs an operation with the next nonce, for the entry points that take
+    /// a secret.
+    fn sign_with(
+        &self,
+        secret: &[u8],
+        nonce: Option<u64>,
+        operation: TokenOperation,
+    ) -> DiffResult<SignedTransaction> {
+        let key = exported_key(secret)?;
+        let nonce = nonce.unwrap_or_else(|| {
+            self.expected_nonce(&super::authorization::address_of(key.public_key()))
+        });
+        SignedTransaction::sign(&self.id, nonce, operation, &key)
+    }
+
+    /// Burns `amount` tokens of the account of a key.
+    ///
+    /// `secret` has to be the export of a [`SigningKey`]
+    /// ([`SigningKey::export_secret`]). The free-form secrets of 0.1.6 are
+    /// refused: whoever saw one, like this ledger, could spend with it.
+    ///
+    /// # Errors
+    ///
+    /// [`DiffError::AuthenticationFailed`] for another secret; otherwise as
+    /// [`Self::submit`].
+    #[deprecated(
+        since = "0.1.7",
+        note = "hands the secret key to the ledger; use SignedTransaction::sign and submit"
+    )]
+    pub fn burn(&mut self, secret: &[u8], amount: u64) -> DiffResult<()> {
+        self.submit(&self.sign_with(secret, None, TokenOperation::Burn { amount })?)
+    }
+
+    /// Transfers `amount` (plus `fee`) from the account of a key to `to`.
+    ///
+    /// `secret` is as for `burn`; `nonce` must equal the sender's
+    /// [`expected_nonce`](Self::expected_nonce). The fee is credited to the
+    /// treasury.
+    ///
+    /// # Errors
+    ///
+    /// [`DiffError::AuthenticationFailed`] when `secret` is not the export of a
+    /// [`SigningKey`]; otherwise as [`Self::submit`].
+    #[deprecated(
+        since = "0.1.7",
+        note = "hands the secret key to the ledger; use SignedTransaction::sign and submit"
+    )]
     pub fn transfer(
         &mut self,
         secret: &[u8],
@@ -230,107 +430,56 @@ impl TokenLedger {
         fee: u64,
         nonce: u64,
     ) -> DiffResult<TokenTransaction> {
-        let from = Address::from_key(secret);
-        let expected = self.expected_nonce(&from);
-        if nonce != expected {
-            return Err(DiffError::InvalidTransaction(format!(
-                "nonce mismatch for {}: expected {}, got {}",
-                from, expected, nonce
-            )));
-        }
-        let total = amount
-            .checked_add(fee)
-            .ok_or_else(|| DiffError::InvalidTransaction("amount + fee overflow".to_string()))?;
-        let balance = self.balance(&from);
-        if balance < total {
-            return Err(DiffError::InsufficientBalance {
-                account: from.to_string(),
-                available: balance,
-                required: total,
-            });
-        }
-
-        // Debit sender, advance nonce.
-        {
-            let sender = self.entry(&from);
-            sender.balance -= total;
-            sender.nonce += 1;
-        }
-        // Credit recipient.
-        {
-            let recipient = self.entry(to);
-            recipient.balance = recipient.balance.checked_add(amount).ok_or_else(|| {
-                DiffError::InvalidTransaction("recipient balance overflow".to_string())
-            })?;
-        }
-        // Credit treasury with the fee.
-        if fee > 0 {
-            let treasury_addr = treasury();
-            let t = self.entry(&treasury_addr);
-            t.balance = t
-                .balance
-                .checked_add(fee)
-                .ok_or_else(|| DiffError::InvalidTransaction("treasury overflow".to_string()))?;
-        }
-
-        let canonical = format!("{}|{}|{}|{}|{}", from, to, amount, fee, nonce);
-        let auth_tag = sha256_parts(&[secret, canonical.as_bytes()]);
-        Ok(TokenTransaction {
-            from: from.to_string(),
-            to: to.to_string(),
+        let operation = TokenOperation::Transfer {
+            to: to.clone(),
             amount,
             fee,
-            nonce,
-            auth_tag,
-        })
+        };
+        let signed = self.sign_with(secret, Some(nonce), operation)?;
+        let record = signed.to_transfer_record()?.ok_or_else(|| {
+            DiffError::InvalidTransaction("the transaction is not a transfer".to_string())
+        })?;
+        self.submit(&signed)?;
+        Ok(record)
     }
 
-    /// Charges the secret-key holder for an API operation, crediting the
-    /// treasury and recording usage.
+    /// Charges the account of a key for an API operation at the price of
+    /// `pricing`, using up a nonce. Returns the amount charged.
     ///
-    /// Returns the amount charged.
+    /// `secret` is as for `burn`.
     ///
     /// # Errors
     ///
-    /// Returns [`DiffError::InsufficientBalance`] if the caller cannot afford the
-    /// operation.
+    /// [`DiffError::AuthenticationFailed`] when `secret` is not the export of a
+    /// [`SigningKey`]; otherwise as [`Self::submit_charge`].
+    #[deprecated(
+        since = "0.1.7",
+        note = "hands the secret key to the ledger; use SignedTransaction::sign and submit_charge"
+    )]
     pub fn charge(
         &mut self,
         secret: &[u8],
         op: ApiOperation,
         pricing: &PricingTable,
     ) -> DiffResult<u64> {
-        let from = Address::from_key(secret);
-        let price = pricing.price_of(op);
-        let balance = self.balance(&from);
-        if balance < price {
-            return Err(DiffError::InsufficientBalance {
-                account: from.to_string(),
-                available: balance,
-                required: price,
-            });
-        }
-        {
-            let account = self.entry(&from);
-            account.balance -= price;
-            account.spent += price;
-            *account.usage.entry(op).or_insert(0) += 1;
-        }
-        {
-            let treasury_addr = treasury();
-            let t = self.entry(&treasury_addr);
-            t.balance = t
-                .balance
-                .checked_add(price)
-                .ok_or_else(|| DiffError::InvalidTransaction("treasury overflow".to_string()))?;
-        }
-        Ok(price)
+        let operation = TokenOperation::Charge {
+            operation: op,
+            price: pricing.price_of(op),
+        };
+        self.submit_charge(&self.sign_with(secret, None, operation)?, pricing)
     }
 
-    /// Returns whether the secret-key holder can afford an operation.
+    /// Returns whether the account of a key can afford an operation. `false`
+    /// when `secret` is not the export of a [`SigningKey`].
+    #[deprecated(
+        since = "0.1.7",
+        note = "takes a secret key; use can_pay with the address"
+    )]
     pub fn can_afford(&self, secret: &[u8], op: ApiOperation, pricing: &PricingTable) -> bool {
-        let from = Address::from_key(secret);
-        self.balance(&from) >= pricing.price_of(op)
+        exported_key(secret).is_ok_and(|key| {
+            let payer = super::authorization::address_of(key.public_key());
+            self.can_pay(&payer, op, pricing)
+        })
     }
 
     /// Builds a usage report for an account.
@@ -340,7 +489,7 @@ impl TokenLedger {
         let mut calls = 0u64;
         if let Some(state) = account {
             for (op, count) in &state.usage {
-                by_operation.insert(format!("{:?}", op), *count);
+                by_operation.insert(op.name().to_string(), *count);
                 calls += *count;
             }
         }
@@ -367,6 +516,16 @@ impl TokenLedger {
     }
 }
 
+fn exported_key(secret: &[u8]) -> DiffResult<SigningKey> {
+    SigningKey::from_secret_bytes(secret).map_err(|_| {
+        DiffError::AuthenticationFailed(
+            "the secret is not an exported legalis_crypto::sign::SigningKey; the free-form \
+             secrets of 0.1.6 are no longer accepted"
+                .to_string(),
+        )
+    })
+}
+
 impl Default for TokenLedger {
     fn default() -> Self {
         Self::new()
@@ -374,184 +533,4 @@ impl Default for TokenLedger {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn alice() -> &'static [u8] {
-        b"alice-secret-key"
-    }
-    fn bob() -> &'static [u8] {
-        b"bob-secret-key"
-    }
-
-    #[test]
-    fn test_mint_increases_supply_and_balance() {
-        let mut ledger = TokenLedger::new();
-        let addr = Address::from_key(alice());
-        ledger.mint(&addr, 1000).expect("mint");
-        assert_eq!(ledger.balance(&addr), 1000);
-        assert_eq!(ledger.total_supply(), 1000);
-    }
-
-    #[test]
-    fn test_transfer_moves_tokens_with_fee() {
-        let mut ledger = TokenLedger::new();
-        let a = Address::from_key(alice());
-        let b = Address::from_key(bob());
-        ledger.mint(&a, 1000).expect("mint");
-        let tx = ledger.transfer(alice(), &b, 300, 10, 0).expect("transfer");
-        assert_eq!(ledger.balance(&a), 690);
-        assert_eq!(ledger.balance(&b), 300);
-        assert_eq!(ledger.balance(&ledger.treasury_address()), 10);
-        assert_eq!(tx.amount, 300);
-        assert_eq!(tx.fee, 10);
-        assert!(!tx.auth_tag.is_empty());
-        // Supply is conserved across transfers.
-        assert_eq!(ledger.total_supply(), 1000);
-    }
-
-    #[test]
-    fn test_transfer_insufficient_balance() {
-        let mut ledger = TokenLedger::new();
-        let b = Address::from_key(bob());
-        ledger.mint(&Address::from_key(alice()), 50).expect("mint");
-        let err = ledger.transfer(alice(), &b, 100, 0, 0);
-        assert!(matches!(err, Err(DiffError::InsufficientBalance { .. })));
-    }
-
-    #[test]
-    fn test_nonce_replay_protection() {
-        let mut ledger = TokenLedger::new();
-        let b = Address::from_key(bob());
-        ledger
-            .mint(&Address::from_key(alice()), 1000)
-            .expect("mint");
-        ledger.transfer(alice(), &b, 100, 0, 0).expect("first");
-        // Re-using nonce 0 must fail.
-        assert!(ledger.transfer(alice(), &b, 100, 0, 0).is_err());
-        // Correct next nonce works.
-        ledger.transfer(alice(), &b, 100, 0, 1).expect("second");
-        assert_eq!(ledger.expected_nonce(&Address::from_key(alice())), 2);
-    }
-
-    #[test]
-    fn test_wrong_nonce_rejected() {
-        let mut ledger = TokenLedger::new();
-        let b = Address::from_key(bob());
-        ledger
-            .mint(&Address::from_key(alice()), 1000)
-            .expect("mint");
-        // Skipping ahead is rejected.
-        assert!(ledger.transfer(alice(), &b, 10, 0, 5).is_err());
-    }
-
-    #[test]
-    fn test_burn_reduces_supply() {
-        let mut ledger = TokenLedger::new();
-        let a = Address::from_key(alice());
-        ledger.mint(&a, 500).expect("mint");
-        ledger.burn(alice(), 200).expect("burn");
-        assert_eq!(ledger.balance(&a), 300);
-        assert_eq!(ledger.total_supply(), 300);
-    }
-
-    #[test]
-    fn test_burn_insufficient() {
-        let mut ledger = TokenLedger::new();
-        ledger.mint(&Address::from_key(alice()), 100).expect("mint");
-        assert!(ledger.burn(alice(), 200).is_err());
-    }
-
-    #[test]
-    fn test_pricing_table_defaults_and_override() {
-        let table = PricingTable::new().with_price(ApiOperation::ComputeDiff, 99);
-        assert_eq!(table.price_of(ApiOperation::ComputeDiff), 99);
-        assert_eq!(table.price_of(ApiOperation::LlmExplanation), 10);
-    }
-
-    #[test]
-    fn test_charge_for_api_operation() {
-        let mut ledger = TokenLedger::new();
-        let a = Address::from_key(alice());
-        ledger.mint(&a, 100).expect("mint");
-        let pricing = PricingTable::new();
-        let charged = ledger
-            .charge(alice(), ApiOperation::LlmExplanation, &pricing)
-            .expect("charge");
-        assert_eq!(charged, 10);
-        assert_eq!(ledger.balance(&a), 90);
-        assert_eq!(ledger.spent(&a), 10);
-        assert_eq!(ledger.balance(&ledger.treasury_address()), 10);
-    }
-
-    #[test]
-    fn test_charge_insufficient_balance() {
-        let mut ledger = TokenLedger::new();
-        ledger.mint(&Address::from_key(alice()), 2).expect("mint");
-        let pricing = PricingTable::new();
-        assert!(!ledger.can_afford(alice(), ApiOperation::LlmExplanation, &pricing));
-        assert!(
-            ledger
-                .charge(alice(), ApiOperation::LlmExplanation, &pricing)
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn test_usage_report() {
-        let mut ledger = TokenLedger::new();
-        let a = Address::from_key(alice());
-        ledger.mint(&a, 100).expect("mint");
-        let pricing = PricingTable::new();
-        ledger
-            .charge(alice(), ApiOperation::ComputeDiff, &pricing)
-            .expect("c1");
-        ledger
-            .charge(alice(), ApiOperation::ComputeDiff, &pricing)
-            .expect("c2");
-        ledger
-            .charge(alice(), ApiOperation::SemanticAnalysis, &pricing)
-            .expect("c3");
-        let report = ledger.usage_report(&a);
-        assert_eq!(report.calls, 3);
-        assert_eq!(report.total_spent, 1 + 1 + 3);
-        assert_eq!(report.by_operation.get("ComputeDiff"), Some(&2));
-        assert_eq!(report.by_operation.get("SemanticAnalysis"), Some(&1));
-    }
-
-    #[test]
-    fn test_state_root_changes_with_state() {
-        let mut ledger = TokenLedger::new();
-        let a = Address::from_key(alice());
-        let root0 = ledger.state_root();
-        ledger.mint(&a, 100).expect("mint");
-        let root1 = ledger.state_root();
-        assert_ne!(root0, root1);
-        // Deterministic: same state -> same root.
-        let mut other = TokenLedger::new();
-        other.mint(&Address::from_key(alice()), 100).expect("mint");
-        assert_eq!(ledger.state_root(), other.state_root());
-    }
-
-    #[test]
-    fn test_ownership_is_key_derived() {
-        // Different secrets control different addresses; bob cannot spend alice's.
-        let mut ledger = TokenLedger::new();
-        let a = Address::from_key(alice());
-        ledger.mint(&a, 100).expect("mint");
-        // Bob's secret derives bob's (empty) account; transfer fails on balance.
-        let result = ledger.transfer(bob(), &a, 10, 0, 0);
-        assert!(matches!(result, Err(DiffError::InsufficientBalance { .. })));
-    }
-
-    #[test]
-    fn test_transaction_serde_roundtrip() {
-        let mut ledger = TokenLedger::new();
-        let b = Address::from_key(bob());
-        ledger.mint(&Address::from_key(alice()), 100).expect("mint");
-        let tx = ledger.transfer(alice(), &b, 10, 1, 0).expect("transfer");
-        let json = serde_json::to_string(&tx).expect("ser");
-        let back: TokenTransaction = serde_json::from_str(&json).expect("de");
-        assert_eq!(tx, back);
-    }
-}
+mod tests;

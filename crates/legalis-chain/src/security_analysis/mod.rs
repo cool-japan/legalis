@@ -1,8 +1,9 @@
 //! Advanced smart-contract security analyzers (pure-Rust static detectors).
 //!
 //! This module adds a second generation of security tooling on top of the
-//! existing [`crate::SecurityAnalyzer`]. Where the latter flags a handful of
-//! generic EVM issues, the detectors here are *behavioural*: each targets a class
+//! existing [`crate::SecurityAnalyzer`]. The latter reads the source in its
+//! language and follows what the functions do; the detectors here look for
+//! patterns in the text of a contract for the EVM: each targets a class
 //! of economic/operational attack and returns structured [`SecurityFinding`]s
 //! carrying a [`FindingCategory`], a [`crate::Severity`], a human-readable
 //! explanation and a concrete remediation.
@@ -34,11 +35,13 @@
 //! [`analyze_security`] runs every detector and aggregates the results into a
 //! [`SecurityScan`].
 
+pub(crate) mod analyzer;
 mod front_running;
 mod honeypot;
 mod rug_pull;
 mod runtime_exploit;
 mod sandwich;
+pub(crate) mod structure;
 
 #[cfg(test)]
 mod tests;
@@ -130,7 +133,12 @@ pub struct SecurityScan {
     pub contract_name: String,
     /// All findings, ordered by descending severity then by category.
     pub findings: Vec<SecurityFinding>,
-    /// `0..=100` risk score; `100` is clean, lower is riskier.
+    /// Whether the detectors could look at the contract at all. They read
+    /// Solidity: for another language, or a text without a contract, this is
+    /// `false`, there are no findings, and that says nothing.
+    pub analyzed: bool,
+    /// `0..=100` risk score; `100` is clean, lower is riskier, and `0` stands
+    /// for a contract that was not [analyzed](Self::analyzed) as well.
     pub risk_score: u8,
 }
 
@@ -151,21 +159,24 @@ impl SecurityScan {
             .collect()
     }
 
-    /// Returns whether the scan found no issues at all.
+    /// Returns whether the contract was analyzed and no issue was found.
     pub fn is_clean(&self) -> bool {
-        self.findings.is_empty()
+        self.analyzed && self.findings.is_empty()
     }
 }
 
 /// Runs every advanced detector over `contract` and aggregates the results.
 ///
-/// Non-EVM contracts are returned with an empty, perfect-score scan because the
-/// source-pattern detectors only understand Solidity. The findings are sorted by
+/// The detectors understand Solidity only. A contract in another language comes
+/// back as not [analyzed](SecurityScan::analyzed), which is never
+/// [clean](SecurityScan::is_clean): [`crate::SecurityAnalyzer`] reads the
+/// other languages. The findings are sorted by
 /// descending severity (Critical first), ties broken by category label then rule
 /// id, so the output ordering is deterministic.
 pub fn analyze_security(contract: &GeneratedContract) -> SecurityScan {
     let mut findings: Vec<SecurityFinding> = Vec::new();
-    if is_evm_target(contract.platform) {
+    let analyzed = is_evm_target(contract.platform) && scan::is_solidity_like(&contract.source);
+    if analyzed {
         findings.extend(detect_runtime_exploits(contract));
         findings.extend(detect_honeypots(contract));
         findings.extend(detect_rug_pull_risks(contract));
@@ -180,10 +191,15 @@ pub fn analyze_security(contract: &GeneratedContract) -> SecurityScan {
             .then_with(|| left.rule_id.cmp(&right.rule_id))
     });
 
-    let risk_score = compute_risk_score(&findings);
+    let risk_score = if analyzed {
+        compute_risk_score(&findings)
+    } else {
+        0
+    };
     SecurityScan {
         contract_name: contract.name.clone(),
         findings,
+        analyzed,
         risk_score,
     }
 }
@@ -205,17 +221,19 @@ pub(crate) fn severity_rank(severity: &Severity) -> u8 {
 /// single critical issue alone drops the score below the conventional 60 "fail"
 /// threshold.
 fn compute_risk_score(findings: &[SecurityFinding]) -> u8 {
-    let mut deduction: u32 = 0;
-    for finding in findings {
-        deduction += match finding.severity {
+    score_of(findings.iter().map(|finding| &finding.severity))
+}
+
+/// 100 less a number for each severity, and not below 0.
+pub(crate) fn score_of<'a>(severities: impl Iterator<Item = &'a Severity>) -> u8 {
+    severities.fold(100_u8, |score, severity| {
+        score.saturating_sub(match severity {
             Severity::Critical => 40,
             Severity::High => 25,
             Severity::Medium => 12,
             Severity::Low => 5,
-        };
-    }
-    let score = 100u32.saturating_sub(deduction);
-    u8::try_from(score).unwrap_or(0)
+        })
+    })
 }
 
 /// Shared scanning helpers reused by the individual detector modules.

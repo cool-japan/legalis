@@ -1,0 +1,154 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+/// @dev Accepts EIP-712 statements of registered signers
+abstract contract AttestedStatements {
+    address public immutable signerAdmin;
+    mapping(address => bool) public isSigner;
+    /// @notice The nonce of the next statement about a subject
+    mapping(bytes32 => uint256) public nonces;
+    bytes32 private immutable _nameHash;
+
+    event SignerSet(address indexed signer, bool accepted);
+
+    constructor(string memory name, address firstSigner) {
+        require(firstSigner != address(0), "Signer required");
+        signerAdmin = msg.sender;
+        _nameHash = keccak256(bytes(name));
+        isSigner[firstSigner] = true;
+        emit SignerSet(firstSigner, true);
+    }
+
+    /// @notice Register or remove a signer
+    function setSigner(address signer, bool accepted) external {
+        require(msg.sender == signerAdmin, "Not authorized");
+        require(signer != address(0), "Signer required");
+        isSigner[signer] = accepted;
+        emit SignerSet(signer, accepted);
+    }
+
+    /// @notice The EIP-712 domain separator
+    function domainSeparator() public view returns (bytes32) {
+        return keccak256(abi.encode(
+            keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"),
+            _nameHash,
+            keccak256("1"),
+            block.chainid,
+            address(this)
+        ));
+    }
+
+    /// @dev Whether a registered signer signed the statement
+    function _isAttested(bytes32 structHash, uint256 deadline, bytes calldata signature)
+        internal view returns (bool)
+    {
+        if (block.timestamp > deadline || signature.length != 65) return false;
+        bytes32 r = bytes32(signature[0:32]);
+        bytes32 s = bytes32(signature[32:64]);
+        uint8 v = uint8(signature[64]);
+        // Of the two signatures (r, s) and (r, -s) only the lower one is accepted.
+        if (uint256(s) > 0x7fffffffffffffffffffffffffffffff5d576e7357a4501ddfe92f46681b20a0) return false;
+        bytes32 digest = keccak256(abi.encodePacked("\x19\x01", domainSeparator(), structHash));
+        address signer = ecrecover(digest, v, r, s);
+        return signer != address(0) && isSigner[signer];
+    }
+
+    /// @dev Requires the statement and uses up the nonce it was signed with
+    function _requireAttested(
+        bytes32 subject,
+        bytes32 structHash,
+        uint256 deadline,
+        bytes calldata signature
+    ) internal {
+        require(_isAttested(structHash, deadline, signature), "Statement not attested");
+        nonces[subject] += 1;
+    }
+}
+/// @title Sensors
+/// @notice Readings of sensors (temperature), sent by the sensors that the admin has authorized
+/// @dev A reading counts once a registered signer has confirmed it with an EIP-712 statement
+contract Sensors is AttestedStatements {
+    struct SensorReading {
+        uint256 timestamp;
+        int256 value;
+        address sensor;
+        bool validated;
+    }
+
+    /// @notice Readings above it raise an alert; in the unit of the sensors
+    int256 public constant ALERT_THRESHOLD = 40;
+    address public immutable admin;
+    SensorReading[] public readings;
+    mapping(address => bool) public authorizedSensors;
+    /// @notice Number of the latest reading that counts, plus 1
+    uint256 private latest;
+    /// @notice When a sensor sent its last reading
+    mapping(address => uint256) public lastSeen;
+
+    event ReadingRecorded(uint256 indexed readingId, address indexed sensor, int256 value);
+    event AlertTriggered(uint256 indexed readingId, int256 value);
+    event SensorSet(address indexed sensor, bool authorized);
+    event ReadingValidated(uint256 indexed readingId);
+
+    /// @notice Type of the statement a signer signs
+    bytes32 public constant READING_CHECK_TYPEHASH = keccak256(
+        "ReadingCheck(uint256 readingId,address sensor,int256 value,uint256 timestamp,uint256 nonce,uint256 deadline)"
+    );
+
+    constructor(address firstSigner) AttestedStatements("Sensors", firstSigner) {
+        admin = msg.sender;
+    }
+
+    /// @notice Authorize a sensor, or stop it
+    function setSensor(address sensor, bool authorized) external {
+        require(msg.sender == admin, "Not authorized");
+        authorizedSensors[sensor] = authorized;
+        emit SensorSet(sensor, authorized);
+    }
+
+    /// @notice Record a reading of the calling sensor
+    function recordReading(int256 value) external returns (uint256 readingId) {
+        require(authorizedSensors[msg.sender], "Sensor not authorized");
+        readingId = readings.length;
+        readings.push(SensorReading(block.timestamp, value, msg.sender, false));
+        lastSeen[msg.sender] = block.timestamp;
+        emit ReadingRecorded(readingId, msg.sender, value);
+    }
+
+    /// @notice Confirm a reading with the statement of a registered signer
+    function validateReading(uint256 readingId, uint256 deadline, bytes calldata signature) external {
+        require(readingId < readings.length, "No such reading");
+        SensorReading storage reading = readings[readingId];
+        require(!reading.validated, "Already validated");
+        bytes32 subject = keccak256(abi.encode(READING_CHECK_TYPEHASH, readingId));
+        bytes32 statement = keccak256(abi.encode(
+            READING_CHECK_TYPEHASH, readingId, reading.sensor, reading.value, reading.timestamp, nonces[subject], deadline
+        ));
+        _requireAttested(subject, statement, deadline, signature);
+        reading.validated = true;
+        emit ReadingValidated(readingId);
+        _count(readingId, reading.value);
+    }
+
+    /// @notice Whether a sensor is authorized and sent a reading in the last `maxAge` seconds
+    function isLive(address sensor, uint256 maxAge) external view returns (bool) {
+        return authorizedSensors[sensor] && lastSeen[sensor] != 0
+            && block.timestamp - lastSeen[sensor] <= maxAge;
+    }
+
+    function getReadingCount() external view returns (uint256) {
+        return readings.length;
+    }
+
+    /// @notice Time and value of the latest reading that counts
+    function getLatestReading() external view returns (uint256, int256) {
+        require(latest > 0, "No readings");
+        SensorReading memory reading = readings[latest - 1];
+        return (reading.timestamp, reading.value);
+    }
+
+    function _count(uint256 readingId, int256 value) private {
+        if (readingId >= latest) latest = readingId + 1;
+        if (value > ALERT_THRESHOLD) emit AlertTriggered(readingId, value);
+    }
+}

@@ -36,7 +36,8 @@
 use crate::backend::BackendError;
 use crate::llm_interpretation::{LlmBackend, LlmError, LlmResponse};
 use legalis_net::NetError;
-use legalis_net::http::{HttpClient, Request};
+use legalis_net::http::HttpClient;
+use legalis_net::llm::{ChatAnswer, ChatRequest, Family};
 use std::collections::HashMap;
 
 /// Prices per million tokens, in US dollars.
@@ -175,27 +176,6 @@ impl OpenAiCompatibleBackend {
         &self.config
     }
 
-    /// The request body for `prompt`.
-    fn body(&self, prompt: &str, max_tokens: usize) -> serde_json::Value {
-        let mut body = serde_json::json!({
-            "model": self.config.model,
-            "messages": [{ "role": "user", "content": prompt }],
-            "max_tokens": max_tokens,
-        });
-        if let Some(map) = body.as_object_mut() {
-            if let Some(t) = self.config.temperature {
-                map.insert("temperature".into(), serde_json::json!(t));
-            }
-            if let Some(p) = self.config.top_p {
-                map.insert("top_p".into(), serde_json::json!(p));
-            }
-            if self.config.request_logprobs {
-                map.insert("logprobs".into(), serde_json::Value::Bool(true));
-            }
-        }
-        body
-    }
-
     /// Sends `prompt` and parses the answer.
     ///
     /// # Errors
@@ -219,15 +199,15 @@ impl OpenAiCompatibleBackend {
             "{}/chat/completions",
             self.config.base_url.trim_end_matches('/')
         );
-        let mut request = Request::post(&url)
-            .and_then(|r| r.header("accept", "application/json"))
-            .and_then(|r| r.json(&self.body(prompt, max_tokens)))
-            .map_err(|e| LlmError::InvalidRequest(e.to_string()))?;
-        if let Some(key) = &self.config.api_key {
-            request = request
-                .bearer_auth(key)
-                .map_err(|e| LlmError::InvalidRequest(e.to_string()))?;
+        let config = &self.config;
+        let request = ChatRequest {
+            temperature: config.temperature,
+            top_p: config.top_p,
+            token_probabilities: config.request_logprobs,
+            ..ChatRequest::new(&config.model, prompt, max_tokens)
         }
+        .to_request(Family::OpenAiCompatible, &url, config.api_key.as_deref())
+        .map_err(|e| LlmError::InvalidRequest(e.to_string()))?;
         let response = self.http.send(request).await.map_err(map_net_error)?;
         let doc: serde_json::Value = response
             .json()
@@ -254,55 +234,28 @@ fn map_net_error(err: NetError) -> LlmError {
 
 /// Reads a chat-completions answer.
 pub(crate) fn parse_completion(doc: &serde_json::Value) -> Result<LlmResponse, LlmError> {
-    let choice = doc
-        .get("choices")
-        .and_then(|c| c.get(0))
-        .ok_or_else(|| LlmError::ParsingError("answer has no choices".into()))?;
-    let text = choice
-        .pointer("/message/content")
-        .and_then(serde_json::Value::as_str)
+    let answer = ChatAnswer::read(Family::OpenAiCompatible, doc)
+        .map_err(|e| LlmError::ParsingError(format!("answer of the model: {e}")))?;
+    let text = answer
+        .text
         .ok_or_else(|| LlmError::ParsingError("first choice has no message content".into()))?;
-    let usage = |name: &str| {
-        doc.pointer(&format!("/usage/{name}"))
-            .and_then(serde_json::Value::as_u64)
-            .and_then(|n| usize::try_from(n).ok())
-            .unwrap_or(0)
+    let tokens = |count: Option<u64>| count.and_then(|n| usize::try_from(n).ok()).unwrap_or(0);
+    let source = match answer.token_probability {
+        Some(_) => "token_logprobs",
+        None => "unavailable",
     };
-    let mut metadata = HashMap::new();
-    let logprobs: Vec<f64> = choice
-        .pointer("/logprobs/content")
-        .and_then(serde_json::Value::as_array)
-        .map(|tokens| {
-            tokens
-                .iter()
-                .filter_map(|t| t.get("logprob").and_then(serde_json::Value::as_f64))
-                .collect()
-        })
-        .unwrap_or_default();
-    let confidence = if logprobs.is_empty() || logprobs.iter().any(|l| !l.is_finite() || *l > 0.0) {
-        metadata.insert("confidence_source".to_string(), "unavailable".to_string());
-        0.0
-    } else {
-        metadata.insert(
-            "confidence_source".to_string(),
-            "token_logprobs".to_string(),
-        );
-        (logprobs.iter().sum::<f64>() / logprobs.len() as f64).exp()
-    };
-    if let Some(reason) = choice
-        .get("finish_reason")
-        .and_then(serde_json::Value::as_str)
-    {
-        metadata.insert("finish_reason".to_string(), reason.to_string());
+    let mut metadata = HashMap::from([("confidence_source".to_string(), source.to_string())]);
+    if let Some(reason) = answer.finish_reason {
+        metadata.insert("finish_reason".to_string(), reason);
     }
-    if let Some(model) = doc.get("model").and_then(serde_json::Value::as_str) {
-        metadata.insert("model".to_string(), model.to_string());
+    if let Some(model) = answer.model {
+        metadata.insert("model".to_string(), model);
     }
     Ok(LlmResponse {
-        text: text.to_string(),
-        confidence,
-        prompt_tokens: usage("prompt_tokens"),
-        completion_tokens: usage("completion_tokens"),
+        text,
+        confidence: answer.token_probability.unwrap_or(0.0),
+        prompt_tokens: tokens(answer.input_tokens),
+        completion_tokens: tokens(answer.output_tokens),
         metadata,
     })
 }

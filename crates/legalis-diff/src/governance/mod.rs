@@ -5,11 +5,10 @@
 //! existing [`crate::enterprise`] (diff archiving / basic role checks),
 //! [`crate::security`] (signing / encryption) and [`crate::compliance`]
 //! (regulatory *change* impact) modules — here the subject is the *system's*
-//! identity, authorization and compliance posture. Everything is pure Rust and
-//! self-contained:
+//! identity, authorization and compliance posture:
 //!
-//! - [`sso`] — single sign-on: SAML 2.0 / OpenID-Connect token modelling and
-//!   HMAC-SHA256 token validation behind a pluggable [`sso::SsoProvider`].
+//! - [`sso`] — single sign-on with OpenID Connect and SAML 2.0 identity
+//!   providers.
 //! - [`directory`] — LDAP / Active-Directory directory model: distinguished
 //!   names, RFC 4515 filters, bind/search and transitive group resolution
 //!   behind a pluggable [`directory::DirectoryService`].
@@ -21,16 +20,13 @@
 //! - [`audit_log`] — tamper-evident, hash-chained enterprise audit logs with
 //!   retention policies and legal holds.
 //!
-//! # Deferred external bindings
+//! # Identity providers and directories outside this process
 //!
-//! Talking to a *live* identity provider over HTTP (SAML redirect/POST bindings,
-//! OIDC discovery + JWKS, RSA signature verification) or to a *live* LDAP/AD
-//! server over the network requires services this offline workspace does not
-//! have. Those bindings are abstracted behind the [`sso::SsoProvider`] and
-//! [`directory::DirectoryService`] traits; pure-Rust in-memory backends
-//! ([`sso::InMemoryIdentityProvider`], [`directory::InMemoryDirectory`])
-//! implement the full validation/bind/search workflow locally, so a networked
-//! backend can be added later without touching callers.
+//! [`directory::LdapDirectory`] asks an LDAP or Active Directory server.
+//! [`sso::OidcSignIn`] and `sso::SamlSignIn` (feature `saml`) sign users in with
+//! an OpenID Connect or SAML 2.0 identity provider.
+//! [`sso::InMemoryIdentityProvider`] issues and checks tokens of its own that
+//! share a secret; it does not accept those of a real identity provider.
 //!
 //! # Example
 //!
@@ -52,8 +48,8 @@
 //! assert!(!rbac.is_allowed(&ctx, "diff:write", "statute:labour-2026"));
 //! ```
 
+pub(crate) use crate::hashing::{sha256_hex, sha256_parts};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 pub mod audit_log;
@@ -71,34 +67,16 @@ pub use compliance_report::{
     ControlStatus, Finding, SecurityPosture, generate_report,
 };
 pub use directory::{
-    DirectoryEntry, DirectoryService, DistinguishedName, InMemoryDirectory, LdapFilter, SearchScope,
+    DirectoryEntry, DirectoryService, DistinguishedName, InMemoryDirectory, LdapDirectory,
+    LdapFilter, SearchScope,
 };
 pub use rbac::{Condition, Effect, Permission, RbacEngine, RequestContext, ResourcePattern, Role};
+#[cfg(feature = "saml")]
+pub use sso::SamlSignIn;
 pub use sso::{
-    InMemoryIdentityProvider, OidcIdToken, SamlAssertion, SsoProtocol, SsoProvider, SsoSession,
-    SsoToken,
+    AttributeNames, InMemoryIdentityProvider, OidcIdToken, OidcSignIn, SamlAssertion, SsoProtocol,
+    SsoProvider, SsoSession, SsoToken,
 };
-
-/// Computes a lowercase hex SHA-256 digest over a single byte slice.
-pub(crate) fn sha256_hex(data: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(data);
-    hex::encode(hasher.finalize())
-}
-
-/// Computes a lowercase hex SHA-256 digest over several byte slices.
-///
-/// Each part is length-prefixed before hashing so that, for example,
-/// `["ab", "c"]` and `["a", "bc"]` produce different digests (domain separation
-/// against trivial concatenation collisions).
-pub(crate) fn sha256_parts(parts: &[&[u8]]) -> String {
-    let mut hasher = Sha256::new();
-    for part in parts {
-        hasher.update((part.len() as u64).to_le_bytes());
-        hasher.update(part);
-    }
-    hex::encode(hasher.finalize())
-}
 
 /// Wildcard glob match supporting `*` (matches any sequence, including empty),
 /// case-sensitive. Used for RBAC action/resource patterns.
@@ -113,13 +91,15 @@ pub(crate) fn glob_match(pattern: &str, text: &str) -> bool {
     let mut star: Option<usize> = None;
     let mut mark = 0usize;
     while ti < t.len() {
-        if pi < p.len() && p[pi] == t[ti] {
-            pi += 1;
-            ti += 1;
-        } else if pi < p.len() && p[pi] == '*' {
+        // The wildcard first: an asterisk in the text must not use it up as
+        // if it were an ordinary character.
+        if pi < p.len() && p[pi] == '*' {
             star = Some(pi);
             mark = ti;
             pi += 1;
+        } else if pi < p.len() && p[pi] == t[ti] {
+            pi += 1;
+            ti += 1;
         } else if let Some(s) = star {
             pi = s + 1;
             mark += 1;
@@ -216,6 +196,30 @@ impl Principal {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
+
+    fn matches_by_definition(pattern: &[char], text: &[char]) -> bool {
+        match pattern.split_first() {
+            None => text.is_empty(),
+            Some(('*', rest)) => {
+                (0..=text.len()).any(|taken| matches_by_definition(rest, &text[taken..]))
+            }
+            Some((first, rest)) => {
+                text.first() == Some(first) && matches_by_definition(rest, &text[1..])
+            }
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn wildcards_match_by_definition(pattern in "[ab*]{0,7}", text in "[ab*]{0,9}") {
+            let chars = |text: &str| text.chars().collect::<Vec<_>>();
+            prop_assert_eq!(
+                glob_match(&pattern, &text),
+                matches_by_definition(&chars(&pattern), &chars(&text))
+            );
+        }
+    }
 
     #[test]
     fn test_sha256_hex_deterministic_and_hex() {

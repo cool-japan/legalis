@@ -1,0 +1,196 @@
+{
+  "schema": "legalis.metaverse-legal/v1",
+  "world": {
+    "coordinate_system": "right_handed_y_up",
+    "spawn_point": {
+      "x": 0.0,
+      "y": 1.7,
+      "z": 0.0
+    },
+    "scale_unit": "meter",
+    "environment": "neutral_atrium"
+  },
+  "entities": [
+    {
+      "id": "entity-0000-adult-rights",
+      "source_id": "adult-rights",
+      "display_name": "Adult Rights",
+      "transform": {
+        "position": {
+          "x": 1.909859317102744,
+          "y": 0.0,
+          "z": 0.0
+        },
+        "rotation": {
+          "x": -0.0,
+          "y": -0.7071067811865475,
+          "z": -0.0,
+          "w": 0.7071067811865476
+        },
+        "scale": {
+          "x": 1.0,
+          "y": 1.0,
+          "z": 1.0
+        }
+      },
+      "model": {
+        "primitive": "Monolith",
+        "bounds": {
+          "x": 1.0,
+          "y": 2.4,
+          "z": 1.0
+        }
+      },
+      "color": {
+        "r": 0.2,
+        "g": 0.7,
+        "b": 0.32,
+        "a": 1.0
+      },
+      "interactions": [
+        {
+          "verb": "Inspect",
+          "prompt": "Inspect \"Adult Rights\""
+        },
+        {
+          "verb": "Accept",
+          "prompt": "accept (Right to sign)",
+          "requires": "age >= 18"
+        }
+      ],
+      "detail": "## Adult Rights\n- statute_id: adult-rights\n- effect: grant -- Right to sign\n- conditions:\n  - age >= 18\n"
+    },
+    {
+      "id": "entity-0001-tax-duty",
+      "source_id": "tax-duty",
+      "display_name": "Tax Duty",
+      "transform": {
+        "position": {
+          "x": -0.9549296585513717,
+          "y": 0.0,
+          "z": 1.6539866862653763
+        },
+        "rotation": {
+          "x": 0.0,
+          "y": 0.9659258262890683,
+          "z": 0.0,
+          "w": 0.25881904510252074
+        },
+        "scale": {
+          "x": 1.0,
+          "y": 1.0,
+          "z": 1.0
+        }
+      },
+      "model": {
+        "primitive": "Monolith",
+        "bounds": {
+          "x": 1.0,
+          "y": 2.667,
+          "z": 1.0
+        }
+      },
+      "color": {
+        "r": 0.2,
+        "g": 0.42,
+        "b": 0.82,
+        "a": 1.0
+      },
+      "interactions": [
+        {
+          "verb": "Inspect",
+          "prompt": "Inspect \"Tax Duty\""
+        },
+        {
+          "verb": "Acknowledge",
+          "prompt": "acknowledge (Pay the tax)",
+          "requires": "income > 50000"
+        }
+      ],
+      "detail": "## Tax Duty\n- statute_id: tax-duty\n- effect: obligation -- Pay the tax\n- conditions:\n  - income > 50000\n  - has resident\n"
+    },
+    {
+      "id": "entity-0002-ban",
+      "source_id": "ban",
+      "display_name": "Ban",
+      "transform": {
+        "position": {
+          "x": -0.9549296585513729,
+          "y": 0.0,
+          "z": -1.6539866862653756
+        },
+        "rotation": {
+          "x": 0.0,
+          "y": 0.258819045102521,
+          "z": 0.0,
+          "w": 0.9659258262890682
+        },
+        "scale": {
+          "x": 1.0,
+          "y": 1.0,
+          "z": 1.0
+        }
+      },
+      "model": {
+        "primitive": "Monolith",
+        "bounds": {
+          "x": 1.0,
+          "y": 2.4,
+          "z": 1.0
+        }
+      },
+      "color": {
+        "r": 0.92,
+        "g": 0.52,
+        "b": 0.12,
+        "a": 1.0
+      },
+      "interactions": [
+        {
+          "verb": "Inspect",
+          "prompt": "Inspect \"Ban\""
+        },
+        {
+          "verb": "Review",
+          "prompt": "review (Sell alcohol)",
+          "requires": "age < 20"
+        }
+      ],
+      "detail": "## Ban\n- statute_id: ban\n- effect: prohibition -- Sell alcohol\n- conditions:\n  - age < 20\n"
+    }
+  ],
+  "portals": [],
+  "provenance": [
+    {
+      "id": "adult-rights",
+      "title": "Adult Rights",
+      "version": 1,
+      "effect_type": "grant",
+      "effect_description": "Right to sign",
+      "conditions": [
+        "age >= 18"
+      ]
+    },
+    {
+      "id": "tax-duty",
+      "title": "Tax Duty",
+      "version": 1,
+      "effect_type": "obligation",
+      "effect_description": "Pay the tax",
+      "conditions": [
+        "income > 50000",
+        "has resident"
+      ]
+    },
+    {
+      "id": "ban",
+      "title": "Ban",
+      "version": 1,
+      "effect_type": "prohibition",
+      "effect_description": "Sell alcohol",
+      "conditions": [
+        "age < 20"
+      ]
+    }
+  ]
+}

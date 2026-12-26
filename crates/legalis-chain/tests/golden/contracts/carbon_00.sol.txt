@@ -1,0 +1,66 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+/// @title Credits
+/// @notice Register of carbon credits (removal of carbon)
+/// @dev The admin confirms that a credit stands in a registry under a serial, and that nobody
+/// else can use it there. The contract trusts the admin with this.
+contract Credits {
+    struct CarbonCredit {
+        address issuer;
+        uint256 tokens;
+        /// @dev Hash of the name of the registry and the serial there
+        bytes32 registryEntry;
+        uint256 issuedAt;
+        bool verified;
+    }
+
+    /// @notice CO2 equivalent of a token in kilograms
+    uint256 public constant CO2_PER_TOKEN = 1000;
+    mapping(uint256 => CarbonCredit) public credits;
+    uint256 public totalCredits;
+    mapping(uint256 creditId => mapping(address holder => uint256)) public balanceOf;
+    /// @notice Whether a registry entry is used up by a verified credit
+    mapping(bytes32 => bool) public registryEntryUsed;
+    address public immutable admin;
+
+    event CreditIssued(uint256 indexed creditId, address indexed issuer, uint256 tokens, bytes32 registryEntry);
+    event CreditVerified(uint256 indexed creditId);
+    event CreditTransferred(uint256 indexed creditId, address indexed from, address indexed to, uint256 tokens);
+
+    constructor() {
+        admin = msg.sender;
+    }
+
+    /// @notice Enter a credit. It is worth nothing before it is verified.
+    function issueCredit(uint256 tokens, bytes32 registryEntry) external returns (uint256 creditId) {
+        require(tokens > 0 && tokens <= type(uint128).max, "Invalid amount");
+        require(registryEntry != bytes32(0), "Registry entry required");
+        creditId = totalCredits++;
+        credits[creditId] = CarbonCredit(msg.sender, tokens, registryEntry, block.timestamp, false);
+        emit CreditIssued(creditId, msg.sender, tokens, registryEntry);
+    }
+
+    /// @notice Verify a credit. Its issuer gets the tokens.
+    function verifyCredit(uint256 creditId) external {
+        require(msg.sender == admin, "Not authorized");
+        CarbonCredit storage credit = credits[creditId];
+        require(credit.issuer != address(0), "No such credit");
+        require(!credit.verified, "Already verified");
+        require(!registryEntryUsed[credit.registryEntry], "Registry entry already used");
+        credit.verified = true;
+        registryEntryUsed[credit.registryEntry] = true;
+        balanceOf[creditId][credit.issuer] = credit.tokens;
+        emit CreditVerified(creditId);
+        emit CreditTransferred(creditId, address(0), credit.issuer, credit.tokens);
+    }
+
+    /// @notice Give tokens of a credit to another account
+    function transferCredit(uint256 creditId, address to, uint256 tokens) external {
+        require(to != address(0), "Invalid recipient");
+        require(tokens > 0 && balanceOf[creditId][msg.sender] >= tokens, "Not enough tokens");
+        balanceOf[creditId][msg.sender] -= tokens;
+        balanceOf[creditId][to] += tokens;
+        emit CreditTransferred(creditId, msg.sender, to, tokens);
+    }
+}

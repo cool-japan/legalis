@@ -798,7 +798,10 @@ pub mod datagov {
             triples.push(Triple {
                 subject: self.dataset.uri.clone(),
                 predicate: "dcat:contactPoint".to_string(),
-                object: RdfValue::Uri(format!("mailto:{}", self.contact_email)),
+                object: RdfValue::Uri(format!(
+                    "mailto:{}",
+                    crate::iri::encode_path(&self.contact_email)
+                )),
             });
 
             triples

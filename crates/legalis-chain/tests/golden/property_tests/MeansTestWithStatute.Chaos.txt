@@ -1,0 +1,283 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+import {Test} from "forge-std/Test.sol";
+import {MeansTest} from "../src/MeansTest.sol";
+
+// Random sequences of calls for MeansTest, derived from its source.
+// Run with: forge test --match-contract MeansTestChaosTest
+
+address constant OWNER = address(0xA11CE);
+address constant STRANGER = address(0xBAD);
+
+/// A stranger that makes its call once more while it is paid
+contract MeansTestReentrant {
+    address private immutable target;
+    bytes private again;
+
+    constructor(address contractUnderTest) {
+        target = contractUnderTest;
+    }
+
+    function arm(bytes memory data) external {
+        again = data;
+    }
+
+    receive() external payable {
+        bytes memory data = again;
+        if (data.length == 0) return;
+        delete again;
+        (bool accepted, ) = target.call(data);
+        accepted;
+    }
+}
+
+/// Calls that Foundry puts together at random
+contract MeansTestChaos is Test {
+    MeansTest internal immutable target;
+    MeansTestReentrant internal immutable reentrant;
+    /// The first promise that a call has broken
+    string public broken;
+    /// All the ether that the strangers had at the start
+    uint256 public startCapital;
+    /// How often the owner applied the effect to each beneficiary
+    mapping(address => uint256) public applied;
+
+    constructor(MeansTest contractUnderTest) {
+        target = contractUnderTest;
+        reentrant = new MeansTestReentrant(address(contractUnderTest));
+        for (uint256 i = 0; i < 4; i++) vm.deal(stranger(i), 1000 ether);
+        startCapital = capital();
+    }
+
+    /// Four strangers, one of them a contract that calls back
+    function stranger(uint256 seed) public view returns (address) {
+        return seed % 4 == 0 ? address(reentrant) : address(uint160(0xC0000 + seed % 4));
+    }
+
+    function beneficiary(uint256 seed) public pure returns (address) {
+        return address(uint160(0xBE0000 + seed % 4));
+    }
+
+    /// All the ether that the strangers have now
+    function capital() public view returns (uint256 sum) {
+        for (uint256 i = 0; i < 4; i++) sum += stranger(i).balance;
+    }
+
+    /// An address for a parameter: a stranger more often than not
+    function _account(uint256 seed) private view returns (address) {
+        return seed % 3 == 0 ? beneficiary(seed / 3) : stranger(seed / 3);
+    }
+
+    function _note(string memory found) private {
+        if (bytes(broken).length == 0) broken = found;
+    }
+
+    /// Time and blocks go on, by seconds or by years
+    function passTime(uint256 seconds_, uint256 blocks) public {
+        vm.warp(block.timestamp + (seconds_ % 2 == 0 ? seconds_ % 1 hours : seconds_ % 1000 days));
+        vm.roll(block.number + blocks % 100000);
+    }
+
+    function stranger_applyEffect(uint256 seed, address a0) public {
+        address caller = stranger(seed);
+        bytes memory data = abi.encodeWithSignature("applyEffect(address)", _account(uint160(a0)));
+        if (caller == address(reentrant)) reentrant.arm(data);
+        vm.prank(caller);
+        (bool accepted, ) = address(target).call(data);
+        if (accepted) _note("a stranger may call applyEffect(address)");
+    }
+
+    function owner_applyEffect(uint256 seed) public {
+        address who = beneficiary(seed);
+        address owner = target.owner();
+        vm.prank(owner);
+        target.applyEffect(who);
+        applied[who]++;
+    }
+
+    /// Whatever was called before, checkEligibility accepts exactly the facts that meet the rule
+    function rule_checkEligibility(Facts memory f, uint256 seed) public {
+        _aim(f, seed);
+        bool wanted;
+        try this.expected(f) returns (bool answer) {
+            wanted = answer;
+        } catch {}
+        (bool accepted, bytes memory result) = address(target).call(
+            abi.encodeWithSignature("checkEligibility(uint256,string,uint256,bool,bool,uint256,uint256,uint256)", f.age, f.attr_class, f.duration_years, f.has_class, f.has_disability_card_1ae62388, f.income, f.num_assets, f.num_debts)
+        );
+        accepted = accepted && abi.decode(result, (bool));
+        if (accepted != wanted) _note("checkEligibility does not follow the rule");
+    }
+
+    struct Facts {
+        uint256 age;
+        string attr_class;
+        uint256 duration_years;
+        bool has_class;
+        bool has_disability_card_1ae62388;
+        uint256 income;
+        uint256 num_assets;
+        uint256 num_debts;
+    }
+
+    /// The rule of the statute
+    function expected(Facts memory f) external view returns (bool) {
+        return (((f.age >= 65) ? uint256(5) : uint256(0)) + ((f.has_disability_card_1ae62388) ? uint256(3) : uint256(0)) + ((f.income <= 10000) ? uint256(2) : uint256(0)) >= 5) && (2 * f.num_assets < f.num_debts + 3000) && (f.income != 2000) && (f.duration_years == 3) && (f.num_assets <= 1525) && (block.timestamp <= 1962255844) && (block.timestamp >= 1704067200) && (!f.has_class || (keccak256(bytes(f.attr_class)) != 0xf73fdb35152ce6e1f5faa0cb05256df9b576f1f2bdb022521bf224a1bcb3a991));
+    }
+
+    /// Looks for facts that the rule accepts, and changes one of them. A change that
+    /// meets fewer conditions than before is taken back.
+    function _aim(Facts memory f, uint256 seed) private {
+        uint256[] memory seeds = new uint256[](9);
+        for (uint256 i = 0; i < 9; i++) {
+            seeds[i] = uint256(keccak256(abi.encode(seed, i)));
+            _vary(f, i, seeds[i]);
+        }
+        uint256 best = _met(f);
+        for (uint256 step = 9; step < 128 && best < 8; step++) {
+            uint256 which = step % 9;
+            uint256 next = uint256(keccak256(abi.encode(seed, step)));
+            _vary(f, which, next);
+            uint256 count = _met(f);
+            if (count < best) {
+                _vary(f, which, seeds[which]);
+            } else {
+                best = count;
+                seeds[which] = next;
+            }
+        }
+        _vary(f, seed % 9, uint256(keccak256(abi.encode(seed))));
+    }
+
+    function _met(Facts memory f) private view returns (uint256) {
+        try this.conditionsMet(f) returns (uint256 count) {
+            return count;
+        } catch {
+            return 0;
+        }
+    }
+
+    /// How many conditions of the rule the facts meet
+    function conditionsMet(Facts memory f) external view returns (uint256 count) {
+        if (((f.age >= 65) ? uint256(5) : uint256(0)) + ((f.has_disability_card_1ae62388) ? uint256(3) : uint256(0)) + ((f.income <= 10000) ? uint256(2) : uint256(0)) >= 5) count++;
+        if (2 * f.num_assets < f.num_debts + 3000) count++;
+        if (f.income != 2000) count++;
+        if (f.duration_years == 3) count++;
+        if (f.num_assets <= 1525) count++;
+        if (block.timestamp <= 1962255844) count++;
+        if (block.timestamp >= 1704067200) count++;
+        if (!f.has_class || (keccak256(bytes(f.attr_class)) != 0xf73fdb35152ce6e1f5faa0cb05256df9b576f1f2bdb022521bf224a1bcb3a991)) count++;
+    }
+
+    function _vary(Facts memory f, uint256 which, uint256 seed) private {
+        if (which == 0) {
+            uint256[] memory near = new uint256[](14);
+            near[1] = 1;
+            near[2] = 2;
+            near[3] = 3;
+            near[4] = 5;
+            near[5] = 13;
+            near[6] = 21;
+            near[7] = 32;
+            near[8] = 65;
+            near[9] = 153;
+            near[10] = 2000;
+            near[11] = 3333;
+            near[12] = 5000;
+            near[13] = 10000;
+            f.age = uint256(_near(seed, near));
+        }
+        if (which == 1) {
+            f.attr_class = "";
+            if (seed % 2 == 0) f.attr_class = "excluded";
+        }
+        if (which == 2) {
+            uint256[] memory near = new uint256[](2);
+            near[1] = 3;
+            f.duration_years = uint256(_near(seed, near));
+        }
+        if (which == 3) f.has_class = seed % 2 == 0;
+        if (which == 4) f.has_disability_card_1ae62388 = seed % 2 == 0;
+        if (which == 5) {
+            uint256[] memory near = new uint256[](14);
+            near[1] = 1;
+            near[2] = 2;
+            near[3] = 3;
+            near[4] = 5;
+            near[5] = 13;
+            near[6] = 21;
+            near[7] = 32;
+            near[8] = 65;
+            near[9] = 153;
+            near[10] = 2000;
+            near[11] = 3333;
+            near[12] = 5000;
+            near[13] = 10000;
+            f.income = uint256(_near(seed, near));
+        }
+        if (which == 6) {
+            uint256[] memory near = new uint256[](5);
+            near[1] = 2;
+            near[2] = 1500;
+            near[3] = 1525;
+            near[4] = 3000;
+            f.num_assets = uint256(_near(seed, near));
+        }
+        if (which == 7) {
+            uint256[] memory near = new uint256[](4);
+            near[1] = 2;
+            near[2] = 1500;
+            near[3] = 3000;
+            f.num_debts = uint256(_near(seed, near));
+        }
+        if (which == 8) {
+            uint256[] memory near = new uint256[](3);
+            near[1] = 1704067200;
+            near[2] = 1962255844;
+            vm.warp(_near(seed, near));
+        }
+    }
+
+    /// One of the numbers, one more or less, or any other number
+    function _near(uint256 seed, uint256[] memory near) private pure returns (uint256) {
+        uint256 pick = seed % (4 * near.length);
+        if (pick >= 3 * near.length) return seed >> 128;
+        uint256 number = near[pick / 3] + pick % 3;
+        return number == 0 ? 0 : number - 1;
+    }
+}
+
+contract MeansTestChaosTest is Test {
+    MeansTestChaos internal chaos;
+    MeansTest internal target;
+    address internal owner;
+
+    function setUp() public {
+        vm.startPrank(OWNER);
+        target = new MeansTest();
+        vm.stopPrank();
+        owner = target.owner();
+        chaos = new MeansTestChaos(target);
+        vm.deal(address(target), 100 ether);
+        targetContract(address(chaos));
+    }
+
+    /// No stranger did what only the owner may do, and the rule stayed the same
+    function invariant_noPromiseIsBroken() public view {
+        assertEq(chaos.broken(), "");
+    }
+
+    /// No call changes the owner
+    function invariant_ownerStays() public view {
+        assertEq(target.owner(), owner);
+    }
+
+    /// The record holds what the owner applied, and nothing else
+    function invariant_recordIsOfTheOwner() public view {
+        for (uint256 i = 0; i < 4; i++) {
+            address who = chaos.beneficiary(i);
+            assertEq(target.eligible(who), chaos.applied(who) > 0);
+        }
+    }
+}

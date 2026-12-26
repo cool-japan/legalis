@@ -30,24 +30,149 @@
 //!
 //! engine.load_script("analyzer", script).unwrap();
 //! ```
+//!
+//! # What a script returns
+//!
+//! A map with `severity` and `message` (one finding), or with `findings` (an
+//! array of maps with `severity`, `message` and optionally `category`, as
+//! `create_finding` makes them), and optionally `metadata` (a map) and
+//! `confidence` (a number from 0 to 1; a script that gives none is taken at
+//! its word: 1).
+//!
+//! # Limits
+//!
+//! A script runs under [`ScriptLimits`] and is stopped with
+//! [`PluginError::ExecutionFailed`] when it exceeds one of them. The time
+//! limit cannot be caught by `try`. A script has no file system, no network,
+//! no `import`, no `eval` and no `sleep`; what it prints is discarded.
 
 use crate::StatuteDiff;
 use crate::plugins::{AnalysisResult, Finding, FindingSeverity, PluginError};
-use rhai::{AST, Dynamic, Engine, Map, Scope};
+use rhai::module_resolvers::DummyModuleResolver;
+use rhai::{AST, Array, Dynamic, Engine, EvalAltResult, FLOAT, INT, Map, Scope};
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
+
+/// Largest confidence a script can report, and the one it gets by default.
+const FULL_CONFIDENCE: f64 = 1.0;
+
+/// Limits of a script run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ScriptLimits {
+    /// Wall-clock time of one run.
+    pub timeout: Duration,
+    /// Operations of one run.
+    pub max_operations: u64,
+    /// Nesting of function calls.
+    pub max_call_depth: usize,
+    /// Nesting of expressions.
+    pub max_expression_depth: usize,
+    /// Length of a string in bytes.
+    pub max_string_size: usize,
+    /// Number of elements of an array or of a map.
+    pub max_collection_size: usize,
+    /// Length of the source text in bytes.
+    pub max_source_size: usize,
+}
+
+impl Default for ScriptLimits {
+    fn default() -> Self {
+        Self {
+            timeout: Duration::from_secs(5),
+            max_operations: 10_000_000,
+            max_call_depth: 64,
+            max_expression_depth: 64,
+            max_string_size: 1 << 20,
+            max_collection_size: 100_000,
+            max_source_size: 1 << 20,
+        }
+    }
+}
+
+impl ScriptLimits {
+    /// The default limits with another time limit.
+    #[must_use]
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    /// The default limits with another number of operations. Zero allows no
+    /// operation; there is no way to ask for an unlimited run.
+    #[must_use]
+    pub fn with_max_operations(mut self, max_operations: u64) -> Self {
+        self.max_operations = max_operations;
+        self
+    }
+
+    fn apply(&self, engine: &mut Engine) {
+        // Rhai reads 0 as "unlimited".
+        engine
+            .set_max_operations(self.max_operations.max(1))
+            .set_max_call_levels(self.max_call_depth.max(1))
+            .set_max_expr_depths(
+                self.max_expression_depth.max(1),
+                self.max_expression_depth.max(1),
+            )
+            .set_max_string_size(self.max_string_size.max(1))
+            .set_max_array_size(self.max_collection_size.max(1))
+            .set_max_map_size(self.max_collection_size.max(1))
+            .set_module_resolver(DummyModuleResolver::new())
+            .set_max_modules(0);
+        engine.disable_symbol("eval");
+        engine.on_print(|_| {});
+        engine.on_debug(|_, _, _| {});
+        // The `sleep` of the standard package blocks the thread, where no
+        // limit is checked.
+        engine.register_fn("sleep", |_: INT| no_sleep());
+        engine.register_fn("sleep", |_: FLOAT| no_sleep());
+    }
+}
+
+fn no_sleep() -> Result<(), Box<EvalAltResult>> {
+    Err("sleep is not available to scripts".into())
+}
 
 /// A scripting engine for custom diff analysis.
 pub struct ScriptEngine {
-    engine: Engine,
-    scripts: Arc<RwLock<HashMap<String, AST>>>,
+    limits: ScriptLimits,
+    scripts: HashMap<String, AST>,
 }
 
 impl ScriptEngine {
-    /// Creates a new script engine.
+    /// Creates a new script engine with the default limits.
     #[must_use]
     pub fn new() -> Self {
+        Self::with_limits(ScriptLimits::default())
+    }
+
+    /// Creates a new script engine with the given limits.
+    #[must_use]
+    pub fn with_limits(limits: ScriptLimits) -> Self {
+        Self {
+            limits,
+            scripts: HashMap::new(),
+        }
+    }
+
+    /// The limits every run of this engine is under.
+    #[must_use]
+    pub fn limits(&self) -> &ScriptLimits {
+        &self.limits
+    }
+
+    /// An engine for one run: the deadline counts from here.
+    fn runtime(&self) -> Engine {
         let mut engine = Engine::new();
+        self.limits.apply(&mut engine);
+        let started = Instant::now();
+        let timeout = self.limits.timeout;
+        engine.on_progress(move |operations| {
+            // Once passed, the deadline stays passed: no `catch` continues.
+            (operations % 64 == 0 && started.elapsed() >= timeout)
+                .then(|| Dynamic::from("time limit"))
+        });
 
         // Register custom types
         engine.register_type::<ScriptDiff>();
@@ -59,7 +184,9 @@ impl ScriptEngine {
         engine.register_get("statute_id", |diff: &mut ScriptDiff| {
             diff.statute_id.clone()
         });
-        engine.register_get("changes", |diff: &mut ScriptDiff| diff.changes.clone());
+        engine.register_get("changes", |diff: &mut ScriptDiff| -> Array {
+            diff.changes.iter().cloned().map(Dynamic::from).collect()
+        });
         engine.register_get("impact", |diff: &mut ScriptDiff| diff.impact.clone());
 
         // Register getters for ScriptChange
@@ -89,64 +216,86 @@ impl ScriptEngine {
         engine.register_fn("create_finding", create_finding);
         engine.register_fn("create_result", create_analysis_result);
 
-        Self {
-            engine,
-            scripts: Arc::new(RwLock::new(HashMap::new())),
-        }
+        engine
     }
 
     /// Loads a script into the engine.
+    ///
+    /// # Errors
+    ///
+    /// [`PluginError::InitializationFailed`] when the source is longer than
+    /// [`ScriptLimits::max_source_size`] or does not compile.
     pub fn load_script(&mut self, name: &str, script: &str) -> Result<(), PluginError> {
-        let ast = self.engine.compile(script).map_err(|e| {
+        if script.len() > self.limits.max_source_size {
+            return Err(PluginError::InitializationFailed(format!(
+                "Script is {} bytes long, the limit is {}",
+                script.len(),
+                self.limits.max_source_size
+            )));
+        }
+        let ast = self.runtime().compile(script).map_err(|e| {
             PluginError::InitializationFailed(format!("Script compilation failed: {e}"))
         })?;
-
-        let mut scripts = self.scripts.write().expect("rwlock write poisoned");
-        scripts.insert(name.to_string(), ast);
-
+        self.scripts.insert(name.to_string(), ast);
         Ok(())
     }
 
+    fn script(&self, name: &str) -> Result<&AST, PluginError> {
+        self.scripts
+            .get(name)
+            .ok_or_else(|| PluginError::NotFound(name.to_string()))
+    }
+
     /// Executes a script function with a diff.
+    ///
+    /// # Errors
+    ///
+    /// [`PluginError::NotFound`] for an unknown script,
+    /// [`PluginError::ExecutionFailed`] when the script fails, exceeds a limit
+    /// or returns something that is not a result.
     pub fn execute(
         &self,
         script_name: &str,
         function_name: &str,
         diff: &StatuteDiff,
     ) -> Result<AnalysisResult, PluginError> {
-        let scripts = self.scripts.read().expect("rwlock read poisoned");
-        let ast = scripts
-            .get(script_name)
-            .ok_or_else(|| PluginError::NotFound(script_name.to_string()))?;
-
+        let ast = self.script(script_name)?;
         let script_diff = ScriptDiff::from_statute_diff(diff);
-
-        let mut scope = Scope::new();
-
         let result: Dynamic = self
-            .engine
-            .call_fn(&mut scope, ast, function_name, (script_diff,))
-            .map_err(|e| PluginError::ExecutionFailed(format!("Script execution failed: {e}")))?;
-
-        // Convert result to AnalysisResult
+            .runtime()
+            .call_fn(&mut Scope::new(), ast, function_name, (script_diff,))
+            .map_err(|e| self.failure("Script execution failed", &e))?;
         self.convert_result(result, script_name)
     }
 
     /// Evaluates an expression with a diff.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::execute`], except that any value is a valid result.
     pub fn evaluate(&self, script_name: &str, diff: &StatuteDiff) -> Result<Dynamic, PluginError> {
-        let scripts = self.scripts.read().expect("rwlock read poisoned");
-        let ast = scripts
-            .get(script_name)
-            .ok_or_else(|| PluginError::NotFound(script_name.to_string()))?;
-
-        let script_diff = ScriptDiff::from_statute_diff(diff);
-
+        let ast = self.script(script_name)?;
         let mut scope = Scope::new();
-        scope.push("diff", script_diff);
-
-        self.engine
+        scope.push("diff", ScriptDiff::from_statute_diff(diff));
+        self.runtime()
             .eval_ast_with_scope(&mut scope, ast)
-            .map_err(|e| PluginError::ExecutionFailed(format!("Evaluation failed: {e}")))
+            .map_err(|e| self.failure("Evaluation failed", &e))
+    }
+
+    fn failure(&self, what: &str, error: &EvalAltResult) -> PluginError {
+        let reason = match error.unwrap_inner() {
+            EvalAltResult::ErrorTerminated(..) => {
+                format!("time limit of {:?} exceeded", self.limits.timeout)
+            }
+            EvalAltResult::ErrorTooManyOperations(..) => {
+                format!(
+                    "limit of {} operations exceeded",
+                    self.limits.max_operations
+                )
+            }
+            _ => error.to_string(),
+        };
+        PluginError::ExecutionFailed(format!("{what}: {reason}"))
     }
 
     /// Converts a dynamic result to an AnalysisResult.
@@ -155,55 +304,70 @@ impl ScriptEngine {
         result: Dynamic,
         script_name: &str,
     ) -> Result<AnalysisResult, PluginError> {
-        if let Some(map) = result.try_cast::<Map>() {
-            let mut findings = Vec::new();
-            let mut metadata = HashMap::new();
-
-            if let Some(severity) = map
-                .get("severity")
-                .and_then(|v| v.clone().try_cast::<String>())
-                && let Some(message) = map
-                    .get("message")
-                    .and_then(|v| v.clone().try_cast::<String>())
-            {
-                let finding_severity = match severity.to_lowercase().as_str() {
-                    "critical" => FindingSeverity::Critical,
-                    "high" => FindingSeverity::High,
-                    "medium" => FindingSeverity::Medium,
-                    "low" => FindingSeverity::Low,
-                    _ => FindingSeverity::Info,
-                };
-
-                findings.push(Finding {
-                    severity: finding_severity,
-                    category: script_name.to_string(),
-                    message,
-                    location: None,
-                    suggestion: None,
-                });
-            }
-
-            if let Some(meta) = map
-                .get("metadata")
-                .and_then(|v| v.clone().try_cast::<Map>())
-            {
-                for (key, value) in meta {
-                    metadata.insert(key.to_string(), value.to_string());
-                }
-            }
-
-            Ok(AnalysisResult {
-                plugin_name: format!("script:{script_name}"),
-                findings,
-                confidence: 0.85,
-                metadata,
-            })
-        } else {
-            Err(PluginError::ExecutionFailed(
+        let Some(map) = result.try_cast::<Map>() else {
+            return Err(PluginError::ExecutionFailed(
                 "Script must return a map with severity and message".to_string(),
-            ))
+            ));
+        };
+        let mut findings: Vec<Finding> = finding(&map, script_name).into_iter().collect();
+        if let Some(list) = map.get("findings") {
+            let list = list.clone().into_typed_array::<Map>().map_err(|_| {
+                PluginError::ExecutionFailed("findings must be an array of maps".to_string())
+            })?;
+            for item in &list {
+                findings.push(finding(item, script_name).ok_or_else(|| {
+                    PluginError::ExecutionFailed(
+                        "Every finding needs a severity and a message".to_string(),
+                    )
+                })?);
+            }
         }
+        let metadata = map
+            .get("metadata")
+            .and_then(|v| v.clone().try_cast::<Map>())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect();
+        let confidence = match map.get("confidence") {
+            None => FULL_CONFIDENCE,
+            Some(value) => value
+                .as_float()
+                .or_else(|_| value.as_int().map(|whole| whole as f64))
+                .ok()
+                .filter(|value| (0.0..=FULL_CONFIDENCE).contains(value))
+                .ok_or_else(|| {
+                    PluginError::ExecutionFailed(
+                        "confidence must be a number from 0 to 1".to_string(),
+                    )
+                })?,
+        };
+        Ok(AnalysisResult {
+            plugin_name: format!("script:{script_name}"),
+            findings,
+            confidence,
+            metadata,
+        })
     }
+}
+
+/// The finding a map describes; `None` without a severity and a message.
+fn finding(map: &Map, script_name: &str) -> Option<Finding> {
+    let text = |key: &str| map.get(key).and_then(|v| v.clone().try_cast::<String>());
+    let severity = match text("severity")?.to_lowercase().as_str() {
+        "critical" => FindingSeverity::Critical,
+        "high" => FindingSeverity::High,
+        "medium" => FindingSeverity::Medium,
+        "low" => FindingSeverity::Low,
+        _ => FindingSeverity::Info,
+    };
+    Some(Finding {
+        severity,
+        category: text("category").unwrap_or_else(|| script_name.to_string()),
+        message: text("message")?,
+        location: None,
+        suggestion: None,
+    })
 }
 
 impl Default for ScriptEngine {
@@ -271,7 +435,6 @@ impl From<&crate::ImpactAssessment> for ScriptImpact {
 }
 
 /// Creates a finding from script.
-#[allow(dead_code)]
 fn create_finding(severity: String, category: String, message: String) -> Map {
     let mut map = Map::new();
     map.insert("severity".into(), severity.into());
@@ -281,8 +444,7 @@ fn create_finding(severity: String, category: String, message: String) -> Map {
 }
 
 /// Creates an analysis result from script.
-#[allow(dead_code)]
-fn create_analysis_result(findings: Vec<Map>, metadata: Map) -> Map {
+fn create_analysis_result(findings: Array, metadata: Map) -> Map {
     let mut result = Map::new();
     result.insert("findings".into(), findings.into());
     result.insert("metadata".into(), metadata.into());
@@ -344,6 +506,85 @@ mod tests {
         assert_eq!(result.findings[0].message, "Test message");
     }
 
+    fn error_of(script: &str, limits: ScriptLimits) -> String {
+        let mut engine = ScriptEngine::with_limits(limits);
+        engine.load_script("s", script).unwrap();
+        match engine.execute("s", "f", &create_test_diff()) {
+            Err(PluginError::ExecutionFailed(reason)) => reason,
+            other => panic!("not stopped: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_script_is_stopped_at_every_limit() {
+        let few = || ScriptLimits::default().with_max_operations(10_000);
+        assert!(error_of("fn f(d) { loop {} }", few()).contains("10000 operations"));
+        let caught = "fn f(d) { loop { try { loop {} } catch { } } }";
+        assert!(error_of(caught, few()).contains("operations"));
+        let no_time = || {
+            ScriptLimits::default()
+                .with_timeout(Duration::ZERO)
+                .with_max_operations(u64::MAX)
+        };
+        assert!(error_of("fn f(d) { loop {} }", no_time()).contains("time limit"));
+        assert!(error_of(caught, no_time()).contains("time limit"));
+        assert!(!error_of("fn f(d) { f(d) }", few()).is_empty());
+        let doubling = |start: &str| format!("fn f(d) {{ let x = {start}; loop {{ x += x; }} }}");
+        assert!(error_of(&doubling("\"abcdefgh\""), few()).contains("too large"));
+        assert!(error_of(&doubling("[1, 2, 3]"), few()).contains("too large"));
+    }
+
+    #[test]
+    fn a_script_cannot_sleep_import_or_evaluate_text() {
+        let limits = ScriptLimits::default;
+        for sleeping in [
+            "sleep(1000000)",
+            "sleep(1000000.0)",
+            "call(\"sleep\", 1000000)",
+            "Fn(\"sleep\").call(1000000)",
+        ] {
+            let script = format!("fn f(d) {{ {sleeping} }}");
+            let mut engine = ScriptEngine::with_limits(limits());
+            if engine.load_script("s", &script).is_ok() {
+                assert!(engine.execute("s", "f", &create_test_diff()).is_err());
+            }
+        }
+        let mut engine = ScriptEngine::new();
+        assert!(engine.load_script("s", "fn f(d) { eval(\"1\") }").is_err());
+        let import = "import \"x\" as x; fn f(d) { 1 }";
+        assert!(
+            engine.load_script("s", import).is_err()
+                || engine.evaluate("s", &create_test_diff()).is_err()
+        );
+        let long = " ".repeat(limits().max_source_size + 1);
+        assert!(engine.load_script("long", &long).is_err());
+    }
+
+    #[test]
+    fn a_script_reads_the_changes_and_returns_findings() {
+        let mut engine = ScriptEngine::new();
+        engine
+            .load_script(
+                "s",
+                r#"fn f(diff) {
+                    let findings = [];
+                    for change in diff.changes {
+                        findings.push(create_finding("high", change.change_type, change.description));
+                    }
+                    let result = create_result(findings, #{ count: diff.changes.len() });
+                    result.confidence = 0.5;
+                    result
+                }"#,
+            )
+            .unwrap();
+        let result = engine.execute("s", "f", &create_test_diff()).unwrap();
+        assert_eq!(result.findings.len(), 2);
+        assert_eq!(result.findings[1].category, "Added");
+        assert_eq!(result.findings[1].message, "Income requirement added");
+        assert_eq!(result.metadata["count"], "2");
+        assert!((result.confidence - 0.5).abs() < f64::EPSILON);
+    }
+
     #[test]
     fn test_script_analyzer() {
         let script = r#"
@@ -370,7 +611,6 @@ mod tests {
         assert_eq!(result.findings.len(), 1);
     }
 
-    #[allow(dead_code)]
     fn create_test_diff() -> StatuteDiff {
         StatuteDiff {
             statute_id: "test-123".to_string(),

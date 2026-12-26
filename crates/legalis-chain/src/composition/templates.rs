@@ -11,7 +11,10 @@
 
 use std::collections::BTreeMap;
 
+use num_bigint::BigUint;
+
 use crate::functions::ChainResult;
+use crate::ident::{checked_address, checked_name, comment, quoted};
 use crate::types_19::{ChainError, GeneratedContract, TargetPlatform};
 
 /// The value-domain a template parameter accepts.
@@ -20,13 +23,17 @@ use crate::types_19::{ChainError, GeneratedContract, TargetPlatform};
 /// are rejected before any source is produced.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ParamKind {
-    /// A Solidity identifier (`[A-Za-z_][A-Za-z0-9_]*`) — contract/symbol names.
+    /// An identifier (`[A-Za-z_][A-Za-z0-9_]*`, at most 128 characters, not a
+    /// reserved word) — contract/symbol names.
     Identifier,
-    /// A non-negative decimal integer literal.
+    /// A decimal integer literal below 2^256, without leading zeros.
     UnsignedInt,
-    /// A 20-byte `0x`-prefixed hex address.
+    /// A 20-byte `0x`-prefixed hex address; one in mixed case needs the right
+    /// EIP-55 checksum. It is rendered with its checksum.
     Address,
-    /// Free-form text (e.g. a token name); only emptiness is rejected.
+    /// Free-form text (e.g. a token name); only emptiness is rejected. Its
+    /// placeholder has to stand in a string literal in double quotes or in a line
+    /// comment, where the text is rendered so that it cannot end either.
     Text,
     /// A boolean rendered as `true`/`false`.
     Boolean,
@@ -40,11 +47,15 @@ impl ParamKind {
     /// Returns [`ChainError::GenerationError`] describing the mismatch.
     pub fn validate(self, name: &str, value: &str) -> ChainResult<()> {
         let ok = match self {
-            ParamKind::Identifier => is_solidity_identifier(value),
+            ParamKind::Identifier => checked_name(name, value).is_ok(),
             ParamKind::UnsignedInt => {
-                !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit())
+                !value.is_empty()
+                    && value.len() <= 78
+                    && value.bytes().all(|byte| byte.is_ascii_digit())
+                    && (value == "0" || !value.starts_with('0'))
+                    && BigUint::parse_bytes(value.as_bytes(), 10).is_some_and(|n| n.bits() <= 256)
             }
-            ParamKind::Address => is_hex_address(value),
+            ParamKind::Address => checked_address(name, value).is_ok(),
             ParamKind::Text => !value.trim().is_empty(),
             ParamKind::Boolean => value == "true" || value == "false",
         };
@@ -104,14 +115,15 @@ impl ContractTemplate {
         for key in values.keys() {
             if !self.params.iter().any(|param| &param.name == key) {
                 return Err(ChainError::GenerationError(format!(
-                    "template '{}' has no parameter named '{key}'",
-                    self.id
+                    "template '{}' has no parameter named '{}'",
+                    self.id,
+                    comment(key)
                 )));
             }
         }
 
         // Resolve every parameter to a concrete, validated value.
-        let mut resolved: BTreeMap<String, String> = BTreeMap::new();
+        let mut resolved: BTreeMap<&str, (ParamKind, String)> = BTreeMap::new();
         for param in &self.params {
             let value = match values.get(&param.name) {
                 Some(supplied) => supplied.clone(),
@@ -123,22 +135,16 @@ impl ContractTemplate {
                 })?,
             };
             param.kind.validate(&param.name, &value)?;
-            resolved.insert(param.name.clone(), value);
+            let value = match param.kind {
+                ParamKind::Address => checked_address(&param.name, &value)?,
+                _ => value,
+            };
+            resolved.insert(&param.name, (param.kind, value));
         }
 
-        // Expand placeholders.
-        let mut source = self.body.clone();
-        for (name, value) in &resolved {
-            source = source.replace(&format!("{{{{{name}}}}}"), value);
-        }
-        if let Some(unfilled) = find_remaining_placeholder(&source) {
-            return Err(ChainError::GenerationError(format!(
-                "template '{}' left placeholder '{{{{{unfilled}}}}}' unexpanded",
-                self.id
-            )));
-        }
+        let source = self.fill(&resolved)?;
 
-        let name = resolved.get(&self.name_param).cloned().ok_or_else(|| {
+        let (_, name) = resolved.remove(self.name_param.as_str()).ok_or_else(|| {
             ChainError::GenerationError(format!(
                 "template '{}' name_param '{}' is not a declared parameter",
                 self.id, self.name_param
@@ -152,6 +158,76 @@ impl ContractTemplate {
             abi: None,
             deployment_script: None,
         })
+    }
+
+    /// The body with the values in place of the placeholders, in one pass:
+    /// what looks like a placeholder in a value stays as it is.
+    fn fill(&self, values: &BTreeMap<&str, (ParamKind, String)>) -> ChainResult<String> {
+        let refuse = |name: &str, why: &str| {
+            ChainError::GenerationError(format!(
+                "template '{}' left placeholder '{{{{{}}}}}' unexpanded: {why}",
+                comment(&self.id),
+                comment(name)
+            ))
+        };
+        let mut out = String::with_capacity(self.body.len());
+        let mut line_start = 0;
+        let mut rest = self.body.as_str();
+        while let Some(open) = rest.find("{{") {
+            let Some(length) = rest[open + 2..].find("}}") else {
+                break;
+            };
+            let name = &rest[open + 2..open + 2 + length];
+            if let Some(newline) = rest[..open].rfind('\n') {
+                line_start = self.body.len() - rest.len() + newline + 1;
+            }
+            let at = self.body.len() - rest.len() + open;
+            out.push_str(&rest[..open]);
+            let (kind, value) = values
+                .get(name)
+                .ok_or_else(|| refuse(name, "it is not a declared parameter"))?;
+            match (kind, surroundings(&self.body[line_start..at])) {
+                (ParamKind::Text, Surroundings::Literal) => out.push_str(&quoted(value)),
+                (ParamKind::Text, Surroundings::Comment) => out.push_str(&comment(value)),
+                (ParamKind::Text, Surroundings::Code) => {
+                    return Err(refuse(
+                        name,
+                        "a text can stand only in a string literal or a line comment",
+                    ));
+                }
+                _ => out.push_str(value),
+            }
+            rest = &rest[open + 4 + length..];
+        }
+        out.push_str(rest);
+        Ok(out)
+    }
+}
+
+enum Surroundings {
+    Code,
+    Literal,
+    Comment,
+}
+
+/// Where the end of the first part of a line stands.
+fn surroundings(line: &str) -> Surroundings {
+    let mut literal = false;
+    let mut characters = line.chars().peekable();
+    while let Some(c) = characters.next() {
+        match c {
+            '\\' if literal => {
+                characters.next();
+            }
+            '"' => literal = !literal,
+            '/' if !literal && characters.peek() == Some(&'/') => return Surroundings::Comment,
+            _ => {}
+        }
+    }
+    if literal {
+        Surroundings::Literal
+    } else {
+        Surroundings::Code
     }
 }
 
@@ -224,9 +300,9 @@ impl TemplateLibrary {
         id: &str,
         values: &BTreeMap<String, String>,
     ) -> ChainResult<GeneratedContract> {
-        let template = self
-            .get(id)
-            .ok_or_else(|| ChainError::GenerationError(format!("unknown template: '{id}'")))?;
+        let template = self.get(id).ok_or_else(|| {
+            ChainError::GenerationError(format!("unknown template: '{}'", comment(id)))
+        })?;
         template.render(values)
     }
 
@@ -251,32 +327,6 @@ impl TemplateLibrary {
         }
         library
     }
-}
-
-/// Returns whether `value` is a valid Solidity identifier.
-fn is_solidity_identifier(value: &str) -> bool {
-    let mut chars = value.chars();
-    match chars.next() {
-        Some(first) if first.is_ascii_alphabetic() || first == '_' => {}
-        _ => return false,
-    }
-    chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
-}
-
-/// Returns whether `value` is a `0x`-prefixed 20-byte hex address.
-fn is_hex_address(value: &str) -> bool {
-    let Some(hex) = value.strip_prefix("0x") else {
-        return false;
-    };
-    hex.len() == 40 && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
-}
-
-/// Finds the first remaining `{{name}}` placeholder, if any.
-fn find_remaining_placeholder(source: &str) -> Option<String> {
-    let start = source.find("{{")?;
-    let rest = &source[start + 2..];
-    let end = rest.find("}}")?;
-    Some(rest[..end].to_string())
 }
 
 /// Builtin: capped, ownable ERC-20.
@@ -456,7 +506,8 @@ import "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 contract {{contract_name}} is ReentrancyGuard {
     address payable public immutable beneficiary;
     uint256 public immutable releaseTime;
-    bool public released;
+    /// @notice Everything that was paid out so far.
+    uint256 public released;
 
     event Released(uint256 amount);
 
@@ -468,11 +519,12 @@ contract {{contract_name}} is ReentrancyGuard {
     receive() external payable {}
 
     /// @notice Release the escrowed balance to the beneficiary after the timelock.
+    /// @dev Money that arrives later is released by another call.
     function release() external nonReentrant {
-        require(!released, "Already released");
         require(block.timestamp >= releaseTime, "Timelock active");
-        released = true; // effects before interaction
         uint256 amount = address(this).balance;
+        require(amount > 0, "Nothing to release");
+        released += amount; // effects before interaction
         (bool ok, ) = beneficiary.call{value: amount}("");
         require(ok, "Transfer failed");
         emit Released(amount);

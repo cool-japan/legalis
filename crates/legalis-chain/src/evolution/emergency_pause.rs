@@ -3,12 +3,16 @@
 //! Part of the `evolution` module. Differentiated from the existing circuit
 //! breaker generator by three properties: (1) guardians may *pause* but only
 //! governance may *unpause*, (2) every pause auto-expires after a maximum
-//! duration so a rogue guardian cannot freeze the system forever, and (3)
+//! duration, after which guardians have to wait for as long again, so that a
+//! rogue guardian cannot freeze the system forever, and (3)
 //! unpausing is subject to a mandatory cool-down.
 
-use super::{EmergencyPauseConfig, scope_constant_name, validate_emergency_pause};
+use super::{
+    EmergencyPauseConfig, distinct_constants, scope_constant_name, validate_emergency_pause,
+};
+use crate::ident::{checked_address, checked_name, quoted};
 use crate::tokenization::jurisdiction_compliance_tag;
-use crate::{ChainResult, ContractGenerator, GeneratedContract};
+use crate::{ChainError, ChainResult, ContractGenerator, GeneratedContract};
 
 impl ContractGenerator {
     /// Emits the Solidity source for a tiered emergency-pause controller.
@@ -17,6 +21,18 @@ impl ContractGenerator {
         config: &EmergencyPauseConfig,
     ) -> ChainResult<GeneratedContract> {
         validate_emergency_pause(config)?;
+        checked_name("EmergencyPauseConfig.name", &config.name)?;
+        let governance = checked_address("EmergencyPauseConfig.governance", &config.governance)?;
+        let mut guardians = Vec::with_capacity(config.guardians.len());
+        for guardian in &config.guardians {
+            let guardian = checked_address("EmergencyPauseConfig.guardians", guardian)?;
+            if guardians.contains(&guardian) {
+                return Err(ChainError::GenerationError(format!(
+                    "EmergencyPauseConfig.guardians has {guardian} twice"
+                )));
+            }
+            guardians.push(guardian);
+        }
         let compliance_tag = jurisdiction_compliance_tag(config.jurisdiction);
         let has_auto_expiry = config.max_pause_seconds > 0;
         let has_cooldown = config.unpause_delay_seconds > 0;
@@ -30,6 +46,12 @@ impl ContractGenerator {
                 .map(|scope| (scope_constant_name(scope), scope.clone()))
                 .collect()
         };
+
+        distinct_constants(
+            scope_constants
+                .iter()
+                .map(|(constant, _)| constant.as_str()),
+        )?;
 
         let mut source = String::from("// SPDX-License-Identifier: MIT\n");
         source.push_str("pragma solidity ^0.8.20;\n\n");
@@ -53,7 +75,8 @@ impl ContractGenerator {
                 config.max_pause_seconds
             ));
             source.push_str(
-                "/// @dev    so a compromised guardian cannot freeze the protocol indefinitely.\n",
+                "/// @dev    and guardians then wait as long again or until governance re-arms the scope:\n\
+                 /// @dev    guardians alone can keep a scope paused at most half of the time.\n",
             );
         } else {
             source.push_str(
@@ -86,7 +109,8 @@ impl ContractGenerator {
         source.push_str("    // Declared pause scopes.\n");
         for (constant, raw) in &scope_constants {
             source.push_str(&format!(
-                "    bytes32 public constant {constant} = keccak256(bytes(\"{raw}\"));\n"
+                "    bytes32 public constant {constant} = keccak256(bytes(\"{}\"));\n",
+                quoted(raw)
             ));
         }
         source.push('\n');
@@ -109,6 +133,7 @@ impl ContractGenerator {
         source.push_str("    event Unpaused(bytes32 indexed scope);\n");
         if has_auto_expiry {
             source.push_str("    event PauseExtended(bytes32 indexed scope, uint256 expiry);\n");
+            source.push_str("    event Rearmed(bytes32 indexed scope);\n");
         }
         if has_cooldown {
             source.push_str("    event UnpauseRequested(bytes32 indexed scope, uint256 eta);\n");
@@ -131,9 +156,9 @@ impl ContractGenerator {
         // -- Constructor -------------------------------------------------------
         source.push_str(&format!(
             "    constructor() {{\n        governance = {};\n",
-            config.governance
+            governance
         ));
-        for guardian in &config.guardians {
+        for guardian in &guardians {
             source.push_str(&format!("        isGuardian[{guardian}] = true;\n"));
         }
         for (constant, _) in &scope_constants {
@@ -182,6 +207,14 @@ impl ContractGenerator {
         source.push_str("        require(knownScope[scope], \"Pause: unknown scope\");\n");
         source.push_str("        PauseInfo storage info = pauses[scope];\n");
         source.push_str("        require(!_effectivelyPaused(info), \"Pause: already paused\");\n");
+        if has_auto_expiry {
+            source.push_str(
+                "        // Still set after an auto-expiry; governance clears it by unpause or rearm.\n",
+            );
+            source.push_str(
+                "        require(info.expiry == 0 || block.timestamp >= info.expiry + MAX_PAUSE_DURATION, \"Pause: wait after the last pause\");\n",
+            );
+        }
         source.push_str("        info.pausedAt = block.timestamp;\n");
         if has_auto_expiry {
             source.push_str("        info.expiry = block.timestamp + MAX_PAUSE_DURATION;\n");
@@ -202,6 +235,15 @@ impl ContractGenerator {
             source.push_str("        require(_effectivelyPaused(info), \"Pause: not paused\");\n");
             source.push_str("        info.expiry = block.timestamp + MAX_PAUSE_DURATION;\n");
             source.push_str("        emit PauseExtended(scope, info.expiry);\n");
+            source.push_str("    }\n\n");
+            source.push_str(
+                "    /// @notice Governance lets guardians pause again before their wait is over.\n",
+            );
+            source.push_str("    function rearm(bytes32 scope) external onlyGovernance {\n");
+            source.push_str("        PauseInfo storage info = pauses[scope];\n");
+            source.push_str("        require(info.pausedAt != 0 && !_effectivelyPaused(info), \"Pause: nothing expired\");\n");
+            source.push_str("        _clear(info);\n");
+            source.push_str("        emit Rearmed(scope);\n");
             source.push_str("    }\n\n");
         }
 

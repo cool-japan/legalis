@@ -1,0 +1,36 @@
+# @version ^0.3.0
+# @title Revocation of Licences
+# @notice Auto-generated from Legalis-RS
+
+owner: public(address)
+eligible: public(HashMap[address, bool])
+effect_applied: public(HashMap[address, bool])
+
+event EligibilityChecked:
+    entity: indexed(address)
+    result: bool
+
+event EffectApplied:
+    beneficiary: indexed(address)
+    effect_type: String[100]
+
+@external
+def __init__():
+    self.owner = msg.sender
+
+# Inputs:
+@external
+def check_eligibility() -> bool:
+    """Check if an entity meets the preconditions; reverts if it does not"""
+    log EligibilityChecked(msg.sender, True)
+    return True
+
+@external
+def apply_effect(beneficiary: address):
+    """Apply the legal effect"""
+    # Revoke: Licence to let
+    assert msg.sender == self.owner, "Only owner can apply effects"
+    assert beneficiary != empty(address), "Invalid beneficiary"
+    self.eligible[beneficiary] = False
+    self.effect_applied[beneficiary] = True
+    log EffectApplied(beneficiary, "Revoke")

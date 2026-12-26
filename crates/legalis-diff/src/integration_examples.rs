@@ -1,29 +1,43 @@
 //! Integration Examples
 //!
-//! This module provides comprehensive examples that combine multiple features
-//! of legalis-diff for real-world use cases.
+//! Examples that combine several parts of legalis-diff.
 
 use crate::{
     DiffResult, StatuteDiff,
-    cloud::{CloudStorage, CloudStorageConfig},
-    distributed::{DiffTask, DistributedCoordinator, NodeConfig, distributed_diff_batch},
+    cloud::CloudStorage,
+    digests::diff_digest,
+    distributed::{DistributedCoordinator, NodeConfig, distributed_diff_batch},
     gpu::{GpuConfig, GpuDiffEngine, gpu_diff_batch},
-    llm::{LlmAnalyzer, LlmConfig},
-    quantum::{QuantumFingerprint, QuantumSimilarityConfig, quantum_similarity},
+    llm::{LlmAnalyzer, rules},
 };
 use legalis_core::Statute;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+/// Where a pipeline keeps the diffs it computed.
+enum DiffStore {
+    /// In the pipeline, for as long as it lives.
+    Memory(HashMap<String, StatuteDiff>),
+    /// In a bucket.
+    Cloud(Box<CloudStorage>),
+}
 
 /// Comprehensive diff pipeline that combines multiple features
 pub struct ComprehensiveDiffPipeline {
     gpu_engine: GpuDiffEngine,
-    llm_analyzer: LlmAnalyzer,
-    cloud_storage: CloudStorage,
-    quantum_config: QuantumSimilarityConfig,
+    /// Without a model, the analysis is by fixed rules.
+    model: Option<LlmAnalyzer>,
+    store: DiffStore,
 }
 
 impl ComprehensiveDiffPipeline {
-    /// Creates a new comprehensive diff pipeline with default configurations
+    /// Creates a new comprehensive diff pipeline with default configurations.
+    ///
+    /// It keeps the diffs in memory: they are gone when the pipeline is
+    /// dropped. [`Self::with_cloud_storage`] keeps them in a bucket.
+    ///
+    /// It describes them by fixed rules ([`crate::llm::rules`]).
+    /// [`Self::with_language_model`] asks a model.
     ///
     /// # Examples
     ///
@@ -35,19 +49,37 @@ impl ComprehensiveDiffPipeline {
     pub fn new() -> Self {
         Self {
             gpu_engine: GpuDiffEngine::new(GpuConfig::default()),
-            llm_analyzer: LlmAnalyzer::new(LlmConfig::default()),
-            cloud_storage: CloudStorage::new(CloudStorageConfig::default()),
-            quantum_config: QuantumSimilarityConfig::default(),
+            model: None,
+            store: DiffStore::Memory(HashMap::new()),
         }
+    }
+
+    /// Stores the diffs in a bucket instead of in memory. Processing then
+    /// fails when the storage is not configured or refuses a diff.
+    #[must_use]
+    pub fn with_cloud_storage(mut self, storage: CloudStorage) -> Self {
+        self.store = DiffStore::Cloud(Box::new(storage));
+        self
+    }
+
+    /// Has a language model analyse the diffs instead of the rules. Processing
+    /// then fails when the model is not configured or does not answer; the rules
+    /// do not step in.
+    #[must_use]
+    pub fn with_language_model(mut self, model: LlmAnalyzer) -> Self {
+        self.model = Some(model);
+        self
     }
 
     /// Processes a batch of statute pairs with full analysis
     ///
     /// This combines:
-    /// - GPU-accelerated diff computation
-    /// - LLM-based semantic analysis
-    /// - Quantum similarity pre-screening
-    /// - Cloud storage for results
+    /// - Batch diff computation ([`crate::gpu`])
+    /// - Analysis of each diff, by rules or by a language model ([`crate::llm`])
+    /// - Storage of each diff, in memory or in a bucket ([`crate::cloud`])
+    ///
+    /// Every pair that differs gives one result, in the order of the pairs;
+    /// equal pairs give none.
     ///
     /// # Examples
     ///
@@ -60,46 +92,39 @@ impl ComprehensiveDiffPipeline {
     /// let new = Statute::new("law", "New", Effect::new(EffectType::Grant, "Benefit"));
     ///
     /// let results = pipeline.process_batch(&[(old, new)]).unwrap();
-    /// // Results may be empty if quantum similarity filters them out,
-    /// // or contain 1 item if processed
-    /// assert!(results.len() <= 1);
+    /// assert_eq!(results.len(), 1);
     /// ```
     pub fn process_batch(
         &mut self,
         statute_pairs: &[(Statute, Statute)],
     ) -> DiffResult<Vec<EnrichedDiffResult>> {
-        // Step 1: Use quantum similarity for pre-screening
-        let filtered_pairs: Vec<(Statute, Statute)> = statute_pairs
-            .iter()
-            .filter(|(old, new)| {
-                let similarity = quantum_similarity(old, new, &self.quantum_config);
-                similarity < 0.99 // Only process pairs that have meaningful differences
-            })
-            .cloned()
-            .collect();
+        let diffs = self.gpu_engine.batch_compute(statute_pairs)?;
 
-        if filtered_pairs.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        // Step 2: Use GPU-accelerated batch diff computation
-        let diffs = self.gpu_engine.batch_compute(&filtered_pairs)?;
-
-        // Step 3: Enrich with LLM analysis
         let mut enriched_results = Vec::new();
-        for diff in diffs {
-            let explanation = self.llm_analyzer.explain_diff(&diff)?;
-            let intent = self.llm_analyzer.detect_intent(&diff)?;
-            let categories = self.llm_analyzer.categorize_changes(&diff)?;
-            let impact_prediction = self.llm_analyzer.predict_impact(&diff)?;
+        for diff in diffs.into_iter().filter(|diff| !diff.changes.is_empty()) {
+            let (explanation, intent, categories, impact_prediction) = match &mut self.model {
+                None => (
+                    rules::explanation(&diff),
+                    rules::direction(&diff),
+                    rules::categories(&diff),
+                    rules::impact(&diff),
+                ),
+                Some(model) => (
+                    model.explain_diff(&diff)?,
+                    model.detect_intent(&diff)?,
+                    model.categorize_changes(&diff)?,
+                    model.predict_impact(&diff)?,
+                ),
+            };
 
-            // Step 4: Store to cloud
-            let key = format!(
-                "diff-{}-{}",
-                diff.statute_id,
-                chrono::Utc::now().timestamp()
-            );
-            self.cloud_storage.store(&key, &diff)?;
+            // The key is the content, so no diff overwrites another one.
+            let key = format!("diff-{}", diff_digest(&diff)?.replace(':', "-"));
+            match &mut self.store {
+                DiffStore::Memory(diffs) => {
+                    diffs.insert(key.clone(), diff.clone());
+                }
+                DiffStore::Cloud(storage) => storage.store(&key, &diff)?,
+            }
 
             enriched_results.push(EnrichedDiffResult {
                 diff,
@@ -114,9 +139,12 @@ impl ComprehensiveDiffPipeline {
         Ok(enriched_results)
     }
 
-    /// Retrieves a previously processed diff from cloud storage
+    /// Retrieves a previously processed diff from storage
     pub fn retrieve_diff(&mut self, key: &str) -> DiffResult<Option<StatuteDiff>> {
-        self.cloud_storage.retrieve(key)
+        match &mut self.store {
+            DiffStore::Memory(diffs) => Ok(diffs.get(key).cloned()),
+            DiffStore::Cloud(storage) => storage.retrieve(key),
+        }
     }
 }
 
@@ -126,30 +154,32 @@ impl Default for ComprehensiveDiffPipeline {
     }
 }
 
-/// Enriched diff result with AI analysis and metadata
+/// Diff with its analysis, by fixed rules or by a language model
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EnrichedDiffResult {
     /// The computed diff
     pub diff: StatuteDiff,
     /// Natural language explanation
     pub explanation: String,
-    /// Detected intent
+    /// What a language model takes for the intent; by the rules, which way the
+    /// changes go
     pub intent: String,
     /// Change categories
     pub categories: Vec<String>,
     /// Impact prediction
     pub impact_prediction: crate::llm::ImpactPrediction,
-    /// Cloud storage key
+    /// Storage key
     pub storage_key: String,
 }
 
-/// High-performance distributed analysis workflow
+/// Computes batches of diffs with a [`DistributedCoordinator`]
 pub struct DistributedAnalysisWorkflow {
     coordinator: DistributedCoordinator,
 }
 
 impl DistributedAnalysisWorkflow {
-    /// Creates a new distributed analysis workflow
+    /// Creates a workflow that computes in this process. The nodes are not
+    /// contacted; see [`DistributedCoordinator::connected`] and [`Self::over`]
     ///
     /// # Examples
     ///
@@ -174,7 +204,14 @@ impl DistributedAnalysisWorkflow {
         }
     }
 
-    /// Processes a large batch of statutes using distributed computation
+    /// Creates a workflow over this coordinator
+    pub fn over(coordinator: DistributedCoordinator) -> Self {
+        Self { coordinator }
+    }
+
+    /// Computes the diffs of many pairs, in their order: on the nodes for a
+    /// workflow over a connected coordinator ([`Self::over`]), otherwise on the
+    /// processors of this machine
     ///
     /// # Examples
     ///
@@ -205,44 +242,20 @@ impl DistributedAnalysisWorkflow {
         statute_pairs: &[(Statute, Statute)],
         priority: u32,
     ) -> DiffResult<Vec<StatuteDiff>> {
-        // Create tasks with priority
-        let tasks: Vec<DiffTask> = statute_pairs
-            .iter()
-            .enumerate()
-            .map(|(idx, (old, new))| DiffTask {
-                task_id: format!("batch-task-{}", idx),
-                old_statute: old.clone(),
-                new_statute: new.clone(),
-                priority,
-            })
-            .collect();
-
-        // Submit and process
-        self.coordinator.submit_batch(tasks);
-        self.coordinator.process_all()?;
-
-        // Collect results
-        let results = self
-            .coordinator
-            .get_all_results()
-            .into_iter()
-            .map(|r| r.diff)
-            .collect();
-
-        Ok(results)
+        self.coordinator.process_batch(statute_pairs, priority)
     }
 
-    /// Gets workflow statistics
+    /// Statistics of the latest batch
     pub fn get_statistics(&self) -> crate::distributed::ComputationStats {
         self.coordinator.get_statistics()
     }
 }
 
-/// Smart diff analyzer that chooses the best strategy
+/// Diff analyzer that chooses how to compute a batch
 pub struct SmartDiffAnalyzer;
 
 impl SmartDiffAnalyzer {
-    /// Analyzes statutes and chooses optimal diff strategy
+    /// Computes the diff of one pair
     ///
     /// # Examples
     ///
@@ -256,34 +269,15 @@ impl SmartDiffAnalyzer {
     /// let result = SmartDiffAnalyzer::analyze(&old, &new).unwrap();
     /// ```
     pub fn analyze(old: &Statute, new: &Statute) -> DiffResult<StatuteDiff> {
-        // Use quantum fingerprinting for quick similarity check
-        let fp1 = QuantumFingerprint::new(old, 64);
-        let fp2 = QuantumFingerprint::new(new, 64);
-        let similarity = fp1.fidelity(&fp2);
-
-        if similarity > 0.99 {
-            // Nearly identical, use fast path
-            return crate::diff(old, new);
-        }
-
-        // Use GPU acceleration for detailed diff
-        let mut gpu_engine = GpuDiffEngine::new(GpuConfig::default());
-        gpu_engine.compute_diff(old, new)
+        crate::diff(old, new)
     }
 
     /// Batch analysis with automatic strategy selection
     pub fn batch_analyze(pairs: &[(Statute, Statute)]) -> DiffResult<Vec<StatuteDiff>> {
         if pairs.len() > 10 {
-            // Use distributed computation for large batches
-            let nodes = vec![NodeConfig {
-                node_id: "auto-node".to_string(),
-                address: "localhost:8000".to_string(),
-                max_concurrent_tasks: 8,
-                capacity: 1000,
-            }];
-            distributed_diff_batch(pairs, &nodes)
+            // Worth the threads.
+            distributed_diff_batch(pairs, &[])
         } else {
-            // Use GPU batch for smaller batches
             gpu_diff_batch(pairs)
         }
     }
@@ -311,6 +305,16 @@ mod tests {
         assert!(!result.explanation.is_empty());
         assert!(!result.intent.is_empty());
         assert!(!result.categories.is_empty());
+    }
+
+    #[test]
+    fn a_model_that_is_not_configured_is_not_replaced() {
+        let model = LlmAnalyzer::new(crate::llm::LlmConfig::default());
+        let mut pipeline = ComprehensiveDiffPipeline::new().with_language_model(model);
+        let old = create_test_statute("law", "Old Title");
+        let new = create_test_statute("law", "New Title");
+        let result = pipeline.process_batch(&[(old, new)]);
+        assert!(result.is_err_and(|err| err.is_not_configured()));
     }
 
     #[test]
@@ -351,30 +355,67 @@ mod tests {
     }
 
     #[test]
-    fn test_quantum_prefiltering() {
+    fn every_change_has_a_result_of_its_own() {
         let mut pipeline = ComprehensiveDiffPipeline::new();
-
-        // Create identical statutes
-        let statute1 = create_test_statute("law", "Same Title");
-        let statute2 = statute1.clone();
-
-        // Should be filtered out by quantum similarity (high similarity > 0.99)
-        let results = pipeline.process_batch(&[(statute1, statute2)]).unwrap();
-        // Quantum similarity should filter out nearly identical statutes
-        assert!(results.is_empty() || results.len() <= 1);
+        let base = create_test_statute("law", "Title 0");
+        // 0.1.6 dropped pairs that it guessed to be similar, and stored diffs
+        // of one statute made in the same second under one key.
+        let mut pairs: Vec<_> = (1..50)
+            .map(|i| {
+                (
+                    base.clone(),
+                    create_test_statute("law", &format!("Title {i}")),
+                )
+            })
+            .collect();
+        pairs.push((base.clone(), base.clone()));
+        let results = pipeline.process_batch(&pairs).unwrap();
+        assert_eq!(results.len(), 49);
+        for result in &results {
+            let stored = pipeline
+                .retrieve_diff(&result.storage_key)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                stored.changes[0].new_value,
+                result.diff.changes[0].new_value
+            );
+        }
     }
 
+    #[cfg(feature = "cloud-storage")]
     #[test]
-    fn test_cloud_retrieval() {
-        let mut pipeline = ComprehensiveDiffPipeline::new();
-        let old = create_test_statute("law", "Old");
-        let new = create_test_statute("law", "New");
+    fn a_pipeline_with_a_bucket_stores_there() {
+        use crate::cloud::{CloudBackend, CloudStorageConfig};
+        use legalis_net::test_util::blob::MockS3;
 
-        let results = pipeline.process_batch(&[(old, new)]).unwrap();
-        if !results.is_empty() {
-            let key = &results[0].storage_key;
-            let retrieved = pipeline.retrieve_diff(key).unwrap();
-            assert!(retrieved.is_some());
-        }
+        let server = MockS3::start("eu-west-1", "diffs", "AKID", "secret").unwrap();
+        let storage = CloudStorage::new(CloudStorageConfig {
+            backend: CloudBackend::S3 {
+                bucket: "diffs".to_string(),
+                region: "eu-west-1".to_string(),
+                access_key: "AKID".to_string(),
+                secret_key: "secret".to_string(),
+                endpoint: Some(server.endpoint()),
+            },
+            compression: true,
+            encryption: false,
+            cache_ttl: 0,
+        })
+        .with_http_options(server.client_options());
+        let pair = (
+            create_test_statute("law", "Old"),
+            create_test_statute("law", "New"),
+        );
+        let mut pipeline = ComprehensiveDiffPipeline::new().with_cloud_storage(storage);
+        let results = pipeline.process_batch(std::slice::from_ref(&pair)).unwrap();
+        let key = &results[0].storage_key;
+        assert!(server.object(key).is_some());
+        assert!(pipeline.retrieve_diff(key).unwrap().is_some());
+
+        let mut unconfigured = ComprehensiveDiffPipeline::new()
+            .with_cloud_storage(CloudStorage::new(CloudStorageConfig::default()));
+        let error = unconfigured.process_batch(&[pair]).unwrap_err();
+        assert!(error.is_not_configured(), "{error}");
     }
 }

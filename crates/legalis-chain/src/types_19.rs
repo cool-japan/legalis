@@ -595,15 +595,16 @@ pub struct VirtualGovernanceConfig {
 pub struct DaoConfig {
     /// DAO name
     pub name: String,
-    /// Governance token address
+    /// Address of a token with the votes of ERC-5805, or the zero address for
+    /// one that is given at the deployment
     pub governance_token: String,
-    /// Minimum quorum percentage (0-100)
+    /// Quorum in percent of all votes (1-100)
     pub quorum_percentage: u8,
-    /// Voting period in blocks
+    /// Voting period, by the clock of the token: blocks unless it says otherwise
     pub voting_period: u64,
-    /// Execution delay in blocks
+    /// Seconds that a decision waits at least before it is carried out
     pub execution_delay: u64,
-    /// Proposal threshold (minimum tokens needed to propose)
+    /// Votes needed to propose, in the smallest units of the token
     pub proposal_threshold: u64,
 }
 /// Bundler-compatible entry point configuration (ERC-4337).

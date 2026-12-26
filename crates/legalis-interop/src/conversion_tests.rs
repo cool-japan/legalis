@@ -114,7 +114,7 @@ fn test_stipula_export_import_roundtrip() {
         .unwrap();
     assert_eq!(import_report.statutes_converted, 1);
     assert_eq!(imported.len(), 1);
-    assert_eq!(imported[0].id, "simplecontract");
+    assert_eq!(imported[0].id, "simple-contract");
 }
 
 #[test]
@@ -1137,6 +1137,36 @@ fn test_auto_detect_cross_reality() {
     }
 }
 
+/// What a statute says is no sign of another format, when the document names
+/// its own.
+#[test]
+fn a_document_that_names_its_format_is_read_as_that() {
+    let mut converter = LegalConverter::new();
+    let statute = Statute::new(
+        "s1",
+        "[[Party]] {{x}} rule: an agreement {a contract (function) may",
+        Effect::new(EffectType::Obligation, "pay"),
+    );
+    for format in [
+        LegalFormat::LlmNative,
+        LegalFormat::Embedding,
+        LegalFormat::NeuralDocument,
+        LegalFormat::AttentionMarkup,
+        LegalFormat::SemanticChunk,
+        LegalFormat::PreservationArchive,
+        LegalFormat::VrArAnnotation,
+        LegalFormat::SpatialDocument3D,
+        LegalFormat::Holographic,
+        LegalFormat::SpatialMarkup,
+        LegalFormat::MetaverseLegal,
+    ] {
+        let own = std::slice::from_ref(&statute);
+        let (text, _) = converter.export(own, format).unwrap();
+        let (_, report) = converter.auto_import(&text).unwrap();
+        assert_eq!(report.source_format, Some(format));
+    }
+}
+
 #[test]
 fn an_export_says_that_it_leaves_exceptions_out() {
     let mut converter = LegalConverter::new();
@@ -1150,6 +1180,8 @@ fn an_export_says_that_it_leaves_exceptions_out() {
             Condition::has_attribute("convicted"),
         ));
     for format in converter.supported_exports() {
+        let plain = crate::probe::for_format(&plain, format);
+        let with_exception = crate::probe::for_format(&with_exception, format);
         let (without, clean) = converter
             .export(std::slice::from_ref(&plain), format)
             .unwrap();
@@ -1157,6 +1189,18 @@ fn an_export_says_that_it_leaves_exceptions_out() {
             .export(std::slice::from_ref(&with_exception), format)
             .unwrap();
         assert!(!without.is_empty());
+        // The formats that write them.
+        let written = match format {
+            LegalFormat::L4 => Some("UNLESS convicted EXISTS"),
+            LegalFormat::Dmn => Some("not(convicted != null)"),
+            LegalFormat::PreservationArchive => Some("\"HasAttribute\""),
+            _ => None,
+        };
+        if let Some(written) = written {
+            assert!(with.contains(written), "{with}");
+            assert!(report.is_lossless());
+            continue;
+        }
         assert!(!with.contains("convicted"), "{format:?} writes exceptions");
         assert!(
             report

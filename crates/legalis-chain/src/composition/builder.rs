@@ -15,6 +15,7 @@ use std::collections::BTreeSet;
 
 use super::inheritance::{InheritanceHierarchy, InheritanceNode};
 use crate::functions::ChainResult;
+use crate::ident::{checked_name, comment};
 use crate::types_19::{ChainError, GeneratedContract, TargetPlatform};
 
 /// Maximum number of components accepted in one build.
@@ -217,6 +218,15 @@ impl ModularContractBuilder {
                 "assembled contract name must not be empty".to_string(),
             ));
         }
+        checked_name("assembled contract name", &self.name)?;
+        let version = |c: char| c.is_ascii_digit() || " .^~<>=|-".contains(c);
+        if !self.pragma.contains(|c: char| c.is_ascii_digit()) || !self.pragma.chars().all(version)
+        {
+            return Err(ChainError::GenerationError(format!(
+                "'{}' is not a range of compiler versions",
+                comment(&self.pragma)
+            )));
+        }
         if self.components.is_empty() {
             return Err(ChainError::GenerationError(
                 "modular builder requires at least one component".to_string(),
@@ -249,10 +259,10 @@ impl ModularContractBuilder {
             self.components.len()
         ));
         source.push_str("/// @dev Components: ");
-        let names: Vec<&str> = self
+        let names: Vec<String> = self
             .components
             .iter()
-            .map(|component| component.name.as_str())
+            .map(|component| comment(&component.name))
             .collect();
         source.push_str(&names.join(", "));
         source.push_str(".\n");
@@ -333,7 +343,7 @@ impl ModularContractBuilder {
             }
             source.push_str(&format!(
                 "    // -- from component: {} --\n",
-                component.name
+                comment(&component.name)
             ));
             for member in members {
                 for line in member.lines() {

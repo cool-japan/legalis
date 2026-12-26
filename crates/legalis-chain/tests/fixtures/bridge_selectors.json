@@ -1,0 +1,125 @@
+{
+ "layerzero": {
+  "quoteSend((uint32,bytes32,uint256,uint256,bytes,bytes,bytes),bool)": {
+   "selector": "0x3b6f743b",
+   "returns": "(uint256,uint256)",
+   "mutability": "view"
+  },
+  "send((uint32,bytes32,uint256,uint256,bytes,bytes,bytes),(uint256,uint256),address)": {
+   "selector": "0xc7c7f5b3",
+   "returns": "(bytes32,uint64,(uint256,uint256)),(uint256,uint256)",
+   "mutability": "payable"
+  },
+  "token()": {
+   "selector": "0xfc0c546a",
+   "returns": "address",
+   "mutability": "view"
+  }
+ },
+ "wormhole": {
+  "transferTokens(address,uint256,uint16,bytes32,uint256,uint32)": {
+   "selector": "0x0f5287b0",
+   "returns": "uint64",
+   "mutability": "payable"
+  },
+  "wormhole()": {
+   "selector": "0x84acd1bb",
+   "returns": "address",
+   "mutability": "view"
+  }
+ },
+ "ccip": {
+  "ccipSend(uint64,(bytes,bytes,(address,uint256)[],address,bytes))": {
+   "selector": "0x96f4e9f9",
+   "returns": "bytes32",
+   "mutability": "payable"
+  },
+  "getFee(uint64,(bytes,bytes,(address,uint256)[],address,bytes))": {
+   "selector": "0x20487ded",
+   "returns": "uint256",
+   "mutability": "view"
+  }
+ },
+ "hyperlane": {
+  "quoteTransferRemote(uint32,bytes32,uint256)": {
+   "selector": "0x8bd90b82",
+   "returns": "(address,uint256)[]",
+   "mutability": "view"
+  },
+  "token()": {
+   "selector": "0xfc0c546a",
+   "returns": "address",
+   "mutability": "view"
+  },
+  "transferRemote(uint32,bytes32,uint256)": {
+   "selector": "0x81b4e8b4",
+   "returns": "bytes32",
+   "mutability": "payable"
+  }
+ },
+ "layerzero_endpoint": {
+  "quote((uint32,bytes32,bytes,bytes,bool),address)": {
+   "selector": "0xddc28c58",
+   "returns": "(uint256,uint256)",
+   "mutability": "view"
+  },
+  "send((uint32,bytes32,bytes,bytes,bool),address)": {
+   "selector": "0x2637a450",
+   "returns": "(bytes32,uint64,(uint256,uint256))",
+   "mutability": "payable"
+  },
+  "setDelegate(address)": {
+   "selector": "0xca5eb5e1",
+   "returns": "",
+   "mutability": "nonpayable"
+  }
+ },
+ "layerzero_receiver": {
+  "allowInitializePath((uint32,bytes32,uint64))": {
+   "selector": "0xff7bd03d",
+   "returns": "bool",
+   "mutability": "view"
+  },
+  "lzReceive((uint32,bytes32,uint64),bytes32,bytes,address,bytes)": {
+   "selector": "0x13137d65",
+   "returns": "",
+   "mutability": "payable"
+  },
+  "nextNonce(uint32,bytes32)": {
+   "selector": "0x7d25a05e",
+   "returns": "uint64",
+   "mutability": "view"
+  }
+ },
+ "axelar_gateway": {
+  "callContract(string,string,bytes)": {
+   "selector": "0x1c92115f",
+   "returns": "",
+   "mutability": "nonpayable"
+  },
+  "validateContractCall(bytes32,string,string,bytes32)": {
+   "selector": "0x5f6970c3",
+   "returns": "bool",
+   "mutability": "nonpayable"
+  }
+ },
+ "axelar_gas_service": {
+  "estimateGasFee(string,string,bytes,uint256,bytes)": {
+   "selector": "0x135eaa70",
+   "returns": "uint256",
+   "mutability": "view"
+  },
+  "payGas(address,string,string,bytes,uint256,bool,address,bytes)": {
+   "selector": "0xedf936f2",
+   "returns": "",
+   "mutability": "payable"
+  }
+ },
+ "axelar_executable": {
+  "execute(bytes32,string,string,bytes)": {
+   "selector": "0x49160658",
+   "returns": "",
+   "mutability": "nonpayable"
+  }
+ }
+}

@@ -1,0 +1,23 @@
+# @version 0.3.0
+
+# LegalisContract
+# Generated from Legalis statutes
+
+# Right to sign
+@external
+def adult-rights():
+    # Implementation
+    pass
+
+# Pay the tax
+@external
+def tax-duty():
+    # Implementation
+    pass
+
+# Sell alcohol
+@external
+def ban():
+    # Implementation
+    pass
+

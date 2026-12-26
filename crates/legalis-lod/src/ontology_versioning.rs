@@ -267,7 +267,26 @@ impl VersionHistory {
         self.snapshots.sort_by(|a, b| a.version.cmp(&b.version));
     }
 
-    /// Adds a change.
+    /// Records what the snapshot of `to` changed against that of `from`, as
+    /// changes of the time of the snapshot of `to`, and returns their number.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::try_changes_between`].
+    pub fn record_upgrade(
+        &mut self,
+        from: &OntologyVersion,
+        to: &OntologyVersion,
+    ) -> LodResult<usize> {
+        let (first, last) = self.snapshots_between(from, to)?;
+        let changes = OntologyDiff::compute(first, last).to_changes_at(last.timestamp);
+        let number = changes.len();
+        self.changes.extend(changes);
+        Ok(number)
+    }
+
+    /// Adds a change. Its timestamp decides which upgrade it belongs to: the
+    /// first one to a snapshot that was not taken before it.
     pub fn add_change(&mut self, change: OntologyChange) {
         self.changes.push(change);
     }
@@ -282,21 +301,95 @@ impl VersionHistory {
         self.snapshots.last()
     }
 
-    /// Gets changes between two versions.
-    pub fn get_changes_between(
+    fn snapshots_between(
         &self,
-        _from: &OntologyVersion,
-        _to: &OntologyVersion,
-    ) -> Vec<&OntologyChange> {
-        // For simplicity, return all changes
-        // In a real implementation, we'd filter by version range
-        self.changes.iter().collect()
+        from: &OntologyVersion,
+        to: &OntologyVersion,
+    ) -> LodResult<(&OntologySnapshot, &OntologySnapshot)> {
+        let snapshot = |version: &OntologyVersion| {
+            self.get_snapshot(version).ok_or_else(|| {
+                LodError::SerializationError(format!(
+                    "there is no snapshot of version {}",
+                    version.to_string()
+                ))
+            })
+        };
+        let (first, last) = (snapshot(from)?, snapshot(to)?);
+        if from > to || first.timestamp > last.timestamp {
+            return Err(LodError::SerializationError(format!(
+                "version {} is not after version {}",
+                to.to_string(),
+                from.to_string()
+            )));
+        }
+        Ok((first, last))
     }
 
-    /// Checks if upgrade from one version to another is breaking.
+    /// The changes recorded after the snapshot of `from` was taken and not
+    /// after that of `to`.
+    ///
+    /// # Errors
+    ///
+    /// [`LodError::SerializationError`] when one of the versions has no
+    /// snapshot, or `to` is older than `from`.
+    pub fn try_changes_between(
+        &self,
+        from: &OntologyVersion,
+        to: &OntologyVersion,
+    ) -> LodResult<Vec<&OntologyChange>> {
+        let (first, last) = self.snapshots_between(from, to)?;
+        Ok(self
+            .changes
+            .iter()
+            .filter(|c| c.timestamp > first.timestamp && c.timestamp <= last.timestamp)
+            .collect())
+    }
+
+    /// Gets changes between two versions, see [`Self::try_changes_between`].
+    ///
+    /// Where the versions cannot be placed (that method returns an error),
+    /// all changes are returned: any of them may be part of the upgrade.
+    pub fn get_changes_between(
+        &self,
+        from: &OntologyVersion,
+        to: &OntologyVersion,
+    ) -> Vec<&OntologyChange> {
+        self.try_changes_between(from, to)
+            .unwrap_or_else(|_| self.changes.iter().collect())
+    }
+
+    /// Whether the upgrade from one version to another takes something away:
+    /// a breaking change was recorded for it, or the snapshot of `to` lacks a
+    /// statement of that of `from` that is not a mere annotation (a label,
+    /// comment, note or description).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::try_changes_between`].
+    pub fn try_is_breaking_upgrade(
+        &self,
+        from: &OntologyVersion,
+        to: &OntologyVersion,
+    ) -> LodResult<bool> {
+        let recorded = self
+            .try_changes_between(from, to)?
+            .iter()
+            .any(|c| c.change_type.is_breaking());
+        let (first, last) = self.snapshots_between(from, to)?;
+        let diff = OntologyDiff::compute(first, last);
+        let taken = diff
+            .removed
+            .iter()
+            .chain(diff.modified.iter().map(|(old, _)| old))
+            .any(|t| !is_annotation(&t.predicate));
+        Ok(recorded || taken)
+    }
+
+    /// Checks if upgrade from one version to another is breaking, see
+    /// [`Self::try_is_breaking_upgrade`]. An upgrade that cannot be judged
+    /// counts as breaking.
     pub fn is_breaking_upgrade(&self, from: &OntologyVersion, to: &OntologyVersion) -> bool {
-        let changes = self.get_changes_between(from, to);
-        changes.iter().any(|c| c.change_type.is_breaking())
+        self.try_is_breaking_upgrade(from, to).unwrap_or(true)
     }
 }
 
@@ -312,60 +405,50 @@ pub struct OntologyDiff {
 
 impl OntologyDiff {
     /// Computes the diff between two snapshots.
+    ///
+    /// A predicate with several values is compared value by value. Only where
+    /// a subject had exactly one value of a predicate and has exactly one
+    /// other now is it listed as modified.
     pub fn compute(from: &OntologySnapshot, to: &OntologySnapshot) -> Self {
-        let from_set: HashSet<_> = from
-            .triples
-            .iter()
-            .map(|t| (&t.subject, &t.predicate, &t.object))
-            .collect();
-        let to_set: HashSet<_> = to
-            .triples
-            .iter()
-            .map(|t| (&t.subject, &t.predicate, &t.object))
-            .collect();
-
-        let mut added = Vec::new();
-        let mut removed = Vec::new();
-
-        // Find added triples
-        for triple in &to.triples {
-            let key = (&triple.subject, &triple.predicate, &triple.object);
-            if !from_set.contains(&key) {
-                added.push(triple.clone());
+        type Key<'a> = (&'a str, &'a str, &'a RdfValue);
+        fn key(t: &Triple) -> Key<'_> {
+            (&t.subject, &t.predicate, &t.object)
+        }
+        fn pair(t: &Triple) -> (&str, &str) {
+            (&t.subject, &t.predicate)
+        }
+        // The distinct triples of one side that the other lacks.
+        fn missing(of: &[Triple], in_other: &[Triple]) -> Vec<Triple> {
+            let mut seen: HashSet<Key<'_>> = in_other.iter().map(key).collect();
+            of.iter().filter(|t| seen.insert(key(t))).cloned().collect()
+        }
+        fn values(of: &[Triple]) -> HashMap<(&str, &str), HashSet<&RdfValue>> {
+            let mut values: HashMap<_, HashSet<_>> = HashMap::new();
+            for t in of {
+                values.entry(pair(t)).or_default().insert(&t.object);
             }
+            values
         }
 
-        // Find removed triples
-        for triple in &from.triples {
-            let key = (&triple.subject, &triple.predicate, &triple.object);
-            if !to_set.contains(&key) {
-                removed.push(triple.clone());
-            }
-        }
-
-        // Detect modifications (same subject and predicate, different object)
-        let mut modified = Vec::new();
-        let from_by_sp: HashMap<_, _> = from
-            .triples
+        let mut added = missing(&to.triples, &from.triples);
+        let mut removed = missing(&from.triples, &to.triples);
+        let (before, after) = (values(&from.triples), values(&to.triples));
+        let single = |t: &Triple| {
+            before.get(&pair(t)).is_some_and(|v| v.len() == 1)
+                && after.get(&pair(t)).is_some_and(|v| v.len() == 1)
+        };
+        let new_values: HashMap<(&str, &str), &Triple> = added
             .iter()
-            .map(|t| ((&t.subject, &t.predicate), t))
+            .filter(|t| single(t))
+            .map(|t| (pair(t), t))
             .collect();
-        let to_by_sp: HashMap<_, _> = to
-            .triples
+        let modified: Vec<(Triple, Triple)> = removed
             .iter()
-            .map(|t| ((&t.subject, &t.predicate), t))
+            .filter(|t| single(t))
+            .filter_map(|old| Some((old.clone(), (*new_values.get(&pair(old))?).clone())))
             .collect();
-
-        for (sp, from_triple) in &from_by_sp {
-            if let Some(to_triple) = to_by_sp.get(sp)
-                && from_triple.object != to_triple.object
-            {
-                modified.push(((*from_triple).clone(), (*to_triple).clone()));
-                // Remove from added/removed since they're modifications
-                added.retain(|t| t != *to_triple);
-                removed.retain(|t| t != *from_triple);
-            }
-        }
+        added.retain(|t| !modified.iter().any(|(_, new)| new == t));
+        removed.retain(|t| !modified.iter().any(|(old, _)| old == t));
 
         Self {
             added,
@@ -374,12 +457,19 @@ impl OntologyDiff {
         }
     }
 
-    /// Converts the diff to a list of changes.
+    /// Converts the diff to a list of changes made now. To add them to a
+    /// history, [`VersionHistory::record_upgrade`] or [`Self::to_changes_at`]
+    /// give them the time of the version they lead to.
     pub fn to_changes(&self) -> Vec<OntologyChange> {
+        self.to_changes_at(Utc::now())
+    }
+
+    /// Converts the diff to a list of changes made at `timestamp`.
+    pub fn to_changes_at(&self, timestamp: DateTime<Utc>) -> Vec<OntologyChange> {
         let mut changes = Vec::new();
 
         for triple in &self.added {
-            let change_type = if triple.predicate == "rdf:type" {
+            let change_type = if is_type(&triple.predicate) {
                 match &triple.object {
                     RdfValue::Uri(uri) if uri.contains("Class") => ChangeType::ClassAdded,
                     RdfValue::Uri(uri) if uri.contains("Property") => ChangeType::PropertyAdded,
@@ -400,7 +490,7 @@ impl OntologyDiff {
         }
 
         for triple in &self.removed {
-            let change_type = if triple.predicate == "rdf:type" {
+            let change_type = if is_type(&triple.predicate) {
                 match &triple.object {
                     RdfValue::Uri(uri) if uri.contains("Class") => ChangeType::ClassRemoved,
                     RdfValue::Uri(uri) if uri.contains("Property") => ChangeType::PropertyRemoved,
@@ -431,18 +521,52 @@ impl OntologyDiff {
             ));
         }
 
+        for change in &mut changes {
+            change.timestamp = timestamp;
+        }
         changes
     }
 
     /// Returns true if the diff contains breaking changes.
     pub fn has_breaking_changes(&self) -> bool {
-        for triple in &self.removed {
-            if triple.predicate == "rdf:type" {
-                return true; // Removing types is breaking
-            }
-        }
-        false
+        // Removing or changing a type is breaking.
+        self.removed
+            .iter()
+            .chain(self.modified.iter().map(|(old, _)| old))
+            .any(|triple| is_type(&triple.predicate))
     }
+}
+
+/// The full IRI of a name with a standard prefix, so that a graph that was
+/// read from text is judged like one with prefixed names.
+fn full(name: &str) -> String {
+    crate::rdf_io::standard_iri(name).unwrap_or_else(|| name.to_string())
+}
+
+fn is_type(predicate: &str) -> bool {
+    full(predicate) == "http://www.w3.org/1999/02/22-rdf-syntax-ns#type"
+}
+
+/// Whether a predicate only describes its subject to a reader.
+fn is_annotation(predicate: &str) -> bool {
+    let predicate = full(predicate);
+    [
+        "rdfs:label",
+        "rdfs:comment",
+        "rdfs:seeAlso",
+        "skos:prefLabel",
+        "skos:altLabel",
+        "skos:definition",
+        "skos:note",
+        "owl:versionInfo",
+        "dc:title",
+        "dc:description",
+        "dcterms:title",
+        "dcterms:description",
+        "dcterms:modified",
+    ]
+    .iter()
+    .any(|known| full(known) == predicate)
 }
 
 #[cfg(test)]
@@ -488,6 +612,38 @@ mod tests {
         assert_eq!(change.entity_uri, "http://example.org/MyClass");
         assert_eq!(change.description, "Added MyClass");
         assert_eq!(change.author, Some("test-user".to_string()));
+    }
+
+    #[test]
+    fn a_recorded_diff_belongs_to_its_upgrade() {
+        let at = |day| {
+            DateTime::parse_from_rfc3339(&format!("2025-01-{day:02}T00:00:00Z"))
+                .expect("a time")
+                .with_timezone(&Utc)
+        };
+        let mut history = VersionHistory::new("ex:o");
+        let class = Triple {
+            subject: "ex:C".to_string(),
+            predicate: "rdf:type".to_string(),
+            object: RdfValue::Uri("owl:Class".to_string()),
+        };
+        for (minor, triples) in [(0, vec![class]), (1, Vec::new()), (2, Vec::new())] {
+            let mut snapshot =
+                OntologySnapshot::new(OntologyVersion::new(1, minor, 0), "ex:o", triples);
+            snapshot.timestamp = at(minor + 1);
+            history.add_snapshot(snapshot);
+        }
+        let version = |minor| OntologyVersion::new(1, minor, 0);
+        assert_eq!(
+            history
+                .record_upgrade(&version(0), &version(1))
+                .expect("recorded"),
+            1
+        );
+        let changes = history.get_changes_between(&version(0), &version(1));
+        assert_eq!(changes[0].change_type, ChangeType::ClassRemoved);
+        assert!(!history.is_breaking_upgrade(&version(1), &version(2)));
+        assert!(history.record_upgrade(&version(0), &version(9)).is_err());
     }
 
     #[test]

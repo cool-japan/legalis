@@ -3,14 +3,19 @@
 //! A [`DiffLedger`] is a chain of [`Block`]s. Each block bundles a batch of
 //! [`DiffRecord`]s (one per [`crate::StatuteDiff`]), commits to them with a
 //! Merkle root, links to its predecessor by hash, and is sealed by
-//! proof-of-work. Once sealed, any modification to a recorded diff — or to the
-//! order or linkage of blocks — is detectable by [`DiffLedger::validate`], and
-//! the inclusion of a specific record can be proven with a compact
-//! [`MerkleProof`] without revealing the rest of the block.
+//! proof-of-work. [`DiffLedger::validate`] detects a modification to a recorded
+//! diff, or to the order or linkage of blocks, that was not followed by
+//! computing every later block anew. Doing that takes seconds, because the
+//! difficulty is low: keep the hash of the latest block elsewhere (or anchor it,
+//! see [`super::anchoring`]) and check against it with
+//! [`DiffLedger::validate_against`]. The inclusion of a specific record can be
+//! proven with a compact [`MerkleProof`] without revealing the rest of the
+//! block.
 
 use super::{current_timestamp, sha256_hex, sha256_parts};
 use crate::{DiffError, DiffResult, Severity, StatuteDiff};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 
 /// The all-zero hash used as the genesis block's predecessor.
 const ZERO_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
@@ -75,13 +80,27 @@ impl DiffRecord {
         ])
     }
 
-    /// Recomputes the content hash from the embedded diff and checks it matches
-    /// the stored `diff_hash`.
+    /// Whether the record says what the embedded diff does: its content hash,
+    /// statute, severity and number of changes.
     pub fn verify_content(&self) -> DiffResult<bool> {
         let bytes = serde_json::to_vec(&self.diff).map_err(|e| {
             DiffError::SerializationError(format!("failed to serialize diff: {}", e))
         })?;
-        Ok(sha256_hex(&bytes) == self.diff_hash)
+        Ok(sha256_hex(&bytes) == self.diff_hash
+            && self.statute_id == self.diff.statute_id
+            && self.severity == self.diff.impact.severity
+            && self.change_count == self.diff.changes.len())
+    }
+
+    fn check(&self) -> DiffResult<()> {
+        if self.verify_content()? {
+            Ok(())
+        } else {
+            Err(DiffError::ChainIntegrity(format!(
+                "record for '{}' contradicts the diff it holds",
+                self.statute_id
+            )))
+        }
     }
 }
 
@@ -89,7 +108,9 @@ impl DiffRecord {
 ///
 /// Odd levels are handled by promoting the final node (hashed against itself),
 /// the standard Bitcoin-style construction. The tree supports compact
-/// inclusion proofs via [`MerkleTree::proof`].
+/// inclusion proofs via [`MerkleTree::proof`]. In this construction a list and
+/// the same list with its tail repeated can have the same root;
+/// [`DiffLedger::validate`] refuses such lists.
 #[derive(Debug, Clone)]
 pub struct MerkleTree {
     /// Each entry is one level of the tree, level 0 being the leaves.
@@ -134,6 +155,14 @@ impl MerkleTree {
             .and_then(|lvl| lvl.first())
             .cloned()
             .unwrap_or_else(|| ZERO_HASH.to_string())
+    }
+
+    /// Whether two neighbours that are hashed together are equal. Such a tree
+    /// has the root of the shorter list without the repetition.
+    fn has_repeated_pair(&self) -> bool {
+        self.levels
+            .iter()
+            .any(|level| level.chunks_exact(2).any(|pair| pair[0] == pair[1]))
     }
 
     /// Number of leaves in the tree.
@@ -206,8 +235,17 @@ pub struct MerkleProof {
 }
 
 impl MerkleProof {
+    /// Whether the proof leads to `root`, the root the caller knows from a
+    /// block it trusts.
+    #[must_use]
+    pub fn verify_against(&self, root: &str) -> bool {
+        self.root == root && self.verify()
+    }
+
     /// Recomputes the root from `leaf` and the authentication path and checks it
-    /// matches [`MerkleProof::root`].
+    /// matches [`MerkleProof::root`]. That root is part of the proof, so this
+    /// says only that the proof is consistent; use [`Self::verify_against`] to
+    /// learn that a block contains the leaf.
     pub fn verify(&self) -> bool {
         let mut running = self.leaf.clone();
         for sibling in &self.siblings {
@@ -286,7 +324,13 @@ impl Block {
 ///
 /// Records are first staged (see [`DiffLedger::stage`]); calling
 /// [`DiffLedger::seal_pending`] mines them into a new block via proof-of-work.
+///
+/// Deserialization refuses a ledger that no call here can have made: without a
+/// genesis block, with blocks out of their order, or with a difficulty that
+/// [`DiffLedger::new`] does not allow. It does not check the hashes;
+/// [`DiffLedger::validate`] does.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(try_from = "StoredLedger")]
 pub struct DiffLedger {
     /// Number of leading zero hex digits a block hash must have.
     difficulty: usize,
@@ -296,11 +340,52 @@ pub struct DiffLedger {
     pending: Vec<DiffRecord>,
 }
 
+/// The highest number of leading zeros: beyond, sealing takes hours.
+const MAX_DIFFICULTY: usize = 6;
+
+/// A [`DiffLedger`] as it was read.
+#[derive(Deserialize)]
+struct StoredLedger {
+    difficulty: usize,
+    blocks: Vec<Block>,
+    pending: Vec<DiffRecord>,
+}
+
+impl TryFrom<StoredLedger> for DiffLedger {
+    type Error = DiffError;
+
+    fn try_from(stored: StoredLedger) -> DiffResult<Self> {
+        let refuse = |reason: String| Err(DiffError::ChainIntegrity(reason));
+        if stored.difficulty > MAX_DIFFICULTY {
+            return refuse(format!(
+                "difficulty {} is above {MAX_DIFFICULTY}",
+                stored.difficulty
+            ));
+        }
+        if stored.blocks.is_empty() {
+            return refuse("ledger has no blocks".to_string());
+        }
+        for (height, block) in (0u64..).zip(&stored.blocks) {
+            if block.index != height {
+                return refuse(format!(
+                    "block at position {height} has index {}",
+                    block.index
+                ));
+            }
+        }
+        Ok(Self {
+            difficulty: stored.difficulty,
+            blocks: stored.blocks,
+            pending: stored.pending,
+        })
+    }
+}
+
 impl DiffLedger {
     /// Creates a new ledger with a genesis block and the given proof-of-work
-    /// difficulty (leading zero hex digits; values above 6 become very slow).
+    /// difficulty (leading zero hex digits; at most 6, larger values count as 6).
     pub fn new(difficulty: usize) -> Self {
-        let difficulty = difficulty.min(6);
+        let difficulty = difficulty.min(MAX_DIFFICULTY);
         let timestamp = current_timestamp();
         let merkle_root = MerkleTree::build(&[]).root();
         let mut block = Block {
@@ -355,32 +440,67 @@ impl DiffLedger {
         &self.pending
     }
 
-    /// Stages a record for inclusion in the next block.
+    /// Stages a record for inclusion in the next block. One that contradicts the
+    /// diff it holds keeps the block from being sealed; [`Self::try_stage`]
+    /// refuses it at once.
     pub fn stage(&mut self, record: DiffRecord) {
         self.pending.push(record);
     }
 
-    /// Seals all pending records into a new block via proof-of-work.
+    /// [`Self::stage`] for a record of unknown origin.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DiffError::ChainIntegrity`] if the record contradicts the diff
+    /// it holds ([`DiffRecord::verify_content`]).
+    pub fn try_stage(&mut self, record: DiffRecord) -> DiffResult<()> {
+        record.check()?;
+        self.stage(record);
+        Ok(())
+    }
+
+    /// Takes back all staged records.
+    pub fn take_pending(&mut self) -> Vec<DiffRecord> {
+        std::mem::take(&mut self.pending)
+    }
+
+    /// Seals all pending records into a new block via proof-of-work. Of records
+    /// that are equal in every field, the block takes one.
     ///
     /// # Errors
     ///
     /// Returns [`DiffError::UnsupportedOperation`] if there are no pending
-    /// records to seal.
+    /// records to seal, and [`DiffError::ChainIntegrity`] if one of them
+    /// contradicts the diff it holds. All records stay pending then;
+    /// [`Self::take_pending`] gives them back.
     pub fn seal_pending(&mut self) -> DiffResult<&Block> {
         if self.pending.is_empty() {
             return Err(DiffError::UnsupportedOperation(
                 "no pending records to seal".to_string(),
             ));
         }
-        let records = std::mem::take(&mut self.pending);
-        let leaves: Vec<String> = records.iter().map(DiffRecord::leaf_hash).collect();
-        let merkle_root = MerkleTree::build(&leaves).root();
+        self.pending.iter().try_for_each(DiffRecord::check)?;
         let (prev_index, prev_hash) = {
             let previous = self.latest_block();
             (previous.index, previous.hash.clone())
         };
+        let index = prev_index
+            .checked_add(1)
+            .ok_or_else(|| DiffError::ChainIntegrity("no block index is left".to_string()))?;
+        let mut records = self.take_pending();
+        let mut leaves = Vec::with_capacity(records.len());
+        let mut seen = HashSet::new();
+        records.retain(|record| {
+            let leaf = record.leaf_hash();
+            let new = seen.insert(leaf.clone());
+            if new {
+                leaves.push(leaf);
+            }
+            new
+        });
+        let merkle_root = MerkleTree::build(&leaves).root();
         let mut block = Block {
-            index: prev_index + 1,
+            index,
             timestamp: current_timestamp(),
             previous_hash: prev_hash,
             merkle_root,
@@ -448,15 +568,21 @@ impl DiffLedger {
 
             // Merkle root must commit exactly to the stored records.
             let leaves: Vec<String> = block.records.iter().map(DiffRecord::leaf_hash).collect();
-            let expected_root = MerkleTree::build(&leaves).root();
-            if expected_root != block.merkle_root {
+            let tree = MerkleTree::build(&leaves);
+            if tree.has_repeated_pair() {
+                return Err(DiffError::ChainIntegrity(format!(
+                    "block {} contains the same records twice",
+                    block.index
+                )));
+            }
+            if tree.root() != block.merkle_root {
                 return Err(DiffError::ChainIntegrity(format!(
                     "block {} Merkle root mismatch (records tampered)",
                     block.index
                 )));
             }
 
-            // Each record's embedded diff must match its content hash.
+            // Each record must say what its embedded diff does.
             for record in &block.records {
                 if !record.verify_content()? {
                     return Err(DiffError::ChainIntegrity(format!(
@@ -484,6 +610,23 @@ impl DiffLedger {
             }
         }
         Ok(())
+    }
+
+    /// [`Self::validate`], and the latest block is the one whose hash the
+    /// caller kept: nobody computed the chain anew or cut off its end.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DiffError::ChainIntegrity`] describing the first violation.
+    pub fn validate_against(&self, latest_hash: &str) -> DiffResult<()> {
+        self.validate()?;
+        if self.latest_block().hash == latest_hash {
+            Ok(())
+        } else {
+            Err(DiffError::ChainIntegrity(
+                "the latest block is not the expected one".to_string(),
+            ))
+        }
     }
 
     /// Produces an inclusion proof for the record at `record_index` within the
@@ -581,6 +724,26 @@ mod tests {
         assert_eq!(ledger.record_count(), 1);
         assert!(ledger.pending().is_empty());
         ledger.validate().expect("chain valid after seal");
+    }
+
+    #[test]
+    fn a_contradictory_record_does_not_block_the_ledger() {
+        let good = DiffRecord::from_diff(&sample_diff("law-1", true), "alice").expect("record");
+        let mut bad = good.clone();
+        bad.change_count += 1;
+        let mut ledger = DiffLedger::new(0);
+        assert!(ledger.try_stage(bad.clone()).is_err());
+        assert!(ledger.pending().is_empty());
+
+        ledger.try_stage(good).expect("staged");
+        ledger.stage(bad);
+        assert!(ledger.seal_pending().is_err());
+        for record in ledger.take_pending() {
+            let _ = ledger.try_stage(record);
+        }
+        ledger.seal_pending().expect("sealed");
+        assert_eq!(ledger.record_count(), 1);
+        ledger.validate().expect("valid");
     }
 
     #[test]
@@ -744,5 +907,46 @@ mod tests {
     fn test_difficulty_capped() {
         let ledger = DiffLedger::new(100);
         assert_eq!(ledger.difficulty(), 6);
+    }
+
+    #[test]
+    fn a_repeated_tail_does_not_pass_for_the_same_block() {
+        let mut ledger = DiffLedger::new(1);
+        for i in 0..3 {
+            record_diff(
+                &mut ledger,
+                &sample_diff(&format!("law-{i}"), true),
+                "alice",
+            )
+            .unwrap();
+        }
+        ledger.seal_pending().unwrap();
+        let head = ledger.latest_block().hash.clone();
+        assert!(ledger.validate_against(&head).is_ok());
+        assert!(ledger.validate_against("other").is_err());
+
+        // [a, b, c, c] has the root of [a, b, c], and the header has no count.
+        let mut forged = ledger.clone();
+        let records = &mut forged.blocks[1].records;
+        let last = records.last().unwrap().clone();
+        records.push(last);
+        assert!(forged.validate().is_err());
+
+        // A record that was staged twice is sealed once.
+        let record = ledger.blocks()[1].records[0].clone();
+        ledger.stage(record.clone());
+        ledger.stage(record);
+        assert_eq!(ledger.seal_pending().unwrap().records.len(), 1);
+        assert!(ledger.validate().is_ok());
+    }
+
+    #[test]
+    fn a_proof_has_to_lead_to_a_trusted_root() {
+        let own = MerkleTree::build(&[sha256_hex(b"mine")]);
+        let proof = own.proof(0).unwrap();
+        let block = MerkleTree::build(&[sha256_hex(b"a"), sha256_hex(b"b")]);
+        assert!(proof.verify());
+        assert!(proof.verify_against(&own.root()));
+        assert!(!proof.verify_against(&block.root()));
     }
 }

@@ -1,0 +1,62 @@
+# @version ^0.3.0
+# @title CrossChainIntentPayments
+# @notice Cross-chain intent, recorded by its owner: payments
+# @dev From payments to payments via payments; checks no bridge message
+
+enum SettlementStatus:
+    PENDING
+    LOCKED
+    SETTLED
+
+owner: public(address)
+intent_id: public(String[64])
+source_chain: public(String[32])
+target_chain: public(String[32])
+bridge_protocol: public(String[32])
+# Blocks between lock and settlement
+settlement_delay: public(uint256)
+locked_at: public(uint256)
+status: public(SettlementStatus)
+
+event IntentInitiated:
+    id: String[64]
+    source: String[32]
+    target: String[32]
+
+event IntentLocked:
+    id: String[64]
+    timestamp: uint256
+
+event IntentSettled:
+    id: String[64]
+    timestamp: uint256
+
+@external
+def __init__():
+    self.owner = msg.sender
+    self.intent_id = "payments"
+    self.source_chain = "payments"
+    self.target_chain = "payments"
+    self.bridge_protocol = "payments"
+    self.settlement_delay = 20
+    self.status = SettlementStatus.PENDING
+
+    log IntentInitiated(self.intent_id, self.source_chain, self.target_chain)
+
+@external
+def lock_intent():
+    assert msg.sender == self.owner, "Not authorized"
+    assert self.status == SettlementStatus.PENDING, "Invalid status"
+
+    self.status = SettlementStatus.LOCKED
+    self.locked_at = block.number
+    log IntentLocked(self.intent_id, block.timestamp)
+
+@external
+def settle_intent():
+    assert msg.sender == self.owner, "Not authorized"
+    assert self.status == SettlementStatus.LOCKED, "Not locked"
+    assert block.number >= self.locked_at + self.settlement_delay, "Settlement delay not elapsed"
+
+    self.status = SettlementStatus.SETTLED
+    log IntentSettled(self.intent_id, block.timestamp)

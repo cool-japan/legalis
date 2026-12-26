@@ -1,0 +1,35 @@
+{
+  "attributes": {
+    "type": "Contract"
+  },
+  "Id": "SFDC-CONTRACT-001",
+  "ContractNumber": "C-001",
+  "AccountId": "ACCT-001",
+  "Status": "Draft",
+  "StartDate": "2026-12-25",
+  "ContractTerm": 12,
+  "OwnerId": "OWNER-001",
+  "ContractTerms__c": [
+    {
+      "Id": "adult-rights",
+      "TermType__c": "Delivery",
+      "Description__c": "Adult Rights",
+      "ObligationParty__c": "Customer",
+      "TriggerCondition__c": "[Age { operator: GreaterOrEqual, value: 18 }]"
+    },
+    {
+      "Id": "tax-duty",
+      "TermType__c": "Payment",
+      "Description__c": "Tax Duty",
+      "ObligationParty__c": "Customer",
+      "TriggerCondition__c": "[Income { operator: GreaterThan, value: 50000 }, HasAttribute { key: \"resident\" }]"
+    },
+    {
+      "Id": "ban",
+      "TermType__c": "Restriction",
+      "Description__c": "Ban",
+      "ObligationParty__c": "Customer",
+      "TriggerCondition__c": "[Age { operator: LessThan, value: 20 }]"
+    }
+  ]
+}

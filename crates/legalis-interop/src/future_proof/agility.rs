@@ -7,19 +7,27 @@
 //! - [`AlgorithmRegistry`] — a catalogue of digest, signature and KEM algorithms
 //!   annotated with classical/quantum security levels and a life-cycle
 //!   [`AlgorithmStatus`]. It can answer "is this algorithm still safe?", "what
-//!   should I migrate to?" and "which post-quantum algorithms are planned?".
+//!   should I migrate to?" and "which algorithms are only planned?".
 //! - [`CryptoEnvelope`] — a versioned header naming the digest and signature
 //!   algorithms that protect a payload. Because the envelope is self-describing,
-//!   a verifier always knows which scheme to use, and [`CryptoEnvelope::upgraded`]
-//!   can rewrite a weak envelope to recommended algorithms in place.
+//!   a verifier always knows which scheme to use. [`CryptoEnvelope::upgraded`]
+//!   says what a weak envelope should name instead;
+//!   [`PreservationArchive::reprotected`](super::archive::PreservationArchive::reprotected)
+//!   carries it out.
 //!
-//! Lattice schemes (ML-DSA / ML-KEM / SLH-DSA) are registered with
-//! [`AlgorithmStatus::Planned`] and are intentionally **not** implemented here,
-//! to avoid pulling in heavy non-pure-Rust dependencies; the implemented
-//! post-quantum option is the hash-based scheme in [`super::hash_sig`].
+//! The catalogue lists what this crate can do: the hash-based scheme of
+//! [`super::hash_sig`], every post-quantum signature algorithm of
+//! [`legalis_crypto::sign`] (applied by [`super::signed::SignedArchive`]) and
+//! the key encapsulation of [`legalis_crypto::kem`] (used by
+//! [`super::signed::SignedArchive::seal_to`]). An algorithm that somebody
+//! registers as [`AlgorithmStatus::Planned`] cannot protect anything yet and
+//! is not counted as quantum-resistant, whatever its descriptor says.
 
 use super::checksum::ChecksumAlgorithm;
 use super::now_rfc3339;
+use crate::{InteropError, InteropResult};
+use legalis_crypto::kem::KemAlgorithm;
+use legalis_crypto::sign::{SignatureAlgorithm, SigningKey};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -48,7 +56,8 @@ pub enum AlgorithmStatus {
     Acceptable,
     /// Must be migrated away from; do not use for new artifacts.
     Deprecated,
-    /// Known and reserved, but not yet implemented in this crate.
+    /// Known and reserved, but not implemented. Protects nothing yet: such
+    /// an algorithm is never reported as quantum-resistant.
     Planned,
     /// Implemented but experimental; not for production preservation.
     Experimental,
@@ -76,10 +85,13 @@ pub struct AlgorithmDescriptor {
 }
 
 impl AlgorithmDescriptor {
-    /// Returns `true` if this algorithm should be migrated away from (deprecated
-    /// or not quantum-resistant).
+    /// Returns `true` if this algorithm should be migrated away from
+    /// (deprecated, not quantum-resistant, or not implemented).
     pub fn needs_migration(&self) -> bool {
-        matches!(self.status, AlgorithmStatus::Deprecated) || !self.quantum_resistant
+        matches!(
+            self.status,
+            AlgorithmStatus::Deprecated | AlgorithmStatus::Planned
+        ) || !self.quantum_resistant
     }
 }
 
@@ -90,9 +102,9 @@ pub enum SignatureScheme {
     /// Hash-based Merkle signature with Lamport one-time leaves over SHA-256.
     /// Implemented in [`super::hash_sig`].
     HashMerkleLamportSha256,
-    /// ML-DSA (CRYSTALS-Dilithium), FIPS 204. Planned; deferred.
+    /// ML-DSA-65 (CRYSTALS-Dilithium), FIPS 204, NIST category 3.
     MlDsa65,
-    /// SLH-DSA (SPHINCS+), FIPS 205. Planned; deferred.
+    /// SLH-DSA-SHA2-128s (SPHINCS+), FIPS 205, NIST category 1.
     SlhDsaSha2128s,
 }
 
@@ -106,11 +118,47 @@ impl SignatureScheme {
         }
     }
 
-    /// Whether this crate actually implements signing/verification for the
-    /// scheme. Only the hash-based scheme is implemented; lattice/stateless
-    /// schemes are deferred.
+    /// Whether this crate signs and verifies with the scheme: it does with
+    /// all of them. The hash-based scheme signs with
+    /// [`MerkleSigner`](super::hash_sig::MerkleSigner) and
+    /// [`PreservationArchive::sign`](super::archive::PreservationArchive::sign),
+    /// the others with a [`SigningKey`] and
+    /// [`SignedArchive::sign`](super::signed::SignedArchive::sign).
     pub fn is_implemented(&self) -> bool {
-        matches!(self, SignatureScheme::HashMerkleLamportSha256)
+        match self {
+            SignatureScheme::HashMerkleLamportSha256
+            | SignatureScheme::MlDsa65
+            | SignatureScheme::SlhDsaSha2128s => true,
+        }
+    }
+
+    /// The legalis-crypto algorithm of a scheme without state; `None` for
+    /// the hash-based scheme of [`super::hash_sig`].
+    #[must_use]
+    pub fn algorithm(&self) -> Option<SignatureAlgorithm> {
+        match self {
+            SignatureScheme::HashMerkleLamportSha256 => None,
+            SignatureScheme::MlDsa65 => Some(SignatureAlgorithm::MlDsa65),
+            SignatureScheme::SlhDsaSha2128s => Some(SignatureAlgorithm::SlhDsaSha2_128s),
+        }
+    }
+
+    /// Makes a signing key from the random generator of the system.
+    ///
+    /// # Errors
+    ///
+    /// [`InteropError::UnsupportedFeature`] for the hash-based scheme, whose
+    /// key is a [`MerkleSigner`](super::hash_sig::MerkleSigner);
+    /// [`InteropError::ValidationError`] when there is no randomness.
+    pub fn generate_key(&self) -> InteropResult<SigningKey> {
+        let algorithm = self.algorithm().ok_or_else(|| {
+            InteropError::UnsupportedFeature(format!(
+                "'{}' signs with one-time leaves; make its key with MerkleSigner::from_seed",
+                self.canonical_id()
+            ))
+        })?;
+        SigningKey::generate(algorithm)
+            .map_err(|e| InteropError::ValidationError(format!("no signing key: {e}")))
     }
 
     /// All listed schemes are post-quantum.
@@ -142,7 +190,7 @@ impl AlgorithmRegistry {
     }
 
     /// Creates a registry pre-populated with the algorithms this crate knows
-    /// about (implemented and planned).
+    /// about: those it implements, and obsolete ones to migrate from.
     pub fn with_defaults() -> Self {
         let mut registry = Self::new();
         let digests = [
@@ -223,29 +271,27 @@ impl AlgorithmRegistry {
             classical_security_bits: 256,
             quantum_security_bits: 128,
             quantum_resistant: true,
-            status: AlgorithmStatus::Recommended,
-            note: "Stateful hash-based signature; one signature per Merkle leaf.".to_string(),
+            status: AlgorithmStatus::Acceptable,
+            note: "This crate's own stateful scheme, not standardized; one signature per Merkle \
+                   leaf, and the caller has to keep the used leaves."
+                .to_string(),
         });
-        registry.register(AlgorithmDescriptor {
-            id: SignatureScheme::MlDsa65.canonical_id().to_string(),
-            kind: AlgorithmKind::Signature,
-            display_name: "ML-DSA-65 (CRYSTALS-Dilithium)".to_string(),
-            classical_security_bits: 192,
-            quantum_security_bits: 192,
-            quantum_resistant: true,
-            status: AlgorithmStatus::Planned,
-            note: "FIPS 204 lattice signature; deferred (no pure-Rust impl bundled).".to_string(),
-        });
-        registry.register(AlgorithmDescriptor {
-            id: SignatureScheme::SlhDsaSha2128s.canonical_id().to_string(),
-            kind: AlgorithmKind::Signature,
-            display_name: "SLH-DSA-SHA2-128s (SPHINCS+)".to_string(),
-            classical_security_bits: 128,
-            quantum_security_bits: 128,
-            quantum_resistant: true,
-            status: AlgorithmStatus::Planned,
-            note: "FIPS 205 stateless hash-based signature; deferred.".to_string(),
-        });
+        for (algorithm, bits) in SIGNATURES {
+            let recommended = algorithm == SignatureAlgorithm::default();
+            registry.register(standard(
+                AlgorithmKind::Signature,
+                algorithm.name(),
+                bits,
+                recommended,
+                if algorithm.is_hybrid() {
+                    "Ed25519 and ML-DSA (FIPS 204) over the same message; both must verify."
+                } else if algorithm.name().starts_with("ml-dsa") {
+                    "FIPS 204 lattice signature; stateless."
+                } else {
+                    "FIPS 205 stateless hash-based signature; rests on its hash function only."
+                },
+            ));
+        }
         registry.register(AlgorithmDescriptor {
             id: "ed25519".to_string(),
             kind: AlgorithmKind::Signature,
@@ -257,16 +303,19 @@ impl AlgorithmRegistry {
             note: "Elliptic-curve signature; broken by Shor's algorithm. Migrate to a PQ scheme."
                 .to_string(),
         });
-        registry.register(AlgorithmDescriptor {
-            id: "ml-kem-768".to_string(),
-            kind: AlgorithmKind::Kem,
-            display_name: "ML-KEM-768 (CRYSTALS-Kyber)".to_string(),
-            classical_security_bits: 192,
-            quantum_security_bits: 192,
-            quantum_resistant: true,
-            status: AlgorithmStatus::Planned,
-            note: "FIPS 203 key-encapsulation mechanism; deferred.".to_string(),
-        });
+        for (algorithm, bits) in KEMS {
+            registry.register(standard(
+                AlgorithmKind::Kem,
+                algorithm.name(),
+                bits,
+                algorithm == KemAlgorithm::default(),
+                if algorithm.is_hybrid() {
+                    "X25519 and ML-KEM (FIPS 203) combined; secure while either one is."
+                } else {
+                    "FIPS 203 key-encapsulation mechanism."
+                },
+            ));
+        }
         registry
     }
 
@@ -303,7 +352,8 @@ impl AlgorithmRegistry {
             .collect()
     }
 
-    /// All algorithms still awaiting implementation.
+    /// All algorithms still awaiting implementation; none in
+    /// [`Self::with_defaults`].
     pub fn planned(&self) -> Vec<&AlgorithmDescriptor> {
         self.entries
             .values()
@@ -311,9 +361,11 @@ impl AlgorithmRegistry {
             .collect()
     }
 
-    /// Whether the identified algorithm is registered and quantum-resistant.
+    /// Whether the identified algorithm is registered, implemented (not
+    /// [`AlgorithmStatus::Planned`]) and quantum-resistant.
     pub fn is_quantum_resistant(&self, id: &str) -> bool {
-        self.get(id).map(|d| d.quantum_resistant).unwrap_or(false)
+        self.get(id)
+            .is_some_and(|d| d.quantum_resistant && d.status != AlgorithmStatus::Planned)
     }
 
     /// The recommended algorithm of a kind: the quantum-resistant,
@@ -330,8 +382,8 @@ impl AlgorithmRegistry {
             .max_by_key(|d| d.quantum_security_bits)
     }
 
-    /// Suggests a migration target for `id`: if it is unknown, deprecated, or
-    /// not quantum-resistant, returns the recommended algorithm of its kind.
+    /// Suggests a migration target for `id`: if it is unknown, deprecated, not
+    /// implemented or not quantum-resistant, returns the recommended algorithm of its kind.
     /// Returns `None` when no migration is needed.
     pub fn migration_target(&self, id: &str) -> Option<String> {
         match self.get(id) {
@@ -348,6 +400,61 @@ impl AlgorithmRegistry {
     }
 }
 
+/// The post-quantum algorithms of [`legalis_crypto::sign`], with the security
+/// strength of their NIST category (FIPS 204 table 1, FIPS 205 table 2):
+/// category 1, 3 and 5 are as hard to break as AES-128, -192 and -256.
+const SIGNATURES: [(SignatureAlgorithm, u32); 16] = [
+    (SignatureAlgorithm::MlDsa65, 192),
+    (SignatureAlgorithm::Ed25519MlDsa65, 192),
+    (SignatureAlgorithm::MlDsa87, 256),
+    (SignatureAlgorithm::Ed25519MlDsa87, 256),
+    (SignatureAlgorithm::SlhDsaSha2_128s, 128),
+    (SignatureAlgorithm::SlhDsaSha2_128f, 128),
+    (SignatureAlgorithm::SlhDsaSha2_192s, 192),
+    (SignatureAlgorithm::SlhDsaSha2_192f, 192),
+    (SignatureAlgorithm::SlhDsaSha2_256s, 256),
+    (SignatureAlgorithm::SlhDsaSha2_256f, 256),
+    (SignatureAlgorithm::SlhDsaShake128s, 128),
+    (SignatureAlgorithm::SlhDsaShake128f, 128),
+    (SignatureAlgorithm::SlhDsaShake192s, 192),
+    (SignatureAlgorithm::SlhDsaShake192f, 192),
+    (SignatureAlgorithm::SlhDsaShake256s, 256),
+    (SignatureAlgorithm::SlhDsaShake256f, 256),
+];
+
+/// The post-quantum algorithms of [`legalis_crypto::kem`] (FIPS 203,
+/// section 8).
+const KEMS: [(KemAlgorithm, u32); 4] = [
+    (KemAlgorithm::MlKem768, 192),
+    (KemAlgorithm::X25519MlKem768, 192),
+    (KemAlgorithm::MlKem1024, 256),
+    (KemAlgorithm::X25519MlKem1024, 256),
+];
+
+/// The catalogue entry of a post-quantum algorithm of legalis-crypto.
+fn standard(
+    kind: AlgorithmKind,
+    name: &str,
+    bits: u32,
+    recommended: bool,
+    note: &str,
+) -> AlgorithmDescriptor {
+    AlgorithmDescriptor {
+        id: name.to_string(),
+        kind,
+        display_name: name.to_uppercase().replace("ED25519", "Ed25519"),
+        classical_security_bits: bits,
+        quantum_security_bits: bits,
+        quantum_resistant: true,
+        status: if recommended {
+            AlgorithmStatus::Recommended
+        } else {
+            AlgorithmStatus::Acceptable
+        },
+        note: note.to_string(),
+    }
+}
+
 /// A named bundle of a digest algorithm and an optional signature scheme.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CryptoSuite {
@@ -361,8 +468,9 @@ pub struct CryptoSuite {
 }
 
 impl CryptoSuite {
-    /// The recommended post-quantum suite: a SHA-512‖SHA-256 combiner digest and
-    /// the hash-based Merkle signature.
+    /// The post-quantum suite of 0.1.6: a SHA-512‖SHA-256 combiner digest and
+    /// the hash-based Merkle signature. [`Self::quantum_safe_v2`] is the
+    /// recommended one.
     pub fn quantum_safe_v1() -> Self {
         Self {
             name: "legalis-pq-v1".to_string(),
@@ -374,6 +482,17 @@ impl CryptoSuite {
                     .canonical_id()
                     .to_string(),
             ),
+        }
+    }
+
+    /// The recommended post-quantum suite: a SHA-512‖SHA-256 combiner digest
+    /// and the hybrid signature Ed25519 + ML-DSA-65.
+    #[must_use]
+    pub fn quantum_safe_v2() -> Self {
+        Self {
+            name: "legalis-pq-v2".to_string(),
+            signature: Some(SignatureAlgorithm::default().name().to_string()),
+            ..Self::quantum_safe_v1()
         }
     }
 
@@ -421,8 +540,13 @@ pub struct CryptoEnvelope {
 }
 
 impl CryptoEnvelope {
-    /// Whether every algorithm named by the envelope is registered and
-    /// quantum-resistant.
+    /// Whether every algorithm named by the envelope is registered,
+    /// implemented and quantum-resistant.
+    ///
+    /// This is about the names only. Whether the payload is protected by
+    /// what the envelope names is for
+    /// [`PreservationArchive::is_quantum_resistant`](super::archive::PreservationArchive::is_quantum_resistant)
+    /// and for the verification of its checksums and signature.
     pub fn is_quantum_resistant(&self, registry: &AlgorithmRegistry) -> bool {
         if !registry.is_quantum_resistant(&self.digest_algorithm) {
             return false;
@@ -463,9 +587,14 @@ impl CryptoEnvelope {
     /// the registry's recommended algorithm, the version is bumped, and an audit
     /// note is appended. Strong envelopes are returned essentially unchanged
     /// (only re-timestamped and version-bumped).
+    ///
+    /// The result is a header, not a protection: checksums and signatures
+    /// have to be made again with the algorithms it names, as
+    /// [`PreservationArchive::reprotected`](super::archive::PreservationArchive::reprotected)
+    /// does.
     pub fn upgraded(&self, registry: &AlgorithmRegistry) -> CryptoEnvelope {
         let mut next = self.clone();
-        next.envelope_version = self.envelope_version + 1;
+        next.envelope_version = self.envelope_version.saturating_add(1);
         if registry.migration_target(&self.digest_algorithm).is_some()
             && let Some(recommended) = registry.recommended(AlgorithmKind::Digest)
         {
@@ -522,12 +651,14 @@ mod tests {
         let signature = registry
             .recommended(AlgorithmKind::Signature)
             .expect("signature");
-        assert_eq!(signature.id, "hash-merkle-lamport-sha256");
+        assert_eq!(signature.id, "ed25519+ml-dsa-65");
+        let kem = registry.recommended(AlgorithmKind::Kem).expect("kem");
+        assert_eq!(kem.id, "x25519+ml-kem-768");
 
         // Deprecated/non-PQ algorithm yields a migration target.
         assert_eq!(
             registry.migration_target("ed25519").as_deref(),
-            Some("hash-merkle-lamport-sha256")
+            Some("ed25519+ml-dsa-65")
         );
         // Strong algorithm needs none.
         assert!(registry.migration_target("sha-512").is_none());
@@ -535,22 +666,44 @@ mod tests {
         assert!(registry.migration_target("unknown-hash").is_some());
     }
 
+    /// The catalogue says about an algorithm what legalis-crypto says.
     #[test]
-    fn test_planned_schemes_listed_but_not_implemented() {
+    fn the_catalogue_is_what_is_implemented() {
         let registry = AlgorithmRegistry::with_defaults();
-        let planned: Vec<&str> = registry.planned().iter().map(|d| d.id.as_str()).collect();
-        assert!(planned.contains(&"ml-dsa-65"));
-        assert!(planned.contains(&"ml-kem-768"));
-        assert!(planned.contains(&"slh-dsa-sha2-128s"));
-
-        assert!(SignatureScheme::HashMerkleLamportSha256.is_implemented());
-        assert!(!SignatureScheme::MlDsa65.is_implemented());
-        assert!(SignatureScheme::MlDsa65.is_quantum_resistant());
-        assert_eq!(
-            SignatureScheme::from_id("ml-dsa-65"),
-            Some(SignatureScheme::MlDsa65)
-        );
+        for algorithm in SignatureAlgorithm::ALL {
+            let descriptor = registry.get(algorithm.name()).expect("registered");
+            assert_eq!(descriptor.kind, AlgorithmKind::Signature);
+            assert_eq!(
+                registry.is_quantum_resistant(algorithm.name()),
+                algorithm.is_post_quantum(),
+                "{algorithm}"
+            );
+        }
+        for algorithm in KemAlgorithm::ALL {
+            assert_eq!(
+                registry.is_quantum_resistant(algorithm.name()),
+                algorithm.is_post_quantum(),
+                "{algorithm}"
+            );
+        }
+        for id in [
+            "hash-merkle-lamport-sha256",
+            "ml-dsa-65",
+            "slh-dsa-sha2-128s",
+        ] {
+            let scheme = SignatureScheme::from_id(id).expect("scheme");
+            assert!(scheme.is_implemented() && scheme.is_quantum_resistant());
+            assert_eq!(scheme.canonical_id(), id);
+            assert!(scheme.algorithm().is_none_or(|a| a.name() == id));
+        }
         assert_eq!(SignatureScheme::from_id("nonexistent"), None);
+        let key = SignatureScheme::MlDsa65.generate_key().expect("key");
+        assert_eq!(key.algorithm(), SignatureAlgorithm::MlDsa65);
+        assert!(
+            SignatureScheme::HashMerkleLamportSha256
+                .generate_key()
+                .is_err()
+        );
     }
 
     #[test]
@@ -559,6 +712,9 @@ mod tests {
         let pq = CryptoSuite::quantum_safe_v1().to_envelope();
         assert!(pq.is_quantum_resistant(&registry));
         assert!(pq.weaknesses(&registry).is_empty());
+        let hybrid = CryptoSuite::quantum_safe_v2().to_envelope();
+        assert!(hybrid.is_quantum_resistant(&registry));
+        assert!(hybrid.weaknesses(&registry).is_empty());
 
         let classical = CryptoSuite::classical_v1().to_envelope();
         assert!(!classical.is_quantum_resistant(&registry));
@@ -577,7 +733,7 @@ mod tests {
         assert_ne!(upgraded.digest_algorithm, classical.digest_algorithm);
         assert_eq!(
             upgraded.signature_scheme.as_deref(),
-            Some("hash-merkle-lamport-sha256")
+            Some("ed25519+ml-dsa-65")
         );
         assert!(upgraded.notes.iter().any(|note| note.contains("upgraded")));
 

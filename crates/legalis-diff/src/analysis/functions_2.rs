@@ -7,11 +7,15 @@ use super::types::{MigrationComplexity, MigrationEffort};
 
 /// Estimates migration effort for a diff.
 ///
+/// How many hours the work takes is not in a diff, so `estimated_hours` is NaN
+/// unless there is nothing to do; [`estimate_migration_effort_with`] computes it
+/// from the hours that each step takes where the statute is used.
+///
 /// # Examples
 ///
 /// ```
 /// use legalis_core::{Statute, Effect, EffectType};
-/// use legalis_diff::{diff, analysis::estimate_migration_effort};
+/// use legalis_diff::{diff, analysis::{MigrationComplexity, estimate_migration_effort}};
 ///
 /// let old = Statute::new("law", "Title", Effect::new(EffectType::Grant, "Benefit"));
 /// let mut new = old.clone();
@@ -20,7 +24,9 @@ use super::types::{MigrationComplexity, MigrationEffort};
 /// let diff_result = diff(&old, &new).unwrap();
 /// let effort = estimate_migration_effort(&diff_result);
 ///
-/// assert!(effort.estimated_hours > 0.0);
+/// assert!(effort.complexity > MigrationComplexity::None);
+/// assert!(!effort.migration_steps.is_empty());
+/// assert!(effort.estimated_hours.is_nan());
 /// ```
 pub fn estimate_migration_effort(diff: &crate::StatuteDiff) -> MigrationEffort {
     let impact_score = calculate_impact_score(diff);
@@ -38,15 +44,11 @@ pub fn estimate_migration_effort(diff: &crate::StatuteDiff) -> MigrationEffort {
     } else {
         MigrationComplexity::VeryComplex
     };
-    let base_hours = match complexity {
-        MigrationComplexity::None => 0.0,
-        MigrationComplexity::Trivial => 2.0,
-        MigrationComplexity::Simple => 8.0,
-        MigrationComplexity::Moderate => 40.0,
-        MigrationComplexity::Complex => 120.0,
-        MigrationComplexity::VeryComplex => 320.0,
+    let estimated_hours = if diff.changes.is_empty() {
+        0.0
+    } else {
+        f64::NAN
     };
-    let estimated_hours = base_hours * (1.0 + diff.changes.len() as f64 * 0.1);
     let mut migration_steps = Vec::new();
     let mut risks = Vec::new();
     if diff.impact.affects_eligibility {
@@ -85,6 +87,38 @@ pub fn estimate_migration_effort(diff: &crate::StatuteDiff) -> MigrationEffort {
         risks,
         strategy,
     }
+}
+/// [`estimate_migration_effort`] with the person-hours of the work:
+/// `hours_of_step` is asked for each entry of `migration_steps`, and
+/// `estimated_hours` is the sum.
+///
+/// # Examples
+///
+/// ```
+/// use legalis_core::{Effect, Statute};
+/// use legalis_diff::analysis::estimate_migration_effort_with;
+///
+/// let old = Statute::new("law", "Old", Effect::grant("Benefit"));
+/// let new = Statute::new("law", "New", Effect::grant("Benefit"));
+/// let changes = legalis_diff::diff(&old, &new)?;
+/// let effort = estimate_migration_effort_with(&changes, |_step| 1.5);
+/// assert_eq!(effort.estimated_hours, 1.5 * effort.migration_steps.len() as f64);
+/// # Ok::<(), legalis_diff::DiffError>(())
+/// ```
+#[must_use]
+pub fn estimate_migration_effort_with(
+    diff: &crate::StatuteDiff,
+    hours_of_step: impl FnMut(&str) -> f64,
+) -> MigrationEffort {
+    let mut effort = estimate_migration_effort(diff);
+    // Folded from 0.0: the empty sum of floats is -0.0.
+    effort.estimated_hours = effort
+        .migration_steps
+        .iter()
+        .map(String::as_str)
+        .map(hours_of_step)
+        .fold(0.0, |sum, hours| sum + hours);
+    effort
 }
 #[cfg(test)]
 mod tests {

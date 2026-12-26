@@ -3,14 +3,14 @@
 //! This module group implements the **Quantum-Safe Format Migration** family of
 //! features. It is concerned with keeping legal documents *verifiable and
 //! readable for decades*, including in a world with cryptographically relevant
-//! quantum computers. It is fully pure-Rust and `scirs2`-free, reusing only the
-//! workspace's audited [`sha2`] crate for the underlying hash primitive.
+//! quantum computers. It is fully pure-Rust and `scirs2`-free, taking its
+//! hash functions from [`legalis_crypto::hash`].
 //!
 //! - **Cryptographic agility** ([`agility`]): an [`agility::AlgorithmRegistry`]
 //!   of hash, signature and KEM algorithms (with classical/quantum security
 //!   levels and life-cycle status), plus a versioned [`agility::CryptoEnvelope`]
 //!   so the digest/signature scheme protecting a document is *pluggable* and can
-//!   be *upgraded* in place without breaking older artifacts.
+//!   be replaced later without breaking older artifacts.
 //! - **Quantum-resistant checksums** ([`checksum`]): large-output digests
 //!   ([`checksum::ChecksumAlgorithm`]) built on SHA-512, SHA-512/256, iterated
 //!   SHA-512 hardening, and a SHA-512‖SHA-256 concatenation combiner. Grover's
@@ -19,29 +19,33 @@
 //! - **Hash-based signatures** ([`hash_sig`]): a self-contained Lamport
 //!   one-time signature with a hash-committed public key, lifted to a many-time
 //!   [`hash_sig::MerkleSigner`] via a Merkle tree (an XMSS-style construction).
-//!   This is **not** a standardized, audited post-quantum scheme; lattice
-//!   schemes (ML-DSA / ML-KEM) are *deferred* and registered as
-//!   [`agility::AlgorithmStatus::Planned`].
+//!   This is **not** a standardized, audited post-quantum scheme.
 //! - **Long-term preservation archives** ([`archive`]): a self-describing,
 //!   BagIt-like container ([`archive::PreservationArchive`]) carrying a manifest,
-//!   redundant fixity checksums, migration history and an optional post-quantum
-//!   hash-based signature, plus pluggable [`archive::ArchivalStrategy`] presets
+//!   whole statutes, redundant fixity checksums, migration history and an
+//!   optional hash-based
+//!   signature, plus pluggable [`archive::ArchivalStrategy`] presets
 //!   and [`archive::ArchivalPlan`] for archival-strategy planning. It integrates
 //!   with the crate's [`crate::FormatImporter`] / [`crate::FormatExporter`]
 //!   pipeline as [`crate::LegalFormat::PreservationArchive`].
+//! - **Signed archives** ([`signed`]): a [`signed::SignedArchive`] holds a whole
+//!   archive with a signature of a standardized scheme (ML-DSA, SLH-DSA, by
+//!   default the hybrid Ed25519 + ML-DSA-65), can be encrypted to a recipient
+//!   (ML-KEM), and is read only with the keys the reader trusts.
 //!
 //! All hashing in this module is domain-separated (see [`DOMAIN_SEP`]) to avoid
-//! cross-protocol collisions, and every algorithm is deterministic, so artifacts
-//! are byte-for-byte reproducible (signatures are derived from a caller-supplied
-//! seed rather than ambient randomness, which keeps the crate `rand`-free).
+//! cross-protocol collisions. Checksums and hash-based signatures (from a seed of
+//! the caller) are reproducible; ML-DSA signatures and encryption use the random
+//! generator of the system.
 
 pub mod agility;
 pub mod archive;
 pub mod checksum;
 pub mod hash_sig;
+pub mod signed;
 
 use crate::{InteropError, InteropResult};
-use sha2::{Digest, Sha256, Sha512, Sha512_256};
+use legalis_crypto::hash;
 
 /// Domain-separation tag prefixed (with a context label) to all hashing in this
 /// module, preventing cross-protocol collisions.
@@ -55,52 +59,31 @@ pub const SHA512_BYTES: usize = 64;
 
 /// Computes the 32-byte SHA-256 digest of `data`.
 pub fn sha256(data: &[u8]) -> [u8; SHA256_BYTES] {
-    let mut hasher = Sha256::new();
-    hasher.update(data);
-    let out = hasher.finalize();
-    let mut bytes = [0u8; SHA256_BYTES];
-    bytes.copy_from_slice(out.as_ref());
-    bytes
+    *hash::sha256(data).as_bytes()
 }
 
 /// Computes the 64-byte SHA-512 digest of `data`.
 pub fn sha512(data: &[u8]) -> [u8; SHA512_BYTES] {
-    let mut hasher = Sha512::new();
-    hasher.update(data);
-    let out = hasher.finalize();
-    let mut bytes = [0u8; SHA512_BYTES];
-    bytes.copy_from_slice(out.as_ref());
-    bytes
+    *hash::sha512(data).as_bytes()
 }
 
 /// Computes the 32-byte SHA-512/256 digest of `data` (a truncated SHA-512 with a
 /// distinct initialization vector; faster than SHA-256 on 64-bit hardware).
 pub fn sha512_256(data: &[u8]) -> [u8; SHA256_BYTES] {
-    let mut hasher = Sha512_256::new();
-    hasher.update(data);
-    let out = hasher.finalize();
-    let mut bytes = [0u8; SHA256_BYTES];
-    bytes.copy_from_slice(out.as_ref());
-    bytes
+    *hash::sha512_256(data).as_bytes()
 }
 
 /// Computes a domain-separated SHA-256 over a context label and one or more
 /// byte segments. Each segment is length-prefixed (8-byte big-endian) so the
 /// hash is unambiguous regardless of segment boundaries.
 pub fn tagged_hash(context: &[u8], segments: &[&[u8]]) -> [u8; SHA256_BYTES] {
-    let mut hasher = Sha256::new();
-    hasher.update((DOMAIN_SEP.len() as u64).to_be_bytes());
-    hasher.update(DOMAIN_SEP);
-    hasher.update((context.len() as u64).to_be_bytes());
-    hasher.update(context);
-    for segment in segments {
-        hasher.update((segment.len() as u64).to_be_bytes());
-        hasher.update(segment);
+    let length: usize = segments.iter().map(|s| s.len() + 8).sum();
+    let mut framed = Vec::with_capacity(DOMAIN_SEP.len() + context.len() + 16 + length);
+    for part in [DOMAIN_SEP, context].iter().chain(segments) {
+        framed.extend_from_slice(&(part.len() as u64).to_be_bytes());
+        framed.extend_from_slice(part);
     }
-    let out = hasher.finalize();
-    let mut bytes = [0u8; SHA256_BYTES];
-    bytes.copy_from_slice(out.as_ref());
-    bytes
+    sha256(&framed)
 }
 
 /// Encodes bytes as a lowercase hex string.
@@ -243,6 +226,12 @@ mod tests {
         assert_ne!(a, b);
         assert_ne!(a, c);
         assert_eq!(a, tagged_hash(b"ctx", &[b"ab", b"c"]));
+        // Computed independently (Python hashlib over the documented framing):
+        // stored signatures and archives of 0.1.6 stay valid.
+        assert_eq!(
+            to_hex(&a),
+            "c1ba78e35bb06c719349231577d7fe0d22b508a66d04662457a1485b6da18352"
+        );
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! Enhanced converters with integrated optimizations.
 //!
-//! This module provides optimized versions of converters that leverage
-//! the optimization utilities for improved performance and reduced memory usage.
+//! A converter with statistics and source analysis on top of
+//! [`LegalConverter`].
 
 use crate::{
     ConversionReport, InteropResult, LegalConverter, LegalFormat,
@@ -12,11 +12,10 @@ use std::collections::HashMap;
 
 /// Enhanced legal converter with integrated optimizations.
 ///
-/// This converter provides the same functionality as `LegalConverter`
-/// but uses optimizations for better performance:
-/// - String interning to reduce memory usage
-/// - Pre-compiled regex patterns
-/// - Whitespace normalization
+/// This converter gives the same results as [`LegalConverter`] and adds
+/// statistics, an analysis of sources with pre-compiled patterns, and a
+/// string interner for callers. A source is passed on unchanged: in most
+/// formats line ends are part of the syntax.
 pub struct EnhancedConverter {
     converter: LegalConverter,
     string_interner: StringInterner,
@@ -34,9 +33,9 @@ pub struct ConversionStats {
     pub statutes_processed: usize,
     /// Total bytes processed
     pub bytes_processed: usize,
-    /// Number of strings interned
+    /// Number of strings interned; 0, since conversions do not intern
     pub strings_interned: usize,
-    /// Memory saved by string interning (estimated)
+    /// Memory saved by string interning; 0, since conversions do not intern
     pub memory_saved_bytes: usize,
 }
 
@@ -71,15 +70,8 @@ impl EnhancedConverter {
         self.stats.bytes_processed += source.len();
         self.stats.conversions_performed += 1;
 
-        // Normalize whitespace if needed
-        let normalized = if self.should_normalize(format) {
-            WhitespaceNormalizer::normalize(source)
-        } else {
-            source.to_string()
-        };
-
         // Perform conversion
-        let (statutes, report) = self.converter.import(&normalized, format)?;
+        let (statutes, report) = self.converter.import(source, format)?;
 
         // Update stats
         self.stats.statutes_processed += statutes.len();
@@ -150,69 +142,6 @@ impl EnhancedConverter {
     /// Returns mutable access to string interner for interning custom strings.
     pub fn string_interner_mut(&mut self) -> &mut StringInterner {
         &mut self.string_interner
-    }
-
-    /// Determines if whitespace normalization should be applied for a format.
-    fn should_normalize(&self, format: LegalFormat) -> bool {
-        match format {
-            // Text-based formats benefit from normalization
-            LegalFormat::Catala | LegalFormat::Stipula | LegalFormat::L4 | LegalFormat::Spdx => {
-                true
-            }
-            // XML formats are whitespace-sensitive
-            LegalFormat::AkomaNtoso
-            | LegalFormat::LegalRuleML
-            | LegalFormat::LegalDocML
-            | LegalFormat::LKIF
-            | LegalFormat::LegalCite
-            | LegalFormat::MetaLex
-            | LegalFormat::Mpeg21Rel
-            | LegalFormat::CreativeCommons
-            | LegalFormat::Bpmn
-            | LegalFormat::Dmn
-            | LegalFormat::Cmmn
-            | LegalFormat::RuleML => false,
-            // Native and business vocabulary formats
-            LegalFormat::Legalis | LegalFormat::Sbvr => false,
-            // Contract formats - text-based templates benefit from normalization
-            LegalFormat::OpenLaw | LegalFormat::Cicero | LegalFormat::ContractExpress => true,
-            // JSON-based formats
-            LegalFormat::CommonForm | LegalFormat::ClauseIo => false,
-            // XML formats
-            LegalFormat::Formex | LegalFormat::Niem => false,
-            // Regulatory formats - JSON/XML-based, no normalization
-            LegalFormat::FinReg
-            | LegalFormat::Xbrl
-            | LegalFormat::RegML
-            | LegalFormat::MiFID2
-            | LegalFormat::Basel3 => false,
-            // Enterprise formats - JSON-based, no normalization
-            LegalFormat::SapLegal
-            | LegalFormat::SalesforceContract
-            | LegalFormat::DocuSign
-            | LegalFormat::MsWordLegal
-            | LegalFormat::PdfLegal => false,
-            // Blockchain formats - code-like, benefit from normalization
-            LegalFormat::Solidity
-            | LegalFormat::Vyper
-            | LegalFormat::Cadence
-            | LegalFormat::Move => true,
-            // AI-native formats - JSON-based, no normalization
-            LegalFormat::LlmNative
-            | LegalFormat::Embedding
-            | LegalFormat::NeuralDocument
-            | LegalFormat::AttentionMarkup
-            | LegalFormat::SemanticChunk => false,
-            // Preservation archive - canonical JSON container, no normalization
-            LegalFormat::PreservationArchive => false,
-            // Cross-reality formats - JSON scenes are not normalized; the SLM
-            // text DSL is line-structured and likewise must not be normalized.
-            LegalFormat::VrArAnnotation
-            | LegalFormat::SpatialDocument3D
-            | LegalFormat::Holographic
-            | LegalFormat::SpatialMarkup
-            | LegalFormat::MetaverseLegal => false,
-        }
     }
 
     /// Analyzes a source document and provides optimization suggestions.

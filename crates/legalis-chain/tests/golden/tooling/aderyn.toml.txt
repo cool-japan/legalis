@@ -1,0 +1,6 @@
+# Aderyn looks at Stoppable with all of its detectors.
+# `aderyn registry` lists them; `exclude` in a table [detectors] leaves some out.
+version = 1
+root = "."
+src = "src"
+include = ["src/Stoppable.sol"]

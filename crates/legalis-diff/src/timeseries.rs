@@ -3,14 +3,18 @@
 //! This module provides tools for analyzing patterns of changes across time:
 //! - Change frequency analysis
 //! - Trend detection
-//! - Seasonal patterns
+//! - Seasonal patterns ([`analyze_seasonality`])
 //! - Change velocity metrics
 //! - Compliance drift tracking
 
 use crate::{Severity, StatuteDiff};
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+
+mod seasonality;
+
+pub use seasonality::{SeasonalityReport, analyze_seasonality};
 
 /// A timestamped diff entry for time-series analysis.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -74,7 +78,8 @@ pub struct TimeSeriesStats {
     pub avg_changes_per_period: f64,
     /// Peak change period
     pub peak_period: Option<(String, usize)>,
-    /// Trend direction (positive = increasing, negative = decreasing)
+    /// Least-squares slope of the number of changes per day over the days of
+    /// the span, in changes per day per day (positive = increasing)
     pub trend_slope: f64,
     /// Change velocity (changes per day)
     pub velocity: f64,
@@ -93,7 +98,9 @@ pub struct ChangeVelocity {
     pub changes_per_week: f64,
     /// Changes per month
     pub changes_per_month: f64,
-    /// Acceleration (change in velocity over time)
+    /// Changes per day in the second half of the time covered less those in
+    /// the first half; 0.0 when the halves cannot be compared (fewer than
+    /// three days, or no change in one of them)
     pub acceleration: f64,
     /// Is velocity increasing?
     pub is_accelerating: bool,
@@ -114,7 +121,9 @@ pub struct ComplianceDrift {
     pub non_breaking_changes: usize,
     /// Drift velocity (drift per day)
     pub drift_velocity: f64,
-    /// Is drift accelerating?
+    /// Whether there is more drift per day in the second half of the time
+    /// since the baseline than in the first; `false` when the halves cannot be
+    /// compared (fewer than three days, or no drift in one of them)
     pub is_accelerating: bool,
     /// Risk level based on drift
     pub risk_level: RiskLevel,
@@ -170,14 +179,10 @@ pub fn analyze_time_series(diffs: &[TimestampedDiff]) -> TimeSeriesStats {
 
     // Calculate time span
     let timestamps: Vec<_> = diffs.iter().map(|d| d.timestamp).collect();
-    let min_time = timestamps
-        .iter()
-        .min()
-        .expect("invariant: diffs is non-empty, checked above");
-    let max_time = timestamps
-        .iter()
-        .max()
-        .expect("invariant: diffs is non-empty, checked above");
+    // `diffs` is not empty, so both exist.
+    let epoch = DateTime::<Utc>::UNIX_EPOCH;
+    let min_time = timestamps.iter().min().unwrap_or(&epoch);
+    let max_time = timestamps.iter().max().unwrap_or(&epoch);
     let time_span = (*max_time - *min_time).num_days();
 
     // Group by day
@@ -199,12 +204,7 @@ pub fn analyze_time_series(diffs: &[TimestampedDiff]) -> TimeSeriesStats {
         .max_by_key(|(_, count)| *count)
         .map(|(period, count)| (period.clone(), *count));
 
-    // Simple linear trend (slope)
-    let trend_slope = if time_span > 0 {
-        total_changes as f64 / time_span as f64
-    } else {
-        0.0
-    };
+    let trend_slope = daily_slope(diffs, *min_time, time_span);
 
     // Velocity (changes per day)
     let velocity = if time_span > 0 {
@@ -233,6 +233,68 @@ pub fn analyze_time_series(diffs: &[TimestampedDiff]) -> TimeSeriesStats {
         time_span_days: time_span,
         severity_distribution,
     }
+}
+
+/// The least-squares slope of the daily change counts over the days `0..=span`
+/// counted from `first`; days without changes count as zero.
+fn daily_slope(diffs: &[TimestampedDiff], first: DateTime<Utc>, span: i64) -> f64 {
+    if span <= 0 {
+        return 0.0;
+    }
+    let mut days = BTreeMap::new();
+    for diff in diffs {
+        let day = (diff.timestamp - first).num_days();
+        *days.entry(day).or_insert(0.0) += diff.diff.changes.len() as f64;
+    }
+    let n = span as f64 + 1.0;
+    let mean_x = span as f64 / 2.0;
+    // Sum of (x - mean)^2 over 0..=span.
+    let spread = n * (n * n - 1.0) / 12.0;
+    let shared: f64 = days
+        .iter()
+        .map(|(day, count)| (*day as f64 - mean_x) * count)
+        .sum();
+    shared / spread
+}
+
+/// The amount per day in the first and in the second half of the days from
+/// `start` to `end`. Both days count, and the one in the middle belongs to
+/// neither half, so that a steady rate gives the same number twice.
+///
+/// `None` for fewer than three days or when nothing happened in one half: then
+/// there are no two rates to compare.
+fn rates_of_halves(
+    amounts: impl Iterator<Item = (DateTime<Utc>, f64)>,
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+) -> Option<(f64, f64)> {
+    let last = (end - start).num_days();
+    if last < 2 {
+        return None;
+    }
+    let half = (last + 1) / 2;
+    let (mut first, mut second) = (0.0, 0.0);
+    for (time, amount) in amounts.filter(|(time, _)| (start..=end).contains(time)) {
+        let day = (time - start).num_days();
+        if day < half {
+            first += amount;
+        } else if day > last - half {
+            second += amount;
+        }
+    }
+    (first > 0.0 && second > 0.0).then(|| (first / half as f64, second / half as f64))
+}
+
+/// What a diff adds to the drift: its changes, weighted by their severity.
+fn drift_weight(diff: &StatuteDiff) -> f64 {
+    let severity = match diff.impact.severity {
+        Severity::None => 0.0,
+        Severity::Minor => 1.0,
+        Severity::Moderate => 2.0,
+        Severity::Major => 4.0,
+        Severity::Breaking => 8.0,
+    };
+    severity * diff.changes.len() as f64
 }
 
 /// Calculates change velocity metrics.
@@ -271,48 +333,24 @@ pub fn calculate_velocity(diffs: &[TimestampedDiff]) -> ChangeVelocity {
 
     let total_changes: usize = diffs.iter().map(|d| d.diff.changes.len()).sum();
     let timestamps: Vec<_> = diffs.iter().map(|d| d.timestamp).collect();
-    let min_time = timestamps
-        .iter()
-        .min()
-        .expect("invariant: diffs is non-empty, checked above");
-    let max_time = timestamps
-        .iter()
-        .max()
-        .expect("invariant: diffs is non-empty, checked above");
+    // `diffs` is not empty, so both exist.
+    let epoch = DateTime::<Utc>::UNIX_EPOCH;
+    let min_time = timestamps.iter().min().unwrap_or(&epoch);
+    let max_time = timestamps.iter().max().unwrap_or(&epoch);
     let time_span_days = (*max_time - *min_time).num_days().max(1);
 
     let changes_per_day = total_changes as f64 / time_span_days as f64;
     let changes_per_week = changes_per_day * 7.0;
     let changes_per_month = changes_per_day * 30.0;
 
-    // Calculate acceleration by comparing first half vs second half
-    let mid_time = *min_time + Duration::days(time_span_days / 2);
-    let first_half: usize = diffs
-        .iter()
-        .filter(|d| d.timestamp < mid_time)
-        .map(|d| d.diff.changes.len())
-        .sum();
-    let second_half: usize = diffs
-        .iter()
-        .filter(|d| d.timestamp >= mid_time)
-        .map(|d| d.diff.changes.len())
-        .sum();
-
-    let first_half_days = time_span_days / 2;
-    let second_half_days = time_span_days - first_half_days;
-
-    let first_half_velocity = if first_half_days > 0 {
-        first_half as f64 / first_half_days as f64
-    } else {
-        0.0
-    };
-    let second_half_velocity = if second_half_days > 0 {
-        second_half as f64 / second_half_days as f64
-    } else {
-        0.0
-    };
-
-    let acceleration = second_half_velocity - first_half_velocity;
+    let acceleration = rates_of_halves(
+        diffs
+            .iter()
+            .map(|d| (d.timestamp, d.diff.changes.len() as f64)),
+        *min_time,
+        *max_time,
+    )
+    .map_or(0.0, |(first, second)| second - first);
     let is_accelerating = acceleration > 0.0;
 
     ChangeVelocity {
@@ -376,15 +414,7 @@ pub fn detect_compliance_drift(
 
     for diff in diffs {
         if diff.timestamp >= baseline_timestamp {
-            let severity_score = match diff.diff.impact.severity {
-                Severity::None => 0.0,
-                Severity::Minor => 1.0,
-                Severity::Moderate => 2.0,
-                Severity::Major => 4.0,
-                Severity::Breaking => 8.0,
-            };
-
-            total_severity_score += severity_score * diff.diff.changes.len() as f64;
+            total_severity_score += drift_weight(&diff.diff);
 
             if diff.diff.impact.severity >= Severity::Major {
                 breaking_changes += 1;
@@ -398,39 +428,12 @@ pub fn detect_compliance_drift(
     let drift_score = total_severity_score;
     let drift_velocity = drift_score / time_span_days as f64;
 
-    // Calculate if drifting is accelerating
-    let mid_time = baseline_timestamp + Duration::days(time_span_days / 2);
-    let first_half_score: f64 = diffs
-        .iter()
-        .filter(|d| d.timestamp >= baseline_timestamp && d.timestamp < mid_time)
-        .map(|d| {
-            let sev = match d.diff.impact.severity {
-                Severity::None => 0.0,
-                Severity::Minor => 1.0,
-                Severity::Moderate => 2.0,
-                Severity::Major => 4.0,
-                Severity::Breaking => 8.0,
-            };
-            sev * d.diff.changes.len() as f64
-        })
-        .sum();
-
-    let second_half_score: f64 = diffs
-        .iter()
-        .filter(|d| d.timestamp >= mid_time)
-        .map(|d| {
-            let sev = match d.diff.impact.severity {
-                Severity::None => 0.0,
-                Severity::Minor => 1.0,
-                Severity::Moderate => 2.0,
-                Severity::Major => 4.0,
-                Severity::Breaking => 8.0,
-            };
-            sev * d.diff.changes.len() as f64
-        })
-        .sum();
-
-    let is_accelerating = second_half_score > first_half_score;
+    let is_accelerating = rates_of_halves(
+        diffs.iter().map(|d| (d.timestamp, drift_weight(&d.diff))),
+        baseline_timestamp,
+        current_timestamp,
+    )
+    .is_some_and(|(first, second)| second > first);
 
     // Assess risk level
     let risk_level = if drift_score > 100.0 || breaking_changes > 10 {
@@ -487,6 +490,8 @@ impl TrendReport {
                 "Change velocity is accelerating ({:.2} changes/day acceleration)",
                 self.velocity.acceleration
             ));
+        } else if self.velocity.acceleration == 0.0 {
+            insights.push("Change velocity is steady".to_string());
         } else {
             insights.push(format!(
                 "Change velocity is decelerating ({:.2} changes/day deceleration)",
@@ -497,12 +502,12 @@ impl TrendReport {
         // Trend insights
         if self.stats.trend_slope > 0.0 {
             insights.push(format!(
-                "Positive change trend detected ({:.2} changes/day slope)",
+                "Positive change trend detected ({:.4} changes per day more each day)",
                 self.stats.trend_slope
             ));
         } else if self.stats.trend_slope < 0.0 {
             insights.push(format!(
-                "Negative change trend detected ({:.2} changes/day slope)",
+                "Negative change trend detected ({:.4} changes per day fewer each day)",
                 self.stats.trend_slope.abs()
             ));
         }
@@ -858,6 +863,7 @@ pub fn generate_trend_report(
 mod tests {
     use super::*;
     use crate::diff;
+    use chrono::Duration;
     use legalis_core::{Effect, EffectType, Statute};
 
     #[test]

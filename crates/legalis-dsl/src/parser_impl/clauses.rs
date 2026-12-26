@@ -10,6 +10,11 @@ use super::LegalDslParser;
 use crate::ast::{self, Token};
 use crate::{DslError, DslResult};
 
+/// Whether a token begins the parameters of an effect.
+fn is_with(token: &Token) -> bool {
+    matches!(token, Token::Ident(word) if word.eq_ignore_ascii_case("WITH"))
+}
+
 impl LegalDslParser {
     /// Parses an effect into an AST EffectNode.
     pub(crate) fn parse_effect_node<'a, I>(
@@ -29,13 +34,71 @@ impl LegalDslParser {
         };
 
         // Optional, like that of an exception: what follows stays in the stream.
-        let description = Self::parse_optional_text(iter).unwrap_or_default();
+        let description = if matches!(iter.peek(), Some(token) if is_with(token)) {
+            String::new()
+        } else {
+            Self::parse_optional_text(iter).unwrap_or_default()
+        };
 
         Ok(ast::EffectNode {
             effect_type,
             description,
-            parameters: Vec::new(),
+            parameters: Self::parse_effect_parameters(iter)?,
         })
+    }
+
+    /// Parses the parameters of an effect, `WITH key = "value", ...`, if they
+    /// are there. A key is an identifier or a string.
+    ///
+    /// A value is an identifier or a string, too. Numbers have to be written
+    /// in quotes: an amount is taken over digit by digit, and a number token
+    /// is a machine number that may already be another one.
+    pub(super) fn parse_effect_parameters<'a, I>(
+        iter: &mut std::iter::Peekable<I>,
+    ) -> DslResult<Vec<(String, String)>>
+    where
+        I: Iterator<Item = &'a Token>,
+    {
+        let mut parameters: Vec<(String, String)> = Vec::new();
+        if !matches!(iter.peek(), Some(token) if is_with(token)) {
+            return Ok(parameters);
+        }
+        iter.next();
+        loop {
+            let key = match iter.next() {
+                Some(Token::Ident(key) | Token::StringLit(key)) if !key.trim().is_empty() => {
+                    key.clone()
+                }
+                other => {
+                    return Err(DslError::InvalidEffect(format!(
+                        "WITH needs the name of a parameter (in quotes if it is a keyword), found {other:?}"
+                    )));
+                }
+            };
+            if !matches!(iter.next(), Some(Token::Operator(op)) if op == "=") {
+                return Err(DslError::InvalidEffect(format!(
+                    "the parameter '{key}' needs '=' and a value"
+                )));
+            }
+            let value = match iter.next() {
+                Some(Token::Ident(value) | Token::StringLit(value)) => value.clone(),
+                other => {
+                    return Err(DslError::InvalidEffect(format!(
+                        "the value of the parameter '{key}' has to be a string in quotes, found {other:?}"
+                    )));
+                }
+            };
+            if parameters.iter().any(|(known, _)| *known == key) {
+                return Err(DslError::InvalidEffect(format!(
+                    "the parameter '{key}' is there twice"
+                )));
+            }
+            parameters.push((key, value));
+            if !matches!(iter.peek(), Some(Token::Comma)) {
+                return Ok(parameters);
+            }
+            iter.next();
+        }
     }
 
     /// Parses an exception clause.

@@ -8,6 +8,7 @@
 //! - Gap detection in temporal coverage
 
 use crate::temporal_rdf::{TemporalGraph, TemporalTriple};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -126,26 +127,25 @@ impl TemporalConsistencyChecker {
     }
 
     fn check_chronological_order(&mut self, graph: &TemporalGraph) {
-        let mut sorted_triples = graph.triples.clone();
-        sorted_triples.sort_by(|a, b| {
-            let a_time = a.transaction_time.as_ref().map(|t| t.start);
-            let b_time = b.transaction_time.as_ref().map(|t| t.start);
-            a_time.cmp(&b_time)
-        });
-
-        // Check that transaction times are non-decreasing
-        for i in 1..sorted_triples.len() {
-            if let (Some(tt_prev), Some(tt_curr)) = (
-                &sorted_triples[i - 1].transaction_time,
-                &sorted_triples[i].transaction_time,
-            ) && tt_curr.start < tt_prev.start
-            {
+        // Records are appended as they are made, so their transaction times
+        // must not decrease in the order of the graph.
+        let mut previous: Option<DateTime<Utc>> = None;
+        for triple in &graph.triples {
+            let Some(recorded) = triple.transaction_time.map(|period| period.start) else {
+                continue;
+            };
+            if let Some(previous) = previous.filter(|previous| recorded < *previous) {
                 self.violations.push(Violation {
                     rule: ConsistencyRule::ChronologicalOrder,
-                    description: "Transaction times are not in chronological order".to_string(),
+                    description: format!(
+                        "Transaction times are not in chronological order: {} {} was recorded \
+                         at {recorded}, after a record of {previous}",
+                        triple.triple.subject, triple.triple.predicate
+                    ),
                     severity: Severity::Error,
                 });
             }
+            previous = Some(recorded);
         }
     }
 
@@ -159,27 +159,33 @@ impl TemporalConsistencyChecker {
         }
 
         // Check for gaps in each group
-        for (key, mut triples) in groups {
-            // Sort by valid time start
-            triples.sort_by(|a, b| {
-                let a_time = a.valid_time.as_ref().map(|t| t.start);
-                let b_time = b.valid_time.as_ref().map(|t| t.start);
-                a_time.cmp(&b_time)
-            });
+        for (key, triples) in groups {
+            // A triple without a valid time is valid at all times.
+            let Some(mut periods) = triples
+                .iter()
+                .map(|triple| triple.valid_time)
+                .collect::<Option<Vec<_>>>()
+            else {
+                continue;
+            };
+            periods.sort_by_key(|period| period.start);
 
-            // Check consecutive periods
-            for i in 1..triples.len() {
-                if let (Some(vt_prev), Some(vt_curr)) =
-                    (&triples[i - 1].valid_time, &triples[i].valid_time)
-                    && let Some(prev_end) = vt_prev.end
-                    && vt_curr.start > prev_end
-                {
+            // The end of what the periods so far cover; `None` once one of
+            // them has no end.
+            let mut covered = periods.first().and_then(|period| period.end);
+            for period in periods.iter().skip(1) {
+                let Some(end) = covered else { break };
+                if period.start > end {
                     self.violations.push(Violation {
                         rule: ConsistencyRule::NoGapsInCoverage,
-                        description: format!("Gap detected in temporal coverage for {}", key),
+                        description: format!(
+                            "Gap detected in temporal coverage for {key}: from {end} to {}",
+                            period.start
+                        ),
                         severity: Severity::Warning,
                     });
                 }
+                covered = period.end.map(|own| own.max(end));
             }
         }
     }
@@ -266,7 +272,6 @@ mod tests {
     use super::*;
     use crate::temporal_rdf::TimePeriod;
     use crate::{RdfValue, Triple};
-    use chrono::Utc;
 
     fn sample_triple(value: &str) -> Triple {
         Triple {

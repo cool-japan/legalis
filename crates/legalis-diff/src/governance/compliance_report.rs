@@ -356,7 +356,10 @@ impl ComplianceAssessment {
     }
 
     /// Auto-populates the assessment from a [`SecurityPosture`] by mapping
-    /// capability flags onto this framework's controls.
+    /// capability flags onto this framework's controls. The flags are what the
+    /// caller declares; nothing is verified, and the evidence says so. A control
+    /// that asks for more than its flag states becomes at most
+    /// [`ControlStatus::PartiallyCompliant`].
     pub fn assess_from_posture(&mut self, posture: &SecurityPosture) {
         let mappings = posture.control_statuses(&self.framework);
         for (control_id, status, evidence) in mappings {
@@ -537,7 +540,8 @@ pub fn generate_report(assessment: &ComplianceAssessment) -> ComplianceReport {
 }
 
 /// A set of capability flags describing the system's security posture, used to
-/// auto-populate a [`ComplianceAssessment`].
+/// auto-populate a [`ComplianceAssessment`]. They are the statements of whoever
+/// sets them.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SecurityPosture {
     /// RBAC / logical access control is enforced.
@@ -563,14 +567,6 @@ pub struct SecurityPosture {
 }
 
 impl SecurityPosture {
-    fn status(flag: bool) -> ControlStatus {
-        if flag {
-            ControlStatus::Compliant
-        } else {
-            ControlStatus::NonCompliant
-        }
-    }
-
     /// Maps the posture onto `(control_id, status, evidence)` triples for the
     /// given framework. Only control ids present in that framework's catalogue
     /// are emitted.
@@ -578,53 +574,136 @@ impl SecurityPosture {
         &self,
         framework: &ComplianceFramework,
     ) -> Vec<(String, ControlStatus, String)> {
-        let mut out: Vec<(String, ControlStatus, String)> = Vec::new();
-        let mut push = |id: &str, flag: bool, label: &str| {
-            out.push((
-                id.to_string(),
-                Self::status(flag),
-                format!("posture: {label}"),
-            ));
-        };
-        match framework {
-            ComplianceFramework::Soc2 => {
-                push("CC6.1", self.access_control, "access control");
-                push("CC6.6", self.encryption_in_transit, "encryption in transit");
-                push("CC6.7", self.encryption_at_rest, "encryption at rest");
-                push("CC7.2", self.audit_logging, "audit logging");
-                push("CC8.1", self.change_management, "change management");
-                push("A1.2", self.data_retention_policy, "retention policy");
-            }
-            ComplianceFramework::Gdpr => {
-                push("Art15", self.data_access_supported, "data access");
-                push("Art17", self.data_erasure_supported, "data erasure");
-                push("Art25", self.access_control, "privacy by design");
-                push("Art30", self.audit_logging, "records of processing");
-                push(
+        use ControlStatus::{Compliant, PartiallyCompliant};
+        // A control that asks for more than its flag states is at most
+        // partially fulfilled by it.
+        let entries: &[(&str, bool, ControlStatus, &str)] = &match framework {
+            ComplianceFramework::Soc2 => vec![
+                ("CC6.1", self.access_control, Compliant, "access control"),
+                (
+                    "CC6.6",
+                    self.encryption_in_transit,
+                    Compliant,
+                    "encryption in transit",
+                ),
+                // Not whether the movement of data is restricted.
+                (
+                    "CC6.7",
+                    self.encryption_at_rest,
+                    PartiallyCompliant,
+                    "encryption at rest",
+                ),
+                // Not whether anybody monitors the system.
+                (
+                    "CC7.2",
+                    self.audit_logging,
+                    PartiallyCompliant,
+                    "audit logging",
+                ),
+                (
+                    "CC8.1",
+                    self.change_management,
+                    Compliant,
+                    "change management",
+                ),
+                // Not whether there are backups.
+                (
+                    "A1.2",
+                    self.data_retention_policy,
+                    PartiallyCompliant,
+                    "retention policy",
+                ),
+            ],
+            ComplianceFramework::Gdpr => vec![
+                (
+                    "Art15",
+                    self.data_access_supported,
+                    Compliant,
+                    "data access",
+                ),
+                (
+                    "Art17",
+                    self.data_erasure_supported,
+                    Compliant,
+                    "data erasure",
+                ),
+                (
+                    "Art25",
+                    self.access_control,
+                    PartiallyCompliant,
+                    "access control",
+                ),
+                // A log of events is not the record of processing activities.
+                (
+                    "Art30",
+                    self.audit_logging,
+                    PartiallyCompliant,
+                    "audit logging",
+                ),
+                // No organisational measures.
+                (
                     "Art32",
                     self.encryption_in_transit && self.encryption_at_rest,
-                    "security of processing",
-                );
-                push("Art33", self.breach_notification, "breach notification");
-            }
-            ComplianceFramework::Hipaa => {
-                push("164.308", self.access_control, "administrative safeguards");
-                push("164.312(a)", self.access_control, "access control");
-                push("164.312(b)", self.audit_logging, "audit controls");
-                push(
+                    PartiallyCompliant,
+                    "encryption in transit and at rest",
+                ),
+                // Not whether it keeps to the 72 hours.
+                (
+                    "Art33",
+                    self.breach_notification,
+                    PartiallyCompliant,
+                    "breach notification",
+                ),
+            ],
+            ComplianceFramework::Hipaa => vec![
+                (
+                    "164.308",
+                    self.access_control,
+                    PartiallyCompliant,
+                    "access control",
+                ),
+                // Not whether every user has an id of their own.
+                (
+                    "164.312(a)",
+                    self.access_control,
+                    PartiallyCompliant,
+                    "access control",
+                ),
+                // Not whether anybody examines the records.
+                (
+                    "164.312(b)",
+                    self.audit_logging,
+                    PartiallyCompliant,
+                    "audit logging",
+                ),
+                // The integrity of the log, not that of the health data.
+                (
                     "164.312(c)",
                     self.audit_integrity_verified,
-                    "integrity controls",
-                );
-                push(
+                    PartiallyCompliant,
+                    "verified integrity of the audit log",
+                ),
+                (
                     "164.312(e)",
                     self.encryption_in_transit,
-                    "transmission security",
-                );
-            }
-            ComplianceFramework::Custom(_) => {}
-        }
-        out
+                    Compliant,
+                    "encryption in transit",
+                ),
+            ],
+            ComplianceFramework::Custom(_) => Vec::new(),
+        };
+        entries
+            .iter()
+            .map(|(id, declared, at_most, label)| {
+                let status = if *declared {
+                    *at_most
+                } else {
+                    ControlStatus::NonCompliant
+                };
+                let evidence = format!("declared, not verified: {label}");
+                (id.to_string(), status, evidence)
+            })
+            .collect()
     }
 
     /// Sets the access-control flag.
@@ -791,9 +870,9 @@ mod tests {
         a.assess_from_posture(&posture);
         let report = generate_report(&a);
         assert_eq!(a.status_of("CC6.1"), ControlStatus::Compliant);
-        // All six mapped SOC2 controls compliant; CC7.3 remains NotAssessed.
-        assert!(report.score > 80.0);
-        assert!(report.score < 100.0);
+        assert_eq!(a.status_of("CC7.3"), ControlStatus::NotAssessed);
+        // Three of seven controls are fulfilled and three in part.
+        assert!((report.score - 100.0 * 4.5 / 7.0).abs() < 1e-9);
     }
 
     #[test]
@@ -806,6 +885,20 @@ mod tests {
         a.assess_from_posture(&posture);
         assert_eq!(a.status_of("Art32"), ControlStatus::NonCompliant);
         assert_eq!(a.status_of("Art17"), ControlStatus::Compliant);
+    }
+
+    #[test]
+    fn a_declared_flag_does_not_fulfil_a_broader_control() {
+        let posture = SecurityPosture::default().with_access_control(true);
+        for (framework, control) in [
+            (ComplianceFramework::Gdpr, "Art25"),
+            (ComplianceFramework::Hipaa, "164.308"),
+        ] {
+            let mut a = ComplianceAssessment::new(framework);
+            a.assess_from_posture(&posture);
+            assert_eq!(a.status_of(control), ControlStatus::PartiallyCompliant);
+            assert!(a.assessments[control].evidence[0].contains("not verified"));
+        }
     }
 
     #[test]

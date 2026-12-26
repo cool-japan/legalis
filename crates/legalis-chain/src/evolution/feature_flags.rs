@@ -2,7 +2,11 @@
 //!
 //! Part of the `evolution` module.
 
-use super::{FeatureFlagConfig, FlagAdminModel, flag_constant_name, validate_feature_flags};
+use super::{
+    FeatureFlagConfig, FlagAdminModel, distinct_constants, flag_constant_name,
+    validate_feature_flags,
+};
+use crate::ident::{checked_name, comment, quoted};
 use crate::tokenization::jurisdiction_compliance_tag;
 use crate::{ChainResult, ContractGenerator, GeneratedContract};
 
@@ -13,6 +17,14 @@ impl ContractGenerator {
         config: &FeatureFlagConfig,
     ) -> ChainResult<GeneratedContract> {
         validate_feature_flags(&config.flags)?;
+        checked_name("FeatureFlagConfig.name", &config.name)?;
+        let constants: Vec<String> = config
+            .flags
+            .iter()
+            .map(|flag| flag_constant_name(&flag.key))
+            .chain(["FLAG_ADMIN_ROLE".to_string()])
+            .collect();
+        distinct_constants(constants.iter().map(String::as_str))?;
         let compliance_tag = jurisdiction_compliance_tag(config.jurisdiction);
         let uses_roles = config.admin_model == FlagAdminModel::Roles;
         let admin_guard = if uses_roles {
@@ -73,7 +85,9 @@ impl ContractGenerator {
             let constant = flag_constant_name(&flag.key);
             source.push_str(&format!(
                 "    /// @notice {}\n    bytes32 public constant {} = keccak256(bytes(\"{}\"));\n",
-                flag.description, constant, flag.key
+                comment(&flag.description),
+                constant,
+                quoted(&flag.key)
             ));
         }
         source.push('\n');

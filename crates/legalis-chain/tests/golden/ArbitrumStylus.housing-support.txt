@@ -1,0 +1,67 @@
+// Arbitrum Stylus contract (Rust)
+#![no_main]
+#![no_std]
+
+extern crate alloc;
+use alloc::string::String;
+use alloc::vec::Vec;
+use stylus_sdk::{alloy_primitives::{Address, U256}, prelude::*};
+
+// Housing Support Act
+sol_storage! {
+    #[entrypoint]
+    pub struct HousingSupport {
+        address owner;
+        mapping(address => bool) record;
+    }
+}
+
+#[public]
+impl HousingSupport {
+    #[constructor]
+    pub fn constructor(&mut self) {
+        // The deployer may be a factory contract; the signer is the owner.
+        self.owner.set(self.vm().tx_origin());
+    }
+
+    /// Whether the statute applies to the stated facts:
+    ///
+    /// * age: age in completed years
+    /// * income: income in whole units of currency
+    /// * rel_employment: whether the entity has any relationship employment
+    /// * residency_months: completed months of residence
+    /// * in_country_JP: whether the entity is in the country "JP"
+    /// * has_status: whether the entity has the attribute "status"
+    /// * attr_status: value of the attribute "status"
+    /// * pct_ownership: percentage of "ownership"
+    pub fn check_eligibility(&self, age: U256, income: U256, rel_employment: bool, residency_months: U256, in_country_JP: bool, has_status: bool, attr_status: String, pct_ownership: U256) -> bool {
+        let current_time = U256::from(self.vm().block_timestamp());
+        if !(current_time >= U256::from(1711929600u64)) { return false; }
+        if !(current_time < U256::from(2027462400u64)) { return false; }
+        if !(age >= U256::from(18u64)) { return false; }
+        if !((income < U256::from(30000u64)) || ((income < U256::from(45000u64)) && !rel_employment)) { return false; }
+        if !(residency_months >= U256::from(24u64)) { return false; }
+        if !(in_country_JP) { return false; }
+        if !(has_status) { return false; }
+        if !((attr_status == "tenant") || (attr_status == "homeless")) { return false; }
+        if !(pct_ownership <= U256::from(50u64)) { return false; }
+        true
+    }
+
+    /// Only the owner. Grant: Support
+    pub fn apply(&mut self, beneficiary: Address) -> Result<bool, Vec<u8>> {
+        if self.vm().msg_sender() != self.owner.get() {
+            return Err(b"Only owner".to_vec());
+        }
+        if beneficiary == Address::ZERO {
+            return Err(b"Invalid beneficiary".to_vec());
+        }
+        self.record.setter(beneficiary).set(true);
+        Ok(true)
+    }
+
+    /// Whether the owner has applied the effect to a beneficiary
+    pub fn is_eligible(&self, beneficiary: Address) -> bool {
+        self.record.get(beneficiary)
+    }
+}

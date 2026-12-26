@@ -780,7 +780,8 @@ impl LegalDslParser {
             Some(Token::Revoke) => EffectType::Revoke,
             Some(Token::Obligation) => EffectType::Obligation,
             Some(Token::Prohibition) => EffectType::Prohibition,
-            Some(Token::Ident(_)) => EffectType::Custom,
+            Some(Token::Ident(word)) => crate::ExpectedEffect::from_keyword(word)
+                .map_or(EffectType::Custom, |kind| kind.effect_type()),
             _ => EffectType::Custom,
         };
 
@@ -793,7 +794,11 @@ impl LegalDslParser {
             _ => "No description".to_string(),
         };
 
-        Ok(Effect::new(effect_type, description))
+        let mut effect = Effect::new(effect_type, description);
+        for (key, value) in Self::parse_effect_parameters(iter)? {
+            effect = effect.with_parameter(key, value);
+        }
+        Ok(effect)
     }
 
     /// Parses a date in YYYY-MM-DD format.

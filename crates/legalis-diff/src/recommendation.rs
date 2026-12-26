@@ -74,7 +74,9 @@ pub struct Recommendation {
     pub rationale: String,
     /// Suggested action.
     pub suggested_action: Option<String>,
-    /// Confidence score (0.0 to 1.0).
+    /// How certain the finding is (0.0 to 1.0). 1.0 for what is read from the
+    /// diff; for a pattern in the history, the share of its changes that
+    /// follow it. Not a statement about how good the advice is.
     pub confidence: f64,
     /// Related changes.
     pub related_changes: Vec<String>,
@@ -179,8 +181,7 @@ fn check_incomplete_changes(diff: &StatuteDiff) -> Vec<Recommendation> {
         .any(|c| matches!(c.target, ChangeTarget::Title));
 
     let has_metadata_update = diff.changes.iter().any(|c| {
-        matches!(c.target, ChangeTarget::Metadata { .. })
-            && !crate::exceptions::is_exception(&c.target)
+        crate::fields::metadata_field(&c.target) == Some(crate::fields::MetadataField::Bookkeeping)
     });
 
     if has_title_change && !has_metadata_update {
@@ -196,8 +197,7 @@ fn check_incomplete_changes(diff: &StatuteDiff) -> Vec<Recommendation> {
             )
             .with_suggested_action(
                 "Add metadata updates to reflect the title change.".to_string()
-            )
-            .with_confidence(0.8),
+            ),
         );
     }
 
@@ -228,8 +228,7 @@ fn check_consistency_issues(diff: &StatuteDiff) -> Vec<Recommendation> {
             )
             .with_rationale(
                 "Multiple simultaneous precondition changes can indicate a significant policy shift and should be carefully reviewed.".to_string()
-            )
-            .with_confidence(0.7),
+            ),
         );
     }
 
@@ -253,8 +252,7 @@ fn check_breaking_changes(diff: &StatuteDiff) -> Vec<Recommendation> {
             )
             .with_suggested_action(
                 "Document the change impact, affected population, and transition plan.".to_string()
-            )
-            .with_confidence(0.95),
+            ),
         );
     }
 
@@ -271,8 +269,7 @@ fn check_breaking_changes(diff: &StatuteDiff) -> Vec<Recommendation> {
             )
             .with_suggested_action(
                 "Provide updated guidance or training materials for decision-makers.".to_string()
-            )
-            .with_confidence(0.9),
+            ),
         );
     }
 
@@ -290,9 +287,13 @@ fn analyze_historical_patterns(
     let mut change_type_counts = std::collections::HashMap::new();
     for hist_diff in historical_diffs {
         for change in &hist_diff.changes {
-            *change_type_counts.entry(change.change_type).or_insert(0) += 1;
+            *change_type_counts
+                .entry(change.change_type)
+                .or_insert(0usize) += 1;
         }
     }
+
+    let total: usize = change_type_counts.values().sum();
 
     // Check if current changes align with historical patterns
     for change in &diff.changes {
@@ -313,7 +314,7 @@ fn analyze_historical_patterns(
                     .with_rationale(
                         "Historical data shows this is a frequently modified area. Consider standardizing this change pattern.".to_string()
                     )
-                    .with_confidence(0.6),
+                    .with_confidence(count as f64 / total as f64),
                 );
         }
     }
@@ -342,15 +343,14 @@ fn check_common_pitfalls(diff: &StatuteDiff) -> Vec<Recommendation> {
                 RecommendationPriority::Medium,
                 RecommendationCategory::PotentialError,
                 "Effect changed without precondition review".to_string(),
-                "The effect was modified, but preconditions were not reviewed.".to_string(),
+                "The effect was modified, but no precondition was.".to_string(),
             )
             .with_rationale(
                 "When changing the effect of a statute, it's important to review whether the preconditions still make sense.".to_string()
             )
             .with_suggested_action(
                 "Review preconditions to ensure they align with the new effect.".to_string()
-            )
-            .with_confidence(0.75),
+            ),
         );
     }
 
@@ -380,8 +380,7 @@ fn check_common_pitfalls(diff: &StatuteDiff) -> Vec<Recommendation> {
             )
             .with_suggested_action(
                 "Verify that the broader eligibility is intentional and document the rationale.".to_string()
-            )
-            .with_confidence(0.85),
+            ),
         );
     }
 

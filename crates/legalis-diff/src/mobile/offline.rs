@@ -130,9 +130,16 @@ impl OfflineEngine {
         &self.device_id
     }
 
-    fn enqueue(&mut self, kind: OperationKind) -> String {
+    /// The number after the next `count` operations.
+    fn seq_after(&self, count: u64) -> DiffResult<u64> {
+        self.next_seq.checked_add(count).ok_or_else(|| {
+            DiffError::UnsupportedOperation("the sequence numbers are used up".to_string())
+        })
+    }
+
+    fn enqueue(&mut self, kind: OperationKind) -> DiffResult<String> {
         let seq = self.next_seq;
-        self.next_seq += 1;
+        self.next_seq = self.seq_after(1)?;
         // Content-addressed id; falls back to the (unique) seq if serialization
         // somehow fails, so the id is always well-defined and unique.
         let payload = serde_json::to_vec(&kind).unwrap_or_default();
@@ -149,16 +156,29 @@ impl OfflineEngine {
             kind,
             state: OpSyncState::Pending,
         });
-        op_id
+        Ok(op_id)
+    }
+
+    /// Stores `statute` as the latest snapshot and queues an upsert operation.
+    /// Returns the queued operation id; an empty one when
+    /// [`Self::try_put_statute`] fails, and then nothing was stored.
+    pub fn put_statute(&mut self, statute: Statute) -> String {
+        self.try_put_statute(statute).unwrap_or_default()
     }
 
     /// Stores `statute` as the latest snapshot and queues an upsert operation.
     /// Returns the queued operation id.
-    pub fn put_statute(&mut self, statute: Statute) -> String {
-        self.statutes.insert(statute.id.clone(), statute.clone());
-        self.enqueue(OperationKind::UpsertStatute {
-            statute: Box::new(statute),
-        })
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DiffError::UnsupportedOperation`] when the sequence numbers are
+    /// used up, which only a damaged snapshot brings about. Nothing is stored.
+    pub fn try_put_statute(&mut self, statute: Statute) -> DiffResult<String> {
+        let op_id = self.enqueue(OperationKind::UpsertStatute {
+            statute: Box::new(statute.clone()),
+        })?;
+        self.statutes.insert(statute.id.clone(), statute);
+        Ok(op_id)
     }
 
     /// Computes the diff between `old` and `new` locally, makes `new` the latest
@@ -166,15 +186,19 @@ impl OfflineEngine {
     ///
     /// # Errors
     ///
-    /// Returns [`DiffError::IdMismatch`] if the two statutes have different ids.
+    /// Returns [`DiffError::IdMismatch`] if the two statutes have different ids
+    /// and [`DiffError::UnsupportedOperation`] when the sequence numbers are used
+    /// up; nothing is stored then.
     pub fn record_diff(&mut self, old: &Statute, new: &Statute) -> DiffResult<StatuteDiff> {
         let computed = diff(old, new)?;
+        // Room for both operations, or for none.
+        self.seq_after(2)?;
         // `new` becomes current (upsert event keeps the snapshot replayable)...
-        self.put_statute(new.clone());
+        self.try_put_statute(new.clone())?;
         // ...and the diff itself is recorded as an auditable operation.
         self.enqueue(OperationKind::RecordDiff {
             diff: Box::new(computed.clone()),
-        });
+        })?;
         Ok(computed)
     }
 
@@ -295,17 +319,20 @@ impl OfflineEngine {
         }
     }
 
-    /// Persists the engine state to `path` as JSON.
+    /// Persists the engine state to `path` as JSON. The file is replaced as a
+    /// whole and only by a state that can be read back.
     ///
     /// # Errors
     ///
-    /// Returns [`DiffError::SerializationError`] if the state cannot be encoded
-    /// or the file cannot be written.
+    /// Returns [`DiffError::SerializationError`] if the state cannot be encoded,
+    /// could not be read back (a condition nested too deep for the JSON reader)
+    /// or the file cannot be written. The previous file is kept then.
     pub fn save_to_path(&self, path: impl AsRef<Path>) -> DiffResult<()> {
         let bytes = serde_json::to_vec_pretty(&self.snapshot()).map_err(|e| {
             DiffError::SerializationError(format!("failed to encode offline state: {}", e))
         })?;
-        std::fs::write(path.as_ref(), bytes).map_err(|e| {
+        Self::decode(&bytes)?;
+        crate::files::replace(path.as_ref(), &bytes).map_err(|e| {
             DiffError::SerializationError(format!("failed to write offline state: {}", e))
         })
     }
@@ -315,15 +342,24 @@ impl OfflineEngine {
     /// # Errors
     ///
     /// Returns [`DiffError::SerializationError`] if the file cannot be read or
-    /// parsed.
+    /// parsed, or leaves no sequence number for another operation.
     pub fn load_from_path(path: impl AsRef<Path>) -> DiffResult<Self> {
         let bytes = std::fs::read(path.as_ref()).map_err(|e| {
             DiffError::SerializationError(format!("failed to read offline state: {}", e))
         })?;
-        let snapshot: OfflineSnapshot = serde_json::from_slice(&bytes).map_err(|e| {
+        Self::decode(&bytes).map(Self::from_snapshot)
+    }
+
+    fn decode(bytes: &[u8]) -> DiffResult<OfflineSnapshot> {
+        let snapshot: OfflineSnapshot = serde_json::from_slice(bytes).map_err(|e| {
             DiffError::SerializationError(format!("failed to parse offline state: {}", e))
         })?;
-        Ok(Self::from_snapshot(snapshot))
+        if snapshot.next_seq == u64::MAX {
+            return Err(DiffError::SerializationError(
+                "the offline state has no sequence number left".to_string(),
+            ));
+        }
+        Ok(snapshot)
     }
 }
 

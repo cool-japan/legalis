@@ -1,7 +1,7 @@
 //! Deterministic 3-D layout algorithms that position the nodes of a
 //! [`Scene3d`].
 //!
-//! All algorithms are seeded deterministically (via [`super::seed_position`])
+//! All algorithms are seeded deterministically (via `seed_position`)
 //! so a given scene always lays out identically — no `rand` dependency, in line
 //! with the workspace SciRS2 policy.
 

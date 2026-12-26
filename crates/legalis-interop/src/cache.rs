@@ -1,17 +1,20 @@
 //! Conversion caching for improved performance.
 //!
 //! This module provides a simple cache for conversion results to avoid
-//! redundant parsing and conversion operations.
+//! redundant parsing and conversion operations. An entry is found again only for
+//! the identical source text; the cache keeps a copy of that text.
 
 use crate::{ConversionReport, LegalFormat};
 use legalis_core::Statute;
 use std::collections::HashMap;
+use std::sync::Arc;
 
-/// Cache key for conversion results.
+/// Cache key for conversion results: the whole source, not a hash of it, so
+/// that no other text can have the same key.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct CacheKey {
-    /// Hash of the source content
-    content_hash: u64,
+    /// Source content
+    content: Arc<str>,
     /// Source format
     source_format: LegalFormat,
     /// Target format (None for imports)
@@ -22,21 +25,10 @@ impl CacheKey {
     /// Creates a new cache key for conversion.
     fn new(content: &str, source: LegalFormat, target: Option<LegalFormat>) -> Self {
         Self {
-            content_hash: Self::hash_content(content),
+            content: Arc::from(content),
             source_format: source,
             target_format: target,
         }
-    }
-
-    /// Simple hash function for content.
-    fn hash_content(content: &str) -> u64 {
-        // Use a simple FNV-1a hash
-        const FNV_PRIME: u64 = 1099511628211;
-        const FNV_OFFSET: u64 = 14695981039346656037;
-
-        content.bytes().fold(FNV_OFFSET, |hash, byte| {
-            (hash ^ u64::from(byte)).wrapping_mul(FNV_PRIME)
-        })
     }
 }
 
@@ -102,13 +94,10 @@ impl ConversionCache {
         statutes: Vec<Statute>,
         report: ConversionReport,
     ) {
-        self.evict_if_needed();
-
-        let key = CacheKey::new(source, format, None);
-        self.access_count += 1;
-        self.cache
-            .insert(key.clone(), CachedResult::Import(statutes, report));
-        self.access_times.insert(key, self.access_count);
+        self.put(
+            CacheKey::new(source, format, None),
+            CachedResult::Import(statutes, report),
+        );
     }
 
     /// Gets cached export result if available.
@@ -138,13 +127,10 @@ impl ConversionCache {
         output: String,
         report: ConversionReport,
     ) {
-        self.evict_if_needed();
-
-        let key = CacheKey::new(source, source_format, Some(target_format));
-        self.access_count += 1;
-        self.cache
-            .insert(key.clone(), CachedResult::Export(output, report));
-        self.access_times.insert(key, self.access_count);
+        self.put(
+            CacheKey::new(source, source_format, Some(target_format)),
+            CachedResult::Export(output, report),
+        );
     }
 
     /// Clears all cached entries.
@@ -162,6 +148,19 @@ impl ConversionCache {
     /// Returns true if the cache is empty.
     pub fn is_empty(&self) -> bool {
         self.cache.is_empty()
+    }
+
+    fn put(&mut self, key: CacheKey, result: CachedResult) {
+        if self.max_entries == 0 {
+            return;
+        }
+        // Replacing an entry needs no room.
+        if !self.cache.contains_key(&key) {
+            self.evict_if_needed();
+        }
+        self.access_count += 1;
+        self.cache.insert(key.clone(), result);
+        self.access_times.insert(key, self.access_count);
     }
 
     /// Evicts least recently used entry if cache is full.
@@ -220,6 +219,8 @@ mod tests {
 
         assert_eq!(key1, key2);
         assert_ne!(key1, key3);
+        // The text itself is the key: no hash of it that another text shares.
+        assert_eq!(&*key1.content, "test content");
     }
 
     #[test]

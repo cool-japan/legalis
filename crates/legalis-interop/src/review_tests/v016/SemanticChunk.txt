@@ -1,0 +1,59 @@
+{
+  "schema": "legalis.semantic-chunk/v1",
+  "config": {
+    "target_tokens": 180,
+    "max_tokens": 256,
+    "overlap_tokens": 32
+  },
+  "chunks": [
+    {
+      "id": "chunk-0000-82ee7978eed91fee",
+      "ordinal": 0,
+      "source_ids": [
+        "adult-rights",
+        "tax-duty",
+        "ban"
+      ],
+      "text": "## Adult Rights\n- statute_id: adult-rights\n- effect: grant -- Right to sign\n- conditions:\n  - age >= 18\n## Tax Duty\n- statute_id: tax-duty\n- effect: obligation -- Pay the tax\n- conditions:\n  - income > 50000\n  - has resident\n## Ban\n- statute_id: ban\n- effect: prohibition -- Sell alcohol\n- conditions:\n  - age < 20",
+      "token_count": 83,
+      "overlap_prefix_tokens": 0,
+      "metadata": {
+        "line_count": "16",
+        "source_count": "3"
+      }
+    }
+  ],
+  "provenance": [
+    {
+      "id": "adult-rights",
+      "title": "Adult Rights",
+      "version": 1,
+      "effect_type": "grant",
+      "effect_description": "Right to sign",
+      "conditions": [
+        "age >= 18"
+      ]
+    },
+    {
+      "id": "tax-duty",
+      "title": "Tax Duty",
+      "version": 1,
+      "effect_type": "obligation",
+      "effect_description": "Pay the tax",
+      "conditions": [
+        "income > 50000",
+        "has resident"
+      ]
+    },
+    {
+      "id": "ban",
+      "title": "Ban",
+      "version": 1,
+      "effect_type": "prohibition",
+      "effect_description": "Sell alcohol",
+      "conditions": [
+        "age < 20"
+      ]
+    }
+  ]
+}

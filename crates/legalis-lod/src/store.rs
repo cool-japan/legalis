@@ -3,7 +3,9 @@
 //! This module provides an efficient in-memory storage for RDF triples
 //! with support for SPARQL-like queries, index-based lookups, and file-based persistence.
 
-use crate::{RdfValue, Triple};
+use crate::rdf_io::PrefixMap;
+use crate::{Namespaces, RdfFormat, RdfValue, Triple};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
@@ -103,13 +105,7 @@ impl TripleStore {
             .filter_map(|(i, triple)| {
                 let subject_match = subject.is_none_or(|s| triple.subject == s);
                 let predicate_match = predicate.is_none_or(|p| triple.predicate == p);
-                let object_match = object.is_none_or(|o| match (o, &triple.object) {
-                    (RdfValue::Uri(u1), RdfValue::Uri(u2)) => u1 == u2,
-                    (RdfValue::Literal(l1, lang1), RdfValue::Literal(l2, lang2)) => {
-                        l1 == l2 && lang1 == lang2
-                    }
-                    _ => false,
-                });
+                let object_match = object.is_none_or(|o| *o == triple.object);
 
                 if subject_match && predicate_match && object_match {
                     Some(i)
@@ -189,16 +185,7 @@ impl TripleStore {
             .filter(|triple| {
                 let subject_match = subject.is_none_or(|s| triple.subject == s);
                 let predicate_match = predicate.is_none_or(|p| triple.predicate == p);
-                let object_match = object.is_none_or(|o| match (o, &triple.object) {
-                    (RdfValue::Uri(u1), RdfValue::Uri(u2)) => u1 == u2,
-                    (RdfValue::Literal(l1, lang1), RdfValue::Literal(l2, lang2)) => {
-                        l1 == l2 && lang1 == lang2
-                    }
-                    (RdfValue::TypedLiteral(v1, t1), RdfValue::TypedLiteral(v2, t2)) => {
-                        v1 == v2 && t1 == t2
-                    }
-                    _ => false,
-                });
+                let object_match = object.is_none_or(|o| *o == triple.object);
 
                 subject_match && predicate_match && object_match
             })
@@ -315,13 +302,14 @@ impl TripleStore {
         (matching, non_matching)
     }
 
-    /// Partitions the store into N roughly equal parts.
+    /// Partitions the store into at most N roughly equal parts; an empty
+    /// store has none.
     pub fn partition_by_size(&self, num_partitions: usize) -> Vec<TripleStore> {
         if num_partitions == 0 {
             return vec![];
         }
 
-        let partition_size = self.triples.len().div_ceil(num_partitions);
+        let partition_size = self.triples.len().div_ceil(num_partitions).max(1);
         let mut partitions = Vec::new();
 
         for chunk in self.triples.chunks(partition_size) {
@@ -362,95 +350,57 @@ impl TripleStore {
         self.partition_by_size(num_partitions)
     }
 
-    /// Saves the triple store to a file in N-Triples format.
-    /// This provides basic persistence for the triple store.
+    /// Saves the triple store to a file in N-Triples format, with every
+    /// prefixed name in full.
+    ///
+    /// # Errors
+    ///
+    /// An error of the kind [`std::io::ErrorKind::InvalidData`] when a term
+    /// cannot be written as RDF (a relative reference, for instance); the
+    /// file is not touched then. Errors of the file system otherwise.
     pub fn save_to_file<P: AsRef<Path>>(&self, path: P) -> std::io::Result<()> {
-        let file = File::create(path)?;
-        let mut writer = BufWriter::new(file);
-
+        let mut text = String::new();
         for triple in &self.triples {
-            let line = self.triple_to_ntriples(triple);
-            writeln!(writer, "{}", line)?;
+            text.push_str(&ntriples_line(triple).map_err(invalid_data)?);
         }
-
-        writer.flush()?;
-        Ok(())
+        let mut writer = BufWriter::new(File::create(path)?);
+        writer.write_all(text.as_bytes())?;
+        writer.flush()
     }
 
-    /// Loads a triple store from a file in N-Triples format.
+    /// Loads a triple store from a file in N-Triples format. IRIs of the
+    /// standard vocabularies come back as prefixed names (`rdf:type`), the
+    /// form the exporters of this crate use. Language tags come back in lower
+    /// case, as RDF allows: `en-GB` is `en-gb` then.
+    ///
+    /// Files of 0.1.6, which held the prefixed names themselves and blank
+    /// nodes in angle brackets, are read as well. That version also wrote the
+    /// text of an IRI as it was given. What is no IRI for that reason comes
+    /// back with the characters that an IRI cannot have (a space, `"`, `{`,
+    /// `}`, `|`, `^`, a backtick, `[`, `]`, a control character, a `%`, `\` or
+    /// `#` that starts nothing) percent-encoded as
+    /// [`encode_segment`](crate::iri::encode_segment) does it:
+    /// `<https://e.org/a b>` is `https://e.org/a%20b`, the IRI that this
+    /// version makes for the same identifier. This holds for the part behind
+    /// the host. A `<`, `>` or line break in an IRI cannot be told from the
+    /// end of the IRI or the line, and such a file is refused.
+    ///
+    /// # Errors
+    ///
+    /// An error of the kind [`std::io::ErrorKind::InvalidData`] that names
+    /// the place of a line that is not N-Triples; no line is passed over.
+    /// Errors of the file system otherwise.
     pub fn load_from_file<P: AsRef<Path>>(path: P) -> std::io::Result<Self> {
-        let file = File::open(path)?;
-        let mut reader = BufReader::new(file);
         let mut content = String::new();
-        reader.read_to_string(&mut content)?;
-
+        BufReader::new(File::open(path)?).read_to_string(&mut content)?;
+        let prefixes = PrefixMap::new(&Namespaces::default()).map_err(invalid_data)?;
+        let triples = crate::rdf_io::parse(RdfFormat::NTriples, &repaired_v016(&content), None)
+            .map_err(invalid_data)?;
         let mut store = Self::new();
-        for line in content.lines() {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-
-            if let Some(triple) = Self::parse_ntriples_line(line) {
-                store.add(triple);
-            }
+        for triple in &triples {
+            store.add(prefixes.compact_triple(triple));
         }
-
         Ok(store)
-    }
-
-    /// Converts a triple to N-Triples format.
-    fn triple_to_ntriples(&self, triple: &Triple) -> String {
-        let subject = format!("<{}>", triple.subject);
-        let predicate = format!("<{}>", triple.predicate);
-        let object = match &triple.object {
-            RdfValue::Uri(uri) => format!("<{}>", uri),
-            RdfValue::Literal(s, None) => format!("\"{}\"", escape_ntriples(s)),
-            RdfValue::Literal(s, Some(lang)) => {
-                format!("\"{}\"@{}", escape_ntriples(s), lang)
-            }
-            RdfValue::TypedLiteral(s, dtype) => {
-                format!("\"{}\"^^<{}>", escape_ntriples(s), dtype)
-            }
-            RdfValue::BlankNode(id) => format!("_:{}", id),
-        };
-
-        format!("{} {} {} .", subject, predicate, object)
-    }
-
-    /// Parses a single N-Triples line into a Triple.
-    fn parse_ntriples_line(line: &str) -> Option<Triple> {
-        let line = line.trim_end_matches('.');
-        let line = line.trim();
-
-        let parts: Vec<&str> = line.splitn(3, char::is_whitespace).collect();
-        if parts.len() < 3 {
-            return None;
-        }
-
-        let subject = parts[0].trim_matches(|c| c == '<' || c == '>').to_string();
-        let predicate = parts[1].trim_matches(|c| c == '<' || c == '>').to_string();
-
-        let object_str = parts[2].trim();
-        let object = if object_str.starts_with('<') && object_str.ends_with('>') {
-            RdfValue::Uri(
-                object_str
-                    .trim_matches(|c| c == '<' || c == '>')
-                    .to_string(),
-            )
-        } else if object_str.starts_with('\"') {
-            parse_ntriples_literal(object_str)
-        } else if let Some(id) = object_str.strip_prefix("_:") {
-            RdfValue::BlankNode(id.to_string())
-        } else {
-            return None;
-        };
-
-        Some(Triple {
-            subject,
-            predicate,
-            object,
-        })
     }
 
     /// Saves the triple store to a JSON file (more compact than N-Triples).
@@ -562,49 +512,106 @@ impl SerializableRdfValue {
     }
 }
 
-/// Escapes a string for N-Triples format.
-fn escape_ntriples(s: &str) -> String {
-    s.replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('\n', "\\n")
-        .replace('\r', "\\r")
-        .replace('\t', "\\t")
+fn invalid_data(error: crate::LodError) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, error)
 }
 
-/// Parses an N-Triples literal value.
-fn parse_ntriples_literal(s: &str) -> RdfValue {
-    // Handle language tags: "value"@lang
-    if let Some(pos) = s.rfind("\"@") {
-        let value = unescape_ntriples(&s[1..pos]);
-        let lang = s[pos + 2..].to_string();
-        return RdfValue::Literal(value, Some(lang));
+/// Turns what 0.1.6 wrote between angle brackets into N-Triples: `<_:label>`
+/// becomes the blank node `_:label`, and an IRI that is none is encoded
+/// ([`encoded_iri`]). Strings, line numbers and everything that is N-Triples
+/// already stay as they are, and so do brackets that do not match.
+fn repaired_v016(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        let mut rest = line;
+        while let Some(at) = rest.find(['"', '<']) {
+            let (before, term) = rest.split_at(at);
+            out.push_str(before);
+            let body = &term[1..];
+            let length = if term.starts_with('"') {
+                let mut escaped = false;
+                body.find(|c| {
+                    let ends = c == '"' && !escaped;
+                    escaped = c == '\\' && !escaped;
+                    ends
+                })
+            } else {
+                body.find(['<', '>'])
+                    .filter(|&end| body[end..].starts_with('>'))
+            };
+            let Some(length) = length else {
+                // Not closed: the parser says what is wrong with the line.
+                rest = term;
+                break;
+            };
+            let (content, after) = (&body[..length], &body[length + 1..]);
+            if term.starts_with('"') {
+                out.push_str(&term[..length + 2]);
+            } else if content.starts_with("_:") {
+                out.push_str(content);
+            } else {
+                out.push('<');
+                out.push_str(&encoded_iri(content));
+                out.push('>');
+            }
+            rest = after;
+        }
+        out.push_str(rest);
     }
-
-    // Handle typed literals: "value"^^<datatype>
-    if let Some(pos) = s.rfind("\"^^") {
-        let value = unescape_ntriples(&s[1..pos]);
-        let datatype = s[pos + 3..]
-            .trim_matches(|c| c == '<' || c == '>')
-            .to_string();
-        return RdfValue::TypedLiteral(value, datatype);
-    }
-
-    // Plain literal
-    if s.starts_with('"') && s.ends_with('"') {
-        let value = unescape_ntriples(&s[1..s.len() - 1]);
-        return RdfValue::Literal(value, None);
-    }
-
-    RdfValue::string(s)
+    out
 }
 
-/// Unescapes an N-Triples string.
-fn unescape_ntriples(s: &str) -> String {
-    s.replace("\\n", "\n")
-        .replace("\\r", "\r")
-        .replace("\\t", "\t")
-        .replace("\\\"", "\"")
-        .replace("\\\\", "\\")
+/// `iri`, or if that is no IRI, the same with the characters behind its
+/// authority that an IRI cannot have percent-encoded, as
+/// [`encode_segment`](crate::iri::encode_segment) does it for an identifier.
+/// Escapes, `%41` as well as the `\u0041` of N-Triples, are kept.
+fn encoded_iri(iri: &str) -> Cow<'_, str> {
+    if crate::iri::checked_iri(iri).is_ok() {
+        return Cow::Borrowed(iri);
+    }
+    let start = iri.find("://").map_or(0, |at| {
+        let authority = &iri[at + 3..];
+        at + 3 + authority.find(['/', '?', '#']).unwrap_or(authority.len())
+    });
+    let mut out = iri[..start].to_string();
+    let mut rest = &iri[start..];
+    let mut in_fragment = false;
+    while let Some(c) = rest.chars().next() {
+        let escape = [("%", 2), (r"\u", 4), (r"\U", 8)]
+            .into_iter()
+            .find(|(prefix, digits)| {
+                let hex = rest.strip_prefix(prefix).and_then(|hex| hex.get(..*digits));
+                hex.is_some_and(|hex| hex.bytes().all(|b| b.is_ascii_hexdigit()))
+            })
+            .map(|(prefix, digits)| prefix.len() + digits);
+        let (piece, after) = rest.split_at(escape.unwrap_or(c.len_utf8()));
+        let stays = match c {
+            '#' => !std::mem::replace(&mut in_fragment, true),
+            '/' | '?' | '.' => true,
+            _ => escape.is_some(),
+        };
+        if stays {
+            out.push_str(piece);
+        } else {
+            out.push_str(&crate::iri::encode_segment(piece));
+        }
+        rest = after;
+    }
+    Cow::Owned(out)
+}
+
+/// One line of N-Triples. A relative reference is refused: a file has no
+/// base to resolve it against.
+fn ntriples_line(triple: &Triple) -> crate::LodResult<String> {
+    let prefixes = PrefixMap::new(&Namespaces::default())?;
+    if !triple.subject.starts_with("_:") {
+        prefixes.expand_absolute(&triple.subject)?;
+    }
+    prefixes.expand_absolute(&triple.predicate)?;
+    if let RdfValue::Uri(iri) | RdfValue::TypedLiteral(_, iri) = &triple.object {
+        prefixes.expand_absolute(iri)?;
+    }
+    Ok(format!("{} .\n", prefixes.to_model(triple)?))
 }
 
 /// Query builder for the triple store.
@@ -783,6 +790,25 @@ mod tests {
     }
 
     #[test]
+    fn every_kind_of_object_can_be_removed() {
+        for object in [
+            RdfValue::Uri("urn:x".to_string()),
+            RdfValue::string("x"),
+            RdfValue::lang_string("x", "en"),
+            RdfValue::integer(1),
+            RdfValue::BlankNode("x".to_string()),
+        ] {
+            let mut store = TripleStore::new();
+            store.add(Triple {
+                subject: "urn:s".to_string(),
+                predicate: "urn:p".to_string(),
+                object: object.clone(),
+            });
+            assert_eq!(store.remove(None, None, Some(&object)), 1, "{object:?}");
+        }
+    }
+
+    #[test]
     fn test_subjects() {
         let store = TripleStore::from_triples(sample_triples());
 
@@ -957,8 +983,195 @@ mod tests {
         store.save_to_file(&temp_file).expect("save");
         let loaded = TripleStore::load_from_file(&temp_file).expect("load");
 
-        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded.all_triples(), store.all_triples());
         std::fs::remove_file(&temp_file).ok();
+    }
+
+    #[test]
+    fn a_file_is_read_whole_or_not_at_all() {
+        let file = unique_temp_path("damaged.nt");
+        std::fs::write(&file, "<a:b> <a:c> \"x\" .\n<a:b> <a:c> \"unclosed .\n").expect("write");
+        let error = TripleStore::load_from_file(&file).expect_err("a damaged line");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("line 2"), "{error}");
+        // Written by 0.1.6.
+        let old = "<http://example.org/a> <rdf:type> <eli:LegalResource> .\n<a:b> <a:c> \"1\"^^<xsd:integer> .\n";
+        std::fs::write(&file, old).expect("write");
+        let store = TripleStore::load_from_file(&file).expect("the old form");
+        assert_eq!(store.find_by_predicate("rdf:type").len(), 1);
+        assert_eq!(store.all_triples()[1].object, RdfValue::integer(1));
+        // Saved again, the names are real IRIs and still found.
+        store.save_to_file(&file).expect("save");
+        let text = std::fs::read_to_string(&file).expect("read");
+        assert!(text.contains("<http://www.w3.org/1999/02/22-rdf-syntax-ns#type>"));
+        let again = TripleStore::load_from_file(&file).expect("load");
+        assert_eq!(again.all_triples(), store.all_triples());
+        let mut relative = TripleStore::new();
+        relative.add(Triple {
+            subject: "a> <b".to_string(),
+            predicate: "rdf:type".to_string(),
+            object: RdfValue::integer(1),
+        });
+        assert!(relative.save_to_file(&file).is_err());
+        assert_eq!(std::fs::read_to_string(&file).expect("read"), text);
+        std::fs::remove_file(&file).ok();
+    }
+
+    fn load_text(text: &str) -> std::io::Result<Vec<Triple>> {
+        let file = unique_temp_path("text.nt");
+        std::fs::write(&file, text)?;
+        let store = TripleStore::load_from_file(&file);
+        std::fs::remove_file(&file).ok();
+        store.map(|store| store.triples)
+    }
+
+    /// Saved by the code of release 0.1.6 (`store.rs` of the tag v0.1.6,
+    /// compiled in a project of its own).
+    #[test]
+    fn a_file_of_release_0_1_6_keeps_its_blank_nodes() {
+        let blank = |label: &str| RdfValue::BlankNode(label.to_string());
+        let text = include_str!("../tests/data/store-v016.nt");
+        let triples = load_text(text).expect("load");
+        let expected = [
+            (
+                "_:b0",
+                "rdf:type",
+                RdfValue::Uri("eli:LegalResource".to_string()),
+            ),
+            ("https://example.org/a", "ex:creator", blank("b0")),
+            ("https://example.org/a", "ex:part", blank("b1")),
+            (
+                "_:b1",
+                "dcterms:title",
+                RdfValue::string("see <_:b0> \\ \"x\"\n<_:b1>\t."),
+            ),
+            ("_:b1", "dcterms:title", RdfValue::lang_string("民法", "ja")),
+            ("_:b1", "ex:n", RdfValue::integer(5)),
+        ]
+        .map(|(subject, predicate, object)| Triple {
+            subject: subject.to_string(),
+            predicate: predicate.to_string(),
+            object,
+        });
+        assert_eq!(triples, expected);
+        assert!(load_text("<_:a> <a:b> <a:c> .\n<_:a <a:b> <a:c> .\n").is_err());
+    }
+
+    /// Saved by release 0.1.6 from crates.io, which wrote IRIs as they were.
+    #[test]
+    fn a_file_of_release_0_1_6_with_a_space_in_an_iri_is_read() {
+        let text = include_str!("../tests/data/store-space-v016.nt");
+        assert!(text.contains("<https://e.org/a b>"));
+        let store = TripleStore::from_triples(load_text(text).expect("load"));
+        assert_eq!(store.len(), 3);
+        let found = store.find_by_subject("https://e.org/a%20b");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].predicate, "eli:n");
+        assert_eq!(found[0].object, RdfValue::integer(3));
+        // What is written now is the same IRI in RDF.
+        let file = unique_temp_path("space.nt");
+        store.save_to_file(&file).expect("save");
+        let again = TripleStore::load_from_file(&file).expect("load");
+        std::fs::remove_file(&file).ok();
+        assert_eq!(again.all_triples(), store.all_triples());
+    }
+
+    /// The IRIs that 0.1.6 wrote for an identifier become those that this
+    /// version writes for it.
+    #[test]
+    fn characters_that_iris_do_not_have_are_encoded() {
+        let subject = |iri: &str| {
+            let line = format!("<{iri}> <a:p> \"<not an iri>\" .\n");
+            load_text(&line).map(|triples| {
+                assert_eq!(triples[0].object, RdfValue::string("<not an iri>"));
+                triples[0].subject.clone()
+            })
+        };
+        let mut ids: Vec<String> = (1_u8..0x80)
+            .map(char::from)
+            // These end the line, the IRI or the path segment.
+            .filter(|c| !matches!(c, '\n' | '<' | '>' | '/' | '?' | '#'))
+            .map(|c| format!("a{c} b"))
+            .collect();
+        ids.extend(["100% tax", "§ 5 民法\u{85}", "\"q\" {x|y}^`", "\\u12 \\"].map(String::from));
+        for id in ids {
+            assert_eq!(
+                subject(&format!("https://e.org/{id}")).unwrap_or_else(|e| panic!("{id:?}: {e}")),
+                format!("https://e.org/{}", crate::iri::encode_segment(&id)),
+                "{id:?}"
+            );
+        }
+        for (iri, read) in [
+            (
+                "https://e.org/x?a b#c d#e",
+                "https://e.org/x?a%20b#c%20d%23e",
+            ),
+            ("https://[::1]/a b", "https://[::1]/a%20b"),
+            // Percent escapes that are there are kept, and so is what
+            // N-Triples itself escapes.
+            ("https://e.org/a%20b c", "https://e.org/a%20b%20c"),
+            ("https://e.org/\\u00e9 \\U000000e9", "https://e.org/é%20é"),
+            // An IRI that is one is not touched.
+            ("https://e.org/a%20b", "https://e.org/a%20b"),
+            ("https://e.org/\u{200E}x", "https://e.org/\u{200E}x"),
+        ] {
+            assert_eq!(subject(iri).expect(iri), read, "{iri}");
+        }
+        for iri in ["a b", "https://e .org/", "a:b> c", "a:b< c", "a:b\nc"] {
+            assert!(subject(iri).is_err(), "{iri:?}");
+        }
+        let text = "<a:s> <a:p> <a:o 1> .\n<a:s> <a:p> \"x\"^^<a:t 1> . # <a b\n<a:s <a:p> .\n";
+        let error = load_text(text).expect_err("a damaged line");
+        assert!(error.to_string().contains("line 3"), "{error}");
+        let good: String = text.lines().take(2).map(|l| format!("{l}\n")).collect();
+        let triples = load_text(&good).expect("load");
+        assert_eq!(triples[0].object, RdfValue::Uri("a:o%201".to_string()));
+        assert_eq!(
+            triples[1].object,
+            RdfValue::TypedLiteral("x".to_string(), "a:t%201".to_string())
+        );
+    }
+
+    /// Cases of the grammar of N-Triples (W3C Recommendation of 2014),
+    /// written for this test.
+    #[test]
+    fn the_grammar_of_n_triples_is_kept() {
+        let object = |object: &str| load_text(&format!("<a:s> <a:p> {object} . # end\n"));
+        for (text, value) in [
+            ("\"\"", RdfValue::string("")),
+            (
+                r#""\t\b\n\r\f\"\'\\""#,
+                RdfValue::string("\t\u{8}\n\r\u{c}\"'\\"),
+            ),
+            (r#""\u6C11\U00020BB7""#, RdfValue::string("民𠮷")),
+            (r#""x"@en-GB"#, RdfValue::lang_string("x", "en-gb")),
+            ("<a:\\u00e9>", RdfValue::Uri("a:é".to_string())),
+            ("_:a.b-1", RdfValue::BlankNode("a.b-1".to_string())),
+            // No IRI of the grammar, but 0.1.6 wrote such lines.
+            ("<a:b c>", RdfValue::Uri("a:b%20c".to_string())),
+        ] {
+            let triples = object(text).unwrap_or_else(|e| panic!("{text}: {e}"));
+            assert_eq!(triples[0].object, value, "{text}");
+        }
+        for text in [
+            r#""x\z""#,
+            r#""\u12""#,
+            r#""\uD800""#,
+            r#""x"@1"#,
+            "\"two\nlines\"",
+            "'single'",
+            "1",
+            "true",
+            "a:prefixed",
+            "<relative>",
+            "<a:o>, <a:o2>",
+        ] {
+            assert!(object(text).is_err(), "{text}");
+        }
+        assert!(load_text("<a:s> <a:p> <a:o>").is_err(), "no full stop");
+        assert!(load_text("\"s\" <a:p> <a:o> .").is_err());
+        assert!(load_text("<a:s> _:p <a:o> .").is_err());
+        assert_eq!(load_text("\n# only a comment\n").expect("load"), []);
     }
 
     #[test]

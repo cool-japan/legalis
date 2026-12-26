@@ -1,0 +1,113 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+/// @dev What a module of the account has to offer
+interface IModule {
+    /// @dev Called once when the module is installed
+    function initialize(address account) external;
+
+    /// @dev Called when the owner has the account run the module, which may
+    /// call `executeFromModule` in turn
+    function execute(bytes calldata data) external returns (bytes memory);
+}
+
+/// @title Account
+/// @notice A smart account that acts for its owner, and for the modules that the owner installs
+contract Account {
+    address public owner;
+
+    struct Module {
+        address moduleAddress;
+        bool enabled;
+        string name;
+    }
+
+    mapping(address => Module) public modules;
+
+    event ModuleInstalled(address indexed module, string name);
+    event ModuleUninstalled(address indexed module);
+    event ModuleExecuted(address indexed module);
+
+    event Executed(address indexed caller, address indexed target, uint256 value, bytes4 selector);
+    event OwnershipTransferred(address indexed previousOwner, address indexed newOwner);
+
+    modifier onlyOwner() {
+        require(msg.sender == owner, "Not owner");
+        _;
+    }
+
+    constructor() payable {
+        owner = msg.sender;
+        emit OwnershipTransferred(address(0), msg.sender);
+    }
+
+    receive() external payable {}
+
+    /// @notice Have the account call `target`
+    function execute(address target, uint256 value, bytes calldata data)
+        external
+        onlyOwner
+        returns (bytes memory)
+    {
+        return _call(target, value, data);
+    }
+
+    function transferOwnership(address newOwner) external onlyOwner {
+        require(newOwner != address(0) && newOwner != address(this), "Invalid owner");
+        emit OwnershipTransferred(owner, newOwner);
+        owner = newOwner;
+    }
+
+    /// @notice Install a new module
+    /// @dev Install only what you trust: a module has the account make calls
+    /// with everything that the account owns
+    function installModule(address module, string calldata name) external onlyOwner {
+        _install(module, name);
+    }
+
+    /// @notice Uninstall a module
+    function uninstallModule(address module) external onlyOwner {
+        require(modules[module].enabled, "Module not installed");
+        delete modules[module];
+        emit ModuleUninstalled(module);
+    }
+
+    /// @notice Run a module
+    function executeModule(address module, bytes calldata data) external onlyOwner returns (bytes memory result) {
+        require(modules[module].enabled, "Module not installed");
+        result = IModule(module).execute(data);
+        emit ModuleExecuted(module);
+    }
+
+    /// @notice Called by an installed module: have the account call `target`
+    function executeFromModule(address target, uint256 value, bytes calldata data) external returns (bytes memory) {
+        require(modules[msg.sender].enabled, "Module not installed");
+        require(target != address(this), "Not the account itself");
+        return _call(target, value, data);
+    }
+
+    function _install(address module, string memory name) private {
+        require(module.code.length > 0, "Module has no code");
+        require(!modules[module].enabled, "Module already installed");
+        modules[module] = Module(module, true, name);
+        IModule(module).initialize(address(this));
+        emit ModuleInstalled(module, name);
+    }
+
+    function _selector(bytes calldata data) private pure returns (bytes4) {
+        require(data.length == 0 || data.length >= 4, "Incomplete selector");
+        return data.length == 0 ? bytes4(0) : bytes4(data[:4]);
+    }
+
+    function _call(address target, uint256 value, bytes calldata data) private returns (bytes memory result) {
+        require(data.length == 0 || target.code.length > 0, "Target has no code");
+        bytes4 selector = _selector(data);
+        bool success;
+        (success, result) = target.call{value: value}(data);
+        if (!success) {
+            require(result.length > 0, "Call failed");
+            assembly { revert(add(result, 32), mload(result)) }
+        }
+        emit Executed(msg.sender, target, value, selector);
+    }
+}

@@ -1,0 +1,180 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+/// @dev Accepts EIP-712 statements of registered signers
+abstract contract AttestedStatements {
+    address public immutable signerAdmin;
+    mapping(address => bool) public isSigner;
+    /// @notice The nonce of the next statement about a subject
+    mapping(bytes32 => uint256) public nonces;
+    bytes32 private immutable _nameHash;
+
+    event SignerSet(address indexed signer, bool accepted);
+
+    constructor(string memory name, address firstSigner) {
+        require(firstSigner != address(0), "Signer required");
+        signerAdmin = msg.sender;
+        _nameHash = keccak256(bytes(name));
+        isSigner[firstSigner] = true;
+        emit SignerSet(firstSigner, true);
+    }
+
+    /// @notice Register or remove a signer
+    function setSigner(address signer, bool accepted) external {
+        require(msg.sender == signerAdmin, "Not authorized");
+        require(signer != address(0), "Signer required");
+        isSigner[signer] = accepted;
+        emit SignerSet(signer, accepted);
+    }
+
+    /// @notice The EIP-712 domain separator
+    function domainSeparator() public view returns (bytes32) {
+        return keccak256(abi.encode(
+            keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"),
+            _nameHash,
+            keccak256("1"),
+            block.chainid,
+            address(this)
+        ));
+    }
+
+    /// @dev Whether a registered signer signed the statement
+    function _isAttested(bytes32 structHash, uint256 deadline, bytes calldata signature)
+        internal view returns (bool)
+    {
+        if (block.timestamp > deadline || signature.length != 65) return false;
+        bytes32 r = bytes32(signature[0:32]);
+        bytes32 s = bytes32(signature[32:64]);
+        uint8 v = uint8(signature[64]);
+        // Of the two signatures (r, s) and (r, -s) only the lower one is accepted.
+        if (uint256(s) > 0x7fffffffffffffffffffffffffffffff5d576e7357a4501ddfe92f46681b20a0) return false;
+        bytes32 digest = keccak256(abi.encodePacked("\x19\x01", domainSeparator(), structHash));
+        address signer = ecrecover(digest, v, r, s);
+        return signer != address(0) && isSigner[signer];
+    }
+
+    /// @dev Requires the statement and uses up the nonce it was signed with
+    function _requireAttested(
+        bytes32 subject,
+        bytes32 structHash,
+        uint256 deadline,
+        bytes calldata signature
+    ) internal {
+        require(_isAttested(structHash, deadline, signature), "Statement not attested");
+        nonces[subject] += 1;
+    }
+}
+/// @title Health
+/// @notice Register of health records (vital signs), by the hash of each document
+/// @dev The documents stay off the chain; whoever holds them asks `hasAccess` before handing one
+/// out. Hashes of documents that can be guessed need a salt. The contract alone makes nobody
+/// compliant with a law on health data.
+contract Health is AttestedStatements {
+    struct HealthRecord {
+        bytes32 dataHash;
+        uint256 timestamp;
+        /// @dev Whether a registered signer has confirmed the document
+        bool attested;
+    }
+
+    mapping(address => HealthRecord[]) private healthRecords;
+    /// @notice Until when a provider may see the records of a patient
+    mapping(address patient => mapping(address provider => uint256)) public accessUntil;
+    /// @notice The key of the documents, encrypted for the provider by the patient
+    mapping(address patient => mapping(address provider => bytes)) public wrappedKeys;
+
+    struct Disclosure {
+        address provider;
+        uint256 recordId;
+        uint256 timestamp;
+        string purpose;
+    }
+
+    mapping(address patient => Disclosure[]) private disclosures;
+
+    event HealthDataDisclosed(
+        address indexed patient, address indexed provider, uint256 indexed recordId, string purpose
+    );
+
+    event HealthDataRecorded(address indexed patient, uint256 indexed recordId, bytes32 dataHash);
+    event HealthDataAttested(address indexed patient, uint256 indexed recordId);
+    event AccessGranted(address indexed patient, address indexed provider, uint256 until);
+    event AccessRevoked(address indexed patient, address indexed provider);
+
+    /// @notice Type of the statement a signer signs
+    bytes32 public constant HEALTH_RECORD_CHECK_TYPEHASH = keccak256(
+        "HealthRecordCheck(address patient,uint256 recordId,bytes32 dataHash,uint256 nonce,uint256 deadline)"
+    );
+    constructor(address firstSigner) AttestedStatements("Health", firstSigner) {}
+
+    /// @notice Record the hash of a document of the caller
+    /// @dev The hash is that of the encrypted document. The contract cannot see whether it is
+    /// encrypted.
+    function recordHealthData(bytes32 dataHash) external returns (uint256 recordId) {
+        require(dataHash != bytes32(0), "Invalid data hash");
+        recordId = healthRecords[msg.sender].length;
+        healthRecords[msg.sender].push(HealthRecord(dataHash, block.timestamp, false));
+        emit HealthDataRecorded(msg.sender, recordId, dataHash);
+    }
+
+    /// @notice Mark a record as confirmed, with the statement of a registered signer
+    function attestHealthData(address patient, uint256 recordId, uint256 deadline, bytes calldata signature) external {
+        require(recordId < healthRecords[patient].length, "No such record");
+        HealthRecord storage record = healthRecords[patient][recordId];
+        require(!record.attested, "Already attested");
+        bytes32 subject = keccak256(abi.encode(HEALTH_RECORD_CHECK_TYPEHASH, patient, recordId));
+        bytes32 statement = keccak256(abi.encode(
+            HEALTH_RECORD_CHECK_TYPEHASH, patient, recordId, record.dataHash, nonces[subject], deadline
+        ));
+        _requireAttested(subject, statement, deadline, signature);
+        record.attested = true;
+        emit HealthDataAttested(patient, recordId);
+    }
+
+    /// @notice Let a provider see the records of the caller until a point in time
+    function grantAccess(address provider, uint256 until, bytes calldata wrappedKey) external {
+        require(wrappedKey.length > 0, "Key required");
+        wrappedKeys[msg.sender][provider] = wrappedKey;
+        require(provider != address(0), "Invalid provider");
+        require(until > block.timestamp, "Already over");
+        accessUntil[msg.sender][provider] = until;
+        emit AccessGranted(msg.sender, provider, until);
+    }
+
+    /// @notice End the access of a provider, who keeps what he has seen
+    function revokeAccess(address provider) external {
+        accessUntil[msg.sender][provider] = 0;
+        delete wrappedKeys[msg.sender][provider];
+        emit AccessRevoked(msg.sender, provider);
+    }
+
+    /// @notice Check if a provider has access
+    function hasAccess(address patient, address provider) public view returns (bool) {
+        return provider == patient || block.timestamp < accessUntil[patient][provider];
+    }
+
+    /// @notice Note that the caller gets a record, and why, before it is handed out
+    function requestRecord(address patient, uint256 recordId, string calldata purpose) external {
+        require(hasAccess(patient, msg.sender), "No access");
+        require(recordId < healthRecords[patient].length, "No such record");
+        require(bytes(purpose).length > 0, "Purpose required");
+        disclosures[patient].push(Disclosure(msg.sender, recordId, block.timestamp, purpose));
+        emit HealthDataDisclosed(patient, msg.sender, recordId, purpose);
+    }
+
+    function getDisclosureCount(address patient) external view returns (uint256) {
+        return disclosures[patient].length;
+    }
+
+    function getDisclosure(address patient, uint256 index) external view returns (Disclosure memory) {
+        return disclosures[patient][index];
+    }
+
+    function getRecordCount(address patient) external view returns (uint256) {
+        return healthRecords[patient].length;
+    }
+
+    function getRecord(address patient, uint256 recordId) external view returns (HealthRecord memory) {
+        return healthRecords[patient][recordId];
+    }
+}

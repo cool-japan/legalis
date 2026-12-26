@@ -1,0 +1,50 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+
+/// @title Revocation of Licences
+/// @notice Auto-generated for Avalanche Subnet
+/// @dev Gas-optimized smart contract with comprehensive event logging
+contract Revocation {
+    /// @notice Emitted when eligibility is checked
+    /// @param entity The address being checked
+    /// @param result Whether the entity is eligible
+    event EligibilityChecked(address indexed entity, bool result);
+
+    /// @notice Emitted when an effect is applied
+    /// @param beneficiary The address receiving the effect
+    /// @param effectType The type of effect applied
+    event EffectApplied(address indexed beneficiary, string effectType);
+
+    /// @dev Using immutable for gas optimization
+    address public immutable owner;
+    /// @dev Mapping for O(1) eligibility lookup
+    mapping(address => bool) public eligible;
+
+    /// @notice Initialize the contract
+    constructor() {
+        owner = msg.sender;
+    }
+
+    /// @notice Check if an entity meets the preconditions
+    /// @dev Reverts unless every condition of the statute holds for the stated facts
+    function checkEligibility() public returns (bool) {
+        emit EligibilityChecked(msg.sender, true);
+        return true;
+    }
+
+    /// @notice Apply the legal effect
+    /// @dev Only owner can call; the state changes before any external call.
+    /// Effect: Revoke: Licence to let
+    function applyEffect(address beneficiary) public {
+        require(msg.sender == owner, "Only owner can apply effects");
+        require(beneficiary != address(0), "Invalid beneficiary");
+
+        // State change before external interactions (CEI pattern)
+        eligible[beneficiary] = false;
+        effectApplied[beneficiary] = true;
+        emit EffectApplied(beneficiary, "Revoke");
+    }
+
+    /// @notice Whether the effect applies to an entity
+    mapping(address => bool) public effectApplied;
+}

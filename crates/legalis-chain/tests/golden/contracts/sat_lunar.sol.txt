@@ -1,0 +1,164 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+/// @dev Accounts whose confirmations count, each once. They are fixed when the contract is made
+abstract contract Committee {
+    address[] public members;
+    /// @dev Position in `members` plus 1
+    mapping(address => uint256) private seats;
+
+    constructor(address[] memory initialMembers) {
+        require(initialMembers.length > 0 && initialMembers.length <= 256, "Invalid number of members");
+        for (uint256 i = 0; i < initialMembers.length; i++) {
+            address member = initialMembers[i];
+            require(member != address(0) && seats[member] == 0, "Invalid member");
+            seats[member] = i + 1;
+        }
+        members = initialMembers;
+    }
+
+    modifier onlyMember() {
+        require(seats[msg.sender] != 0, "Not a member");
+        _;
+    }
+
+    function isMember(address account) public view returns (bool) {
+        return seats[account] != 0;
+    }
+
+    function memberCount() public view returns (uint256) {
+        return members.length;
+    }
+
+    /// @dev `confirmed` with the bit of a member, which must not be set yet
+    function _confirmedBy(uint256 confirmed, address member) internal view returns (uint256) {
+        uint256 bit = uint256(1) << (seats[member] - 1);
+        require(confirmed & bit == 0, "Already confirmed");
+        return confirmed | bit;
+    }
+}
+
+/// @title SatelliteOracleEye
+/// @notice Data from satellites, each confirmed by several of them
+/// @dev Constellation: lunar orbit
+contract SatelliteOracleEye is Committee {
+    /// @notice Seconds between two updates of the oracle
+    uint256 public constant UPDATE_FREQUENCY = 60;
+    /// @notice Satellites that have to send the same data
+    uint256 public constant REDUNDANCY = 2;
+    /// @notice Whether the time of an observation is that of its arrival less the signal delay
+    bool public constant DELAY_COMPENSATION = true;
+    /// @notice Longest delay of a signal, in milliseconds
+    uint256 public constant maxSignalDelay = 3000;
+    uint256 public constant SOURCE_COUNT = 2;
+
+    struct SatelliteData {
+        uint256 source;
+        bytes32 dataHash;
+        /// @dev When the first satellite observed it
+        uint256 timestamp;
+        uint256 submittedAt;
+        uint256 confirmations;
+        bool verified;
+    }
+
+    mapping(uint256 => SatelliteData) public data;
+    /// @dev Bit i is set when satellite i has confirmed
+    mapping(uint256 => uint256) private confirmed;
+    uint256 public dataCount;
+    /// @dev Number of the verified data with the latest observation of a source, plus 1
+    mapping(uint256 => uint256) private latest;
+
+    event DataReceived(uint256 indexed dataId, uint256 indexed source, bytes32 dataHash, address satellite);
+    event DataConfirmed(uint256 indexed dataId, address indexed satellite, uint256 confirmations);
+    event DataVerified(uint256 indexed dataId, uint256 indexed source, bytes32 dataHash);
+
+    /// @param satellites The accounts of the satellites
+    constructor(address[] memory satellites) Committee(satellites) {
+        require(satellites.length >= REDUNDANCY, "Too few satellites");
+    }
+
+    /// @notice The name and type of a source, and the seconds between two of its observations
+    function getSource(uint256 source)
+        public
+        pure
+        returns (string memory name, string memory dataType, uint256 interval)
+    {
+        if (source == 0) return ("ice", "resource availability", 100);
+        if (source == 1) return ("dust", "dust", 50);
+        revert("Unknown source");
+    }
+
+    /// @notice Send the hash of new data, and confirm it
+    /// @param signalDelay Milliseconds that the signal took
+    function submitData(uint256 source, bytes32 dataHash, uint256 signalDelay)
+        external
+        onlyMember
+        returns (uint256 id)
+    {
+        getSource(source);
+        require(dataHash != bytes32(0), "Empty hash");
+        require(signalDelay <= maxSignalDelay, "Delay too long");
+        id = dataCount++;
+        // Rounded up, so that the data do not look newer than they are
+        uint256 observedAt = DELAY_COMPENSATION
+            ? block.timestamp - (signalDelay + 999) / 1000
+            : block.timestamp;
+        data[id] = SatelliteData(source, dataHash, observedAt, block.timestamp, 0, false);
+        emit DataReceived(id, source, dataHash, msg.sender);
+        _confirm(id);
+    }
+
+    /// @notice Confirm that this satellite observed the same data
+    /// @param dataHash What it observed
+    function confirmData(uint256 dataId, bytes32 dataHash) external onlyMember {
+        require(dataId < dataCount, "Unknown data");
+        require(data[dataId].dataHash == dataHash, "Other data");
+        require(!data[dataId].verified, "Already verified");
+        require(
+            block.timestamp <= data[dataId].submittedAt + validityOf(data[dataId].source), "Too late"
+        );
+        _confirm(dataId);
+    }
+
+    function isDataVerified(uint256 dataId) external view returns (bool) {
+        return data[dataId].verified;
+    }
+
+    /// @notice Seconds for which data of a source are current: until the next observation is in
+    /// the oracle
+    function validityOf(uint256 source) public pure returns (uint256) {
+        (, , uint256 interval) = getSource(source);
+        return interval + UPDATE_FREQUENCY;
+    }
+
+    /// @notice The newest verified data of a source
+    /// @return dataHash The hash of the data
+    /// @return timestamp When they were observed
+    /// @return current Whether they are not older than `validityOf`
+    function latestData(uint256 source)
+        external
+        view
+        returns (bytes32 dataHash, uint256 timestamp, bool current)
+    {
+        uint256 validity = validityOf(source);
+        require(latest[source] != 0, "No data");
+        SatelliteData storage newest = data[latest[source] - 1];
+        return (newest.dataHash, newest.timestamp, block.timestamp <= newest.timestamp + validity);
+    }
+
+    function _confirm(uint256 dataId) private {
+        confirmed[dataId] = _confirmedBy(confirmed[dataId], msg.sender);
+        SatelliteData storage entry = data[dataId];
+        entry.confirmations++;
+        emit DataConfirmed(dataId, msg.sender, entry.confirmations);
+        if (entry.confirmations >= REDUNDANCY) {
+            entry.verified = true;
+            uint256 before = latest[entry.source];
+            if (before == 0 || data[before - 1].timestamp <= entry.timestamp) {
+                latest[entry.source] = dataId + 1;
+            }
+            emit DataVerified(dataId, entry.source, entry.dataHash);
+        }
+    }
+}

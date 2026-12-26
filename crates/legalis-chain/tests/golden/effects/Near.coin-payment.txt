@@ -1,0 +1,65 @@
+// NEAR Protocol contract (Rust)
+use near_sdk::store::LookupMap;
+use near_sdk::{env, near, require, AccountId, Gas, NearToken, Promise, PanicOnDefault};
+
+/// Housing Allowance Act
+#[near(contract_state)]
+#[derive(PanicOnDefault)]
+pub struct CoinPayment {
+    owner: AccountId,
+    record: LookupMap<AccountId, u128>,
+}
+
+#[near]
+impl CoinPayment {
+    #[init]
+    pub fn new(owner: AccountId) -> Self {
+        Self {
+            owner,
+            record: LookupMap::new(b"r"),
+        }
+    }
+
+    /// Whether the statute applies to the stated facts:
+    ///
+    /// * age: age in completed years
+    /// * income: income in whole units of currency
+    pub fn check_eligibility(&self, age: u64, income: u64) -> bool {
+        true
+    }
+
+    /// Only the owner. MonetaryTransfer: Housing allowance (amount = 1.50, currency = NEAR)
+    /// The owner attaches the payment. The result is whether it was made.
+    #[payable]
+    pub fn apply(&mut self, beneficiary: AccountId) -> Promise {
+        require!(env::predecessor_account_id() == self.owner, "Only owner");
+        let payment = NearToken::from_yoctonear(1500000000000000000000000);
+        require!(env::attached_deposit() == payment, "Wrong payment");
+        Promise::new(beneficiary.clone()).transfer(payment).then(
+            Self::ext(env::current_account_id())
+                .with_static_gas(Gas::from_tgas(10))
+                .on_paid(beneficiary),
+        )
+    }
+
+    /// Records a payment that was made; returns one that failed to the owner.
+    #[private]
+    pub fn on_paid(&mut self, beneficiary: AccountId) -> bool {
+        let payment = NearToken::from_yoctonear(1500000000000000000000000);
+        if !near_sdk::is_promise_success() {
+            Promise::new(self.owner.clone()).transfer(payment).detach();
+            return false;
+        }
+        let total = self
+            .paid(beneficiary.clone())
+            .checked_add(payment)
+            .unwrap_or_else(|| env::panic_str("Overflow"));
+        self.record.insert(beneficiary, total.as_yoctonear());
+        true
+    }
+
+    /// Total paid to a beneficiary
+    pub fn paid(&self, beneficiary: AccountId) -> NearToken {
+        NearToken::from_yoctonear(self.record.get(&beneficiary).copied().unwrap_or(0))
+    }
+}

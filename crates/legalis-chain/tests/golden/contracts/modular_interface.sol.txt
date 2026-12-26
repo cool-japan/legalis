@@ -1,0 +1,32 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+
+/// @title IHousingSupport
+/// @notice Interface for Housing Support Act statute contract
+interface IHousingSupport {
+    /// @notice Emitted when eligibility is checked
+    event EligibilityChecked(address indexed entity, bool result);
+
+    /// @notice Emitted when an effect is applied
+    event EffectApplied(address indexed beneficiary, string effectType);
+
+    /// @notice Check if an entity meets the preconditions
+    /// @param age age in completed years
+    /// @param attr_status value of the attribute "status"
+    /// @param has_status whether the entity has the attribute "status"
+    /// @param in_country_JP whether the entity is in the country "JP"
+    /// @param income income in whole units of currency
+    /// @param pct_ownership percentage of "ownership"
+    /// @param rel_employment whether the entity has any relationship employment
+    /// @param residency_months completed months of residence
+    function checkEligibility(uint256 age, string memory attr_status, bool has_status, bool in_country_JP, uint256 income, uint256 pct_ownership, bool rel_employment, uint256 residency_months) external returns (bool);
+
+    /// @notice Apply the legal effect
+    function applyEffect(address beneficiary) external;
+
+    /// @notice Get contract owner
+    function owner() external view returns (address);
+
+    /// @notice Check eligibility status
+    function eligible(address entity) external view returns (bool);
+}

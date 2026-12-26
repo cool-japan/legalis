@@ -67,8 +67,11 @@ impl<K: Clone + Eq + Hash, V: Clone> ExportCache<K, V> {
         None
     }
 
-    /// Inserts a value into the cache.
+    /// Inserts a value into the cache. A cache of size 0 keeps nothing.
     pub fn insert(&mut self, key: K, value: V) {
+        if self.max_size == 0 {
+            return;
+        }
         // Remove if exists
         if self.cache.contains_key(&key) {
             self.access_order.retain(|k| k != &key);
@@ -156,6 +159,10 @@ pub fn statute_cache_key(statute_id: &str, format: &str) -> String {
 }
 
 /// Query result cache for SPARQL-like queries.
+///
+/// The key is the whole text of the query, so one query never gets the result
+/// of another. Results do not follow changes of the data: call
+/// [`Self::invalidate_all`] when the data change.
 #[derive(Debug)]
 pub struct QueryCache<V> {
     cache: ExportCache<String, V>,
@@ -171,19 +178,18 @@ impl<V: Clone> QueryCache<V> {
 
     /// Gets cached query results.
     pub fn get_query_result(&mut self, query: &str) -> Option<V> {
-        self.cache.get(&Self::hash_query(query))
+        self.cache.get(&query.to_string())
     }
 
     /// Caches query results.
     pub fn cache_query_result(&mut self, query: &str, result: V) {
-        self.cache.insert(Self::hash_query(query), result);
+        self.cache.insert(query.to_string(), result);
     }
 
     /// Invalidates cache for a specific query.
     pub fn invalidate(&mut self, query: &str) {
-        let key = Self::hash_query(query);
-        self.cache.cache.remove(&key);
-        self.cache.access_order.retain(|k| k != &key);
+        self.cache.cache.remove(query);
+        self.cache.access_order.retain(|k| k != query);
     }
 
     /// Invalidates all cached queries.
@@ -199,16 +205,6 @@ impl<V: Clone> QueryCache<V> {
     /// Returns cache statistics.
     pub fn stats(&self) -> CacheStats {
         self.cache.stats()
-    }
-
-    /// Creates a hash for a query string (simple implementation).
-    fn hash_query(query: &str) -> String {
-        use std::collections::hash_map::DefaultHasher;
-        use std::hash::Hasher;
-
-        let mut hasher = DefaultHasher::new();
-        hasher.write(query.as_bytes());
-        format!("query:{:x}", hasher.finish())
     }
 }
 
@@ -463,6 +459,32 @@ mod tests {
 
         cache.cache_query_result(query, results.clone());
         assert_eq!(cache.get_query_result(query), Some(results));
+    }
+
+    #[test]
+    fn queries_are_kept_by_their_whole_text() {
+        // Up to 0.1.6 the key was a 64-bit hash of the query, and two queries
+        // with the same hash shared one result.
+        let mut cache: QueryCache<u8> = QueryCache::new(10, Duration::from_secs(60));
+        let queries = ["SELECT ?s { ?s ?p ?o }", "SELECT ?o { ?s ?p ?o }"];
+        for (result, query) in (0u8..).zip(queries) {
+            cache.cache_query_result(query, result);
+        }
+        let mut keys: Vec<_> = cache.cache.cache.keys().cloned().collect();
+        keys.sort();
+        let mut expected = queries.map(String::from);
+        expected.sort();
+        assert_eq!(keys, expected);
+        cache.invalidate(queries[0]);
+        assert_eq!(cache.get_query_result(queries[0]), None);
+        assert_eq!(cache.get_query_result(queries[1]), Some(1));
+    }
+
+    #[test]
+    fn a_cache_without_room_keeps_nothing() {
+        let mut cache: QueryCache<u8> = QueryCache::new(0, Duration::from_secs(60));
+        cache.cache_query_result("ASK {}", 1);
+        assert_eq!(cache.stats().total_entries, 0);
     }
 
     #[test]

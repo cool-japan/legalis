@@ -3,13 +3,36 @@
 //! 🤖 Part of the `tokenization` module.
 
 use super::{
-    RevenueShareContract, distribute_revenue, jurisdiction_compliance_tag,
+    OwnershipAllocation, RevenueShareContract, distribute_revenue, jurisdiction_compliance_tag,
     validate_ownership_allocations,
 };
+use crate::ident::{checked_address, checked_name};
 use crate::{ChainResult, ContractGenerator, GeneratedContract};
 
 /// Sample total used to embed a worked distribution example in generated source.
 const EXAMPLE_REVENUE_UNITS: u128 = 1_000_000;
+
+const EPOCH_STORAGE: &str = r#"    /// @notice Number of the epoch in which revenue last became claimable.
+    uint256 public lastEpoch;
+    /// @notice Total receipts when it did.
+    uint256 public claimableSnapshot;
+"#;
+
+const EPOCH_FUNCTIONS: &str = r#"    /// @notice Receipts that can be claimed: those from before the first payment of this epoch.
+    function claimableRevenue() public view returns (uint256) {
+        return block.timestamp / DISTRIBUTION_PERIOD > lastEpoch ? totalReceived() : claimableSnapshot;
+    }
+
+    /// @dev What arrives after the first payment of an epoch waits for the next one.
+    function _startEpoch() private {
+        uint256 epoch = block.timestamp / DISTRIBUTION_PERIOD;
+        if (epoch > lastEpoch) {
+            claimableSnapshot = totalReceived();
+            lastEpoch = epoch;
+        }
+    }
+
+"#;
 
 impl ContractGenerator {
     /// Emits the Solidity source for a pull-payment revenue-sharing splitter.
@@ -22,12 +45,24 @@ impl ContractGenerator {
         &self,
         config: &RevenueShareContract,
     ) -> ChainResult<GeneratedContract> {
-        validate_ownership_allocations(&config.allocations)?;
+        checked_name("RevenueShareContract.name", &config.name)?;
+        let allocations = config
+            .allocations
+            .iter()
+            .map(|allocation| {
+                Ok(OwnershipAllocation {
+                    holder: checked_address("OwnershipAllocation.holder", &allocation.holder)?,
+                    basis_points: allocation.basis_points,
+                })
+            })
+            .collect::<ChainResult<Vec<_>>>()?;
+        validate_ownership_allocations(&allocations)?;
+        let period = config.distribution_frequency.period_seconds();
         let compliance_tag = jurisdiction_compliance_tag(config.jurisdiction);
         let uses_erc20 = config.payment_token.is_some();
         // Exercise the apportionment math up-front so the generated documentation
         // reflects exactly what the contract will pay out.
-        let example = distribute_revenue(EXAMPLE_REVENUE_UNITS, &config.allocations)?;
+        let example = distribute_revenue(EXAMPLE_REVENUE_UNITS, &allocations)?;
 
         let mut source = String::from("// SPDX-License-Identifier: MIT\n");
         source.push_str("pragma solidity ^0.8.20;\n\n");
@@ -43,7 +78,7 @@ impl ContractGenerator {
         source.push_str(&format!("/// @title {}\n", config.name));
         source.push_str(&format!(
             "/// @notice Revenue-sharing splitter across {} payees (distribution {}).\n",
-            config.allocations.len(),
+            allocations.len(),
             config.distribution_frequency.label()
         ));
         source.push_str(&format!(
@@ -86,20 +121,24 @@ impl ContractGenerator {
         // -- Constants & storage ----------------------------------------------
         source.push_str("    uint256 public constant TOTAL_BASIS_POINTS = 10000;\n");
         source.push_str(&format!(
-            "    /// @notice Minimum seconds between distribution epochs ({}).\n    uint256 public constant DISTRIBUTION_PERIOD = {} seconds;\n",
+            "    /// @notice Length of a distribution epoch ({}).\n    uint256 public constant DISTRIBUTION_PERIOD = {} seconds;\n",
             config.distribution_frequency.label(),
-            config.distribution_frequency.period_seconds()
+            period
         ));
         if let Some(token) = &config.payment_token {
             source.push_str(&format!(
                 "    /// @notice ERC-20 token distributed by this splitter.\n    IERC20 public immutable paymentToken = IERC20({});\n",
-                token
+                checked_address("RevenueShareContract.payment_token", token)?
             ));
         }
         source.push_str("    address[] public shareholders;\n");
         source.push_str("    mapping(address => uint256) public basisPoints;\n");
         source.push_str("    mapping(address => uint256) public released;\n");
-        source.push_str("    uint256 public totalReleased;\n\n");
+        source.push_str("    uint256 public totalReleased;\n");
+        if period > 0 {
+            source.push_str(EPOCH_STORAGE);
+        }
+        source.push('\n');
 
         // -- Events ------------------------------------------------------------
         source.push_str("    event PaymentReceived(address indexed from, uint256 amount);\n");
@@ -108,18 +147,21 @@ impl ContractGenerator {
         // -- Constructor (bakes in the validated allocation) -------------------
         source.push_str("    constructor() {\n");
         source.push_str("        uint256 sum;\n");
-        for allocation in &config.allocations {
+        for allocation in &allocations {
             source.push_str(&format!(
                 "        _addShareholder({}, {});\n",
                 allocation.holder, allocation.basis_points
             ));
         }
-        for allocation in &config.allocations {
+        for allocation in &allocations {
             source.push_str(&format!("        sum += {};\n", allocation.basis_points));
         }
         source.push_str(
             "        require(sum == TOTAL_BASIS_POINTS, \"RevShare: invalid allocation\");\n",
         );
+        if period > 0 {
+            source.push_str("        lastEpoch = block.timestamp / DISTRIBUTION_PERIOD;\n");
+        }
         source.push_str("    }\n\n");
         source.push_str("    function _addShareholder(address account, uint256 bps) private {\n");
         source.push_str("        require(account != address(0), \"RevShare: zero payee\");\n");
@@ -142,29 +184,32 @@ impl ContractGenerator {
         }
 
         // -- Entitlement view --------------------------------------------------
+        source.push_str("    /// @notice Everything ever received.\n");
+        source.push_str("    function totalReceived() public view returns (uint256) {\n");
+        source.push_str(if uses_erc20 {
+            "        return paymentToken.balanceOf(address(this)) + totalReleased;\n"
+        } else {
+            "        return address(this).balance + totalReleased;\n"
+        });
+        source.push_str("    }\n\n");
+        if period > 0 {
+            source.push_str(EPOCH_FUNCTIONS);
+        }
         source.push_str("    /// @notice Amount currently releasable to an account.\n");
         source.push_str(
             "    function pendingPayment(address account) public view returns (uint256) {\n",
         );
-        if uses_erc20 {
-            source.push_str(
-                "        uint256 totalReceived = paymentToken.balanceOf(address(this)) + totalReleased;\n",
-            );
-        } else {
-            source.push_str(
-                "        uint256 totalReceived = address(this).balance + totalReleased;\n",
-            );
-        }
-        source.push_str(
-            "        return (totalReceived * basisPoints[account]) / TOTAL_BASIS_POINTS - released[account];\n",
-        );
+        source.push_str(&format!(
+            "        return ({} * basisPoints[account]) / TOTAL_BASIS_POINTS - released[account];\n",
+            if period > 0 { "claimableRevenue()" } else { "totalReceived()" }
+        ));
         source.push_str("    }\n\n");
 
         // -- Distribution ------------------------------------------------------
         if config.pull_payments {
-            self.push_revenue_pull(&mut source, uses_erc20);
+            self.push_revenue_pull(&mut source, uses_erc20, period > 0);
         } else {
-            self.push_revenue_push(&mut source, uses_erc20);
+            self.push_revenue_push(&mut source, uses_erc20, period > 0);
         }
 
         source.push_str("}\n");
@@ -179,11 +224,14 @@ impl ContractGenerator {
     }
 
     /// Appends the pull-payment `release` function.
-    fn push_revenue_pull(&self, source: &mut String, uses_erc20: bool) {
+    fn push_revenue_pull(&self, source: &mut String, uses_erc20: bool, epochs: bool) {
         source
             .push_str("    /// @notice Release the caller-specified payee's entitlement (pull).\n");
         source.push_str("    function release(address account) external nonReentrant {\n");
         source.push_str("        require(basisPoints[account] > 0, \"RevShare: not a payee\");\n");
+        if epochs {
+            source.push_str("        _startEpoch();\n");
+        }
         source.push_str("        uint256 payment = pendingPayment(account);\n");
         source.push_str("        require(payment > 0, \"RevShare: nothing due\");\n");
         source.push_str("        released[account] += payment; // CEI: effects first\n");
@@ -201,9 +249,12 @@ impl ContractGenerator {
     }
 
     /// Appends the push-payment `distributeAll` function over the fixed payee set.
-    fn push_revenue_push(&self, source: &mut String, uses_erc20: bool) {
+    fn push_revenue_push(&self, source: &mut String, uses_erc20: bool, epochs: bool) {
         source.push_str("    /// @notice Distribute to every payee in one call (push).\n");
         source.push_str("    function distributeAll() external nonReentrant {\n");
+        if epochs {
+            source.push_str("        _startEpoch();\n");
+        }
         source.push_str("        uint256 count = shareholders.length;\n");
         source.push_str("        for (uint256 i = 0; i < count; i++) {\n");
         source.push_str("            address account = shareholders[i];\n");

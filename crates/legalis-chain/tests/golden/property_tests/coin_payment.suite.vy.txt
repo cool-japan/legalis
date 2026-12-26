@@ -1,0 +1,41 @@
+# @version ^0.3.0
+# @title Housing Allowance Act
+# @notice Auto-generated from Legalis-RS
+
+owner: public(address)
+eligible: public(HashMap[address, bool])
+# What one application of the effect pays, in wei; the owner sends it with the call
+PAYMENT: public(constant(uint256)) = 1500000000000000000
+# Total paid to each beneficiary, in wei
+paid: public(HashMap[address, uint256])
+
+event EligibilityChecked:
+    entity: indexed(address)
+    result: bool
+
+event EffectApplied:
+    beneficiary: indexed(address)
+    effect_type: String[100]
+
+@external
+def __init__():
+    self.owner = msg.sender
+
+# Inputs:
+@external
+def check_eligibility() -> bool:
+    """Check if an entity meets the preconditions; reverts if it does not"""
+    log EligibilityChecked(msg.sender, True)
+    return True
+
+@external
+@payable
+def apply_effect(beneficiary: address):
+    """Apply the legal effect"""
+    # MonetaryTransfer: Housing allowance (amount = 1.50, currency = ETH)
+    assert msg.sender == self.owner, "Only owner can apply effects"
+    assert beneficiary != empty(address), "Invalid beneficiary"
+    assert msg.value == PAYMENT, "Send exactly PAYMENT"
+    self.paid[beneficiary] += msg.value
+    raw_call(beneficiary, b"", value=msg.value)
+    log EffectApplied(beneficiary, "MonetaryTransfer")

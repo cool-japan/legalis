@@ -6,22 +6,13 @@ use super::types_19::ChainError;
 
 /// Result type for chain operations.
 pub type ChainResult<T> = Result<T, ChainError>;
-/// Converts a string to PascalCase.
+/// Converts a string to a PascalCase identifier (see [`crate::ident`]).
 pub(crate) fn to_pascal_case(s: &str) -> String {
-    s.split(|c: char| c == '-' || c == '_' || c.is_whitespace())
-        .filter(|part| !part.is_empty())
-        .map(|part| {
-            let mut chars = part.chars();
-            match chars.next() {
-                None => String::new(),
-                Some(first) => first.to_uppercase().chain(chars).collect(),
-            }
-        })
-        .collect()
+    super::ident::pascal_identifier(s)
 }
-/// Converts a string to snake_case.
+/// Converts a string to a snake_case identifier (see [`crate::ident`]).
 pub(crate) fn to_snake_case(s: &str) -> String {
-    s.replace('-', "_").to_lowercase()
+    super::ident::snake_identifier(s)
 }
 #[cfg(test)]
 mod tests {
@@ -109,7 +100,7 @@ mod tests {
         let contract = generator.generate(&statute).unwrap();
         assert!(contract.source.contains("module legalis::"));
         assert!(contract.source.contains("public fun check_eligibility"));
-        assert!(contract.source.contains("struct EligibilityChecked"));
+        assert!(contract.source.contains("struct EffectApplied"));
     }
     #[test]
     fn test_generate_cairo() {
@@ -126,7 +117,7 @@ mod tests {
         let contract = generator.generate(&statute).unwrap();
         assert!(contract.source.contains("#[starknet::contract]"));
         assert!(contract.source.contains("fn check_eligibility"));
-        assert!(contract.source.contains("struct EligibilityChecked"));
+        assert!(contract.source.contains("struct EffectApplied"));
     }
     #[test]
     fn test_solidity_events() {
@@ -222,6 +213,8 @@ mod tests {
             "Generated contract should have access control"
         );
     }
+    /// 0.1.6 found it in every contract with a public mapping, and this test
+    /// asked for that.
     #[test]
     fn test_security_analysis_front_running() {
         let statute = Statute::new("test", "Test", Effect::new(EffectType::Grant, "Test"))
@@ -236,9 +229,32 @@ mod tests {
             .vulnerabilities
             .iter()
             .any(|v| v.vulnerability_type == VulnerabilityType::FrontRunning);
+        assert!(!has_front_running, "{:?}", analysis.vulnerabilities);
+        let contract = GeneratedContract {
+            name: "Riddle".to_string(),
+            source: r#"
+                pragma solidity ^0.8.0;
+                contract Riddle {
+                    bytes32 answer;
+                    function solve(string calldata word) external {
+                        require(keccak256(bytes(word)) == answer);
+                        payable(msg.sender).transfer(1 ether);
+                    }
+                }
+            "#
+            .to_string(),
+            platform: TargetPlatform::Solidity,
+            abi: None,
+            deployment_script: None,
+        };
+        let analysis = SecurityAnalyzer::analyze(&contract);
         assert!(
-            has_front_running,
-            "Should detect potential front-running vulnerability"
+            analysis
+                .vulnerabilities
+                .iter()
+                .any(|v| v.vulnerability_type == VulnerabilityType::FrontRunning),
+            "{:?}",
+            analysis.vulnerabilities
         );
     }
     #[test]
@@ -395,7 +411,7 @@ mod tests {
             .unwrap();
         assert!(script.contains("TON FunC deployment"));
         assert!(script.contains("func -o"));
-        assert!(script.contains("fift -s build.fif"));
+        assert!(script.contains("func -o") && script.contains(".boc"));
     }
     #[test]
     fn test_teal_deployment() {
@@ -593,10 +609,15 @@ mod tests {
         assert_eq!(files.len(), 4);
         let slither = files.iter().find(|(name, _)| name == "slither.config.json");
         assert!(slither.is_some());
-        assert!(slither.unwrap().1.contains("detectors_to_exclude"));
+        assert!(slither.unwrap().1.contains("detectors_to_run"));
         let certora = files.iter().find(|(name, _)| name.ends_with(".spec"));
         assert!(certora.is_some());
-        assert!(certora.unwrap().1.contains("invariant ownerNeverChanges"));
+        assert!(
+            certora
+                .unwrap()
+                .1
+                .contains("rule eligibilityFollowsTheRule")
+        );
         let scribble = files.iter().find(|(name, _)| name.contains("scribble"));
         assert!(scribble.is_some());
         assert!(scribble.unwrap().1.contains("#if_succeeds"));
@@ -655,15 +676,14 @@ mod tests {
         assert!(config.contains("module.exports"));
         assert!(config.contains("skipFiles"));
         assert!(config.contains("istanbulReporter"));
-        assert!(config.contains("providerOptions"));
     }
     #[test]
     fn test_vyper_coverage_config() {
         let generator = ContractGenerator::new(TargetPlatform::Vyper);
         let config = generator.generate_coverage_config().unwrap();
         assert!(config.contains("[tool.pytest.ini_options]"));
-        assert!(config.contains("--cov=contracts"));
-        assert!(config.contains("--cov-report=html"));
+        assert!(config.contains("[tool.ape.test.coverage.reports]"));
+        assert!(config.contains("html = true"));
         assert!(config.contains("testpaths"));
     }
     #[test]
@@ -682,12 +702,12 @@ mod tests {
         assert!(
             contract
                 .source
-                .contains("import \"@openzeppelin/contracts/Ownable.sol\"")
+                .contains("import \"@openzeppelin/contracts/access/Ownable.sol\"")
         );
         assert!(
             contract
                 .source
-                .contains("import \"@openzeppelin/contracts/Pausable.sol\"")
+                .contains("import \"@openzeppelin/contracts/utils/Pausable.sol\"")
         );
         assert!(
             contract
@@ -732,8 +752,8 @@ mod tests {
         let docs = generator.generate_deployment_docs(&contract).unwrap();
         assert!(docs.contains("# TestContract Deployment Guide"));
         assert!(docs.contains("## Prerequisites"));
-        assert!(docs.contains("Node.js >= 16.0.0"));
-        assert!(docs.contains("Hardhat or Foundry"));
+        assert!(docs.contains("Node.js >= 20"));
+        assert!(docs.contains("hardhat@2"));
         assert!(docs.contains("## Deployment Steps"));
         assert!(docs.contains("npx hardhat run scripts/deploy_testcontract.js"));
         assert!(docs.contains("## Post-Deployment"));
@@ -765,15 +785,11 @@ mod tests {
             abi: None,
             deployment_script: None,
         };
-        let report = generator.generate_gas_estimation(&contract).unwrap();
-        assert!(report.contains("# Gas Estimation Report: TestContract"));
-        assert!(report.contains("## Deployment"));
-        assert!(report.contains("Contract Creation"));
-        assert!(report.contains("## Function Calls"));
-        assert!(report.contains("checkEligibility"));
-        assert!(report.contains("applyEffect"));
-        assert!(report.contains("## Optimization Suggestions"));
-        assert!(report.contains("calldata"));
+        // Without a compiler there are no numbers.
+        let missing = std::env::temp_dir().join("legalis-chain-no-such-solc");
+        let without_compiler =
+            generator.generate_gas_report(&contract, &crate::compiler::SolcCommand::new(missing));
+        assert!(without_compiler.is_err());
     }
     #[test]
     fn test_upgrade_script_generation() {
@@ -818,28 +834,47 @@ mod tests {
         assert!(config.contains("process.env.ETHEREUM_RPC_URL"));
         assert!(config.contains("process.env.PRIVATE_KEY"));
     }
+    /// A generated contract for the suites that a developer runs.
+    fn adult_support() -> GeneratedContract {
+        let statute = Statute::new(
+            "adult-support",
+            "Adult Support",
+            Effect::new(EffectType::Grant, "Support"),
+        )
+        .with_precondition(Condition::Age {
+            operator: ComparisonOp::GreaterOrEqual,
+            value: 18,
+        });
+        ContractGenerator::new(TargetPlatform::Solidity)
+            .generate(&statute)
+            .unwrap()
+    }
     #[test]
     fn test_compilation_tests_generation() {
         let generator = ContractGenerator::new(TargetPlatform::Solidity);
-        let contract = GeneratedContract {
-            name: "TestContract".to_string(),
-            source: "contract TestContract {}".to_string(),
-            platform: TargetPlatform::Solidity,
-            abi: None,
-            deployment_script: None,
-        };
-        let tests = generator.generate_compilation_tests(&contract).unwrap();
+        let tests = generator
+            .generate_compilation_tests(&adult_support())
+            .unwrap();
         assert!(tests.contains("Compilation test suite"));
-        assert!(tests.contains("describe(\"TestContract Compilation Tests\""));
-        assert!(tests.contains("should compile successfully"));
-        assert!(tests.contains("should have correct bytecode"));
-        assert!(tests.contains("should have valid ABI"));
-        assert!(tests.contains("ethers.getContractFactory"));
+        assert!(tests.contains("describe(\"AdultSupport Compilation Tests\""));
+        assert!(tests.contains("should compile to code that a chain accepts"));
+        assert!(tests.contains("should have the functions of the source"));
+        assert!(tests.contains("\"checkEligibility(uint256)\""));
+        assert!(tests.contains("artifacts.readArtifact(\"AdultSupport\")"));
     }
     #[test]
     fn test_deployment_simulation_tests_generation() {
         let generator = ContractGenerator::new(TargetPlatform::Solidity);
-        let contract = GeneratedContract {
+        let tests = generator
+            .generate_deployment_simulation_tests(&adult_support())
+            .unwrap();
+        assert!(tests.contains("Deployment simulation test suite"));
+        assert!(tests.contains("describe(\"AdultSupport Deployment Simulation\""));
+        assert!(tests.contains("should deploy code that is not empty"));
+        assert!(tests.contains("should belong to who deployed it"));
+        assert!(tests.contains("should answer for each of its variables"));
+        // A contract without an owner is not asked for one.
+        let empty = GeneratedContract {
             name: "TestContract".to_string(),
             source: "contract TestContract {}".to_string(),
             platform: TargetPlatform::Solidity,
@@ -847,53 +882,33 @@ mod tests {
             deployment_script: None,
         };
         let tests = generator
-            .generate_deployment_simulation_tests(&contract)
+            .generate_deployment_simulation_tests(&empty)
             .unwrap();
-        assert!(tests.contains("Deployment simulation test suite"));
-        assert!(tests.contains("describe(\"TestContract Deployment Simulation\""));
-        assert!(tests.contains("should deploy successfully"));
-        assert!(tests.contains("should set correct owner"));
-        assert!(tests.contains("should have correct initial state"));
-        assert!(tests.contains("should simulate gas costs"));
-        assert!(tests.contains("beforeEach"));
+        assert!(!tests.contains(".owner()"));
     }
     #[test]
     fn test_gas_benchmarks_generation() {
         let generator = ContractGenerator::new(TargetPlatform::Solidity);
-        let contract = GeneratedContract {
-            name: "TestContract".to_string(),
-            source: "contract TestContract {}".to_string(),
-            platform: TargetPlatform::Solidity,
-            abi: None,
-            deployment_script: None,
-        };
-        let benchmarks = generator.generate_gas_benchmarks(&contract).unwrap();
+        let benchmarks = generator.generate_gas_benchmarks(&adult_support()).unwrap();
         assert!(benchmarks.contains("Gas usage benchmarks"));
-        assert!(benchmarks.contains("describe(\"TestContract Gas Benchmarks\""));
-        assert!(benchmarks.contains("benchmark: checkEligibility"));
-        assert!(benchmarks.contains("benchmark: applyEffect"));
-        assert!(benchmarks.contains("compare gas usage across functions"));
+        assert!(benchmarks.contains("describe(\"AdultSupport Gas Benchmarks\""));
+        assert!(benchmarks.contains("benchmark: checkEligibility(uint256)"));
+        assert!(benchmarks.contains("benchmark: applyEffect(address)"));
         assert!(benchmarks.contains("receipt.gasUsed"));
         assert!(benchmarks.contains("Gas Usage Summary"));
     }
     #[test]
     fn test_security_test_suite_generation() {
         let generator = ContractGenerator::new(TargetPlatform::Solidity);
-        let contract = GeneratedContract {
-            name: "TestContract".to_string(),
-            source: "contract TestContract {}".to_string(),
-            platform: TargetPlatform::Solidity,
-            abi: None,
-            deployment_script: None,
-        };
-        let security_tests = generator.generate_security_test_suite(&contract).unwrap();
+        let security_tests = generator
+            .generate_security_test_suite(&adult_support())
+            .unwrap();
         assert!(security_tests.contains("Security test suite"));
-        assert!(security_tests.contains("describe(\"TestContract Security Tests\""));
-        assert!(security_tests.contains("Access Control"));
-        assert!(security_tests.contains("Reentrancy Protection"));
-        assert!(security_tests.contains("Input Validation"));
-        assert!(security_tests.contains("Integer Overflow/Underflow"));
-        assert!(security_tests.contains("Front-Running Protection"));
+        assert!(security_tests.contains("describe(\"AdultSupport Security Tests\""));
+        assert!(security_tests.contains("access control: refuses strangers"));
+        assert!(security_tests.contains("input validation: refuses facts that miss: age >= 18"));
+        assert!(security_tests.contains("overflow: accepts the largest number as age"));
+        assert!(security_tests.contains("Not tested: reentrancy. The contract sends no ether."));
         assert!(security_tests.contains("loadFixture"));
     }
     #[test]
@@ -946,7 +961,8 @@ mod tests {
         let generator = ContractGenerator::new(TargetPlatform::Noir);
         let contract = generator.generate(&statute).unwrap();
         assert_eq!(contract.name, "test_statute");
-        assert!(contract.source.contains("use dep::std"));
+        // `std` needs no import, and the compiler refuses `use dep::std`.
+        assert!(!contract.source.contains("use dep::std"));
         assert!(contract.source.contains("fn check_eligibility"));
         assert!(contract.source.contains("fn main"));
         assert!(contract.source.contains("assert("));
@@ -966,8 +982,8 @@ mod tests {
         let contract = generator.generate(&statute).unwrap();
         assert_eq!(contract.name, "test_statute");
         assert!(contract.source.contains("program statute.aleo"));
-        assert!(contract.source.contains("transition check_eligibility"));
-        assert!(contract.source.contains("transition apply_effect"));
+        assert!(contract.source.contains("fn check_eligibility("));
+        assert!(contract.source.contains("fn apply_effect("));
     }
     #[test]
     fn test_generate_circom() {
@@ -1050,7 +1066,7 @@ mod tests {
             .generate_deployment_script(&contract, &config)
             .unwrap();
         assert!(script.contains("nargo compile"));
-        assert!(script.contains("nargo codegen-verifier"));
+        assert!(script.contains("bb write_solidity_verifier"));
     }
     #[test]
     fn test_leo_deployment() {
@@ -1104,9 +1120,10 @@ mod tests {
             source: r#"
                 pragma solidity ^0.8.0;
                 contract VulnerableContract {
+                    IERC20 token;
                     function deposit() public payable {
-                        uint256 balance = balanceOf(msg.sender);
-                        transfer(msg.sender, balance);
+                        uint256 balance = token.balanceOf(msg.sender);
+                        token.transfer(msg.sender, balance);
                     }
                 }
             "#
@@ -1129,6 +1146,7 @@ mod tests {
             source: r#"
                 pragma solidity ^0.8.0;
                 contract OracleContract {
+                    IOracle oracle;
                     function getPrice() public view returns (uint256) {
                         return oracle.price();
                     }
@@ -1179,10 +1197,12 @@ mod tests {
             source: r#"
                 pragma solidity ^0.8.0;
                 contract CrossContractVuln {
-                    function external_call() public {
-                        address(target).call(data);
+                    uint256 public balance;
+                    mapping(address => uint256) values;
+                    function external_call(address target, bytes memory data) public {
+                        target.call(data);
                         balance = 100;
-                        storage[msg.sender] = value;
+                        values[msg.sender] = 1;
                     }
                 }
             "#
@@ -1209,6 +1229,7 @@ mod tests {
                         // No slippage protection
                         executeSwap(amount);
                     }
+                    function executeSwap(uint256 amount) internal {}
                 }
             "#
             .to_string(),
@@ -1236,6 +1257,7 @@ mod tests {
                     address public owner;
                     address public pendingOwner;
                     AggregatorV3Interface private priceFeed;
+                    uint256 private output;
 
                     modifier onlyOwner() {
                         require(msg.sender == owner);
@@ -1640,8 +1662,7 @@ mod tests {
         };
         let generator = ContractGenerator::new(TargetPlatform::RustWasm);
         let result = generator.generate_sec_compliance(&config);
-        assert!(result.is_err());
-        assert!(matches!(result, Err(ChainError::UnsupportedEffect(_))));
+        assert!(result.is_err_and(|e| e.is_unsupported()));
     }
     #[test]
     fn test_all_new_features_integration() {

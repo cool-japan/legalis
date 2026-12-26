@@ -1,0 +1,163 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+/// @dev Accepts EIP-712 statements of registered signers
+abstract contract AttestedStatements {
+    address public immutable signerAdmin;
+    mapping(address => bool) public isSigner;
+    /// @notice The nonce of the next statement about a subject
+    mapping(bytes32 => uint256) public nonces;
+    bytes32 private immutable _nameHash;
+
+    event SignerSet(address indexed signer, bool accepted);
+
+    constructor(string memory name, address firstSigner) {
+        require(firstSigner != address(0), "Signer required");
+        signerAdmin = msg.sender;
+        _nameHash = keccak256(bytes(name));
+        isSigner[firstSigner] = true;
+        emit SignerSet(firstSigner, true);
+    }
+
+    /// @notice Register or remove a signer
+    function setSigner(address signer, bool accepted) external {
+        require(msg.sender == signerAdmin, "Not authorized");
+        require(signer != address(0), "Signer required");
+        isSigner[signer] = accepted;
+        emit SignerSet(signer, accepted);
+    }
+
+    /// @notice The EIP-712 domain separator
+    function domainSeparator() public view returns (bytes32) {
+        return keccak256(abi.encode(
+            keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"),
+            _nameHash,
+            keccak256("1"),
+            block.chainid,
+            address(this)
+        ));
+    }
+
+    /// @dev Whether a registered signer signed the statement
+    function _isAttested(bytes32 structHash, uint256 deadline, bytes calldata signature)
+        internal view returns (bool)
+    {
+        if (block.timestamp > deadline || signature.length != 65) return false;
+        bytes32 r = bytes32(signature[0:32]);
+        bytes32 s = bytes32(signature[32:64]);
+        uint8 v = uint8(signature[64]);
+        // Of the two signatures (r, s) and (r, -s) only the lower one is accepted.
+        if (uint256(s) > 0x7fffffffffffffffffffffffffffffff5d576e7357a4501ddfe92f46681b20a0) return false;
+        bytes32 digest = keccak256(abi.encodePacked("\x19\x01", domainSeparator(), structHash));
+        address signer = ecrecover(digest, v, r, s);
+        return signer != address(0) && isSigner[signer];
+    }
+
+    /// @dev Requires the statement and uses up the nonce it was signed with
+    function _requireAttested(
+        bytes32 subject,
+        bytes32 structHash,
+        uint256 deadline,
+        bytes calldata signature
+    ) internal {
+        require(_isAttested(structHash, deadline, signature), "Statement not attested");
+        nonces[subject] += 1;
+    }
+}
+/// @title Offsets
+/// @notice Impacts on nature and the areas that make up for them, at 3:2
+/// @dev Whoever registers an impact claims offsets; one counts once a registered signer has
+/// confirmed it with an EIP-712 statement
+contract Offsets is AttestedStatements {
+    struct Impact {
+        address developer;
+        /// @dev In square metres
+        uint256 area;
+        uint256 offsetRequired;
+        uint256 offsetAchieved;
+        uint256 speciesCount;
+        /// @dev Hash of the description of the habitat
+        bytes32 habitat;
+    }
+
+    struct Offset {
+        uint256 impactId;
+        uint256 area;
+        bool counted;
+        uint256 speciesCount;
+        bytes32 habitat;
+    }
+
+    address public immutable admin;
+    mapping(uint256 => Impact) public impacts;
+    uint256 public impactCount;
+    mapping(uint256 => Offset) public offsets;
+    uint256 public offsetCount;
+    /// @notice Most species on an area that counts for an impact
+    mapping(uint256 impactId => uint256) public speciesFound;
+
+    event ImpactRegistered(uint256 indexed impactId, address indexed developer, uint256 area, uint256 offsetRequired);
+    event OffsetRecorded(uint256 indexed offsetId, uint256 indexed impactId, uint256 area);
+    event OffsetAchieved(uint256 indexed offsetId, uint256 indexed impactId, uint256 area);
+
+    /// @notice Type of the statement a signer signs
+    bytes32 public constant OFFSET_CHECK_TYPEHASH = keccak256(
+        "OffsetCheck(uint256 offsetId,uint256 impactId,uint256 area,uint256 speciesCount,bytes32 habitat,uint256 nonce,uint256 deadline)"
+    );
+
+    constructor(address firstSigner) AttestedStatements("Offsets", firstSigner) {
+        admin = msg.sender;
+    }
+
+    /// @notice Register an impact of the caller on nature
+    function registerImpact(uint256 area, uint256 speciesCount, bytes32 habitat) external returns (uint256 impactId) {
+        require(area > 0 && area <= type(uint128).max, "Invalid area");
+        require(habitat != bytes32(0), "Habitat required");
+        impactId = impactCount++;
+        // Rounded up
+        uint256 offsetRequired = (area * 3 + 2 - 1) / 2;
+        impacts[impactId] = Impact(msg.sender, area, offsetRequired, 0, speciesCount, habitat);
+        emit ImpactRegistered(impactId, msg.sender, area, offsetRequired);
+    }
+
+    /// @notice Record an area that makes up for an impact
+    function recordOffset(uint256 impactId, uint256 area, uint256 speciesCount, bytes32 habitat) external returns (uint256 offsetId) {
+        require(impactId < impactCount, "No such impact");
+        require(msg.sender == impacts[impactId].developer || msg.sender == admin, "Not authorized");
+        require(area > 0 && area <= type(uint128).max, "Invalid area");
+        require(habitat == impacts[impactId].habitat, "Another habitat");
+        offsetId = offsetCount++;
+        offsets[offsetId] = Offset(impactId, area, false, speciesCount, habitat);
+        emit OffsetRecorded(offsetId, impactId, area);
+    }
+
+    /// @notice Count an offset, with the statement of a registered signer
+    function verifyOffset(uint256 offsetId, uint256 deadline, bytes calldata signature) external {
+        require(offsetId < offsetCount, "No such offset");
+        require(!offsets[offsetId].counted, "Already verified");
+        bytes32 subject = keccak256(abi.encode(OFFSET_CHECK_TYPEHASH, offsetId));
+        bytes32 statement = keccak256(abi.encode(
+            OFFSET_CHECK_TYPEHASH, offsetId, offsets[offsetId].impactId, offsets[offsetId].area, offsets[offsetId].speciesCount, offsets[offsetId].habitat, nonces[subject], deadline
+        ));
+        _requireAttested(subject, statement, deadline, signature);
+        _count(offsetId);
+    }
+
+    /// @notice Whether the areas that count make up for an impact
+    /// and at least as many species were found on one of them
+    function isOffsetComplete(uint256 impactId) external view returns (bool) {
+        require(impactId < impactCount, "No such impact");
+        if (speciesFound[impactId] < impacts[impactId].speciesCount) return false;
+        return impacts[impactId].offsetAchieved >= impacts[impactId].offsetRequired;
+    }
+
+    function _count(uint256 offsetId) private {
+        Offset storage offset = offsets[offsetId];
+        offset.counted = true;
+        impacts[offset.impactId].offsetAchieved += offset.area;
+        if (offset.speciesCount > speciesFound[offset.impactId]) {
+            speciesFound[offset.impactId] = offset.speciesCount;
+        }
+        emit OffsetAchieved(offsetId, offset.impactId, offset.area);
+    }
+}

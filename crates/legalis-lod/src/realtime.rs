@@ -4,8 +4,14 @@
 //! incremental materialization, and pub/sub messaging for legal intelligence.
 
 use crate::{LodResult, Triple};
-use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+/// Locks, also after a panic of another holder: no code that can panic runs
+/// while a lock of this module is held, so the data behind it is whole.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// Type alias for derivation functions used in materialization rules.
 pub type DeriveFn = Box<dyn Fn(&Triple) -> Vec<Triple> + Send + Sync>;
@@ -40,9 +46,14 @@ pub trait UpdateSubscriber: Send + Sync {
 }
 
 /// Publisher for graph updates (pub/sub pattern).
+///
+/// Subscribers are called in the order of their ids, on the thread that
+/// publishes and with no lock held: a subscriber may publish itself. It
+/// receives the updates that are published by itself as well, so it has to
+/// decide when to stop.
 pub struct UpdatePublisher {
     /// Registered subscribers
-    subscribers: Arc<Mutex<HashMap<String, Box<dyn UpdateSubscriber>>>>,
+    subscribers: Arc<Mutex<BTreeMap<String, Arc<dyn UpdateSubscriber>>>>,
     /// Topic-based subscriptions
     topic_subscribers: Arc<Mutex<HashMap<String, Vec<String>>>>,
 }
@@ -51,67 +62,71 @@ impl UpdatePublisher {
     /// Creates a new update publisher.
     pub fn new() -> Self {
         Self {
-            subscribers: Arc::new(Mutex::new(HashMap::new())),
+            subscribers: Arc::new(Mutex::new(BTreeMap::new())),
             topic_subscribers: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
-    /// Subscribes to all updates.
+    /// Subscribes to all updates. A subscriber with the same id is replaced
+    /// and keeps its topics.
     pub fn subscribe(&mut self, id: impl Into<String>, subscriber: Box<dyn UpdateSubscriber>) {
-        let mut subscribers = self.subscribers.lock().expect("mutex poisoned");
-        subscribers.insert(id.into(), subscriber);
+        lock(&self.subscribers).insert(id.into(), Arc::from(subscriber));
     }
 
-    /// Subscribes to updates on a specific topic.
+    /// Subscribes to updates on a specific topic. The subscriber receives
+    /// what is published to all subscribers as well.
     pub fn subscribe_topic(
         &mut self,
         topic: impl Into<String>,
         subscriber_id: impl Into<String>,
         subscriber: Box<dyn UpdateSubscriber>,
     ) {
-        let topic = topic.into();
         let subscriber_id = subscriber_id.into();
-
-        // Add to subscribers
-        let mut subscribers = self.subscribers.lock().expect("mutex poisoned");
-        subscribers.insert(subscriber_id.clone(), subscriber);
-        drop(subscribers);
-
-        // Add to topic mapping
-        let mut topic_subs = self.topic_subscribers.lock().expect("mutex poisoned");
-        topic_subs.entry(topic).or_default().push(subscriber_id);
+        self.subscribe(subscriber_id.clone(), subscriber);
+        let mut topics = lock(&self.topic_subscribers);
+        let ids = topics.entry(topic.into()).or_default();
+        if !ids.contains(&subscriber_id) {
+            ids.push(subscriber_id);
+        }
     }
 
-    /// Unsubscribes a subscriber.
+    /// Unsubscribes a subscriber from everything, topics included.
     pub fn unsubscribe(&mut self, id: &str) -> bool {
-        let mut subscribers = self.subscribers.lock().expect("mutex poisoned");
-        subscribers.remove(id).is_some()
+        lock(&self.topic_subscribers).retain(|_, ids| {
+            ids.retain(|known| known != id);
+            !ids.is_empty()
+        });
+        // Dropped after the lock: a subscriber may do anything in `drop`.
+        let removed = lock(&self.subscribers).remove(id);
+        removed.is_some()
     }
 
     /// Publishes an update to all subscribers.
     pub fn publish(&self, update: &GraphUpdate) {
-        let subscribers = self.subscribers.lock().expect("mutex poisoned");
-        for subscriber in subscribers.values() {
+        let subscribers: Vec<_> = lock(&self.subscribers).values().cloned().collect();
+        for subscriber in subscribers {
             subscriber.on_update(update);
         }
     }
 
     /// Publishes an update to topic subscribers.
     pub fn publish_topic(&self, topic: &str, update: &GraphUpdate) {
-        let topic_subs = self.topic_subscribers.lock().expect("mutex poisoned");
-        if let Some(subscriber_ids) = topic_subs.get(topic) {
-            let subscribers = self.subscribers.lock().expect("mutex poisoned");
-            for id in subscriber_ids {
-                if let Some(subscriber) = subscribers.get(id) {
-                    subscriber.on_update(update);
-                }
-            }
+        let ids = lock(&self.topic_subscribers)
+            .get(topic)
+            .cloned()
+            .unwrap_or_default();
+        let subscribers: Vec<_> = {
+            let known = lock(&self.subscribers);
+            ids.iter().filter_map(|id| known.get(id).cloned()).collect()
+        };
+        for subscriber in subscribers {
+            subscriber.on_update(update);
         }
     }
 
     /// Returns the number of subscribers.
     pub fn subscriber_count(&self) -> usize {
-        self.subscribers.lock().expect("mutex poisoned").len()
+        lock(&self.subscribers).len()
     }
 }
 
@@ -122,18 +137,27 @@ impl Default for UpdatePublisher {
 }
 
 /// Incremental materialization engine.
+///
+/// Rules are applied to the triples that are added, not to derived ones. A
+/// derived triple is kept for as long as one of the triples it was derived
+/// from is there.
 pub struct IncrementalMaterializer {
-    /// Materialized triples
-    materialized: Arc<Mutex<HashSet<MaterializedTriple>>>,
+    /// Materialized triples and what each was derived from
+    materialized: Arc<Mutex<HashMap<MaterializedTriple, Derived>>>,
     /// Rules for materialization
     rules: Vec<MaterializationRule>,
+}
+
+struct Derived {
+    triple: Triple,
+    sources: HashSet<MaterializedTriple>,
 }
 
 impl IncrementalMaterializer {
     /// Creates a new incremental materializer.
     pub fn new() -> Self {
         Self {
-            materialized: Arc::new(Mutex::new(HashSet::new())),
+            materialized: Arc::new(Mutex::new(HashMap::new())),
             rules: Vec::new(),
         }
     }
@@ -143,42 +167,61 @@ impl IncrementalMaterializer {
         self.rules.push(rule);
     }
 
-    /// Processes a triple addition and materializes derived triples.
+    /// Processes a triple addition and materializes derived triples. Returns
+    /// those that were not there yet.
     pub fn materialize_add(&mut self, triple: &Triple) -> Vec<Triple> {
+        let source = MaterializedTriple::from(triple);
         let mut new_triples = Vec::new();
-
-        for rule in &self.rules {
-            if rule.matches(triple) {
-                let derived = rule.derive(triple);
-                for t in derived {
-                    let mt = MaterializedTriple::from(&t);
-                    let mut materialized = self.materialized.lock().expect("mutex poisoned");
-                    if materialized.insert(mt) {
-                        new_triples.push(t);
-                    }
-                }
+        for rule in self.rules.iter().filter(|rule| rule.matches(triple)) {
+            for derived in rule.derive(triple) {
+                let mut materialized = lock(&self.materialized);
+                let entry = materialized
+                    .entry(MaterializedTriple::from(&derived))
+                    .or_insert_with(|| {
+                        new_triples.push(derived.clone());
+                        Derived {
+                            triple: derived,
+                            sources: HashSet::new(),
+                        }
+                    });
+                entry.sources.insert(source.clone());
             }
         }
-
         new_triples
     }
 
-    /// Processes a triple removal and removes dependent materialized triples.
+    /// Processes a triple removal. Returns the materialized triples that go
+    /// with it: those derived from nothing else, and the triple itself if it
+    /// was a materialized one.
     pub fn materialize_remove(&mut self, triple: &Triple) -> Vec<Triple> {
-        let mut removed_triples = Vec::new();
-        let mt = MaterializedTriple::from(triple);
-
-        let mut materialized = self.materialized.lock().expect("mutex poisoned");
-        if materialized.remove(&mt) {
-            removed_triples.push(triple.clone());
-        }
-
-        removed_triples
+        let source = MaterializedTriple::from(triple);
+        let mut materialized = lock(&self.materialized);
+        let mut removed: Vec<Triple> = materialized
+            .remove(&source)
+            .map(|derived| derived.triple)
+            .into_iter()
+            .collect();
+        let first = removed.len();
+        materialized.retain(|_, derived| {
+            let kept = !derived.sources.remove(&source) || !derived.sources.is_empty();
+            if !kept {
+                removed.push(derived.triple.clone());
+            }
+            kept
+        });
+        removed[first..].sort_by_key(|t| {
+            (
+                t.subject.clone(),
+                t.predicate.clone(),
+                format!("{:?}", t.object),
+            )
+        });
+        removed
     }
 
     /// Returns the count of materialized triples.
     pub fn materialized_count(&self) -> usize {
-        self.materialized.lock().expect("mutex poisoned").len()
+        lock(&self.materialized).len()
     }
 }
 
@@ -319,17 +362,15 @@ impl RealtimeGraphManager {
         Ok(())
     }
 
-    /// Removes a triple and publishes updates.
+    /// Removes a triple and publishes its removal, then that of the derived
+    /// triples that go with it.
     pub fn remove_triple(&mut self, triple: &Triple) -> LodResult<()> {
-        // Remove materialized triples
-        let removed = self.materializer.materialize_remove(triple);
-
-        // Publish removals
+        let mut removed = self.materializer.materialize_remove(triple);
+        removed.retain(|derived| derived != triple);
+        self.publisher.publish(&GraphUpdate::Remove(triple.clone()));
         if !removed.is_empty() {
-            let update = GraphUpdate::RemoveBatch(removed);
-            self.publisher.publish(&update);
+            self.publisher.publish(&GraphUpdate::RemoveBatch(removed));
         }
-
         Ok(())
     }
 
@@ -370,6 +411,42 @@ pub struct RealtimeStats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_derived_triple_goes_with_the_last_triple_it_came_from() {
+        let triple = |s: &str, p: &str, o: &str| Triple {
+            subject: s.to_string(),
+            predicate: p.to_string(),
+            object: crate::RdfValue::Uri(o.to_string()),
+        };
+        let mut materializer = IncrementalMaterializer::new();
+        materializer.add_rule(MaterializationRule::new(
+            "member",
+            RulePattern::new(None, Some("ex:in".to_string())),
+            |t| {
+                vec![Triple {
+                    subject: match &t.object {
+                        crate::RdfValue::Uri(uri) => uri.clone(),
+                        _ => t.subject.clone(),
+                    },
+                    predicate: "ex:occupied".to_string(),
+                    object: crate::RdfValue::Uri("ex:yes".to_string()),
+                }]
+            },
+        ));
+        let (a, b) = (
+            triple("ex:a", "ex:in", "ex:r"),
+            triple("ex:b", "ex:in", "ex:r"),
+        );
+        assert_eq!(materializer.materialize_add(&a).len(), 1);
+        assert!(materializer.materialize_add(&b).is_empty());
+        assert!(materializer.materialize_remove(&a).is_empty());
+        assert_eq!(
+            materializer.materialize_remove(&b),
+            [triple("ex:r", "ex:occupied", "ex:yes")]
+        );
+        assert_eq!(materializer.materialized_count(), 0);
+    }
     use crate::RdfValue;
     use std::sync::{Arc, Mutex};
 
@@ -551,5 +628,44 @@ mod tests {
 
         // Should only count once
         assert_eq!(materializer.materialized_count(), 1);
+    }
+
+    #[test]
+    fn a_removal_is_published_with_what_was_derived() {
+        let mut manager = RealtimeGraphManager::new();
+        let subscriber = TestSubscriber::new();
+        let updates = Arc::clone(&subscriber.updates);
+        manager.subscribe("s", Box::new(subscriber));
+        manager.add_rule(MaterializationRule::new(
+            "r",
+            RulePattern::any(),
+            |triple| {
+                vec![Triple {
+                    subject: "ex:any".to_string(),
+                    predicate: triple.predicate.clone(),
+                    object: RdfValue::string("known"),
+                }]
+            },
+        ));
+        let one = sample_triple();
+        let two = Triple {
+            subject: "ex:s2".to_string(),
+            ..sample_triple()
+        };
+        manager.add_triple(one.clone()).unwrap();
+        manager.add_triple(two.clone()).unwrap();
+        assert_eq!(manager.stats().materialized_count, 1);
+        updates.lock().unwrap().clear();
+        // Still derived from the other one.
+        manager.remove_triple(&one).unwrap();
+        assert_eq!(manager.stats().materialized_count, 1);
+        manager.remove_triple(&two).unwrap();
+        assert_eq!(manager.stats().materialized_count, 0);
+        let updates = updates.lock().unwrap();
+        let kinds: Vec<_> = updates
+            .iter()
+            .map(|u| matches!(u, GraphUpdate::Remove(_)))
+            .collect();
+        assert_eq!(kinds, [true, true, false]);
     }
 }
